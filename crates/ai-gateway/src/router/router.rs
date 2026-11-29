@@ -9528,6 +9528,42 @@ return Ok(response);
                         continue;
                     }
 
+                    // A turn whose whole answer is a bare numbered run such as
+                    // `(1) 0 (2) 0 (3) 0` is garbage, not a reply: the agent
+                    // harness shows it and ends the turn. Fail over to the
+                    // next candidate (no same-provider retry; the model tends
+                    // to repeat it). Tool-using requests only, where a bare
+                    // numeric list is never a plausible final answer.
+                    if tools_present && Self::degenerate_enumeration_turn(&response) {
+                        warn!(
+                            provider = %provider_model.provider,
+                            model = %provider_model.model,
+                            "Provider answered with a bare numbered list (e.g. \"(1) 0 (2) 0\"); failing over"
+                        );
+                        cb.record_failure().await;
+                        self.metrics.record_provider_failure_with_reason(
+                            &provider_model.provider,
+                            Some(
+                                "Provider answered with a degenerate numbered list instead of a reply"
+                                    .to_string(),
+                            ),
+                            None,
+                        );
+                        Self::push_attempt(
+                            &mut attempts,
+                            active.as_ref(),
+                            ProviderAttempt::new(
+                                provider_model.provider.clone(),
+                                provider_model.model.clone(),
+                                "Provider answered with a degenerate numbered list".to_string(),
+                                Some(200),
+                            )
+                            .with_duration(start.elapsed())
+                            .with_error_class("degenerate_response"),
+                        );
+                        continue;
+                    }
+
         // --- Codex Search agent loop (any provider) ---
         // When the buffered response contains gateway-injected search
         // tool calls, execute them against the Codex search endpoint
@@ -10322,6 +10358,96 @@ return Ok(response);
             return false;
         }
         Self::reasoning_text(choice).is_some()
+    }
+
+    /// True when a turn has no tool call and its answer text is nothing but a
+    /// short numbered run of bare numbers, e.g. `(1) 0 (2) 0 (3) 0 (4) 0`.
+    ///
+    /// Observed from Electron Hub `glm-5.3:dev`: a handful of output tokens of
+    /// this shape (sometimes after a sound reasoning trace) that the client
+    /// renders as the final answer. Only the answer text is judged, never the
+    /// reasoning carrier.
+    fn degenerate_enumeration_turn(response: &OpenAIResponse) -> bool {
+        let Some(choice) = response.choices.first() else {
+            return false;
+        };
+        let has_tool_calls = choice
+            .message
+            .extra
+            .get("tool_calls")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|calls| !calls.is_empty());
+        if has_tool_calls {
+            return false;
+        }
+        match &choice.message.content {
+            serde_json::Value::String(text) => Self::is_degenerate_enumeration(text),
+            serde_json::Value::Array(parts) => {
+                let text: String = parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Self::is_degenerate_enumeration(&text)
+            }
+            _ => false,
+        }
+    }
+
+    /// Fail-closed matcher: two or more `(n) <number>` items with consecutive
+    /// indices, separated only by whitespace, `,` or `;`, and nothing else.
+    /// Any other text (words, code, markdown) means a real answer.
+    fn is_degenerate_enumeration(text: &str) -> bool {
+        /// Longer bodies are never this failure mode; skip the scan.
+        const MAX_CHARS: usize = 512;
+        let text = text.trim();
+        if text.is_empty() || text.len() > MAX_CHARS {
+            return false;
+        }
+        let is_separator = |c: char| c.is_whitespace() || matches!(c, ',' | ';');
+        let mut rest = text;
+        let mut items = 0usize;
+        let mut previous: Option<u32> = None;
+        loop {
+            rest = rest.trim_start_matches(is_separator);
+            if rest.is_empty() {
+                break;
+            }
+            // `(n)` with a 1-3 digit index, consecutive with the previous item.
+            let Some(after_open) = rest.strip_prefix('(') else {
+                return false;
+            };
+            let digits = after_open
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after_open.len());
+            if digits == 0 || digits > 3 {
+                return false;
+            }
+            let Ok(index) = after_open[..digits].parse::<u32>() else {
+                return false;
+            };
+            let Some(after_close) = after_open[digits..].strip_prefix(')') else {
+                return false;
+            };
+            if previous.is_some_and(|prev| index != prev + 1) {
+                return false;
+            }
+            previous = Some(index);
+            // The value: a bare number (sign and decimal point allowed).
+            let value = after_close.trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+            let value_len = value
+                .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+                .unwrap_or(value.len());
+            if value_len == 0
+                || value_len > 12
+                || !value[..value_len].chars().any(|c| c.is_ascii_digit())
+            {
+                return false;
+            }
+            rest = &value[value_len..];
+            items += 1;
+        }
+        items >= 2
     }
 
     fn promote_reasoning_to_content(response: &mut OpenAIResponse) -> bool {
@@ -15749,6 +15875,150 @@ mod tests {
         // reasoning-compat strip would remove the `reasoning_content`
         // carrier from the outgoing request).
         assert!(prev["content"].as_str().unwrap().contains("Let me read"));
+    }
+
+    #[test]
+    fn degenerate_enumeration_matches_bare_numbered_runs_only() {
+        for text in [
+            "(1) 0 (2) 0 (3) 0 (4) 0",
+            "(1) 0 (2) 0",
+            "  (1) 3\n(2) 1\n(3) 0\n",
+            "(1) 0, (2) 2; (3) 0.5 (4) -1",
+            "(2) 0 (3) 0 (4) 0",
+            "(1)0(2)0(3)0",
+            "(1): 0 (2): 0",
+        ] {
+            assert!(Router::is_degenerate_enumeration(text), "must match: {text:?}");
+        }
+        for text in [
+            "",
+            "(1) 0",
+            "(1) yes (2) no",
+            "(1) 0 (3) 0",
+            "(1) 0 (2) 0 then I will run the tests",
+            "Steps: (1) 0 (2) 0",
+            "(1) read the file (2) fix the bug",
+            "(1) 0 (2)",
+            "(1234) 0 (1235) 0",
+            "See `(1) 0 (2) 0`",
+        ] {
+            assert!(!Router::is_degenerate_enumeration(text), "must not match: {text:?}");
+        }
+    }
+
+    #[test]
+    fn degenerate_enumeration_turn_judges_answer_text_only() {
+        let thinking = extras(&[(
+            "reasoning_content",
+            serde_json::json!("I reviewed the diff and the fix is correct."),
+        )]);
+        // Sound reasoning does not rescue a garbage answer.
+        assert!(Router::degenerate_enumeration_turn(&turn(
+            serde_json::json!("(1) 0 (2) 0 (3) 0 (4) 0"),
+            thinking.clone()
+        )));
+        // Text-part arrays are judged too.
+        assert!(Router::degenerate_enumeration_turn(&turn(
+            serde_json::json!([{"type": "text", "text": "(1) 0 (2) 0"}]),
+            extras(&[])
+        )));
+        // The pattern in the reasoning carrier alone is not judged.
+        assert!(!Router::degenerate_enumeration_turn(&turn(
+            serde_json::json!("All done."),
+            extras(&[("reasoning_content", serde_json::json!("(1) 0 (2) 0"))])
+        )));
+        // A tool call is real work regardless of the text beside it.
+        assert!(!Router::degenerate_enumeration_turn(&turn(
+            serde_json::json!("(1) 0 (2) 0"),
+            extras(&[(
+                "tool_calls",
+                serde_json::json!([{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"}
+                }])
+            )])
+        )));
+    }
+
+    fn chat_completion_with_content(content: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": "chatcmpl-x",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "upstream-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 13, "total_tokens": 18}
+        })
+    }
+
+    #[tokio::test]
+    async fn degenerate_numbered_answer_fails_over_without_same_provider_retry() {
+        use wiremock::matchers::{method, path};
+
+        let bad = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(chat_completion_with_content("(1) 0 (2) 0 (3) 0 (4) 0")),
+            )
+            .mount(&bad)
+            .await;
+        let good = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(chat_completion_with_content("The fix is in place.")),
+            )
+            .mount(&good)
+            .await;
+
+        let mut config = create_test_config();
+        // A same-provider retry would be allowed for 5xx; this failure must
+        // still move straight to the next candidate.
+        config.retry.max_retries_per_provider = 1;
+        config.retry.backoff_sequence_seconds = vec![0];
+        config.retry.jitter_enabled = false;
+        config.providers = vec![
+            test_provider("first", bad.uri()),
+            test_provider("second", good.uri()),
+        ];
+        config.model_groups = vec![test_group(vec![
+            test_model("first", 1),
+            test_model("second", 2),
+        ])];
+        let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+        let mut request = compression_request(false);
+        request.extra.insert(
+            "tools".to_string(),
+            serde_json::json!([{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }]),
+        );
+
+        let response = router
+            .route_request(&request, None, ToolCompressionRestore::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response.choices[0].message.content,
+            serde_json::json!("The fix is in place.")
+        );
+        assert_eq!(bad.received_requests().await.unwrap().len(), 1);
+        assert_eq!(good.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]
