@@ -19,7 +19,7 @@ pub struct NimFallbackModel {
 }
 
 // BEGIN NVIDIA NIM FALLBACK MODELS
-/// Probe provenance: catalog=https://integrate.api.nvidia.com/v1/models; probed=2026-11-09T16:33:33.2638940Z; git_rev=5c4838d
+/// Probe provenance: catalog=https://integrate.api.nvidia.com/v1/models; probed=2026-11-30T19:25:00.5154763Z; git_rev=5cbe794
 pub const NVIDIA_NIM_FALLBACK_MODELS: &[NimFallbackModel] = &[
     NimFallbackModel {
         id: "meta/muse-glimmer-30b",
@@ -30,20 +30,20 @@ pub const NVIDIA_NIM_FALLBACK_MODELS: &[NimFallbackModel] = &[
         source_url: "https://build.nvidia.com/meta/muse-glimmer-30b",
     },
     NimFallbackModel {
-        id: "google/diffusiongemma-26b-a4b-it",
-        owned_by: "google",
-        supports_vision: true,
-        context_window: None,
-        max_completion_tokens: None,
-        source_url: "https://build.nvidia.com/google/diffusiongemma-26b-a4b-it",
-    },
-    NimFallbackModel {
         id: "stepfun-ai/step-5-preview",
         owned_by: "stepfun-ai",
         supports_vision: true,
         context_window: None,
         max_completion_tokens: None,
         source_url: "https://build.nvidia.com/stepfun-ai/step-5-preview",
+    },
+    NimFallbackModel {
+        id: "moonshotai/kimi-k3.1-pro",
+        owned_by: "moonshotai",
+        supports_vision: true,
+        context_window: None,
+        max_completion_tokens: None,
+        source_url: "https://build.nvidia.com/moonshotai/kimi-k3_1-pro",
     },
 ];
 // END NVIDIA NIM FALLBACK MODELS
