@@ -80,11 +80,23 @@ pub struct BudgetEventData {
     /// Present only on `budget.reset` events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_source: Option<ResetSource>,
-    /// Present only on `budget.forecast.warning` events ( Req 3.4):
-    /// the projection that fired. Threshold/reset events leave it
-    /// `None`, so their wire bytes are unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forecast: Option<BudgetForecastEventData>,
+/// Present only on `budget.forecast.warning` events ( Req 3.4):
+/// the projection that fired. Threshold/reset events leave it
+/// `None`, so their wire bytes are unchanged.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub forecast: Option<BudgetForecastEventData>,
+/// Carryover credit, USD, for virtual-key scopes with budget
+/// carryover enabled (budget-carryover, Req 4.4): explains why a key
+/// is still spending past its base limit. `None` (omitted on the
+/// wire) for flag-off keys and every provider-budget scope, so their
+/// payload bytes are byte-identical to the pre-feature shape.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub carryover_credit_usd: Option<f64>,
+/// Effective USD budget (base limit + carryover credit) for
+/// virtual-key scopes with budget carryover enabled (budget-carryover,
+/// Req 4.4). Omitted for flag-off keys and provider scopes.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub carryover_effective_limit_usd: Option<f64>,
 }
 
 /// Typed `data` body of a `budget.forecast.warning` event
@@ -361,19 +373,21 @@ mod tests {
     /// receiver-visible wire break.
     // Validates: Requirement 2.1 (envelope fields)
     #[test]
-    fn warning_envelope_serializes_to_exact_json() {
-        let data = BudgetEventData {
-            scope: Scope::Provider,
-            name: Some("openai".to_string()),
-            key_id: None,
-            limit_usd: Some(10.0),
-            spent_usd: Some(8.0),
-            percent: Some(80),
-            window: Some("daily".to_string()),
-            window_start: Some(1_735_689_600),
-            reset_source: None,
-            forecast: None,
-        };
+fn warning_envelope_serializes_to_exact_json() {
+let data = BudgetEventData {
+scope: Scope::Provider,
+name: Some("openai".to_string()),
+key_id: None,
+limit_usd: Some(10.0),
+spent_usd: Some(8.0),
+percent: Some(80),
+window: Some("daily".to_string()),
+window_start: Some(1_735_689_600),
+reset_source: None,
+forecast: None,
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+};
         let event = BudgetAlertEvent {
             id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001")
                 .expect("valid uuid"),
@@ -398,19 +412,23 @@ mod tests {
     /// Exhausted envelope: same shape, `percent` absent (warn-only field).
     // Validates: Requirements 1.4, 2.1
     #[test]
-    fn exhausted_envelope_serializes_to_exact_json() {
-        let data = BudgetEventData {
-            scope: Scope::VirtualKey,
-            name: Some("ci-runner".to_string()),
-            key_id: Some("key_123".to_string()),
-            limit_usd: Some(5.0),
-            spent_usd: Some(5.0),
-            percent: None,
-            window: Some("lifetime".to_string()),
-            window_start: None,
-            reset_source: None,
-            forecast: None,
-        };
+fn exhausted_envelope_serializes_to_exact_json() {
+let data = BudgetEventData {
+scope: Scope::VirtualKey,
+name: Some("ci-runner".to_string()),
+key_id: Some("key_123".to_string()),
+limit_usd: Some(5.0),
+spent_usd: Some(5.0),
+percent: None,
+window: Some("lifetime".to_string()),
+window_start: None,
+reset_source: None,
+forecast: None,
+// Flag-off VK scope: both carryover fields stay `None` so the wire
+// bytes omit them entirely (Req 4.4 shape parity).
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+};
         let event = BudgetAlertEvent {
             id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000002")
                 .expect("valid uuid"),
@@ -435,19 +453,21 @@ mod tests {
     /// `reset_source`; no spend/percent fields.
     // Validates: Requirement 2.3
     #[test]
-    fn reset_envelope_serializes_to_exact_json() {
-        let data = BudgetEventData {
-            scope: Scope::Provider,
-            name: Some("openai".to_string()),
-            key_id: None,
-            limit_usd: None,
-            spent_usd: None,
-            percent: None,
-            window: Some("daily".to_string()),
-            window_start: Some(1_735_776_000),
-            reset_source: Some(ResetSource::WindowRollover),
-            forecast: None,
-        };
+fn reset_envelope_serializes_to_exact_json() {
+let data = BudgetEventData {
+scope: Scope::Provider,
+name: Some("openai".to_string()),
+key_id: None,
+limit_usd: None,
+spent_usd: None,
+percent: None,
+window: Some("daily".to_string()),
+window_start: Some(1_735_776_000),
+reset_source: Some(ResetSource::WindowRollover),
+forecast: None,
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+};
         let event = BudgetAlertEvent {
             id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000003")
                 .expect("valid uuid"),
@@ -472,19 +492,21 @@ mod tests {
     /// defaults to `false` (delivery flips it per-endpoint).
     // Validates: Requirements 1.3, 1.4, 2.1
     #[test]
-    fn constructors_set_event_type_and_fresh_ids() {
-        let data = BudgetEventData {
-            scope: Scope::Provider,
-            name: None,
-            key_id: None,
-            limit_usd: None,
-            spent_usd: None,
-            percent: None,
-            window: None,
-            window_start: None,
-            reset_source: None,
-            forecast: None,
-        };
+fn constructors_set_event_type_and_fresh_ids() {
+let data = BudgetEventData {
+scope: Scope::Provider,
+name: None,
+key_id: None,
+limit_usd: None,
+spent_usd: None,
+percent: None,
+window: None,
+window_start: None,
+reset_source: None,
+forecast: None,
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+};
         let w = BudgetAlertEvent::warning(data.clone());
         let e = BudgetAlertEvent::exhausted(data.clone());
         let r = BudgetAlertEvent::reset(data);
@@ -506,30 +528,32 @@ mod tests {
 // Validates: spend-pace-forecasting Requirement 3.4
 #[test]
 fn forecast_envelope_serializes_to_exact_json() {
-    let data = BudgetEventData {
-        scope: Scope::VirtualKey,
-        name: Some("ci-runner".to_string()),
-        key_id: Some("key_123".to_string()),
-        limit_usd: Some(100.0),
-        spent_usd: Some(40.0),
-        percent: None,
-        window: Some("manual".to_string()),
-        window_start: Some(0),
-        reset_source: None,
-        forecast: Some(BudgetForecastEventData {
-            scope: Scope::VirtualKey,
-            name: Some("ci-runner".to_string()),
-            key_id: Some("key_123".to_string()),
-            spent_usd: 40.0,
-            limit_usd: 100.0,
-            projected_usd: 160.0,
-            method: ForecastMethod::TrailingRunRate,
-            window_end: None,
-            horizon_end: Some(1_761_913_600),
-            projected_exhaustion_date: NaiveDate::from_ymd_opt(2025, 11, 27).expect("valid date"),
-            threshold_kind: "forecast".to_string(),
-        }),
-    };
+let data = BudgetEventData {
+scope: Scope::VirtualKey,
+name: Some("ci-runner".to_string()),
+key_id: Some("key_123".to_string()),
+limit_usd: Some(100.0),
+spent_usd: Some(40.0),
+percent: None,
+window: Some("manual".to_string()),
+window_start: Some(0),
+reset_source: None,
+forecast: Some(BudgetForecastEventData {
+scope: Scope::VirtualKey,
+name: Some("ci-runner".to_string()),
+key_id: Some("key_123".to_string()),
+spent_usd: 40.0,
+limit_usd: 100.0,
+projected_usd: 160.0,
+method: ForecastMethod::TrailingRunRate,
+window_end: None,
+horizon_end: Some(1_761_913_600),
+projected_exhaustion_date: NaiveDate::from_ymd_opt(2025, 11, 27).expect("valid date"),
+threshold_kind: "forecast".to_string(),
+}),
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+};
     let event = BudgetAlertEvent {
         id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000004")
             .expect("valid uuid"),
@@ -559,30 +583,32 @@ fn forecast_envelope_serializes_to_exact_json() {
 // Validates: spend-pace-forecasting Requirement 3.4
 #[test]
 fn forecast_envelope_windowed_carries_window_end() {
-    let data = BudgetEventData {
-        scope: Scope::Provider,
-        name: Some("openai".to_string()),
-        key_id: None,
-        limit_usd: Some(100.0),
-        spent_usd: Some(90.0),
-        percent: None,
-        window: Some("monthly".to_string()),
-        window_start: Some(1_735_689_600),
-        reset_source: None,
-        forecast: Some(BudgetForecastEventData {
-            scope: Scope::Provider,
-            name: Some("openai".to_string()),
-            key_id: None,
-            spent_usd: 90.0,
-            limit_usd: 100.0,
-            projected_usd: 120.0,
-            method: ForecastMethod::WindowPace,
-            window_end: Some(1_738_368_000),
-            horizon_end: None,
-            projected_exhaustion_date: NaiveDate::from_ymd_opt(2025, 1, 20).expect("valid date"),
-            threshold_kind: "forecast".to_string(),
-        }),
-    };
+let data = BudgetEventData {
+scope: Scope::Provider,
+name: Some("openai".to_string()),
+key_id: None,
+limit_usd: Some(100.0),
+spent_usd: Some(90.0),
+percent: None,
+window: Some("monthly".to_string()),
+window_start: Some(1_735_689_600),
+reset_source: None,
+forecast: Some(BudgetForecastEventData {
+scope: Scope::Provider,
+name: Some("openai".to_string()),
+key_id: None,
+spent_usd: 90.0,
+limit_usd: 100.0,
+projected_usd: 120.0,
+method: ForecastMethod::WindowPace,
+window_end: Some(1_738_368_000),
+horizon_end: None,
+projected_exhaustion_date: NaiveDate::from_ymd_opt(2025, 1, 20).expect("valid date"),
+threshold_kind: "forecast".to_string(),
+}),
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+};
     let forecast_payload = data.forecast.clone().expect("some");
     let event = BudgetAlertEvent::forecast_warning(data, forecast_payload);
     assert_eq!(event.event_type, BudgetEventType::BudgetForecastWarning);
@@ -599,9 +625,75 @@ fn forecast_envelope_windowed_carries_window_end() {
         serde_json::json!("2025-01-20")
     );
     assert_eq!(forecast["threshold_kind"], serde_json::json!("forecast"));
-    assert_eq!(forecast["spent_usd"], serde_json::json!(90.0));
-    assert_eq!(forecast["limit_usd"], serde_json::json!(100.0));
-    assert_eq!(forecast["projected_usd"], serde_json::json!(120.0));
+assert_eq!(forecast["spent_usd"], serde_json::json!(90.0));
+assert_eq!(forecast["limit_usd"], serde_json::json!(100.0));
+assert_eq!(forecast["projected_usd"], serde_json::json!(120.0));
+}
+
+/// Carryover-on virtual-key envelope: the payload exposes the credit
+/// and the effective limit (`carryover_credit_usd`,
+/// `carryover_effective_limit_usd`, Req 4.4) so receivers can explain
+/// spend past the base limit. Flag-off keys omit both fields, keeping
+/// the pre-feature wire bytes. Byte-stable like every other envelope.
+// Validates: budget-carryover Requirement 4.4
+#[test]
+fn carryover_fields_serialize_only_for_carryover_scopes() {
+let data = BudgetEventData {
+scope: Scope::VirtualKey,
+name: Some("carry-key".to_string()),
+key_id: Some("key_456".to_string()),
+limit_usd: Some(100.0),
+spent_usd: Some(95.0),
+percent: None,
+window: Some("daily".to_string()),
+window_start: Some(0),
+reset_source: None,
+forecast: None,
+carryover_credit_usd: Some(40.0),
+carryover_effective_limit_usd: Some(140.0),
+};
+let event = BudgetAlertEvent {
+id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000005")
+.expect("valid uuid"),
+event_type: BudgetEventType::BudgetWarning,
+created_at: DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+.expect("valid rfc3339")
+.with_timezone(&Utc),
+signed: false,
+data,
+};
+
+let json = serde_json::to_string(&event).expect("serializes");
+let expected = concat!(
+r#"{"id":"00000000-0000-4000-8000-000000000005","type":"budget.warning","#,
+r#""created_at":"2025-01-01T00:00:00Z","signed":false,"data":{"scope":"virtual_key","#,
+r#""name":"carry-key","key_id":"key_456","limit_usd":100.0,"spent_usd":95.0,"#,
+r#""window":"daily","window_start":0,"carryover_credit_usd":40.0,"#,
+r#""carryover_effective_limit_usd":140.0}}"#
+);
+assert_eq!(json, expected);
+
+// Flag-off key (both fields None): byte-identical to the pre-feature
+// shape — no carryover key appears anywhere in the serialized body.
+let off = BudgetEventData {
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+..serde_json::from_value::<BudgetEventData>(serde_json::json!({
+"scope": "virtual_key",
+"name": "plain-key",
+"key_id": "key_789",
+"limit_usd": 100.0,
+"spent_usd": 95.0,
+"window": "daily",
+"window_start": 0,
+}))
+.expect("flag-off data deserializes")
+};
+let off_json = serde_json::to_string(&off).expect("serializes");
+assert!(
+!off_json.contains("carryover"),
+"flag-off payload must omit every carryover field: {off_json}"
+);
 }
 
 /// Anomaly payload: exact field set and names (signal, scope, name,

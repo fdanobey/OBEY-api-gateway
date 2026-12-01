@@ -182,48 +182,82 @@ async fn query_usage(
     Ok((StatusCode::OK, Json(aggregate)).into_response())
 }
 
-/// `POST /{id}/reset` — reset the key's budget-window counters.
+/// `POST /{id}/reset` — hard reset of the key's budget-window counters.
 ///
-/// Zeroes `current_spend_usd` and `current_tokens_used` and advances
-/// `window_start` to now, transactionally in the key store. `request_count`,
-/// `last_used_at`, and all `virtual_key_usage` rows are preserved (history is
-/// never deleted). Returns HTTP 200 with the previous spend/token values;
-/// an unknown key id yields 404 via [`KeyError`].
+/// Delegates to [`KeyStore::hard_reset_window_counters`]: ONE store
+/// transaction re-reads the durable row, zeroes `current_spend_usd`,
+/// `current_tokens_used`, and `carryover_credit`, and advances
+/// `window_start` to now. For keys with budget carryover enabled
+/// (budget-carryover, design D4/Req 3.2) this is a HARD reset: the stored
+/// carryover credit is zeroed in the same transaction, so a reset can
+/// never mint allowance (no accrual runs here — accrual happens only at
+/// real window expiry in the budget check). The `budget_carryover` flag
+/// itself is untouched. `request_count`, `last_used_at`, and all
+/// `virtual_key_usage` rows are preserved (history is never deleted).
+/// Returns HTTP 200 echoing the cleared spend/token values plus the
+/// cleared credit (the credit field only when carryover was on); an
+/// unknown key id yields 404 via [`KeyError`]. Repeated resets are
+/// idempotent: with spend, tokens, and credit already zero, a second reset
+/// clears zeros and cannot mint anything. The echoed previous values come
+/// from the reset transaction itself, so usage recorded between the
+/// pre-read and the reset is still reported and cleared atomically.
+///
+/// _Requirements: 1.4, 3.2_
 async fn reset_key_window(
-    State(manager): ManagerState,
-    Path(id): Path<String>,
+	State(manager): ManagerState,
+	Path(id): Path<String>,
 ) -> Result<Response, KeyError> {
-    // Store access runs on the blocking pool (same discipline as the other
-    // store-touching operations): load the key (404 when unknown), reset the
-    // counters in one transaction, and report the previous values.
-    let store = std::sync::Arc::clone(&manager.store);
-    let key_id = id.clone();
-    let (key_hash, previous) = tokio::task::spawn_blocking(move || {
-        let stored = store
-            .get_key_by_id(&key_id)?
-            .ok_or_else(|| KeyError::NotFound(key_id.clone()))?;
-        let (previous_spend_usd, previous_tokens_used) =
-            store.reset_window_counters_with_previous(&key_id)?;
-        Ok::<_, KeyError>((stored.key_hash, (previous_spend_usd, previous_tokens_used)))
-    })
-    .await
-    .map_err(|e| KeyError::TaskFailed(e.to_string()))??;
-    // Drop the cached auth entry so the zeroed counters are enforced on the
-    // next request instead of served from the pre-reset snapshot.
-    manager.invalidate_cache(&key_hash);
-    let (previous_spend_usd, previous_tokens_used) = previous;
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "id": id,
-            "reset": true,
-            "previous": {
-                "spend_usd": previous_spend_usd,
-                "tokens_used": previous_tokens_used,
-            },
-        })),
-    )
-        .into_response())
+	// Store access runs on the blocking pool (same discipline as the other
+	// store-touching operations): read the key once for the cache
+	// invalidation facts (key_hash, carryover flag), then run the
+	// transactional hard reset; the echoed previous values come from the
+	// reset outcome, never the pre-read.
+	let store = std::sync::Arc::clone(&manager.store);
+	let key_id = id.clone();
+	let (key_hash, previous) = tokio::task::spawn_blocking(move || {
+		let stored = store
+			.get_key_by_id(&key_id)?
+			.ok_or_else(|| KeyError::NotFound(key_id.clone()))?;
+		let (previous_spend_usd, previous_tokens_used, previous_credit_usd) = store
+			.hard_reset_window_counters(&key_id)?
+			.expect("row exists; get_key_by_id just returned it");
+		Ok::<_, KeyError>((
+			stored.key_hash,
+			(
+				previous_spend_usd,
+				previous_tokens_used,
+				if stored.budget_carryover {
+					Some(previous_credit_usd)
+				} else {
+					None
+				},
+			),
+		))
+	})
+	.await
+	.map_err(|e| KeyError::TaskFailed(e.to_string()))??;
+	// Drop the cached auth entry so the zeroed counters (and credit) are
+	// enforced on the next request instead of served from the pre-reset
+	// snapshot.
+	manager.invalidate_cache(&key_hash);
+	let (previous_spend_usd, previous_tokens_used, previous_credit_usd) = previous;
+ // The cleared credit is echoed only when carryover was on (Req 3.2);
+ // flag-off responses keep the pre-feature shape (no null field).
+ let mut previous = serde_json::Map::new();
+ previous.insert("spend_usd".into(), serde_json::json!(previous_spend_usd));
+ previous.insert("tokens_used".into(), serde_json::json!(previous_tokens_used));
+ if let Some(credit) = previous_credit_usd {
+ previous.insert("carryover_credit_usd".into(), serde_json::json!(credit));
+ }
+ Ok((
+ StatusCode::OK,
+ Json(serde_json::json!({
+ "id": id,
+ "reset": true,
+ "previous": serde_json::Value::Object(previous),
+ })),
+ )
+ .into_response())
 }
 
 #[cfg(test)]
@@ -620,10 +654,420 @@ mod tests {
         )
         .await;
 
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let errors = body["errors"].as_array().expect("errors array present");
-        assert!(errors
-            .iter()
-            .any(|e| e["field"] == json!("tokens_per_minute")));
-    }
+ assert_eq!(status, StatusCode::BAD_REQUEST);
+ let errors = body["errors"].as_array().expect("errors array present");
+ assert!(errors
+ .iter()
+ .any(|e| e["field"] == json!("tokens_per_minute")));
+}
+
+// --- Budget carryover (budget-carryover spec, Task 4) -------------------------
+
+/// Budget-carryover Req 1.1/1.4: POST / with `budget_carryover: true` (and
+/// its prerequisites) returns 201, and GET /{id} reports every carryover
+/// field: the flag, the credit, and the effective limit.
+#[tokio::test]
+async fn carryover_create_and_detail_show_carryover_fields() {
+ let (mgr, _tmp) = manager();
+
+ let (status, created) = send(
+ app(&mgr),
+ "POST",
+ "/",
+ Some(json!({
+ "name": "carry",
+ "budget_limit_usd": 100.0,
+ "budget_window": "monthly",
+ "budget_carryover": true,
+ })),
+ )
+ .await;
+ assert_eq!(status, StatusCode::CREATED);
+ let id = created["id"].as_str().unwrap().to_string();
+
+ // Fresh key: flag on, credit 0, effective limit = base limit.
+ let (status, info) = send(app(&mgr), "GET", &format!("/{id}"), None).await;
+ assert_eq!(status, StatusCode::OK);
+ assert_eq!(info["budget_carryover"], json!(true));
+ assert_eq!(info["carryover_credit_usd"], json!(0.0));
+ assert_eq!(info["carryover_effective_limit_usd"], json!(100.0));
+}
+
+/// Budget-carryover Req 1.1/4.1: GET /{id} and GET / omit EVERY carryover
+/// field (including `budget_carryover` itself) for flag-off keys, exactly
+/// preserving the pre-feature response shape.
+#[tokio::test]
+async fn carryover_flag_off_key_omits_all_carryover_fields() {
+ let (mgr, _tmp) = manager();
+ let (id, _) = create_key(&mgr, json!({
+ "name": "plain-budget",
+ "budget_limit_usd": 50.0,
+ "budget_window": "daily",
+ }))
+ .await;
+
+ // Detail: no carryover key anywhere in the object.
+ let (status, info) = send(app(&mgr), "GET", &format!("/{id}"), None).await;
+ assert_eq!(status, StatusCode::OK);
+ assert!(info.get("budget_carryover").is_none());
+ assert!(info.get("carryover_credit_usd").is_none());
+ assert!(info.get("carryover_effective_limit_usd").is_none());
+
+ // List rows: same exact omission.
+ let (status, list) = send(app(&mgr), "GET", "/", None).await;
+ assert_eq!(status, StatusCode::OK);
+ let rows = list["keys"].as_array().unwrap();
+ let row = rows
+ .iter()
+ .find(|row| row["name"] == json!("plain-budget"))
+ .expect("created key present in list");
+ assert!(row.get("budget_carryover").is_none());
+ assert!(row.get("carryover_credit_usd").is_none());
+ assert!(row.get("carryover_effective_limit_usd").is_none());
+}
+
+/// Budget-carryover Req 1.2: POST with the flag but missing the limit, the
+/// window, or both returns 400, and each validation error names exactly the
+/// missing prerequisite field(s).
+#[tokio::test]
+async fn carryover_create_missing_prerequisites_names_fields() {
+ let (mgr, _tmp) = manager();
+
+ // Missing limit only.
+ let (status, body) = send(
+ app(&mgr),
+ "POST",
+ "/",
+ Some(json!({ "name": "no-limit", "budget_window": "daily", "budget_carryover": true })),
+ )
+ .await;
+ assert_eq!(status, StatusCode::BAD_REQUEST);
+ let errors = body["errors"].as_array().expect("errors array present");
+ assert!(errors.iter().any(|e| e["field"] == json!("budget_limit_usd")));
+ assert!(!errors.iter().any(|e| e["field"] == json!("budget_window")));
+
+ // Missing window only (lifetime budget cannot carry over).
+ let (status, body) = send(
+ app(&mgr),
+ "POST",
+ "/",
+ Some(json!({ "name": "no-window", "budget_limit_usd": 100.0, "budget_carryover": true })),
+ )
+ .await;
+ assert_eq!(status, StatusCode::BAD_REQUEST);
+ let errors = body["errors"].as_array().expect("errors array present");
+ assert!(errors.iter().any(|e| e["field"] == json!("budget_window")));
+ assert!(!errors.iter().any(|e| e["field"] == json!("budget_limit_usd")));
+
+ // Missing both: both fields named in one response.
+ let (status, body) = send(
+ app(&mgr),
+ "POST",
+ "/",
+ Some(json!({ "name": "neither", "budget_carryover": true })),
+ )
+ .await;
+ assert_eq!(status, StatusCode::BAD_REQUEST);
+ let errors = body["errors"].as_array().expect("errors array present");
+ assert!(errors.iter().any(|e| e["field"] == json!("budget_limit_usd")));
+ assert!(errors.iter().any(|e| e["field"] == json!("budget_window")));
+}
+
+/// Budget-carryover Req 1.1: PATCH without the `budget_carryover` field
+/// leaves the flag (and credit) unchanged.
+#[tokio::test]
+async fn carryover_omit_on_update_keeps_flag() {
+ let (mgr, _tmp) = manager();
+ let (id, _) = create_key(&mgr, json!({
+ "name": "sticky",
+ "budget_limit_usd": 100.0,
+ "budget_window": "weekly",
+ "budget_carryover": true,
+ }))
+ .await;
+
+ let (status, body) = send(
+ app(&mgr),
+ "PATCH",
+ &format!("/{id}"),
+ Some(json!({ "name": "renamed" })),
+ )
+ .await;
+
+ assert_eq!(status, StatusCode::OK);
+ assert_eq!(body["name"], json!("renamed"));
+ assert_eq!(body["budget_carryover"], json!(true));
+ assert_eq!(body["carryover_credit_usd"], json!(0.0));
+ assert_eq!(body["carryover_effective_limit_usd"], json!(100.0));
+}
+
+/// Budget-carryover Req 1.4: PATCH `budget_carryover: false` disables the
+/// flag and zeroes stored credit in the same transaction; afterwards every
+/// carryover field is omitted from the responses.
+#[tokio::test]
+async fn carryover_false_on_update_disables_and_zeroes_credit() {
+ let (mgr, _tmp) = manager();
+ let (id, _) = create_key(&mgr, json!({
+ "name": "disabler",
+ "budget_limit_usd": 100.0,
+ "budget_window": "monthly",
+ "budget_carryover": true,
+ }))
+ .await;
+
+ // Accrue credit directly in the store (the durable value PATCH false
+ // must zero), the same write the lazy reset performs.
+ {
+ let store = &mgr.store;
+ let stored = store.get_key_by_id(&id).unwrap().unwrap();
+ store
+ .update_key(
+ &id,
+ &crate::virtual_keys::KeyUpdates {
+ carryover_credit: Some(40.0),
+ ..Default::default()
+ },
+ )
+ .unwrap();
+ let reloaded = store.get_key_by_id(&id).unwrap().unwrap();
+ assert_eq!(reloaded.carryover_credit, 40.0);
+ assert!(stored.budget_carryover);
+ }
+
+ // Disable via the API.
+ let (status, body) = send(
+ app(&mgr),
+ "PATCH",
+ &format!("/{id}"),
+ Some(json!({ "budget_carryover": false })),
+ )
+ .await;
+ assert_eq!(status, StatusCode::OK);
+ assert!(body.get("budget_carryover").is_none());
+ assert!(body.get("carryover_credit_usd").is_none());
+ assert!(body.get("carryover_effective_limit_usd").is_none());
+
+ // Credit is durably zeroed and the flag is off.
+ let stored = mgr.store.get_key_by_id(&id).unwrap().unwrap();
+ assert!(!stored.budget_carryover);
+ assert_eq!(stored.carryover_credit, 0.0);
+}
+
+/// Budget-carryover Req 3.2: POST /{id}/reset is a hard reset for carryover
+/// keys — spend, tokens, AND credit zero, anchor advanced, flag untouched,
+/// and the response echoes the cleared spend and cleared credit. Repeated
+/// resets never mint allowance.
+#[tokio::test]
+async fn carryover_hard_reset_zeroes_credit_and_cannot_mint() {
+ let (mgr, _tmp) = manager();
+ let (id, _) = create_key(&mgr, json!({
+ "name": "reset-carry",
+ "budget_limit_usd": 100.0,
+ "budget_window": "daily",
+ "budget_carryover": true,
+ }))
+ .await;
+
+ // Durable pre-state: spend 25, tokens 900, credit 40 (the lazy reset's
+ // write), anchor two days ago (an expired daily window).
+ {
+ let store = &mgr.store;
+ store
+ .update_key(
+ &id,
+ &crate::virtual_keys::KeyUpdates {
+ current_spend_usd: Some(25.0),
+ current_tokens_used: Some(900),
+ carryover_credit: Some(40.0),
+ window_start: Some(Some(chrono::Utc::now() - chrono::Duration::days(2))),
+ ..Default::default()
+ },
+ )
+ .unwrap();
+ }
+
+ let (status, body) = send(app(&mgr), "POST", &format!("/{id}/reset"), None).await;
+ assert_eq!(status, StatusCode::OK);
+ assert_eq!(body["reset"], json!(true));
+ assert_eq!(body["previous"]["spend_usd"], json!(25.0));
+ assert_eq!(body["previous"]["tokens_used"], json!(900));
+ assert_eq!(body["previous"]["carryover_credit_usd"], json!(40.0));
+
+ // Durable post-state: flag still on, everything else zeroed, anchor in
+ // the present (not the expired past).
+ let stored = mgr.store.get_key_by_id(&id).unwrap().unwrap();
+ assert!(stored.budget_carryover, "flag untouched by hard reset");
+ assert_eq!(stored.current_spend_usd, 0.0);
+ assert_eq!(stored.current_tokens_used, 0);
+ assert_eq!(stored.carryover_credit, 0.0);
+ let anchor_age = chrono::Utc::now() - stored.window_start.unwrap();
+ assert!(
+ anchor_age < chrono::Duration::minutes(1),
+ "anchor advanced to now, age {anchor_age}"
+ );
+
+ // Detail reflects the zeroed credit with the flag still on.
+ let (status, info) = send(app(&mgr), "GET", &format!("/{id}"), None).await;
+ assert_eq!(status, StatusCode::OK);
+ assert_eq!(info["budget_carryover"], json!(true));
+ assert_eq!(info["carryover_credit_usd"], json!(0.0));
+ assert_eq!(info["carryover_effective_limit_usd"], json!(100.0));
+
+ // Repeated resets never mint: a second reset clears zeros and the
+ // response still reports zero credit.
+ let (status, body) = send(app(&mgr), "POST", &format!("/{id}/reset"), None).await;
+ assert_eq!(status, StatusCode::OK);
+ assert_eq!(body["previous"]["spend_usd"], json!(0.0));
+ assert_eq!(body["previous"]["tokens_used"], json!(0));
+ assert_eq!(body["previous"]["carryover_credit_usd"], json!(0.0));
+ let stored = mgr.store.get_key_by_id(&id).unwrap().unwrap();
+ assert_eq!(stored.carryover_credit, 0.0);
+}
+
+/// Budget-carryover Req 3.2 (flag-off shape): POST /{id}/reset for a
+/// flag-off key keeps the pre-feature response body — no credit field —
+/// and still zeroes spend/tokens and advances the anchor.
+#[tokio::test]
+async fn carryover_flag_off_reset_response_shape_unchanged() {
+ let (mgr, _tmp) = manager();
+ let (id, _) = create_key(&mgr, json!({
+ "name": "reset-plain",
+ "budget_limit_usd": 100.0,
+ "budget_window": "daily",
+ }))
+ .await;
+
+ mgr.store
+ .update_key(
+ &id,
+ &crate::virtual_keys::KeyUpdates {
+ current_spend_usd: Some(12.5),
+ current_tokens_used: Some(70),
+ ..Default::default()
+ },
+ )
+ .unwrap();
+
+ let (status, body) = send(app(&mgr), "POST", &format!("/{id}/reset"), None).await;
+ assert_eq!(status, StatusCode::OK);
+ assert_eq!(body["reset"], json!(true));
+ assert_eq!(body["previous"]["spend_usd"], json!(12.5));
+ assert_eq!(body["previous"]["tokens_used"], json!(70));
+ assert!(
+ body["previous"].get("carryover_credit_usd").is_none(),
+ "flag-off reset keeps the pre-feature body: {}",
+ body["previous"]
+ );
+
+let stored = mgr.store.get_key_by_id(&id).unwrap().unwrap();
+assert!(!stored.budget_carryover);
+assert_eq!(stored.current_spend_usd, 0.0);
+assert_eq!(stored.current_tokens_used, 0);
+assert_eq!(stored.carryover_credit, 0.0);
+}
+
+/// Req 3.2 (atomic echo): the previous values in the reset response come
+/// from the store's own reset transaction — usage recorded after any
+/// pre-read is still echoed and cleared, never a stale snapshot. An
+/// unknown id yields 404.
+#[tokio::test]
+async fn reset_unknown_key_404_and_echo_comes_from_reset_transaction() {
+let (mgr, _tmp) = manager();
+let (id, _) = create_key(&mgr, json!({
+"name": "atomic-echo",
+"budget_limit_usd": 100.0,
+"budget_window": "daily",
+"budget_carryover": true,
+}))
+.await;
+
+// Durable pre-state: spend 5, tokens 100, credit 10.
+mgr.store
+.update_key(
+&id,
+&crate::virtual_keys::KeyUpdates {
+current_spend_usd: Some(5.0),
+current_tokens_used: Some(100),
+carryover_credit: Some(10.0),
+..Default::default()
+},
+)
+.unwrap();
+
+// Usage lands between any pre-read and the reset transaction; the
+// echoed previous values must include it.
+mgr.store
+.update_usage_counters(&id, 20.0, 300)
+.unwrap();
+
+let (status, body) = send(app(&mgr), "POST", &format!("/{id}/reset"), None).await;
+assert_eq!(status, StatusCode::OK);
+assert_eq!(body["previous"]["spend_usd"], json!(25.0));
+assert_eq!(body["previous"]["tokens_used"], json!(400));
+assert_eq!(body["previous"]["carryover_credit_usd"], json!(10.0));
+let stored = mgr.store.get_key_by_id(&id).unwrap().unwrap();
+assert_eq!(stored.current_spend_usd, 0.0);
+assert_eq!(stored.current_tokens_used, 0);
+assert_eq!(stored.carryover_credit, 0.0);
+
+// Unknown id: 404, nothing reset.
+let (status, body) = send(app(&mgr), "POST", "/no-such-id/reset", None).await;
+assert_eq!(status, StatusCode::NOT_FOUND);
+assert!(body["error"].is_string(), "KeyError body shape: {body}");
+}
+
+/// Budget-carryover Req 4.1/4.2: after a lazy window reset accrues credit,
+/// GET /{id} immediately shows the committed credit and the advanced
+/// anchor, with the effective limit reflecting limit + credit.
+#[tokio::test]
+async fn carryover_detail_shows_committed_credit_after_lazy_reset() {
+ let (mgr, _tmp) = manager();
+ let (id, key) = create_key(&mgr, json!({
+ "name": "lazy-accrual",
+ "budget_limit_usd": 100.0,
+ "budget_window": "daily",
+ "budget_carryover": true,
+ }))
+ .await;
+
+ // Expired daily window: spend 60 under limit 100, anchor yesterday.
+ mgr.store
+ .update_key(
+ &id,
+ &crate::virtual_keys::KeyUpdates {
+ current_spend_usd: Some(60.0),
+ window_start: Some(Some(chrono::Utc::now() - chrono::Duration::days(1))),
+ ..Default::default()
+ },
+ )
+ .unwrap();
+ manager_cache_invalidate(&mgr, &key).await;
+
+ // The budget check's lazy reset runs the carryover transaction: spend
+ // zeroed, credit accrued (limit − spend = 40), anchor advanced.
+ let authenticated = mgr.authenticate(&key).await.unwrap();
+ mgr.check_budget(&authenticated).unwrap();
+
+ // The detail API reflects the committed facts immediately (Req 4.2):
+ // credit 40, effective limit 140 (limit + credit), zeroed spend.
+ let (status, info) = send(app(&mgr), "GET", &format!("/{id}"), None).await;
+ assert_eq!(status, StatusCode::OK);
+ assert_eq!(info["budget_carryover"], json!(true));
+ assert_eq!(info["carryover_credit_usd"], json!(40.0));
+ assert_eq!(info["carryover_effective_limit_usd"], json!(140.0));
+ assert_eq!(info["current_spend_usd"], json!(0.0));
+
+ let stored = mgr.store.get_key_by_id(&id).unwrap().unwrap();
+ let anchor_age = chrono::Utc::now() - stored.window_start.unwrap();
+ assert!(
+ anchor_age < chrono::Duration::minutes(1),
+ "anchor advanced by the lazy reset, age {anchor_age}"
+ );
+}
+
+/// Invalidate the auth cache for a raw key value so the next authenticate
+/// re-reads the durable row (mirrors the handler-side invalidations).
+async fn manager_cache_invalidate(mgr: &Arc<VirtualKeyManager>, raw_key: &str) {
+ mgr.invalidate_cache(&VirtualKeyManager::hash_key(raw_key));
+}
 }

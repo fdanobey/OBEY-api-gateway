@@ -722,12 +722,25 @@ let usage_anomaly_alert_state = Arc::new(
             let manager_for_seed = virtual_key_manager.clone();
 let logs_db_path = config.logging.database_path.clone();
             tokio::spawn(async move {
-                match manager_for_seed.all_key_budget_states().await {
-                    Ok(states) => {
-                    for state in states {
-                            let Some(limit) = state.budget_limit_usd else {
-                                continue;
-                            };
+match manager_for_seed.all_key_budget_states().await {
+Ok(states) => {
+for state in states {
+let Some(limit) = state.budget_limit_usd else {
+continue;
+};
+// budget-carryover (Req 4.3): seed fired state against the
+// effective limit (base + credit) for carryover keys so a
+// restart never re-announces a threshold that already fired
+// against the effective budget; flag-off keys keep the base
+// limit (pre-feature seeding).
+let limit = if state.budget_carryover {
+crate::virtual_keys::budget::effective_limit(
+limit,
+state.carryover_credit,
+)
+} else {
+limit
+};
 let anchor = state.window_start.map(|ws| ws.timestamp()).unwrap_or(0);
 // Spend-pace-forecasting Component 4: same
 // conservatively-derived window-pace seed as the

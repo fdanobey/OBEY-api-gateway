@@ -382,6 +382,7 @@ async fn get_model_returns_404_under_vk_model_access_restriction() {
             expires_in: None,
             loop_detection: None,
             priority: None,
+            budget_carryover: None,
         })
         .await
         .unwrap();

@@ -211,6 +211,8 @@ table.vk-table tbody tr:hover{background:rgba(13,110,253,.04)}
 .vk-status-expired{background:rgba(108,117,125,.12);color:var(--text-muted);border:1px solid rgba(108,117,125,.3)}
 .vk-status-revoked{background:rgba(220,53,69,.1);color:var(--danger);border:1px solid rgba(220,53,69,.25)}
 .vk-warn{color:#664d03;background:#fff3cd;border:1px solid #ffe69c;border-radius:var(--radius);padding:.1rem .4rem;font-weight:600}
+/* Budget carryover credit line in key rows/detail (budget-carryover spec Req 5.3) */
+.vk-carryover{font-size:.75rem;color:var(--text-muted);margin-top:.15rem}
 .vk-pagination{display:flex;align-items:center;gap:1rem;margin-top:1rem}
 .vk-pagination .vk-page-info{font-size:.8rem;color:var(--text-muted)}
 /* Virtual Keys create/edit modal (Req 12.3, 12.4, 12.5, 12.11) */
@@ -2304,14 +2306,22 @@ body.sec-banner-active{padding-top:3.2rem}
                 <option value="monthly">Monthly</option>
               </select>
             </div>
-            <div class="form-group">
-              <label for="vk-f-expires">Expiration</label>
-              <select id="vk-f-expires"></select>
-            </div>
-          </div>
-            <div class="form-row">
-              <div class="form-group">
-                <label for="vk-f-rpm">Requests / minute</label>
+<div class="form-group">
+<label for="vk-f-expires">Expiration</label>
+<select id="vk-f-expires"></select>
+</div>
+</div>
+<div class="form-group">
+<div class="form-check">
+<input type="checkbox" id="vk-f-carryover" aria-describedby="vk-f-carryover-hint">
+<label for="vk-f-carryover">Budget carryover</label>
+</div>
+<div class="hint" id="vk-f-carryover-hint">Unspent USD rolls into the next window; effective budget capped at 2&times; the limit.</div>
+<div class="hint" id="vk-f-carryover-prereq" hidden></div>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label for="vk-f-rpm">Requests / minute</label>
                 <input type="number" id="vk-f-rpm" min="1" max="100000" step="1" placeholder="Unlimited" aria-describedby="vk-f-rpm-error">
                 <div class="hint">1&ndash;100,000. Blank = unlimited.</div>
                 <div class="error" id="vk-f-rpm-error" role="alert"></div>
@@ -6860,16 +6870,22 @@ showToast('Failed to reset spend: ' + err.message, true);
       var l = document.createElement('div'); l.className = 'vk-stat-label'; l.textContent = label;
       d.appendChild(v); d.appendChild(l); return d;
     }
-    var inTok = Number(summary.total_input_tokens || 0);
-    var outTok = Number(summary.total_output_tokens || 0);
-    var card = document.createElement('div');
-    card.className = 'vk-usage-card';
-    card.appendChild(stat('Total spend', vkFmtUsd(summary.total_spend_usd)));
-    card.appendChild(stat('Total tokens', vkFmtNum(inTok + outTok)));
-    card.appendChild(stat('Input tokens', vkFmtNum(inTok)));
-    card.appendChild(stat('Output tokens', vkFmtNum(outTok)));
-    card.appendChild(stat('Requests', vkFmtNum(summary.total_requests)));
-    body.appendChild(card);
+var inTok = Number(summary.total_input_tokens || 0);
+var outTok = Number(summary.total_output_tokens || 0);
+var card = document.createElement('div');
+card.className = 'vk-usage-card';
+card.appendChild(stat('Total spend', vkFmtUsd(summary.total_spend_usd)));
+card.appendChild(stat('Total tokens', vkFmtNum(inTok + outTok)));
+card.appendChild(stat('Input tokens', vkFmtNum(inTok)));
+card.appendChild(stat('Output tokens', vkFmtNum(outTok)));
+card.appendChild(stat('Requests', vkFmtNum(summary.total_requests)));
+// Carryover credit / effective budget, only for carryover keys (Req 5.3).
+var dk = vkDetailState.key;
+if (dk && dk.budget_carryover) {
+card.appendChild(stat('Carryover credit', vkFmtUsd(dk.carryover_credit_usd)));
+card.appendChild(stat('Effective budget', vkFmtUsd(dk.carryover_effective_limit_usd)));
+}
+body.appendChild(card);
 
     var controls = document.createElement('div');
     controls.className = 'vk-chart-controls';
@@ -7005,21 +7021,28 @@ showToast('Failed to reset spend: ' + err.message, true);
     tdStatus.appendChild(badge);
     tr.appendChild(tdStatus);
 
-    // Spend / Budget (Req 12.9: warn when spend > 80% of budget)
-    var tdSpend = document.createElement('td');
-    var budget = k.budget_limit_usd;
-    var spendText = vkFmtUsd(k.current_spend_usd) + ' / ' + (budget != null ? vkFmtUsd(budget) : VK_INFINITY);
-    var overBudget = budget != null && Number(budget) > 0 && Number(k.current_spend_usd || 0) / Number(budget) > 0.8;
-    if (overBudget) {
-      var ws = document.createElement('span');
-      ws.className = 'vk-warn';
-      ws.title = 'Spend exceeds 80% of budget';
-      ws.textContent = spendText;
-      tdSpend.appendChild(ws);
-    } else {
-      tdSpend.textContent = spendText;
-    }
-    tr.appendChild(tdSpend);
+// Spend / Budget (Req 12.9: warn when spend > 80% of budget)
+var tdSpend = document.createElement('td');
+var budget = k.budget_limit_usd;
+var spendText = vkFmtUsd(k.current_spend_usd) + ' / ' + (budget != null ? vkFmtUsd(budget) : VK_INFINITY);
+var overBudget = budget != null && Number(budget) > 0 && Number(k.current_spend_usd || 0) / Number(budget) > 0.8;
+if (overBudget) {
+var ws = document.createElement('span');
+ws.className = 'vk-warn';
+ws.title = 'Spend exceeds 80% of budget';
+ws.textContent = spendText;
+tdSpend.appendChild(ws);
+} else {
+tdSpend.textContent = spendText;
+}
+// Carryover credit / effective budget, only for carryover keys (Req 5.3).
+if (k.budget_carryover) {
+var co = document.createElement('div');
+co.className = 'vk-carryover';
+co.textContent = vkFmtUsd(k.carryover_credit_usd) + ' credit / ' + vkFmtUsd(k.carryover_effective_limit_usd) + ' effective';
+tdSpend.appendChild(co);
+}
+tr.appendChild(tdSpend);
 
     // Tokens / Token Budget
     tr.appendChild(vkTd(vkFmtNum(k.current_tokens_used) + ' / ' + (k.token_budget != null ? vkFmtNum(k.token_budget) : VK_INFINITY)));
@@ -7137,15 +7160,16 @@ showToast('Failed to reset spend: ' + err.message, true);
   /** Seam for tasks 14.2/14.3: reload the list after a mutation. */
   function vkReload() { vkLoad(); }
 
-  // ---- Create / Edit Key forms (task 14.2, Req 12.3, 12.4, 12.5, 12.11, 12.12) ----
-  var vkModalState = { mode: 'create', id: null, lastFocus: null };
+// ---- Create / Edit Key forms (task 14.2, Req 12.3, 12.4, 12.5, 12.11, 12.12) ----
+var vkModalState = { mode: 'create', id: null, lastFocus: null, carryoverInitial: false };
 
   function vkFormEls() {
     return {
       name: document.getElementById('vk-f-name'),
-      budget: document.getElementById('vk-f-budget'),
-      tokenBudget: document.getElementById('vk-f-token-budget'),
-      window: document.getElementById('vk-f-window'),
+budget: document.getElementById('vk-f-budget'),
+tokenBudget: document.getElementById('vk-f-token-budget'),
+window: document.getElementById('vk-f-window'),
+carryover: document.getElementById('vk-f-carryover'),
       rpm: document.getElementById('vk-f-rpm'),
       tpm: document.getElementById('vk-f-tpm'),
       maxOutput: document.getElementById('vk-f-max-output'),
@@ -7162,13 +7186,41 @@ showToast('Failed to reset spend: ' + err.message, true);
     };
   }
 
-  /** Map a server error field name to its form input element. */
-  function vkFieldEl(field) {
-      var map = { name: 'vk-f-name', budget_limit_usd: 'vk-f-budget', token_budget: 'vk-f-token-budget',
+/** Map a server error field name to its form input element. */
+function vkFieldEl(field) {
+var map = { name: 'vk-f-name', budget_limit_usd: 'vk-f-budget', token_budget: 'vk-f-token-budget',
 budget_window: 'vk-f-window', requests_per_minute: 'vk-f-rpm', tokens_per_minute: 'vk-f-tpm',
 priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: 'vk-f-models', expires_in: 'vk-f-expires', loop_detection: 'vk-f-loop-enabled' };
-    return map[field] ? document.getElementById(map[field]) : null;
-  }
+return map[field] ? document.getElementById(map[field]) : null;
+}
+
+/**
+* Carryover requires a USD budget limit and a non-lifetime budget window (Req 5.1).
+* Re-evaluated on input changes, form reset, and edit-populate.
+*/
+function vkUpdateCarryover() {
+var f = vkFormEls();
+var cb = f.carryover;
+var prereq = document.getElementById('vk-f-carryover-prereq');
+if (!cb || !prereq) { return; }
+var limitRaw = f.budget.value.trim();
+var win = f.window.value;
+var limitOk = limitRaw !== '' && isFinite(Number(limitRaw));
+var windowOk = win !== 'none' && win !== '';
+var eligible = limitOk && windowOk;
+cb.disabled = !eligible;
+if (!eligible) {
+cb.checked = false;
+var needs = [];
+if (!limitOk) { needs.push('a budget limit'); }
+if (!windowOk) { needs.push('a non-lifetime budget window'); }
+prereq.textContent = 'Requires ' + needs.join(' and ') + '.';
+prereq.hidden = false;
+} else {
+prereq.textContent = '';
+prereq.hidden = true;
+}
+}
 
   /** Ensure global config (with model_groups) is loaded, then run cb. */
   function vkEnsureConfig(cb) {
@@ -7228,10 +7280,13 @@ priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: '
     document.getElementById('vk-key-reveal').hidden = true;
     document.getElementById('vk-created-key').value = '';
     document.getElementById('vk-form-submit').disabled = false;
-    document.getElementById('vk-f-loop-enabled').checked=false;
-    document.getElementById('vk-loop-fields').hidden=true;
-    vkClearLoopFields();
-  }
+document.getElementById('vk-f-loop-enabled').checked=false;
+document.getElementById('vk-loop-fields').hidden=true;
+vkClearLoopFields();
+vkModalState.carryoverInitial = false;
+// form.reset() clears #vk-f-carryover; re-evaluate eligibility for the empty create state.
+vkUpdateCarryover();
+}
 
   /** Fill the form fields from a VirtualKeyInfo-shaped object (edit mode). */
   function vkFillForm(d) {
@@ -7243,11 +7298,14 @@ priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: '
     f.rpm.value = (d.requests_per_minute != null) ? d.requests_per_minute : '';
     f.tpm.value = (d.tokens_per_minute != null) ? d.tokens_per_minute : '';
     f.maxOutput.value = (d.max_output_tokens != null) ? d.max_output_tokens : '';
-    f.priority.value = (d.priority != null && d.priority !== 0) ? d.priority : '';
-    vkPopulateModels(d.model_access || []);
-    vkPopulateLoopOverrides(d.loop_detection || null);
-    // Expiration stays on "Keep current" unless the admin picks a new value.
-  }
+f.priority.value = (d.priority != null && d.priority !== 0) ? d.priority : '';
+f.carryover.checked = !!d.budget_carryover;
+vkModalState.carryoverInitial = !!d.budget_carryover;
+vkPopulateModels(d.model_access || []);
+vkPopulateLoopOverrides(d.loop_detection || null);
+vkUpdateCarryover();
+// Expiration stays on "Keep current" unless the admin picks a new value.
+}
 
   function vkParseNumbers(value, expected){var values=value.split(',').map(function(item){return Number(item.trim());});return values.length===expected&&values.every(Number.isFinite)?values:null;}
   function vkClearLoopFields(){['vk-loop-thresholds','vk-loop-counts','vk-loop-weights','vk-loop-delay','vk-loop-template'].forEach(function(id){document.getElementById(id).value='';});document.getElementById('vk-loop-strategy').value='';document.getElementById('vk-loop-error').textContent='';}
@@ -7331,25 +7389,28 @@ priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: '
       if (moRaw !== '') { body.max_output_tokens = parseInt(moRaw, 10); }
       if (priorityRaw !== '') { body.priority = Number(priorityRaw); }
       if (models.length) { body.model_access = models; }
-      body.expires_in = (expires && expires !== 'never') ? expires : 'never';
-      if (f.loopEnabled.checked) { body.loop_detection = vkCollectLoopOverrides(); }
-    } else {
-      // Edit: what you see is what you set. Blank clears the limit (null).
-      if (nameV !== '') { body.name = nameV; }
-      body.budget_limit_usd = budgetRaw !== '' ? Number(budgetRaw) : null;
-      body.token_budget = tbRaw !== '' ? parseInt(tbRaw, 10) : null;
-      body.budget_window = win !== 'none' ? win : null;
-      body.requests_per_minute = rpmRaw !== '' ? parseInt(rpmRaw, 10) : null;
+body.expires_in = (expires && expires !== 'never') ? expires : 'never';
+if (f.loopEnabled.checked) { body.loop_detection = vkCollectLoopOverrides(); }
+if (f.carryover.checked) { body.budget_carryover = true; }
+} else {
+// Edit: what you see is what you set. Blank clears the limit (null).
+if (nameV !== '') { body.name = nameV; }
+body.budget_limit_usd = budgetRaw !== '' ? Number(budgetRaw) : null;
+body.token_budget = tbRaw !== '' ? parseInt(tbRaw, 10) : null;
+body.budget_window = win !== 'none' ? win : null;
+body.requests_per_minute = rpmRaw !== '' ? parseInt(rpmRaw, 10) : null;
       body.tokens_per_minute = tpmRaw !== '' ? parseInt(tpmRaw, 10) : null;
       body.max_output_tokens = moRaw !== '' ? parseInt(moRaw, 10) : null;
       body.priority = priorityRaw !== '' ? Number(priorityRaw) : null;
       body.model_access = models.length ? models : null;
-      // Only send expires_in when the admin explicitly picked a new value.
-      if (expires && expires !== 'keep') { body.expires_in = expires; }
-      body.loop_detection = f.loopEnabled.checked ? vkCollectLoopOverrides() : null;
-    }
-    return body;
-  }
+// Only send expires_in when the admin explicitly picked a new value.
+if (expires && expires !== 'keep') { body.expires_in = expires; }
+body.loop_detection = f.loopEnabled.checked ? vkCollectLoopOverrides() : null;
+// Carryover: untouched checkbox omits the field; toggled sends true/false (Req 5.2).
+if (f.carryover.checked !== vkModalState.carryoverInitial) { body.budget_carryover = f.carryover.checked; }
+}
+return body;
+}
 
   /** Render a failed create/edit response, mapping field errors (Req 12.12). */
   function vkHandleError(res) {
@@ -7530,12 +7591,18 @@ priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: '
     var bd = document.getElementById('vk-modal-backdrop');
     if (bd) { bd.addEventListener('click', function (e) { if (e.target === bd) { vkHideModal(); } }); }
 
-    // Clear inline errors as the admin corrects each field.
-    ['vk-f-name', 'vk-f-budget', 'vk-f-token-budget', 'vk-f-rpm', 'vk-f-tpm', 'vk-f-max-output', 'vk-f-priority'].forEach(function (id) {
-      var el = document.getElementById(id);
-      if (el) { el.addEventListener('input', function () { clearError(el); }); }
-    });
-  })();
+// Clear inline errors as the admin corrects each field.
+['vk-f-name', 'vk-f-budget', 'vk-f-token-budget', 'vk-f-rpm', 'vk-f-tpm', 'vk-f-max-output', 'vk-f-priority'].forEach(function (id) {
+var el = document.getElementById(id);
+if (el) { el.addEventListener('input', function () { clearError(el); }); }
+});
+
+// Carryover eligibility follows the budget-limit and budget-window inputs (Req 5.1).
+['vk-f-budget', 'vk-f-window'].forEach(function (id) {
+var el = document.getElementById(id);
+if (el) { el.addEventListener('input', vkUpdateCarryover); el.addEventListener('change', vkUpdateCarryover); }
+});
+})();
 
   /** Load current enforcement mode from config (Req 12.10). */
   function vkLoadEnforcement() {

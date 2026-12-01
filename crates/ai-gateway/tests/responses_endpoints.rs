@@ -119,6 +119,8 @@ fn authenticated_key(id: &str) -> AuthenticatedKey {
         expires_at: None,
         loop_detection: None,
         priority: 0,
+        budget_carryover: false,
+        carryover_credit: 0.0,
     }
 }
 
@@ -445,6 +447,7 @@ async fn required_auth_rejects_missing_key_and_accepts_valid_key() {
             expires_in: None,
             loop_detection: None,
             priority: None,
+            budget_carryover: None,
         })
         .await
         .unwrap();

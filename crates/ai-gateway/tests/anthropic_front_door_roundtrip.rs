@@ -624,6 +624,7 @@ async fn x_api_key_credential_variant_is_accepted() {
             expires_in: None,
             loop_detection: None,
             priority: None,
+            budget_carryover: None,
         })
         .await
         .unwrap();
@@ -751,6 +752,7 @@ async fn vk_denials_return_401_and_429() {
  expires_in: None,
  loop_detection: None,
  priority: None,
+ budget_carryover: None,
  })
  .await
  .unwrap();
@@ -922,6 +924,7 @@ async fn count_tokens_accepts_x_api_key_under_required_enforcement() {
             expires_in: None,
             loop_detection: None,
             priority: None,
+            budget_carryover: None,
         })
         .await
         .unwrap();

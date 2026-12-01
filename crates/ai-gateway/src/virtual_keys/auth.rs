@@ -210,6 +210,10 @@ fn stored_to_authenticated(stored: &StoredVirtualKey) -> AuthenticatedKey {
         expires_at: stored.expires_at,
         loop_detection: stored.loop_detection.clone(),
         priority: stored.priority,
+        // Carryover facts ride the existing single key read (design D5):
+        // no extra SQL per request.
+        budget_carryover: stored.budget_carryover,
+        carryover_credit: stored.carryover_credit,
     }
 }
 
@@ -747,11 +751,12 @@ mod tests {
  tokens_per_minute: None,
  max_output_tokens: None,
  model_access: None,
- expires_in: None,
- loop_detection: None,
- priority: None,
- }
- }
+        expires_in: None,
+        loop_detection: None,
+        priority: None,
+        budget_carryover: None,
+    }
+}
 
     /// A stored key authenticates successfully and carries its stored fields.
     #[tokio::test]

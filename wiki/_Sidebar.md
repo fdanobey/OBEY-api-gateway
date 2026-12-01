@@ -24,6 +24,7 @@
 - [Persistent Memory](Persistent-Memory)
 ### Access Control
 - [Virtual Keys](Virtual-Keys)
+- [Budget Carryover](Budget-Carryover)
 - [Budgets & Alerts](Budgets-and-Alerts)
 - [Spend Pace Forecasting](Spend-Pace-Forecasting)
 - [Model Deprecation Alerts](Model-Deprecation-Alerts)

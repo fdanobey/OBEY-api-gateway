@@ -191,6 +191,8 @@ budget
 .unwrap_or(0),
 budget.budget_window.clone(),
 &logs_db_path,
+budget.budget_carryover,
+budget.carryover_credit,
 )
 .await;
 }
@@ -315,11 +317,12 @@ mod tests {
  tokens_per_minute: None,
  max_output_tokens: None,
  model_access: None,
- expires_in: None,
- loop_detection: None,
- priority: None,
- }
- }
+        expires_in: None,
+        loop_detection: None,
+        priority: None,
+        budget_carryover: None,
+    }
+}
 
     fn ts(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(secs, 0).unwrap()

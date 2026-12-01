@@ -98,6 +98,7 @@ mod trailing_spend_query;
 mod tray_integration;
 mod usage_anomaly_alerts_emission;
 mod virtual_key_priority;
+mod virtual_key_budget_carryover;
 mod virtual_keys_integration;
 mod model_deprecation_admin;
 mod model_deprecation_alerts;

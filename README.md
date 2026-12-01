@@ -796,6 +796,7 @@ The enforcement pipeline runs in order: **authenticate → model access → budg
 | `budget_limit_usd` | Cumulative USD spend cap (`0.01`–`999,999,999.99`) → `429` when reached |
 | `token_budget` | Cumulative token cap (input + output) → `429` when reached |
 | `budget_window` | `daily` / `weekly` / `monthly` reset window (omit for a lifetime limit) |
+| `budget_carryover` | Opt-in: unspent USD rolls into the next window as credit; effective budget capped at 2× the limit. Overspend yields zero credit, never debt. Requires `budget_limit_usd` + non-lifetime `budget_window`. |
 | `requests_per_minute` | Per-key RPM token-bucket → `429` + `Retry-After` |
 | `tokens_per_minute` | Per-key TPM rolling 60s window → `429` + `Retry-After` |
 | `model_access` | Whitelist of model group names (omit to allow all) → `403` on denial |
