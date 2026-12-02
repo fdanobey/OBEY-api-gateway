@@ -327,6 +327,26 @@ The dashboard supports:
 
 For custom paths, the embedded UIs automatically use the configured admin/dashboard route prefixes for links and API calls.
 
+## Config History & Rollback
+
+A change-safety net around every configuration write. The gateway snapshots the exact on-disk YAML before it is overwritten — on admin saves (full config, smart-routing, webhooks, prompt-library), both reload handlers, restores, and startup persists — into an encrypted-at-rest SQLite store (`config_history.db`, sibling of `logs.db`, master-key AES-256-GCM). One knob bounds retention:
+
+```yaml
+config_history:
+  max_snapshots: 50 # default; 0 disables the safety net entirely
+```
+
+Endpoints (also fully surfaced in the admin panel's Config History card with table, diff modal, and restore flow):
+
+```bash
+curl http://localhost:8080/admin/config/history?offset=0&limit=20 # snapshots newest-first, total, drift flag
+curl http://localhost:8080/admin/config/history/{id}               # snapshot metadata + redacted YAML
+curl "http://localhost:8080/admin/config/history/diff?from=12&to=current" # field-level redacted diff
+curl -X POST http://localhost:8080/admin/config/history/{id}/restore # validated one-action rollback
+```
+
+Behavioral guarantees: no-op saves dedup by content hash; external disk edits surface as a drift indicator until the next applied write; restore captures the pre-restore state first (so undoing a restore is itself one action) and reuses the standard validate → save → apply pipeline — the response discloses that applying resets runtime state (circuit breakers, rate limiters, retry budgets, sticky cache, HTTP clients) like any reload; snapshots never expose secret material through any read path (structural redaction, presence-only diffs); history failures never block a save, reload, or startup.
+
 ## Web Search
 
 Optional server-side web search for chat requests. The gateway injects a single `web_search` tool (the client never sees it), the model may call it iteratively within `max_iterations`, and results are normalized to title/url/snippet and appended to the assistant content (`output_to_chat`, default on) so they survive context compression. Everything happens inside one client request.
