@@ -358,7 +358,11 @@ tray:
 #   passthrough_enabled: true         # true token-by-token streaming for compatible providers
 #   chunk_timeout_seconds: 60         # max gap between provider SSE chunks
 #   retry_on_truncation: true         # fail over when a response is truncated (finish_reason=length)
-#   relay_reasoning_progress: true    # relay reasoning deltas during buffering (false = legacy, nothing relayed)
+# relay_reasoning_progress: true # relay reasoning deltas during buffering (false = legacy, nothing relayed)
+# resume: # stream resume: journal frames so reconnecting clients can replay missed events
+#   enabled: true # false disables journaling and the replay endpoints
+#   resume_ttl_seconds: 900 # how long a stream's journal is retained (60..86400)
+#   resume_max_bytes_per_stream: 16777216 # per-stream journal bound, bytes (min 65536 = 64 KiB)
 
 # Smart model routing (optional). Jev and Laya are calibrated System One
 # classifiers optimized for fast typed decisions. Jev defaults to TypeSafe;

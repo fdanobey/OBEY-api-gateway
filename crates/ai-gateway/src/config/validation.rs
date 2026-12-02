@@ -886,15 +886,34 @@ impl Config {
                 });
             }
 
-            // chunk_timeout_seconds must be at least 5 seconds.
-            if streaming.chunk_timeout_seconds < 5 {
-                errors.push(ValidationError::InvalidValue {
-                    field: "streaming.chunk_timeout_seconds".to_string(),
-                    value: streaming.chunk_timeout_seconds.to_string(),
-                    expected: "at least 5 seconds".to_string(),
-                });
-            }
+        // chunk_timeout_seconds must be at least 5 seconds.
+        if streaming.chunk_timeout_seconds < 5 {
+            errors.push(ValidationError::InvalidValue {
+                field: "streaming.chunk_timeout_seconds".to_string(),
+                value: streaming.chunk_timeout_seconds.to_string(),
+                expected: "at least 5 seconds".to_string(),
+            });
         }
+
+        // Stream resume (streaming-resume spec, Req 8.1): the journal TTL
+        // must be within 60–86_400 seconds and the per-stream byte bound
+        // must be at least 64 KiB.
+        if !(60..=86_400).contains(&streaming.resume.resume_ttl_seconds) {
+            errors.push(ValidationError::InvalidValue {
+                field: "streaming.resume.resume_ttl_seconds".to_string(),
+                value: streaming.resume.resume_ttl_seconds.to_string(),
+                expected: "a value between 60 and 86400 seconds".to_string(),
+            });
+        }
+
+        if streaming.resume.resume_max_bytes_per_stream < 65_536 {
+            errors.push(ValidationError::InvalidValue {
+                field: "streaming.resume.resume_max_bytes_per_stream".to_string(),
+                value: streaming.resume.resume_max_bytes_per_stream.to_string(),
+                expected: "at least 65536 bytes".to_string(),
+            });
+        }
+    }
 
         // Validate cache-aware routing (prompt-cache-routing spec, Req 3 & 4).
         // An absent section deserializes to disabled defaults and is valid.
@@ -3189,18 +3208,142 @@ fn known_tool_compression_disabled_providers_do_not_warn() {
         );
     }
 
-    #[test]
-    fn test_streaming_default_config_accepted() {
-        let mut config = minimal_valid_config();
-        config.streaming = Some(StreamingConfig::default());
+#[test]
+fn test_streaming_default_config_accepted() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig::default());
 
-        let result = config.validate();
-        assert!(
-            result.is_ok(),
-            "Default StreamingConfig should be accepted: {:?}",
-            result
-        );
-    }
+    let result = config.validate();
+    assert!(
+        result.is_ok(),
+        "Default StreamingConfig should be accepted: {:?}",
+        result
+    );
+}
+
+// Stream resume, Task 3: streaming.resume bounds validation.
+// **Validates: Requirements 8.1**
+
+#[test]
+fn test_streaming_resume_ttl_below_min_rejected() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_ttl_seconds: 59,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_err(),
+        "resume_ttl_seconds < 60 should be rejected"
+    );
+    let errors = result.unwrap_err();
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InvalidValue { field, .. }
+            if field == "streaming.resume.resume_ttl_seconds"
+        )),
+        "Should contain InvalidValue error for resume_ttl_seconds"
+    );
+}
+
+#[test]
+fn test_streaming_resume_ttl_above_max_rejected() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_ttl_seconds: 86_401,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_err(),
+        "resume_ttl_seconds > 86400 should be rejected"
+    );
+    let errors = result.unwrap_err();
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InvalidValue { field, .. }
+            if field == "streaming.resume.resume_ttl_seconds"
+        )),
+        "Should contain InvalidValue error for resume_ttl_seconds"
+    );
+}
+
+#[test]
+fn test_streaming_resume_max_bytes_below_min_rejected() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_max_bytes_per_stream: 65_535,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_err(),
+        "resume_max_bytes_per_stream < 65536 should be rejected"
+    );
+    let errors = result.unwrap_err();
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InvalidValue { field, .. }
+            if field == "streaming.resume.resume_max_bytes_per_stream"
+        )),
+        "Should contain InvalidValue error for resume_max_bytes_per_stream"
+    );
+}
+
+#[test]
+fn test_streaming_resume_bounds_at_minima_accepted() {
+    // 60 seconds and exactly 64 KiB are the inclusive lower bounds.
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_ttl_seconds: 60,
+            resume_max_bytes_per_stream: 65_536,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_ok(),
+        "Resume bounds at minima should be accepted: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_streaming_resume_ttl_at_max_accepted() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_ttl_seconds: 86_400,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_ok(),
+        "resume_ttl_seconds = 86400 should be accepted: {:?}",
+        result
+    );
+}
 
     #[test]
     fn test_oauth_auth_method_accepted_for_openai_provider() {

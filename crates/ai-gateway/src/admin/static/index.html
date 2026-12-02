@@ -2158,15 +2158,34 @@ body.sec-banner-active{padding-top:3.2rem}
         <input type="checkbox" id="stream-retry-stream-truncation" checked>
         <label for="stream-retry-stream-truncation">Retry on pre-content stream truncation</label>
       </div>
-      <div class="hint" style="margin-top:-.5rem;margin-bottom:1rem;margin-left:1.5rem">When the upstream drops the connection mid-body before any content is sent (e.g. <code>unexpected EOF during chunk size line</code>), retry the same provider once before failing over. Handles transient transport failures.</div>
-    </fieldset>
-    <div class="actions">
-      <button class="btn btn-primary" data-action="save">Save</button>
-      <button class="btn btn-secondary" data-action="reset">Reset</button>
-    </div>
-  </section>
+<div class="hint" style="margin-top:-.5rem;margin-bottom:1rem;margin-left:1.5rem">When the upstream drops the connection mid-body before any content is sent (e.g. <code>unexpected EOF during chunk size line</code>), retry the same provider once before failing over. Handles transient transport failures.</div>
+</fieldset>
+<fieldset><legend>Stream Resume</legend>
+<div class="form-check">
+<input type="checkbox" id="stream-resume-enabled" checked>
+<label for="stream-resume-enabled">Enable stream resume journaling</label>
+</div>
+<div class="hint" style="margin-top:-.5rem;margin-bottom:1rem;margin-left:1.5rem">Numbers every data event and journals it before send, so a reconnect with a cursor (<code>?after=N</code> / <code>starting_after</code>) replays the missed events instead of re-dispatching the request.</div>
+<div class="form-row">
+<div class="form-group">
+<label for="stream-resume-ttl">Resume TTL (seconds)</label>
+<input type="number" id="stream-resume-ttl" value="900" min="60" max="86400">
+<div class="hint">60–86400. How long a stream's journal stays replayable after the last event before the cursor expires.</div>
+</div>
+<div class="form-group">
+<label for="stream-resume-max-bytes">Resume Max Bytes per Stream</label>
+<input type="number" id="stream-resume-max-bytes" value="16777216" min="65536">
+<div class="hint">At least 65536 (64 KiB). Per-stream byte ceiling on the journal; oldest events are evicted first when exceeded.</div>
+</div>
+</div>
+</fieldset>
+<div class="actions">
+<button class="btn btn-primary" data-action="save">Save</button>
+<button class="btn btn-secondary" data-action="reset">Reset</button>
+</div>
+</section>
 
-  <section class="page" id="page-loop-detection" role="tabpanel" aria-labelledby="tab-loop-detection">
+<section class="page" id="page-loop-detection" role="tabpanel" aria-labelledby="tab-loop-detection">
     <h2>Loop Detection</h2>
     <p class="hint">Detect repeating agent behavior and progressively warn, slow, redirect, or stop requests.</p>
     <div class="form-check"><input type="checkbox" id="loop-enabled"><label for="loop-enabled">Enable loop detection</label></div>
@@ -4114,14 +4133,20 @@ var ok = true;
 var ka = document.getElementById('stream-keepalive');
 var ct = document.getElementById('stream-chunk-timeout');
 var hb = document.getElementById('stream-heartbeat');
+var rt = document.getElementById('stream-resume-ttl');
+var rb = document.getElementById('stream-resume-max-bytes');
 if (!validateNonNegativeInt(ka, 'Keep-alive interval')) ok = false;
 else if (parseInt(ka.value, 10) > 60) { showError(ka, 'Must be between 0 and 60'); ok = false; }
 if (!validateNonNegativeInt(hb, 'Heartbeat interval')) ok = false;
 else if (parseInt(hb.value, 10) > 120) { showError(hb, 'Must be between 0 and 120'); ok = false; }
 if (!validatePositiveInt(ct, 'Chunk timeout')) ok = false;
-    else if (parseInt(ct.value, 10) < 5) { showError(ct, 'Must be at least 5 seconds'); ok = false; }
-    return ok;
-  }
+else if (parseInt(ct.value, 10) < 5) { showError(ct, 'Must be at least 5 seconds'); ok = false; }
+if (!validatePositiveInt(rt, 'Resume TTL')) ok = false;
+else if (parseInt(rt.value, 10) < 60 || parseInt(rt.value, 10) > 86400) { showError(rt, 'Must be between 60 and 86400 seconds'); ok = false; }
+if (!validatePositiveInt(rb, 'Resume max bytes')) ok = false;
+else if (parseInt(rb.value, 10) < 65536) { showError(rb, 'Must be at least 65536 bytes (64 KiB)'); ok = false; }
+return ok;
+}
 
   // --- Structured Output Validation ---
   function populateStructuredOutput(so) {
@@ -5485,7 +5510,7 @@ if(cfg.cors){document.getElementById('cors-enabled').checked=!!cfg.cors.enabled;
     if(cfg.semantic_cache){document.getElementById('cache-enabled').checked=!!cfg.semantic_cache.enabled; document.getElementById('cache-qdrant-url').value=cfg.semantic_cache.qdrant_url||''; document.getElementById('cache-collection').value=cfg.semantic_cache.collection_name||'ai_gateway_cache'; document.getElementById('cache-threshold').value=cfg.semantic_cache.similarity_threshold||0.95; document.getElementById('cache-ttl').value=cfg.semantic_cache.ttl_seconds||3600; document.getElementById('cache-max-entries').value=cfg.semantic_cache.max_cache_size||10000;}
     if(cfg.context){document.getElementById('context-enabled').checked=!!cfg.context.enabled; document.getElementById('context-strategy').value=cfg.context.truncation_strategy||'remove_oldest'; document.getElementById('context-window-size').value=populateNonNegativeInt('context-window-size',cfg.context.sliding_window_size,10); document.getElementById('context-cache-ttl').value=populateNonNegativeInt('context-cache-ttl',cfg.context.capabilities_cache_ttl_seconds,3600); document.getElementById('context-max-retries').value=populateNonNegativeInt('context-max-retries',cfg.context.max_truncation_retries,3); document.getElementById('context-default-window').value=populateNonNegativeInt('context-default-window',cfg.context.default_context_window,32768); document.getElementById('context-proactive').checked=!!cfg.context.proactive_enforcement; document.getElementById('context-overflow-policy').value=cfg.context.overflow_policy||'reduce'; document.getElementById('context-reduction-strategy').value=cfg.context.reduction_strategy||'remove_oldest'; document.getElementById('context-tool-keep-recent').value=populateNonNegativeInt('context-tool-keep-recent',cfg.context.tool_result_keep_recent,3); document.getElementById('context-tool-exclude').value=(cfg.context.tool_result_exclude_tools||[]).join(', '); document.getElementById('context-tool-placeholder').value=cfg.context.tool_result_placeholder!=null?cfg.context.tool_result_placeholder:'[Earlier tool output omitted to meet the context budget.]'; document.getElementById('context-summarize-trigger').value=populateNonNegativeInt('context-summarize-trigger',cfg.context.summarize_trigger_percent,80); document.getElementById('context-summarize-target').value=populateNonNegativeInt('context-summarize-target',cfg.context.summarize_target_percent,65); document.getElementById('context-summarize-timeout').value=populateNonNegativeInt('context-summarize-timeout',cfg.context.summarize_timeout_seconds,10); populateContextSummarizeModels(cfg.context.summarize_model||''); updateContextOverflowVisibility();}
     populateCompression(cfg.compression || COMPRESSION_DEFAULTS);
-    var sc=cfg.streaming||{};document.getElementById('stream-early-event').checked=sc.emit_early_event!==false;document.getElementById('stream-keepalive').value=sc.keepalive_interval_seconds!=null?sc.keepalive_interval_seconds:5;document.getElementById('stream-heartbeat').value=sc.heartbeat_interval_seconds!=null?sc.heartbeat_interval_seconds:15;document.getElementById('stream-placeholder-reasoning').checked=!!sc.placeholder_reasoning;document.getElementById('stream-passthrough').checked=sc.passthrough_enabled!==false;document.getElementById('stream-chunk-timeout').value=sc.chunk_timeout_seconds||60;document.getElementById('stream-retry-truncation').checked=sc.retry_on_truncation!==false;document.getElementById('stream-retry-stream-truncation').checked=sc.retry_on_stream_truncation!==false;document.getElementById('stream-relay-reasoning').checked=sc.relay_reasoning_progress!==false;
+    var sc=cfg.streaming||{};document.getElementById('stream-early-event').checked=sc.emit_early_event!==false;document.getElementById('stream-keepalive').value=sc.keepalive_interval_seconds!=null?sc.keepalive_interval_seconds:5;document.getElementById('stream-heartbeat').value=sc.heartbeat_interval_seconds!=null?sc.heartbeat_interval_seconds:15;document.getElementById('stream-placeholder-reasoning').checked=!!sc.placeholder_reasoning;document.getElementById('stream-passthrough').checked=sc.passthrough_enabled!==false;document.getElementById('stream-chunk-timeout').value=sc.chunk_timeout_seconds||60;document.getElementById('stream-retry-truncation').checked=sc.retry_on_truncation!==false;document.getElementById('stream-retry-stream-truncation').checked=sc.retry_on_stream_truncation!==false;document.getElementById('stream-relay-reasoning').checked=sc.relay_reasoning_progress!==false;var sr=sc.resume||{};document.getElementById('stream-resume-enabled').checked=sr.enabled!==false;document.getElementById('stream-resume-ttl').value=sr.resume_ttl_seconds!=null?sr.resume_ttl_seconds:900;document.getElementById('stream-resume-max-bytes').value=sr.resume_max_bytes_per_stream!=null?sr.resume_max_bytes_per_stream:16777216;
     populateLoopDetection(cfg.loop_detection||LOOP_DEFAULTS);
     populateProviderSelects();
     if(cfg.semantic_cache&&cfg.semantic_cache.embedding_provider){
@@ -5683,7 +5708,7 @@ cfg.reasoning_compat=collectReasoningCompat();
     cfg.compression=collectCompression();
     cfg.tool_compression=collectToolCompression();
     cfg.memory=collectMemory();
-    cfg.streaming={emit_early_event:document.getElementById('stream-early-event').checked,keepalive_interval_seconds:parseInt(document.getElementById('stream-keepalive').value,10),heartbeat_interval_seconds:parseInt(document.getElementById('stream-heartbeat').value,10),placeholder_reasoning:document.getElementById('stream-placeholder-reasoning').checked,passthrough_enabled:document.getElementById('stream-passthrough').checked,chunk_timeout_seconds:parseInt(document.getElementById('stream-chunk-timeout').value,10),retry_on_truncation:document.getElementById('stream-retry-truncation').checked,retry_on_stream_truncation:document.getElementById('stream-retry-stream-truncation').checked,relay_reasoning_progress:document.getElementById('stream-relay-reasoning').checked};
+    cfg.streaming={emit_early_event:document.getElementById('stream-early-event').checked,keepalive_interval_seconds:parseInt(document.getElementById('stream-keepalive').value,10),heartbeat_interval_seconds:parseInt(document.getElementById('stream-heartbeat').value,10),placeholder_reasoning:document.getElementById('stream-placeholder-reasoning').checked,passthrough_enabled:document.getElementById('stream-passthrough').checked,chunk_timeout_seconds:parseInt(document.getElementById('stream-chunk-timeout').value,10),retry_on_truncation:document.getElementById('stream-retry-truncation').checked,retry_on_stream_truncation:document.getElementById('stream-retry-stream-truncation').checked,relay_reasoning_progress:document.getElementById('stream-relay-reasoning').checked,resume:{enabled:document.getElementById('stream-resume-enabled').checked,resume_ttl_seconds:parseInt(document.getElementById('stream-resume-ttl').value,10),resume_max_bytes_per_stream:parseInt(document.getElementById('stream-resume-max-bytes').value,10)}};
     cfg.loop_detection=collectLoopDetection();
     cfg.guardrails=collectGuardrails();
     if(document.getElementById('so-enabled').checked || (config && config.structured_output)){cfg.structured_output=collectStructuredOutput();}else{delete cfg.structured_output;}

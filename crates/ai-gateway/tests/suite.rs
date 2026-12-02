@@ -83,6 +83,7 @@ mod responses_property_tests;
 mod responses_translation;
 mod structured_output_integration;
 mod structured_output_reload;
+mod streaming_resume;
 mod supply_chain;
 mod telemetry_admin;
 mod telemetry_export;

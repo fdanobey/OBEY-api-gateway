@@ -34,6 +34,22 @@ use crate::prompt_library::{build_prompt_library, PromptLibrary};
 use crate::responses::ResponsesStore;
 use crate::router::router::Router as RequestRouter;
 use crate::structured_output::StructuredOutputEngine;
+use crate::stream_journal::{ResumeBounds, StreamJournal};
+
+/// Map `StreamingConfig::resume` (defaulting when the `streaming` section is
+/// absent) into the journal's hot-reloadable bounds.
+fn resume_bounds_from_config(streaming: Option<&crate::config::StreamingConfig>) -> ResumeBounds {
+    let resume = streaming
+        .map(|s| &s.resume)
+        .cloned()
+        .unwrap_or_default();
+    ResumeBounds {
+        enabled: resume.enabled,
+        ttl: std::time::Duration::from_secs(resume.resume_ttl_seconds),
+        max_bytes_per_stream: resume.resume_max_bytes_per_stream,
+    }
+}
+
 use crate::virtual_keys::VirtualKeyManager;
 use crate::webhooks::alerts::ScopeRef;
 use crate::webhooks::ledger::WebhookLedgerStore;
@@ -175,9 +191,17 @@ pub deprecation_scanner: Arc<crate::model_deprecations::scanner::ModelMetadataSc
     /// span emission runs at the request-completion seams in
     /// `handlers.rs` via `telemetry_seam`.
     pub telemetry_exporter: TelemetryExporter,
-    /// Cheap lock-free telemetry snapshot (enabled flag + sampler
-    /// + content-capture settings) read per request completion.
-    pub telemetry_snapshot: Arc<telemetry_seam::TelemetrySnapshot>,
+/// Cheap lock-free telemetry snapshot (enabled flag + sampler
+/// + content-capture settings) read per request completion.
+pub telemetry_snapshot: Arc<telemetry_seam::TelemetrySnapshot>,
+/// Stream-journal registry (streaming-resume spec, Task 1): bounded
+/// write-before-send event log backing stream resume. Constructed with
+/// default [`ResumeBounds`] until Task 3's `streaming.resume` config lands;
+/// a later task wires the real config and hot-reload (`update_bounds`).
+/// The TTL reaper interval task is spawned in
+/// [`GatewayServer::start_with_shutdown`], never in `new`, so construction
+/// stays test-safe.
+pub stream_journal: Arc<StreamJournal>,
 }
 
 /// Core HTTP server wrapping Axum with middleware and integrated components.
@@ -196,11 +220,17 @@ const COPILOT_HTTP_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// HTTP client for Copilot OAuth legs (device flow, token exchange,
 /// catalog fetch) with explicit connect + total timeouts.
 fn copilot_oauth_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(COPILOT_HTTP_CONNECT_TIMEOUT)
-        .timeout(COPILOT_HTTP_TOTAL_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+ reqwest::Client::builder()
+ .connect_timeout(COPILOT_HTTP_CONNECT_TIMEOUT)
+ .timeout(COPILOT_HTTP_TOTAL_TIMEOUT)
+ .build()
+ .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Stream-journal reaper cadence (streaming-resume Task 1): half the TTL,
+/// clamped to at least 1 s so a tiny TTL cannot spin the loop.
+fn reaper_interval(ttl: std::time::Duration) -> std::time::Duration {
+ std::time::Duration::max(ttl / 2, std::time::Duration::from_secs(1))
 }
 
 impl GatewayServer {
@@ -912,10 +942,21 @@ anchor,
             performance_alert_state,
             usage_anomaly_alert_state,
             webhook_notifier,
-            telemetry_exporter: telemetry_exporter.clone(),
-            telemetry_snapshot: telemetry_snapshot.clone(),
-        };
-        let _ = memory_dispatch_cell.set(memory_dispatch::InternalDispatchContext::from_state(&state));
+        telemetry_exporter: telemetry_exporter.clone(),
+        telemetry_snapshot: telemetry_snapshot.clone(),
+        // streaming-resume Task 6 (design Component 5): build the journal
+        // from `streaming.resume` so startup honors the configured bounds
+        // (enabled flag, TTL, per-stream byte cap). An absent `streaming`
+        // section falls back to `ResumeBounds::default()`.
+stream_journal: Arc::new(StreamJournal::new(resume_bounds_from_config(
+config.streaming.as_ref(),
+))),
+};
+// streaming-resume Task 11 (Req 9): attach the metrics hook so journal
+// open/record/replay/evict/reap advance the stream_resume_* counters
+// and the live-entries gauge (default no-op until wired here).
+state.stream_journal.set_metrics(state.metrics.clone());
+let _ = memory_dispatch_cell.set(memory_dispatch::InternalDispatchContext::from_state(&state));
 
         // Initial telemetry apply (Req 9 startup state): the config
         // values are cloned out (no lock is held across the await) and
@@ -972,9 +1013,16 @@ anchor,
         // --- OpenAI API routes (Req 2.1-2.12) ---
         use handlers::*;
 
-        let api_routes = Router::new()
-            // Chat completions — streaming & non-streaming (Req 2.1)
-            .route("/v1/chat/completions", post(chat_completions))
+ let api_routes = Router::new()
+ // Chat completions — streaming & non-streaming (Req 2.1)
+ .route("/v1/chat/completions", post(chat_completions))
+ // Chat stream resume — reconnect replay (streaming-resume Task 7,
+ // design Component 4, Req 5): mounted inside the same virtual-key
+ // auth layer as POST /v1/chat/completions (owner scoping, Req 9.4).
+ .route(
+ "/v1/chat/completions/{id}/events",
+ get(resume_chat_events),
+ )
             // Legacy completions (Req 2.2)
             .route("/v1/completions", post(completions))
             // Embeddings (Req 2.3)
@@ -1055,23 +1103,30 @@ anchor,
                 "/v1/fine_tuning/jobs/{fine_tuning_id}/events",
                 get(list_fine_tuning_events),
             )
-            // Responses API (Req: responses-api-front-door)
-            .route("/v1/responses", post(responses_create).get(responses_list))
-            .route(
-                "/v1/responses/{response_id}",
-                get(responses_get).delete(responses_delete),
-            )
-            .route(
-                "/v1/responses/{response_id}/input_items",
-                get(responses_input_items),
-            )
+// Responses API (Req: responses-api-front-door)
+.route("/v1/responses", post(responses_create).get(responses_list))
+.route(
+"/v1/responses/{response_id}",
+get(responses_get).delete(responses_delete),
+)
+.route(
+"/v1/responses/{response_id}/input_items",
+get(responses_input_items),
+)
             // Anthropic Messages front door (Req: anthropic-messages-front-door).
             // Path-only matching: query strings like `?beta=true` still hit
             // the route (axum default); `anthropic-version` handling lives in
             // the handler. `/v1/messages/count_tokens` must be registered
             // BEFORE `/v1/messages` so it is not shadowed.
-            .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
-            .route("/v1/messages", post(anthropic_create));
+.route("/v1/messages/count_tokens", post(anthropic_count_tokens))
+.route("/v1/messages", post(anthropic_create))
+// Anthropic message stream resume — reconnect replay (streaming-resume
+// Task 10, design Component 4, Req 6): mounted inside the same
+// virtual-key auth layer as POST /v1/messages (owner scoping, Req 9.4).
+.route(
+    "/v1/messages/{msg_id}/events",
+    get(resume_anthropic_events),
+);
 
         let api_routes =
             api_routes.layer(crate::loop_detection::middleware::LoopDetectorLayer::new(
@@ -1337,16 +1392,31 @@ anchor,
         let logger = self.state.logger.clone();
         let metrics = self.state.metrics.clone();
 
- // Sweep expired prompt-cache sticky entries every 60s (lazy
- // eviction already covers lookups; this bounds memory growth).
- let sticky_router = self.state.router.clone();
- tokio::spawn(async move {
- let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
- loop {
- interval.tick().await;
- sticky_router.evict_expired_sticky_entries();
- }
- });
+        // Sweep expired prompt-cache sticky entries every 60s (lazy
+        // eviction already covers lookups; this bounds memory growth).
+        let sticky_router = self.state.router.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                sticky_router.evict_expired_sticky_entries();
+            }
+        });
+
+        // Stream-journal TTL reaper (streaming-resume Task 1): interval
+        // of ttl/2 clamped to >= 1 s, re-read per tick so hot-reloaded
+        // bounds change the cadence without a restart. Follows the same
+        // background-task idiom as the sticky sweeper above.
+        let stream_journal = self.state.stream_journal.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(reaper_interval(stream_journal.ttl()));
+            loop {
+                interval.tick().await;
+                interval = tokio::time::interval(reaper_interval(stream_journal.ttl()));
+                stream_journal.sweep();
+            }
+        });
 
  // Shared shutdown fan-out (model-deprecation-alerts, Task 7): one
  // bridge task owns the user shutdown future and signals every
@@ -1890,6 +1960,16 @@ pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
             max_request_size_bytes = state.runtime_limits.max_request_size_bytes(),
             "Per-request limits republished after config reload"
         );
+        // streaming-resume Task 6 (design Component 5, hot-reload rule):
+        // re-apply the resume bounds WITHOUT clearing live entries —
+        // journal entries are in-flight request output (request-scoped
+        // runtime state), not config-derived provider health state, so
+        // clearing them would break resume mid-reconnect. `update_bounds`
+        // only affects future `open`s; live entries finish under the
+        // bounds they were opened with.
+        state
+            .stream_journal
+            .update_bounds(resume_bounds_from_config(cfg.streaming.as_ref()));
     }
     // OTLP trace export (opentelemetry-trace-export spec, Req 9.1):
     // re-apply the exporter and refresh the hot-path snapshot. Config
