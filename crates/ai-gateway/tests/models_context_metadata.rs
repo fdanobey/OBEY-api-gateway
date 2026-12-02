@@ -186,6 +186,7 @@ fn base_config(enforcement: EnforcementMode) -> Config {
         model_deprecations: Default::default(),
         performance_alerts: Default::default(),
         usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
     };
     common::isolate_databases(&mut config);
     config

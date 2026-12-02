@@ -275,12 +275,23 @@ async fn update_config(
     if let Err(errors) = candidate.validate() {
         return bad_request(&errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "));
     }
-    // Mirror the sibling smart-routing config endpoint: validate, persist, then apply.
-    candidate.admin.security_mode = Some(crate::admin::auth_policy::resolve_admin_security_mode(&candidate));
-    if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error, "io_error");
-    }
-    apply_runtime_config_update(&state, candidate).await;
+ // Mirror the sibling smart-routing config endpoint: validate, persist, then apply.
+ candidate.admin.security_mode = Some(crate::admin::auth_policy::resolve_admin_security_mode(&candidate));
+ // Config-history safety net (config-change-safety-net, Task 4):
+ // snapshot the on-disk bytes BEFORE the overwrite, then record the
+ // applied hash AFTER save+apply. Best-effort — capture never fails
+ // this save.
+ crate::config_history::capture_before_overwrite(
+ &state,
+ crate::config_history::SnapshotSource::ApiSave,
+ &candidate,
+ )
+ .await;
+ if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+ return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error, "io_error");
+ }
+ apply_runtime_config_update(&state, candidate).await;
+ crate::config_history::record_applied_hash_for_current(&state).await;
     // The apply step only warns when the new store fails to open, so the
     // response must verify the switch actually happened: read the live
     // snapshot's database_path back and compare it with the request. The

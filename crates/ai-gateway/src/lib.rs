@@ -7,6 +7,7 @@ pub mod client_tool;
 pub mod codex;
 pub mod compression;
 pub mod config;
+pub mod config_history;
 pub mod context;
 pub mod cost_reporting;
 pub mod dashboard;

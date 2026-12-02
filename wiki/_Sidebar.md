@@ -20,6 +20,7 @@
 - [Tool Definition Compression](Tool-Definition-Compression)
 - [Structured Output](Structured-Output)
 - [Output Caps](Output-Caps)
+- [Config History & Rollback](Config-History-and-Rollback)
 - [Web Search Injection](Web-Search-Injection)
 - [Persistent Memory](Persistent-Memory)
 ### Access Control

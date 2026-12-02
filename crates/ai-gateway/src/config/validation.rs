@@ -1128,17 +1128,29 @@ errors.push(ValidationError::Raw(msg));
         }
     }
 
-    // Validate model deprecations section (model-deprecation-alerts,
-    // Req 2.2): warning window must cover at least one day and at most
-    // a year; validated even when the section is absent so a broken
-    // dormant value is reported.
-    if !(1..=365).contains(&self.model_deprecations.warn_days_before) {
-        errors.push(ValidationError::InvalidValue {
-            field: "model_deprecations.warn_days_before".to_string(),
-            value: self.model_deprecations.warn_days_before.to_string(),
-            expected: "a value between 1 and 365".to_string(),
-        });
-    }
+        // Validate model deprecations section (model-deprecation-alerts,
+        // Req 2.2): warning window must cover at least one day and at most
+        // a year; validated even when the section is absent so a broken
+        // dormant value is reported.
+        if !(1..=365).contains(&self.model_deprecations.warn_days_before) {
+            errors.push(ValidationError::InvalidValue {
+                field: "model_deprecations.warn_days_before".to_string(),
+                value: self.model_deprecations.warn_days_before.to_string(),
+                expected: "a value between 1 and 365".to_string(),
+            });
+        }
+
+        // Validate config history section (config-change-safety-net,
+        // Req 7.2): retention cap within 0..=10_000 (0 = disabled);
+        // validated even when the section is absent so a broken
+        // dormant value is reported.
+        if self.config_history.max_snapshots > 10_000 {
+            errors.push(ValidationError::InvalidValue {
+                field: "config_history.max_snapshots".to_string(),
+                value: self.config_history.max_snapshots.to_string(),
+                expected: "a value between 0 and 10000".to_string(),
+            });
+        }
 
         // Validate guardrail pipelines (Req 1.1, 1.2, 1.9, 1.10, 6.3, 6.6, 7.6, 8.7).
         // Runs only when the opt-in `guardrails` section is present; an absent
@@ -1818,6 +1830,7 @@ mod property_tests {
             model_deprecations: Default::default(),
             performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
         }
 }
 
@@ -5478,16 +5491,43 @@ fn model_deprecations_warn_days_before_bounds_validated() {
             "warn_days_before {warn_days_before} should be rejected"
         );
     }
-    // 1 and 365 accepted (boundary values).
-    for warn_days_before in [1u32, 365] {
+        // 1 and 365 accepted (boundary values).
+        for warn_days_before in [1u32, 365] {
+            let mut config = minimal_valid_config();
+            config.model_deprecations.warn_days_before = warn_days_before;
+            assert!(
+                config.validate().is_ok(),
+                "warn_days_before {warn_days_before} should be valid"
+            );
+        }
+    }
+
+    // --- Config history config validation (config-change-safety-net,
+    // Req 7.2) ---
+
+    #[test]
+    fn config_history_max_snapshots_bounds_validated() {
+        // 0 (disabled) and 10_000 accepted; 10_001 rejected.
+        for max_snapshots in [0u32, 10_000] {
+            let mut config = minimal_valid_config();
+            config.config_history.max_snapshots = max_snapshots;
+            assert!(
+                config.validate().is_ok(),
+                "max_snapshots {max_snapshots} should be valid"
+            );
+        }
         let mut config = minimal_valid_config();
-        config.model_deprecations.warn_days_before = warn_days_before;
+        config.config_history.max_snapshots = 10_001;
+        let errors = config.validate().unwrap_err();
         assert!(
-            config.validate().is_ok(),
-            "warn_days_before {warn_days_before} should be valid"
+            errors.iter().any(|error| matches!(
+                error,
+                ValidationError::InvalidValue { field, value, .. }
+                if field == "config_history.max_snapshots" && value == "10001"
+            )),
+            "max_snapshots 10001 should be rejected"
         );
     }
-}
 
  // --- Performance alerts config validation (performance-alerts,
  // Req 4.1) ---

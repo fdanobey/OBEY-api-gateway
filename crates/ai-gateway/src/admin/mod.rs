@@ -65,6 +65,11 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/export", get(export_config))
         .route("/import", post(import_config));
 
+    // Config-history read-only endpoints (config-change-safety-net,
+    // Task 5): nested inside the config router so the full path is
+    // /admin/config/history (list, /{id} snapshot, /diff).
+    let config_api = config_api.nest("/history", crate::config_history::admin::routes());
+
     // Virtual key admin API (Req 10.1-10.6). Self-contained router owning an
     // `Arc<VirtualKeyManager>`; nested here so the admin auth `route_layer`
     // below protects every `/keys` endpoint (Req 10.2). Wrapped by
@@ -367,7 +372,7 @@ fn mime_from_path(path: &str) -> &'static str {
 /// re-save the reference — the name is not a secret. Status booleans
 /// (`api_key_status`, `api_key_configured`) are the only key information
 /// exposed besides the env var name.
-fn redact_config_for_response(config: &Config) -> serde_json::Value {
+pub(crate) fn redact_config_for_response(config: &Config) -> serde_json::Value {
     let mut body = serde_json::to_value(config).unwrap_or(json!({"error": "serialization failed"}));
 
     if let Some(providers) = body.get_mut("providers").and_then(|v| v.as_array_mut()) {
@@ -1065,18 +1070,28 @@ async fn update_smart_routing_config(
         )
         .into_response();
     }
-    // Stamp the resolved security mode (Req 1.10): every save path persists
-    // the migrated marker so the on-disk YAML no longer reads as legacy.
-    candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
-    if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":{"type":"io_error","message":error.to_string()}})),
-        )
-            .into_response();
-    }
-    apply_runtime_config_update(&state, candidate).await;
-    (StatusCode::OK, Json(json!({"status":"ok"}))).into_response()
+ // Stamp the resolved security mode (Req 1.10): every save path persists
+ // the migrated marker so the on-disk YAML no longer reads as legacy.
+ candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
+ // Config-history safety net (config-change-safety-net, Task 4): snapshot
+ // the on-disk bytes BEFORE the overwrite, then record the applied hash
+ // AFTER save+apply. Best-effort — capture never fails this save.
+ crate::config_history::capture_before_overwrite(
+ &state,
+ crate::config_history::SnapshotSource::ApiSave,
+ &candidate,
+ )
+ .await;
+ if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+ return (
+ StatusCode::INTERNAL_SERVER_ERROR,
+ Json(json!({"error":{"type":"io_error","message":error.to_string()}})),
+ )
+ .into_response();
+ }
+ apply_runtime_config_update(&state, candidate).await;
+ crate::config_history::record_applied_hash_for_current(&state).await;
+ (StatusCode::OK, Json(json!({"status":"ok"}))).into_response()
 }
 
 async fn simulate_smart_routing(
@@ -1463,28 +1478,38 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
             .into_response();
     }
 
-    // Stamp the resolved security mode (Req 1.10): every save path persists
-    // the migrated marker so the on-disk YAML no longer reads as legacy.
-    normalized_config.admin.security_mode =
-        Some(auth_policy::resolve_admin_security_mode(&normalized_config));
+ // Stamp the resolved security mode (Req 1.10): every save path persists
+ // the migrated marker so the on-disk YAML no longer reads as legacy.
+ normalized_config.admin.security_mode =
+ Some(auth_policy::resolve_admin_security_mode(&normalized_config));
 
-    let config_path = state.config_path.as_ref();
-    if let Err(e) = save_config(config_path, &normalized_config) {
-        tracing::error!("Failed to write config file: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": {
-                    "message": "Failed to write configuration file",
-                    "type": "io_error"
-                }
-            })),
-        )
-            .into_response();
-    }
+ // Config-history safety net (config-change-safety-net, Task 4): snapshot
+ // the on-disk bytes BEFORE the overwrite, then record the applied hash
+ // AFTER save+apply. Best-effort — capture never fails this save.
+ crate::config_history::capture_before_overwrite(
+ &state,
+ crate::config_history::SnapshotSource::ApiSave,
+ &normalized_config,
+ )
+ .await;
+ let config_path = state.config_path.as_ref();
+ if let Err(e) = save_config(config_path, &normalized_config) {
+ tracing::error!("Failed to write config file: {}", e);
+ return (
+ StatusCode::INTERNAL_SERVER_ERROR,
+ Json(json!({
+ "error": {
+ "message": "Failed to write configuration file",
+ "type": "io_error"
+ }
+ })),
+ )
+ .into_response();
+ }
 
-    // Apply to live state
-    apply_runtime_config_update(&state, normalized_config.clone()).await;
+ // Apply to live state
+ apply_runtime_config_update(&state, normalized_config.clone()).await;
+ crate::config_history::record_applied_hash_for_current(&state).await;
 
     tracing::info!(
         "Configuration updated and saved to {}",
@@ -1608,9 +1633,21 @@ async fn reload_config(State(state): State<AppState>) -> Response {
         }
     };
 
-    apply_runtime_config_update(&state, new_config).await;
+ // Config-history safety net (config-change-safety-net, Task 4): on
+ // reload-from-disk the bytes being replaced are exactly the on-disk
+ // file's PRIOR content vs the incoming loaded config — the same
+ // capture_before_overwrite semantics. Snapshot BEFORE apply, then
+ // record the applied hash AFTER. Best-effort, never fails the reload.
+ crate::config_history::capture_before_overwrite(
+ &state,
+ crate::config_history::SnapshotSource::Reload,
+ &new_config,
+ )
+ .await;
+ apply_runtime_config_update(&state, new_config).await;
+ crate::config_history::record_applied_hash_for_current(&state).await;
 
-    tracing::info!("Configuration reloaded from {}", config_path.display());
+ tracing::info!("Configuration reloaded from {}", config_path.display());
 
     (
         StatusCode::OK,
@@ -3740,6 +3777,7 @@ mod tests {
                     model_deprecations: Default::default(),
                     performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
                 })
             })
         })
@@ -4494,6 +4532,7 @@ retry:
             model_deprecations: Default::default(),
             performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
             reasoning_compat: Default::default(),
         };
         config.logging.database_path = storage_dir.join("logs.db").to_string_lossy().into_owned();

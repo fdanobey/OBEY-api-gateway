@@ -151,21 +151,32 @@ async fn update_webhooks(
     candidate.admin.security_mode =
         Some(crate::admin::auth_policy::resolve_admin_security_mode(&candidate));
 
-    if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
-        tracing::error!("Failed to write config file: {}", error);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": {
-                    "message": "Failed to write configuration file",
-                    "type": "io_error"
-                }
-            })),
-        )
-            .into_response();
-    }
+ // Config-history safety net (config-change-safety-net, Task 4):
+ // snapshot the on-disk bytes BEFORE the overwrite, then record the
+ // applied hash AFTER save+apply. Best-effort — capture never fails
+ // this save.
+ crate::config_history::capture_before_overwrite(
+ &state,
+ crate::config_history::SnapshotSource::ApiSave,
+ &candidate,
+ )
+ .await;
+ if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+ tracing::error!("Failed to write config file: {}", error);
+ return (
+ StatusCode::INTERNAL_SERVER_ERROR,
+ Json(json!({
+ "error": {
+ "message": "Failed to write configuration file",
+ "type": "io_error"
+ }
+ })),
+ )
+ .into_response();
+ }
 
-    crate::gateway::apply_runtime_config_update(&state, candidate).await;
+ crate::gateway::apply_runtime_config_update(&state, candidate).await;
+ crate::config_history::record_applied_hash_for_current(&state).await;
 
     tracing::info!("Webhooks configuration updated and saved");
 

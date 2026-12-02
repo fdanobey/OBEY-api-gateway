@@ -68,10 +68,18 @@ impl ServerStatus {
 pub fn prepare_startup_config(mut config: Config, config_path: &Path) -> Result<Config, TrayError> {
     let selected_port = select_available_port(&config.server.host, config.server.port)?;
 
-    if selected_port != config.server.port {
-        let configured_port = config.server.port;
-        config.server.port = selected_port;
-        crate::config::save_config(config_path, &config).map_err(TrayError::Configuration)?;
+ if selected_port != config.server.port {
+ let configured_port = config.server.port;
+ config.server.port = selected_port;
+ // Config-history safety net (config-change-safety-net, Task 4):
+ // this persist runs BEFORE GatewayServer::new, so no AppState exists
+ // yet. It is provably covered by the startup reconcile in
+ // `GatewayServer::new` (Task 3): the reconcile captures the on-disk
+ // bytes whenever their hash differs from `latest_applied_hash` — on a
+ // fresh store that is always, and after a port-fallback rewrite the
+ // disk hash differs from the pre-boot applied hash — and records the
+ // applied hash afterwards. Deliberately no direct capture here.
+ crate::config::save_config(config_path, &config).map_err(TrayError::Configuration)?;
 
         tracing::warn!(
             bind_host = %config.server.host,

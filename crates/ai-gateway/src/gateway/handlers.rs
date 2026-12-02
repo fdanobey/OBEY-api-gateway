@@ -15708,8 +15708,22 @@ pub async fn reload_config(State(state): State<AppState>) -> Response {
         }
     };
 
-    // Apply new config (Req 26.4)
-    apply_runtime_config_update(&state, new_config).await;
+ // Config-history safety net (config-change-safety-net, Task 4): on
+ // reload-from-disk the bytes being replaced are exactly the on-disk
+ // file's PRIOR content vs the incoming loaded config — the same
+ // capture_before_overwrite semantics. Snapshot BEFORE apply, then
+ // record the applied hash AFTER. Best-effort, never fails the reload.
+ crate::config_history::capture_before_overwrite(
+ &state,
+ crate::config_history::SnapshotSource::Reload,
+ &new_config,
+ )
+ .await;
+
+ // Apply new config (Req 26.4)
+ apply_runtime_config_update(&state, new_config).await;
+
+ crate::config_history::record_applied_hash_for_current(&state).await;
 
     // Req 26.6: models list cache is implicitly cleared because list_models
     // reads from the config on every call.

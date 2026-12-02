@@ -198,10 +198,25 @@ pub telemetry_snapshot: Arc<telemetry_seam::TelemetrySnapshot>,
 /// write-before-send event log backing stream resume. Constructed with
 /// default [`ResumeBounds`] until Task 3's `streaming.resume` config lands;
 /// a later task wires the real config and hot-reload (`update_bounds`).
-/// The TTL reaper interval task is spawned in
-/// [`GatewayServer::start_with_shutdown`], never in `new`, so construction
-/// stays test-safe.
-pub stream_journal: Arc<StreamJournal>,
+    /// The TTL reaper interval task is spawned in
+    /// [`GatewayServer::start_with_shutdown`], never in `new`, so construction
+    /// stays test-safe.
+    pub stream_journal: Arc<StreamJournal>,
+ /// Config-change safety net store handle
+/// (config-change-safety-net, Task 3): opened at startup via the
+/// sibling placement rule; an open failure degrades to an in-memory
+/// sentinel (warn logged) instead of blocking the boot. Startup
+/// reconcile runs in `new` — captures a startup snapshot when the
+/// on-disk hash differs from the last applied one.
+pub config_history: Arc<crate::config_history::HistoryStore>,
+/// True when the config-history store could NOT be opened on disk and
+/// the gateway is running on the in-memory fallback
+/// (config-change-safety-net remediation). Immutable after
+/// construction — a plain bool read needs no lock. When true the
+/// capture seams no-op (no writes to a store that vanishes on
+/// restart) and the history admin endpoints report `enabled: false`
+/// instead of phantom in-memory rows.
+pub config_history_degraded: bool,
 }
 
 /// Core HTTP server wrapping Axum with middleware and integrated components.
@@ -310,12 +325,38 @@ impl GatewayServer {
                         error = %error,
                         "Failed to open webhooks ledger; budget-alert delivery starts degraded"
                     );
-                    // Degraded sentinel: an in-memory ledger that never lands on
-                    // disk. Evaluation still runs (Req 1.1) but event history
-                    // degrades to the warn log only.
-                    degraded_webhooks(config_arc.clone()).await
-                }
-            };
+            // Degraded sentinel: an in-memory ledger that never lands on
+            // disk. Evaluation still runs (Req 1.1) but event history
+            // degrades to the warn log only.
+            degraded_webhooks(config_arc.clone()).await
+        }
+    };
+// --- Config history store (config-change-safety-net, Task 3) ---
+// `config_history.db` follows the sibling placement rule of
+// `budgets.db`. An open failure is non-fatal — the safety net is
+// observability, not a safety control — so the gateway starts with
+// history degraded (in-memory sentinel, warn logged) instead of
+// refusing to boot. Unlike the old silent `open_or_in_memory` swap,
+// the degradation is now VISIBLE: `config_history_degraded` is latched
+// onto the AppState so the capture seams skip the phantom store and
+// the admin endpoints answer with the disabled shapes (no
+// captures-then-vanish-on-restart availability lie, no phantom reads).
+let config_history_path = config_history_db_path(&config.logging.database_path);
+let (config_history, config_history_degraded) =
+match crate::config_history::HistoryStore::new(&config_history_path) {
+Ok(store) => (Arc::new(store), false),
+Err(error) => {
+tracing::warn!(
+path = %config_history_path.display(),
+error = %error,
+"config history degraded: store open failed, continuing with an in-memory store"
+);
+(
+Arc::new(crate::config_history::HistoryStore::new_in_memory()),
+true,
+)
+}
+};
         let compression_events = Arc::new(crate::dashboard::CompressionEventHub::new());
         let memory_events = Arc::new(crate::dashboard::MemoryEventHub::new());
         // Filled right after AppState exists: the routed consolidation
@@ -948,9 +989,11 @@ anchor,
         // from `streaming.resume` so startup honors the configured bounds
         // (enabled flag, TTL, per-stream byte cap). An absent `streaming`
         // section falls back to `ResumeBounds::default()`.
-stream_journal: Arc::new(StreamJournal::new(resume_bounds_from_config(
-config.streaming.as_ref(),
-))),
+        stream_journal: Arc::new(StreamJournal::new(resume_bounds_from_config(
+            config.streaming.as_ref(),
+        ))),
+ config_history: config_history.clone(),
+config_history_degraded,
 };
 // streaming-resume Task 11 (Req 9): attach the metrics hook so journal
 // open/record/replay/evict/reap advance the stream_resume_* counters
@@ -984,19 +1027,99 @@ let _ = memory_dispatch_cell.set(memory_dispatch::InternalDispatchContext::from_
         // resumed, never silently dropped. Runs only when the
         // subsystem is active; non-fatal on error (a warn is logged
         // and the rows stay as they are until the next restart).
-        if !state.config.read().await.webhooks.endpoints.is_empty() {
-            let ledger = state.webhook_ledger.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = ledger.park_unfinished_chains() {
-                    tracing::warn!(error = %error, "webhooks ledger: startup park failed");
+    if !state.config.read().await.webhooks.endpoints.is_empty() {
+        let ledger = state.webhook_ledger.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = ledger.park_unfinished_chains() {
+                tracing::warn!(error = %error, "webhooks ledger: startup park failed");
+            }
+        })
+        .await
+        .ok();
+    }
+
+ // Startup config-history reconcile (config-change-safety-net,
+// Task 3): compare the on-disk config file's sha256 with the last
+// applied hash; when they differ (or no snapshot exists yet)
+// capture a startup snapshot of the on-disk bytes, then record
+// the applied hash — `GatewayServer::new` IS the startup apply
+// point. Skipped when history is disabled (max_snapshots = 0), when
+// the store is DEGRADED (in-memory fallback — capturing into a
+// store that vanishes on restart would be an availability lie), or
+// the on-disk file cannot be read; every store error is
+// log-and-continue (the safety net never blocks the boot).
+{
+ let max_snapshots = state.config.read().await.config_history.max_snapshots;
+ if max_snapshots > 0 && !state.config_history_degraded {
+ let config_history = state.config_history.clone();
+ let config_file_path = state.config_path.as_ref().clone();
+ let config_file_path_str = config_file_path.display().to_string();
+ let live_config = state.config.read().await.clone();
+            let reconcile = tokio::task::spawn_blocking(move || {
+                let pre_bytes = match std::fs::read(&config_file_path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %config_file_path.display(),
+                            error = %error,
+                            "config history: startup reconcile skipped (config file unreadable)"
+                        );
+                        return;
+                    }
+                };
+                let hash = {
+                    use sha2::Digest;
+                    let mut hasher = sha2::Sha256::new();
+                    hasher.update(&pre_bytes);
+                    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+                };
+                match config_history.latest_applied_hash() {
+                    Ok(Some(applied)) if applied == hash => {}
+                    Ok(_) => {
+                        if let Ok(parsed) = serde_yaml::from_slice::<crate::config::Config>(&pre_bytes)
+                        {
+                            let summary = crate::config_history::diff::diff_configs(
+                                &crate::config_history::diff::redact_form(&parsed),
+                                &crate::config_history::diff::redact_form(&live_config),
+                            );
+ if let Err(error) = config_history.capture(
+ &pre_bytes,
+ crate::config_history::SnapshotSource::Startup,
+ summary,
+ None,
+ max_snapshots,
+ &config_file_path_str,
+ ) {
+                                tracing::warn!(
+                                    error = %error,
+                                    "config history: startup snapshot capture failed"
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "config history: startup reconcile failed (applied hash unreadable)"
+                        );
+                    }
+                }
+                if let Err(error) = config_history.record_applied_hash(&hash) {
+                    tracing::warn!(
+                        error = %error,
+                        "config history: recording applied hash failed"
+                    );
                 }
             })
-            .await
-            .ok();
+            .await;
+            if let Err(error) = reconcile {
+                tracing::warn!(error = %error, "config history: startup reconcile task failed");
+            }
         }
-
-        Ok(Self { state })
     }
+
+    Ok(Self { state })
+}
 
     /// Build the Axum router with all middleware layers.
     pub fn build_router(&self) -> Router {
@@ -1726,6 +1849,18 @@ fn webhooks_db_path(logging_database_path: &str) -> std::path::PathBuf {
         .join("webhooks.db")
 }
 
+/// Resolve the `config_history.db` path as a sibling of the logs
+/// database — the same placement rule as `budgets.db` /
+/// `webhooks.db` (config-change-safety-net, Task 3).
+fn config_history_db_path(logging_database_path: &str) -> std::path::PathBuf {
+    let logging_path = std::path::Path::new(logging_database_path);
+    logging_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("config_history.db")
+}
+
 /// Degraded webhooks sentinel (budget-alerts-unified-webhooks,
 /// design Error Handling 3): an in-memory ledger plus a notifier
 /// built over it. Used when the on-disk ledger or the delivery
@@ -1871,11 +2006,16 @@ async fn warn_prompt_library_reload_failure(
 }
 
 pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
-    let loop_detection = new_config.loop_detection.clone();
-    let compression = new_config.compression.clone();
-    let smart_routing = new_config.smart_routing.clone();
-    let requested_memory = new_config.memory.clone();
-    let requested_prompt_library = new_config.prompt_library.clone();
+ let loop_detection = new_config.loop_detection.clone();
+ let compression = new_config.compression.clone();
+ let smart_routing = new_config.smart_routing.clone();
+ let requested_memory = new_config.memory.clone();
+ let requested_prompt_library = new_config.prompt_library.clone();
+ // Config-history safety net (config-change-safety-net, Task 4): read
+ // the old retention limit BEFORE the publish swap so a shrink can be
+ // pruned after the new config goes live. Cloned out under the read
+ // lock — never held across an await.
+ let previous_max_snapshots = state.config.read().await.config_history.max_snapshots;
     let current_memory_snapshot = state.memory_system.read().await.clone();
     let current_memory_config = match &current_memory_snapshot {
         Some(system) => Some(system.config.read().await.clone()),
@@ -1907,10 +2047,30 @@ pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
         return;
     }
 
-    {
-        let mut cfg = state.config.write().await;
-        *cfg = new_config;
-    }
+// Config-history safety net (config-change-safety-net, Task 4):
+// post-apply prune-on-shrink — when the NEW max_snapshots is smaller
+// (but non-zero) than the old one, trim the store to the new limit
+// right away instead of waiting for the next capture to evict. Runs
+// on the blocking pool (the store is sync-only) AFTER the write guard
+// is dropped — no config lock is ever held across the await; failures
+// log and never fail the reload. `0` keeps rows: disabling stops new
+// captures but preserves existing rollback points.
+let new_max_snapshots = {
+ let mut cfg = state.config.write().await;
+ *cfg = new_config;
+ cfg.config_history.max_snapshots
+};
+if new_max_snapshots > 0 && new_max_snapshots < previous_max_snapshots {
+ let store = state.config_history.clone();
+ let prune = tokio::task::spawn_blocking(move || {
+ if let Err(error) = store.prune_to(new_max_snapshots) {
+ tracing::warn!(error = %error, "config history: prune-on-shrink failed");
+ }
+ });
+ if prune.await.is_err() {
+ tracing::warn!("config history: prune task failed");
+ }
+}
     // Republish the lock-free per-request limits so the body ceiling and the
     // global deadline track the new config without any request needing to take
     // the config lock.
@@ -2502,6 +2662,7 @@ mod tests {
             model_deprecations: Default::default(),
             performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
         }
     }
 
@@ -3558,6 +3719,7 @@ mod tests {
         model_deprecations: Default::default(),
         performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
     };
 
     let server = GatewayServer::new(cfg, None).await.unwrap();
@@ -4172,6 +4334,7 @@ mod tests {
         model_deprecations: Default::default(),
         performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
     };
 
     // Write new config to disk

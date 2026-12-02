@@ -179,11 +179,16 @@ pub model_deprecations: ModelDeprecationsConfig,
 /// `performance-alerts` spec.
 #[serde(default)]
 pub performance_alerts: PerformanceAlertsConfig,
-/// Usage-anomaly detection. Absent section applies
-/// [`UsageAnomalyAlertsConfig::default`] (enabled). See the
-/// `usage-anomaly-alerts` spec.
-#[serde(default)]
-pub usage_anomaly_alerts: UsageAnomalyAlertsConfig,
+    /// Usage-anomaly detection. Absent section applies
+    /// [`UsageAnomalyAlertsConfig::default`] (enabled). See the
+    /// `usage-anomaly-alerts` spec.
+    #[serde(default)]
+    pub usage_anomaly_alerts: UsageAnomalyAlertsConfig,
+    /// Config-change safety net. Absent section applies
+    /// [`ConfigHistoryConfig::default`] (50 snapshots). See the
+    /// `config-change-safety-net` spec.
+    #[serde(default)]
+    pub config_history: ConfigHistoryConfig,
 }
 
 /// `model_deprecations:` configuration section root
@@ -238,11 +243,33 @@ pub enabled: bool,
 }
 
 impl Default for UsageAnomalyAlertsConfig {
- fn default() -> Self {
-  Self {
-   enabled: true,
-  }
- }
+    fn default() -> Self {
+        Self {
+            enabled: true,
+        }
+    }
+}
+
+/// `config_history:` configuration section root
+/// (config-change-safety-net, Req 7.1). Exactly one knob: the snapshot
+/// retention cap (0 disables history). The store path is always derived
+/// from the logs-db placement rule, never configured. Unknown keys are
+/// rejected (`deny_unknown_fields`) so typos fail at write time instead
+/// of silently no-opping.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfigHistoryConfig {
+    /// Maximum retained config snapshots (0 disables the safety net).
+    /// Valid range 0..=10_000.
+    pub max_snapshots: u32,
+}
+
+impl Default for ConfigHistoryConfig {
+    fn default() -> Self {
+        Self {
+            max_snapshots: 50,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3179,25 +3206,76 @@ model_groups: []
         );
     }
 
-    #[test]
-    fn usage_anomaly_event_type_serializes_to_wire_name() {
-        // The wire name receivers match on, round-tripped through the
-        // serde rename (Req 3.2); default-on rides the unset filter.
-        assert_eq!(
-            serde_json::to_string(&BudgetEventType::UsageAnomaly).unwrap(),
-            "\"usage.anomaly\""
-        );
-        let yaml = r#"
+#[test]
+fn usage_anomaly_event_type_serializes_to_wire_name() {
+    // The wire name receivers match on, round-tripped through the
+    // serde rename (Req 3.2); default-on rides the unset filter.
+    assert_eq!(
+        serde_json::to_string(&BudgetEventType::UsageAnomaly).unwrap(),
+        "\"usage.anomaly\""
+    );
+    let yaml = r#"
 endpoints:
 - url: "https://hooks.example.com/alerts"
   events: ["usage.anomaly"]
 - url: "https://hooks.example.com/all"
 "#;
-        let webhooks: WebhooksConfig = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(
-            webhooks.endpoints[0].events,
-            Some(vec![BudgetEventType::UsageAnomaly])
+    let webhooks: WebhooksConfig = serde_yaml::from_str(yaml).unwrap();
+    assert_eq!(
+        webhooks.endpoints[0].events,
+        Some(vec![BudgetEventType::UsageAnomaly])
+    );
+    assert_eq!(webhooks.endpoints[1].events, None);
+}
+}
+
+#[cfg(test)]
+mod config_history_config_tests {
+    use super::*;
+
+    // config-change-safety-net, Task 3: ConfigHistoryConfig section.
+    // **Validates: Requirements 7.1, 7.2, 2.6**
+
+    #[test]
+    fn config_history_defaults_to_50_and_enabled() {
+        let default = ConfigHistoryConfig::default();
+        assert_eq!(default.max_snapshots, 50);
+        let empty: ConfigHistoryConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(empty.max_snapshots, 50);
+    }
+
+    #[test]
+    fn config_history_absent_section_defaults_through_real_load() {
+        let yaml = r#"
+server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers: []
+model_groups: []
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.config_history.max_snapshots, 50);
+    }
+
+    #[test]
+    fn config_history_section_round_trips() {
+        let section = ConfigHistoryConfig { max_snapshots: 7 };
+        let serialized = serde_yaml::to_string(&section).unwrap();
+        assert_eq!(serialized, "max_snapshots: 7\n");
+        let reparsed: ConfigHistoryConfig = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, section);
+    }
+
+    #[test]
+    fn config_history_unknown_key_rejected_naming_the_field() {
+        let yaml = "max_snapshots: 10\nmx_snapshots: 20\n";
+        let error = serde_yaml::from_str::<ConfigHistoryConfig>(yaml)
+            .expect_err("unknown key must be rejected");
+        assert!(
+            error.to_string().contains("mx_snapshots"),
+            "error should name the unknown field: {error}"
         );
-        assert_eq!(webhooks.endpoints[1].events, None);
     }
 }
