@@ -8658,17 +8658,20 @@ mem.qdrant.vector_dimension = parseInt(vdVal, 10) || null;
         document.getElementById('mem-stat-relevance').textContent = s.average_relevance_score != null ? s.average_relevance_score.toFixed(3) : '—';
         document.getElementById('mem-stat-size').textContent = s.storage_size_bytes != null ? formatBytes(s.storage_size_bytes) : '—';
 document.getElementById('mem-stat-decay').textContent = s.last_decay_cycle ? new Date(s.last_decay_cycle).toLocaleString() : 'Never';
-var lastPass = s.consolidation_last_pass;
-document.getElementById('mem-stat-consolidation').textContent = lastPass
-? new Date(lastPass.completed_at || lastPass.completed_at_ms).toLocaleString()
+// Flat last-pass summary from GET /admin/memory/stats; null until a pass
+// completes in this process (in-memory only, reset on restart).
+var lastPass = s.consolidation;
+var passCount = function(key) { return lastPass[key] != null ? lastPass[key] : '?'; };
+document.getElementById('mem-stat-consolidation').textContent = lastPass && lastPass.last_run
+? new Date(lastPass.last_run).toLocaleString()
 : 'Never';
 document.getElementById('mem-stat-consolidation').title = lastPass
-? 'Merged ' + (lastPass.counts && lastPass.counts.merged != null ? lastPass.counts.merged : '?')
-+ ', superseded ' + (lastPass.counts && lastPass.counts.superseded != null ? lastPass.counts.superseded : '?')
-+ ', kept ' + (lastPass.counts && lastPass.counts.kept != null ? lastPass.counts.kept : '?')
-+ ', skipped batches ' + (lastPass.counts && lastPass.counts.skipped_batches != null ? lastPass.counts.skipped_batches : '?')
-+ ', provider errors ' + (lastPass.counts && lastPass.counts.provider_errors != null ? lastPass.counts.provider_errors : '?')
-: '';
+? 'Merged ' + passCount('merged')
++ ', superseded ' + passCount('superseded')
++ ', kept ' + passCount('kept')
++ ', skipped batches ' + passCount('skipped_batches')
++ ', provider errors ' + passCount('provider_errors')
+: 'No consolidation pass since the gateway started';
 })
 .catch(function() {
 document.getElementById('mem-stat-total').textContent = '—';
