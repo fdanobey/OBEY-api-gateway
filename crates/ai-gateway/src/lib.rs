@@ -14,6 +14,7 @@ pub mod dashboard;
 pub mod description_utils;
 pub mod error;
 pub mod gateway;
+pub mod gemini;
 pub mod guardrail;
 pub mod logger;
 pub mod loop_detection;
