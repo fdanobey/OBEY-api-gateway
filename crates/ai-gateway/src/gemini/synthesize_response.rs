@@ -93,7 +93,7 @@ pub fn synthesize_gemini_response(
 /// - `content_filter` → `SAFETY`
 /// - `refusal` → `BLOCKLIST`
 /// - missing/unknown → `STOP`
-fn map_finish_reason(finish_reason: Option<&str>) -> &'static str {
+pub(crate) fn map_finish_reason(finish_reason: Option<&str>) -> &'static str {
     match finish_reason {
         Some("length") => "MAX_TOKENS",
         Some("content_filter") => "SAFETY",
@@ -154,7 +154,7 @@ fn function_call_parts(message: &ChatMessage) -> Vec<Part> {
 }
 
 /// A text-bearing part with only `text` (and optionally `thought`) set.
-fn text_part(text: Option<String>) -> Part {
+pub(crate) fn text_part(text: Option<String>) -> Part {
     Part {
         text,
         inline_data: None,
@@ -170,7 +170,7 @@ fn text_part(text: Option<String>) -> Part {
 ///
 /// Empty or malformed arguments become an empty JSON object so `args` is
 /// always a usable object for Gemini clients.
-fn parse_tool_arguments(arguments: Option<&str>) -> serde_json::Value {
+pub(crate) fn parse_tool_arguments(arguments: Option<&str>) -> serde_json::Value {
     arguments
         .and_then(|s| serde_json::from_str(s).ok())
         .filter(serde_json::Value::is_object)
@@ -181,7 +181,7 @@ fn parse_tool_arguments(arguments: Option<&str>) -> serde_json::Value {
 /// [`extract_cache_usage`] for the cache-token breakdown (Anthropic and
 /// OpenAI provider shapes alike) and [`extract_reasoning_usage`] for the
 /// reasoning-token count.
-fn map_usage(usage: &ChatUsage) -> UsageMetadata {
+pub(crate) fn map_usage(usage: &ChatUsage) -> UsageMetadata {
     let cache = extract_cache_usage(usage);
     let cached = cache
         .cache_read_input_tokens
