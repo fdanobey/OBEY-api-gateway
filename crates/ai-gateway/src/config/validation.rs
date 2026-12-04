@@ -3405,22 +3405,42 @@ fn test_streaming_resume_ttl_at_max_accepted() {
         config
     }
 
-    #[test]
-    fn test_valid_jev_laya_systemone_providers_accepted() {
-        for (provider_type, manual_models) in [
-            ("jev", vec!["jev-1.13.0"]),
-            ("laya", vec!["laya-2.0.0"]),
-            ("systemone", vec!["drex-2.1"]),
-        ] {
-            let config = decision_config(provider_type, &manual_models);
-            let result = config.validate();
-            assert!(
-                result.is_ok(),
-                "{provider_type} decision provider should be accepted: {:?}",
-                result
-            );
-        }
-    }
+#[test]
+fn test_valid_jev_laya_systemone_providers_accepted() {
+for (provider_type, manual_models) in [
+("jev", vec!["jev-1.13.0"]),
+("laya", vec!["laya-2.0.0"]),
+("systemone", vec!["drex-2.1"]),
+] {
+let config = decision_config(provider_type, &manual_models);
+let result = config.validate();
+assert!(
+result.is_ok(),
+"{provider_type} decision provider should be accepted: {:?}",
+result
+);
+}
+}
+
+// Feature: gemini-native-front-door, task 8b: the "gemini" provider type
+// is a valid provider_type value (dispatch seam lives in the router; this
+// guards the config surface so a gemini provider block validates cleanly).
+#[test]
+fn test_gemini_provider_type_accepted() {
+let mut config = minimal_valid_config();
+config.providers[0].provider_type = "gemini".to_string();
+config.providers[0].base_url = Some("https://generativelanguage.googleapis.com".to_string());
+config.providers[0].api_key_env = Some("AIza-test-key-0123456789".to_string());
+config.providers[0].resolved_api_key = Some("AIza-test-key-0123456789".to_string());
+config.providers[0].manual_models = vec!["gemini-2.5-flash".to_string()];
+
+let result = config.validate();
+assert!(
+result.is_ok(),
+"gemini provider type should be accepted: {:?}",
+result
+);
+}
 
     #[test]
     fn test_decision_provider_missing_base_url_rejected() {
@@ -4077,9 +4097,9 @@ model_groups:
         #[test]
         fn prop_provider_without_auth_method_deserializes_with_none(
             name in "[a-z][a-z0-9_-]{0,20}",
-            provider_type in proptest::sample::select(vec![
-                "openai", "anthropic", "bedrock", "google", "azure", "custom",
-            ]),
+provider_type in proptest::sample::select(vec![
+"openai", "anthropic", "bedrock", "google", "azure", "custom", "gemini",
+]),
             base_url in proptest::option::of("https://api\\.example\\.com/v1"),
             api_key_env in proptest::option::of("[A-Z_][A-Z0-9_]{2,20}"),
             timeout in 1u64..=600u64,

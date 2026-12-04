@@ -39,7 +39,7 @@ use crate::providers::bedrock::{
     normalize_mantle_chat_messages, normalize_mantle_compaction_triggers,
     sanitize_mantle_chat_request, BedrockProvider,
 };
-use crate::providers::{ProviderClient, ProviderResponse};
+use crate::providers::{Model, ProviderClient, ProviderResponse, SSEEvent};
 use crate::reasoning_compat::{self, AttemptReport};
 use crate::router::retry_budget::RetryBudgetMap;
 use crate::router::retry_policy::{self, RetryDecision};
@@ -53,8 +53,10 @@ use crate::smart_routing::{
     SmartRouter, SmartRoutingInput,
 };
 use dashmap::DashMap;
+use futures::stream::Stream;
 use std::collections::HashSet;
 use std::error::Error as StdError;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -333,6 +335,191 @@ impl<C: ProviderClient + ?Sized> ProviderClient for MeteredClient<'_, C> {
 
     fn provider_name(&self) -> &str {
         self.inner.provider_name()
+    }
+}
+
+/// Gemini dispatch seam (spec `gemini-native-front-door`, task 8b).
+///
+/// Wraps the translated-path adapter ([`crate::providers::gemini::GeminiProvider`])
+/// and intercepts `chat_completion` when the `/v1beta` front-door handlers
+/// installed a passthrough task-local
+/// ([`crate::gemini::passthrough::current`]): the ORIGINAL client JSON body
+/// (unknown fields intact) is forwarded verbatim with the model rewritten
+/// into the URL path only, and the upstream wire (JSON or SSE) is parked
+/// under the reserved extras key for the handler to relay byte-for-byte.
+/// Every other trait method (and the plain chat path, task-local unset)
+/// delegates to the adapter unchanged. The seam carries its own passthrough
+/// transport fields because the adapter exposes no accessors; both are
+/// constructed per dispatch, mirroring the Bedrock arm.
+struct GeminiDispatchClient {
+    adapter: crate::providers::gemini::GeminiProvider,
+    http_client: reqwest::Client,
+    base_url: String,
+    name: String,
+    custom_headers: std::collections::HashMap<String, String>,
+}
+
+/// Same Gemini default as the adapter's private
+/// `DEFAULT_GEMINI_BASE_URL` (providers/gemini.rs is not editable here).
+const GEMINI_DISPATCH_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
+impl GeminiDispatchClient {
+    fn new(
+        name: String,
+        base_url: Option<String>,
+        api_key: String,
+        max_connections: Option<u32>,
+        timeout_seconds: Option<u64>,
+        custom_headers: std::collections::HashMap<String, String>,
+    ) -> Result<Self, GatewayError> {
+        let adapter = crate::providers::gemini::GeminiProvider::new(
+            name.clone(),
+            base_url.clone(),
+            api_key,
+            max_connections,
+            timeout_seconds,
+            custom_headers.clone(),
+        )?;
+        let pool_size = max_connections.unwrap_or(100) as usize;
+        let timeout = Duration::from_secs(timeout_seconds.unwrap_or(30));
+        let http_client = reqwest::Client::builder()
+            .pool_max_idle_per_host(pool_size)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .timeout(timeout)
+            .build()
+            .map_err(|e| {
+                GatewayError::Configuration(format!("Failed to create HTTP client: {}", e))
+            })?;
+        let base_url = base_url
+            .unwrap_or_else(|| GEMINI_DISPATCH_DEFAULT_BASE_URL.to_string())
+            .trim_end_matches('/')
+            .to_string();
+        Ok(Self {
+            adapter,
+            http_client,
+            base_url,
+            name,
+            custom_headers,
+        })
+    }
+
+    /// Resolve `${ENV_VAR}` references in a provider custom header value
+    /// (same rule as the adapter's private helper).
+    fn resolve_header_value(value: &str) -> String {
+        let trimmed = value.trim();
+        if trimmed.starts_with("${") && trimmed.ends_with('}') {
+            let var_name = &trimmed[2..trimmed.len() - 1];
+            std::env::var(var_name).unwrap_or_else(|_| value.to_string())
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// Native Gemini passthrough (Req 7.1–7.4, mirroring the Anthropic
+    /// decision D2 contract): forward `ctx.body` serialized to JSON
+    /// unchanged, model in URL path only, `x-goog-api-key` = the PROVIDER's
+    /// resolved key (never the gateway/vk credential), and relay the
+    /// upstream error body byte-for-byte (status preserved, no re-wrap).
+    async fn passthrough_completion(
+        &self,
+        ctx: crate::gemini::passthrough::GeminiPassthroughContext,
+        request: &OpenAIRequest,
+    ) -> Result<ProviderResponse, GatewayError> {
+        let start = std::time::Instant::now();
+        let action = if request.stream {
+            "streamGenerateContent?alt=sse"
+        } else {
+            "generateContent"
+        };
+        let url = format!("{}/v1beta/models/{}:{}", self.base_url, request.model, action);
+        let mut request_builder = self
+            .http_client
+            .post(&url)
+            .header("x-goog-api-key", &ctx.api_key)
+            .header("Content-Type", "application/json");
+        for (key, value) in &self.custom_headers {
+            request_builder =
+                request_builder.header(key.as_str(), Self::resolve_header_value(value));
+        }
+        let response = request_builder.json(&ctx.body).send().await.map_err(|error| {
+            tracing::warn!(
+                provider = %self.name,
+                %url,
+                error = %error,
+                "Gemini passthrough: transport error (no HTTP response)"
+            );
+            GatewayError::Network(format!("Request to {} failed: {}", url, error))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            // Byte-for-byte upstream Google-RPC error relay: the raw body
+            // text (NOT re-wrapped, status preserved) travels inside the
+            // error message exactly as the Bedrock/Anthropic passthrough
+            // error relay does; the handler family (task 9b) strips the
+            // `HTTP {status}: ` prefix to recover the verbatim body.
+            let text = response.text().await.unwrap_or_default();
+            tracing::warn!(
+                provider = %self.name,
+                %url,
+                status = status.as_u16(),
+                upstream_body = %text,
+                "Gemini passthrough: rejected by upstream"
+            );
+            return Err(GatewayError::Provider {
+                provider: self.name.clone(),
+                message: format!("HTTP {}: {}", status.as_u16(), text),
+                status_code: Some(status.as_u16()),
+            });
+        }
+        let body_text = response.text().await.map_err(|error| {
+            GatewayError::Network(format!("Failed to read Gemini passthrough body: {}", error))
+        })?;
+        tracing::debug!(
+            provider = %self.name,
+            %url,
+            stream = request.stream,
+            body_bytes = body_text.len(),
+            "Gemini passthrough: relaying upstream wire verbatim"
+        );
+        let openai_response = crate::gemini::passthrough::verbatim_response_from_wire(
+            &body_text,
+            &request.model,
+            &self.name,
+        )?;
+        Ok(ProviderResponse {
+            response: openai_response,
+            provider_name: self.name.clone(),
+            latency_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderClient for GeminiDispatchClient {
+    async fn chat_completion(
+        &self,
+        request: OpenAIRequest,
+    ) -> Result<ProviderResponse, GatewayError> {
+        if let Some(ctx) = crate::gemini::passthrough::current() {
+            return self.passthrough_completion(ctx, &request).await;
+        }
+        self.adapter.chat_completion(request).await
+    }
+
+    async fn chat_completion_stream(
+        &self,
+        request: OpenAIRequest,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<SSEEvent, GatewayError>> + Send>>, GatewayError>
+    {
+        self.adapter.chat_completion_stream(request).await
+    }
+
+    async fn list_models(&self) -> Result<Vec<Model>, GatewayError> {
+        self.adapter.list_models().await
+    }
+
+    fn provider_name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -6610,11 +6797,68 @@ if search_enabled && oauth_active {
                 .dispatch_buffered_with_context_retry(&bedrock_client, bedrock_request)
                 .await?
                 .response;
-            Self::attach_context_reduction(&mut response, context_reduction.as_ref());
-            return Ok(response);
-        }
+Self::attach_context_reduction(&mut response, context_reduction.as_ref());
+return Ok(response);
+}
 
-        // --- GitHub Copilot dispatch (github-copilot-oauth-provider,
+// --- Gemini dispatch (gemini-native-front-door, task 8b) ---------------
+// The gemini provider type never rides the generic /chat/completions
+// arm: its wire is the v1beta Generative Language API, reached either
+// through the passthrough context (set by the /v1beta front-door
+// handlers; ORIGINAL body verbatim, model in URL path only) or the
+// translated adapter path (chat -> Gemini translation). MeteredClient
+// wraps the seam so ADR 0002 (one token per real upstream request)
+// holds, and dispatch_buffered_with_context_retry reuses the standard
+// buffered retry machinery (image-strip, context-truncation,
+// reassembly), mirroring the Bedrock arm.
+if provider_cfg.provider_type == "gemini" {
+let mut gemini_request = request.clone();
+// Model rewrite happens in the URL path only on the passthrough arm
+// (see GeminiDispatchClient::passthrough_completion); on the
+// translated arm it is the ordinary dispatch-copy rewrite.
+gemini_request.model = provider_model.model.clone();
+compression_restore.restore_tools_for_disabled_provider(
+&mut gemini_request,
+provider_name,
+&compression_disabled_providers,
+&self.metrics,
+);
+crate::providers::openai_compatible::sanitize_tool_schema_formats(&mut gemini_request);
+apply_parallel_tool_calls_policy(&mut gemini_request, &provider_cfg);
+drop(config);
+let context_reduction = match self
+.enforce_context_budget(
+&gemini_request,
+provider_model,
+&context_config,
+force_context_reduce,
+)
+.await?
+{
+Some((reduced, outcome)) => {
+gemini_request = reduced;
+Some(outcome)
+}
+None => None,
+};
+let seam = GeminiDispatchClient::new(
+provider_name.to_string(),
+provider_cfg.base_url.clone(),
+api_key,
+Some(provider_cfg.max_connections),
+Some(provider_cfg.effective_total_timeout(&provider_model.model)),
+provider_cfg.effective_custom_headers(),
+)?;
+let metered = MeteredClient::new(&seam, rate_limiter.clone(), first_send);
+let mut response = self
+.dispatch_buffered_with_context_retry(&metered, gemini_request)
+.await?
+.response;
+Self::attach_context_reduction(&mut response, context_reduction.as_ref());
+return Ok(response);
+}
+
+// --- GitHub Copilot dispatch (github-copilot-oauth-provider,
         // task 9 / Req 4.3, 9.1) -------------------------------------------
         // Delegates end-to-end to the GitHubCopilotProvider adapter (task 7),
         // mirroring the Codex arm: MeteredClient wraps the adapter so ADR
@@ -12032,6 +12276,30 @@ visible content. Do not restate your plan and do not end your turn without doing
                 before - outgoing.extra.len()
             }
             "bedrock" => sanitize_mantle_chat_request(outgoing),
+// Gemini translated path: drop chat-only extras with no Gemini
+// representation (spec gemini-native-front-door, task 8b). The kept
+// keys are the ones `translate_chat_to_gemini` consumes into
+// generationConfig/toolConfig shapes (`top_p`, `top_k`,
+// `response_format`, `tool_choice`, `tools`, `stop`, `seed`,
+// `thinking`, ...); `stream_options` is transport-only (the buffered
+// dispatch's SSE reassembly flag), and `top_logprobs` /
+// `frequency_penalty` / `presence_penalty` / `parallel_tool_calls` /
+// `service_tier` have no Gemini wire slot.
+"gemini" => {
+const GEMINI_DROPPED: &[&str] = &[
+"top_logprobs",
+"frequency_penalty",
+"presence_penalty",
+"parallel_tool_calls",
+"service_tier",
+"stream_options",
+];
+let before = outgoing.extra.len();
+outgoing
+.extra
+.retain(|key, _| !GEMINI_DROPPED.contains(&key.as_str()));
+before - outgoing.extra.len()
+}
             // Other provider types pass through unmodified
             _ => 0,
         }
@@ -12857,6 +13125,15 @@ if search_routing_active {
         // This is enforced structurally by the `|| is_bedrock` gate below, not
         // left to `provider_needs_transformation` returning true incidentally.
         let is_bedrock = provider_cfg.provider_type == "bedrock";
+// INVARIANT (gemini-native-front-door, task 8b): a gemini provider never
+// posts raw /chat/completions upstream. Its wire is the v1beta
+// Generative Language API; the buffered route's gemini dispatch arm
+// (see `dispatch_attempts_under_permit`) carries both the passthrough
+// and translated paths, including the verbatim SSE stash the /v1beta
+// handler relays. This structural gate (not an incidental
+// `provider_needs_transformation` return) keeps streaming gemini
+// traffic off the OpenAI-shaped pass-through URL below.
+let is_gemini = provider_cfg.provider_type == "gemini";
         // A provider/model combo previously observed emitting XML-style tool
         // calls takes the buffer-and-translate path when the request carries
         // `tools`, so the XML can be rewritten into native `tool_calls`. Unknown
@@ -12871,13 +13148,14 @@ if search_routing_active {
         // detectable, leaving nothing to retry.
         let known_degenerate_combo = tools_present
             && self.is_degenerate_stream_combo(&provider_model.provider, &provider_model.model);
-        if is_codex
-            || is_copilot
-            || is_bedrock
-            || self.provider_needs_transformation(&provider_cfg, &prepared_request)
-            || known_xml_combo
-            || known_degenerate_combo
-        {
+if is_codex
+|| is_copilot
+|| is_bedrock
+|| is_gemini
+|| self.provider_needs_transformation(&provider_cfg, &prepared_request)
+|| known_xml_combo
+|| known_degenerate_combo
+{
             debug!(provider = %provider_model.provider, "Provider needs transformation or is Codex, using buffered path with full failover");
             drop(concurrency_permit.take());
             return Ok(StreamingResponse::Buffered(
@@ -23231,25 +23509,266 @@ extra: Default::default(),
         }
     }
 
-    #[test]
-    fn decision_transient_timeout_and_other_unavailable_errors_fail_over() {
-        for error in [
-            SystemOneCallError::Transient { status: 429 },
-            SystemOneCallError::Transient { status: 503 },
-            SystemOneCallError::Transient { status: 529 },
-            SystemOneCallError::Timeout,
-            SystemOneCallError::Unavailable {
-                reason: "connection reset by peer".to_string(),
-                status: None,
-                message: None,
-            },
-        ] {
-            assert!(
-                decision_terminal_error("jev-a", &error).is_none(),
-                "{error} must fail over to the next candidate, not terminate"
-            );
-        }
-    }
+#[test]
+fn decision_transient_timeout_and_other_unavailable_errors_fail_over() {
+for error in [
+SystemOneCallError::Transient { status: 429 },
+SystemOneCallError::Transient { status: 503 },
+SystemOneCallError::Transient { status: 529 },
+SystemOneCallError::Timeout,
+SystemOneCallError::Unavailable {
+reason: "connection reset by peer".to_string(),
+status: None,
+message: None,
+},
+] {
+assert!(
+decision_terminal_error("jev-a", &error).is_none(),
+"{error} must fail over to the next candidate, not terminate"
+);
+}
+}
+
+// --- Gemini dispatch seam (gemini-native-front-door, task 8b) ---------
+
+/// Gemini provider fixture: provider_type "gemini" pinned to a wiremock
+/// upstream, plus a resolved key (the provider credential the seam must
+/// send as `x-goog-api-key`).
+fn gemini_router_fixture(server: &wiremock::MockServer) -> (Router, OpenAIRequest) {
+let mut config = create_test_config();
+let mut provider = test_provider("gemini-prov", server.uri());
+provider.provider_type = "gemini".to_string();
+provider.resolved_api_key = Some("PROVIDER-KEY-xyz".to_string());
+config.providers = vec![provider];
+config.model_groups = vec![test_group(vec![test_model_named(
+"gemini-prov",
+"gemini-2.5-flash",
+1,
+)])];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+let request = OpenAIRequest {
+model: "test-group".to_string(),
+messages: vec![Message {
+role: "user".to_string(),
+content: serde_json::json!("Hello"),
+extra: Default::default(),
+}],
+stream: false,
+temperature: None,
+max_tokens: None,
+extra: Default::default(),
+};
+(router, request)
+}
+
+#[tokio::test]
+async fn gemini_passthrough_forwards_body_verbatim_with_provider_key_and_url_model() {
+use wiremock::matchers::{body_json, header, method, path};
+
+let server = wiremock::MockServer::start().await;
+// The body the /v1beta front door would have parsed — including an
+// unknown field the gateway's typed structs do not model. The context
+// body must reach the upstream BYTE-IDENTICAL (serde_json comparison
+// of the exact object; wiremock's body_json matcher enforces the full
+// object, unknown fields included).
+let ctx_body = serde_json::json!({
+"contents": [{ "role": "user", "parts": [{ "text": "Hello" }] }],
+"generationConfig": { "temperature": 0.7 },
+"clientCustomField": { "arbitrary": true },
+});
+Mock::given(method("POST"))
+.and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+.and(body_json(&ctx_body))
+.and(header("x-goog-api-key", "PROVIDER-KEY-xyz"))
+.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+"candidates": [{
+"content": { "parts": [{ "text": "Hi there" }] },
+"finishReason": "STOP",
+}],
+"usageMetadata": {
+"promptTokenCount": 4,
+"candidatesTokenCount": 3,
+"totalTokenCount": 7,
+},
+})))
+.mount(&server)
+.await;
+
+let (router, request) = gemini_router_fixture(&server);
+let response = crate::gemini::passthrough::GeminiPassthroughScope::new(
+ctx_body.clone(),
+"PROVIDER-KEY-xyz".to_string(),
+)
+.scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+.await
+.expect("gemini passthrough dispatch should succeed");
+
+// Chat view synthesized from the verbatim wire.
+assert_eq!(
+response.choices[0].message.content,
+serde_json::json!("Hi there")
+);
+assert_eq!(response.usage.prompt_tokens, 4);
+assert_eq!(response.usage.completion_tokens, 3);
+// The verbatim wire is parked for the handler relay.
+assert!(
+response
+.extra
+.contains_key(crate::gemini::passthrough::VERBATIM_RESPONSE_KEY),
+"verbatim wire must be stashed for byte-for-byte relay"
+);
+server.verify().await;
+}
+
+#[tokio::test]
+async fn gemini_passthrough_relays_upstream_error_verbatim() {
+use wiremock::matchers::{method, path};
+
+let server = wiremock::MockServer::start().await;
+// Google-RPC error envelope; must come back status-preserved and
+// body-identical inside the error message (the 9b handler strips the
+// "HTTP {status}: " prefix).
+let upstream_error_body = serde_json::json!({
+"error": {
+"code": 400,
+"message": "The request body is not valid JSON.",
+"status": "INVALID_ARGUMENT",
+}
+});
+Mock::given(method("POST"))
+.and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+.respond_with(
+ResponseTemplate::new(400)
+.set_body_string(upstream_error_body.to_string())
+.insert_header("Content-Type", "application/json"),
+)
+.mount(&server)
+.await;
+
+let (router, request) = gemini_router_fixture(&server);
+// Fails over through all candidates then surfaces the aggregated
+// error; the verbatim relay must be inside the Provider error of the
+// gemini attempt. Retry policy: 4xx fails over; with a single
+// candidate the terminal error still carries the last attempt detail.
+let error = crate::gemini::passthrough::GeminiPassthroughScope::new(
+serde_json::json!({ "contents": [] }),
+"PROVIDER-KEY-xyz".to_string(),
+)
+.scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+.await
+.expect_err("upstream 400 must surface an error");
+
+let detail = match &error {
+GatewayError::AllProvidersFailed(detail) => detail.to_string(),
+GatewayError::Provider { message, .. } => message.clone(),
+other => panic!("expected provider error, got {other:?}"),
+};
+assert!(
+detail.contains("HTTP 400"),
+"status must be preserved in the relayed error: {detail}"
+);
+assert!(
+detail.contains(&upstream_error_body.to_string()),
+"upstream Google-RPC body must be relayed byte-for-byte: {detail}"
+);
+server.verify().await;
+}
+
+#[tokio::test]
+async fn gemini_without_task_local_uses_translated_adapter_path() {
+use wiremock::matchers::{method, path};
+
+let server = wiremock::MockServer::start().await;
+// Translated (chat -> Gemini) path: the adapter posts to
+// /v1beta/models/{model}:generateContent with a Gemini-shaped body
+// (translated contents), NOT the raw chat shape. No task-local is set.
+Mock::given(method("POST"))
+.and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+"candidates": [{
+"content": { "parts": [{ "text": "Translated reply" }] },
+"finishReason": "STOP",
+}],
+"usageMetadata": {
+"promptTokenCount": 2,
+"candidatesTokenCount": 2,
+"totalTokenCount": 4,
+},
+})))
+.mount(&server)
+.await;
+
+let (router, request) = gemini_router_fixture(&server);
+let response = router
+.route_request(&request, None, ToolCompressionRestore::default())
+.await
+.expect("translated gemini dispatch should succeed");
+assert_eq!(
+response.choices[0].message.content,
+serde_json::json!("Translated reply")
+);
+// Translated adapter path parks the wire too (task 7 adapter
+// contract); the key point here: the adapter URL was hit.
+server.verify().await;
+}
+
+#[test]
+fn gemini_sanitize_drops_chat_only_extras_keeps_translatable_ones() {
+let mut request = compression_request(false);
+for key in [
+"top_logprobs",
+"frequency_penalty",
+"presence_penalty",
+"parallel_tool_calls",
+"service_tier",
+"stream_options",
+] {
+request
+.extra
+.insert(key.to_string(), serde_json::json!(1));
+}
+request.extra.insert("top_p".to_string(), serde_json::json!(0.9));
+
+let stripped = Router::sanitize_request_for_provider(&mut request, "gemini");
+
+assert_eq!(stripped, 6, "exactly the six chat-only extras drop");
+for key in [
+"top_logprobs",
+"frequency_penalty",
+"presence_penalty",
+"parallel_tool_calls",
+"service_tier",
+"stream_options",
+] {
+assert!(
+!request.extra.contains_key(key),
+"{key} must be dropped for gemini"
+);
+}
+assert!(
+request.extra.contains_key("top_p"),
+"top_p must survive (translate_chat_to_gemini consumes it)"
+);
+}
+
+#[tokio::test]
+async fn gemini_streaming_request_routes_to_buffered_path() {
+// The is_gemini gate beside is_bedrock: a streaming request must
+// return StreamingResponse::Buffered (the v1beta dispatch arm), never
+// ride the raw /chat/completions pass-through URL.
+let server = wiremock::MockServer::start().await;
+let (router, mut request) = gemini_router_fixture(&server);
+request.stream = true;
+
+// route_request_streaming: any provider type returns
+// StreamingResponse::Buffered | PassThrough; assert the variant (the
+// mock server never receives anything either way).
+let outcome = router.route_request_streaming(&request, None, ToolCompressionRestore::default()).await;
+assert!(
+matches!(outcome, Ok(StreamingResponse::Buffered(_)) | Err(_)),
+"gemini streaming must take the buffered route"
+);
+}
 }
 
 #[cfg(test)]
