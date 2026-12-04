@@ -12178,33 +12178,108 @@ if final_usage.prompt_tokens == 0 {
     }
 }
 
-/// GET /v1beta/models — stub (task 10).
-pub async fn gemini_list_models(State(state): State<AppState>) -> Response {
-    let _ = &state;
-    gemini_stub_unimplemented()
-}
-
-/// GET /v1beta/models/{model} — stub (task 10).
-pub async fn gemini_get_model(
-    State(state): State<AppState>,
-    Path(model): Path<String>,
+/// GET /v1beta/models (spec gemini-native-front-door Req 6.1): the shared
+/// models-list pipeline rendered in the Gemini `Model` shape so Gemini SDK
+/// model pickers work against gateway model groups.
+///
+/// Pipeline reuse is total: groups → group models → manual models → NIM
+/// fallback → Copilot catalog, capacity attached from config, then the
+/// virtual-key `model_access` visibility filter — the same
+/// [`build_models_entries`] call the OpenAI `/v1/models` door makes. The
+/// `gemini` provider's own upstream catalog lands here through the existing
+/// per-provider aggregation; no new listing code exists on this path.
+pub async fn gemini_list_models(
+ State(state): State<AppState>,
+ request: axum::extract::Request,
 ) -> Response {
-    let _ = (&state, &model);
-    gemini_stub_unimplemented()
+ let authenticated_key = request.extensions().get::<AuthenticatedKey>().cloned();
+
+ let config = state.config.read().await;
+ let copilot_models = gemini_visible_copilot_models(&state, &config).await;
+ let all_models = crate::gateway::models_metadata::build_models_entries(
+ authenticated_key.as_ref(),
+ &config,
+ &copilot_models,
+ );
+
+ let models: Vec<crate::gemini::GeminiModel> =
+ all_models.iter().map(gemini_model_from_entry).collect();
+ let response = crate::gemini::GeminiModelList {
+ models,
+ next_page_token: None,
+ extra: serde_json::Map::new(),
+ };
+ Json(response).into_response()
 }
 
-/// Placeholder rejection shared by the remaining (task 10) Gemini stubs:
-/// 501 with a Gemini-shaped body.
-fn gemini_stub_unimplemented() -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(crate::gemini::errors::error_response(
-            501,
-            crate::gemini::errors::google_status::INVALID_ARGUMENT,
-            "Gemini model listing is not implemented yet (task 10)",
-        )),
-    )
-    .into_response()
+/// GET /v1beta/models/{model} (spec Req 6.3): one entry from the same
+/// pipeline as [`gemini_list_models`]; unknown and VK-hidden ids are
+/// indistinguishable — both 404 with the Gemini `NOT_FOUND` envelope.
+///
+/// Accepts both `{model}` and `models/{model}` path forms (Gemini SDKs
+/// send both).
+pub async fn gemini_get_model(
+ State(state): State<AppState>,
+ Path(model): Path<String>,
+ request: axum::extract::Request,
+) -> Response {
+ let model_id = model.strip_prefix("models/").unwrap_or(&model);
+ let authenticated_key = request.extensions().get::<AuthenticatedKey>().cloned();
+
+ let config = state.config.read().await;
+ let copilot_models = gemini_visible_copilot_models(&state, &config).await;
+ let all_models = crate::gateway::models_metadata::build_models_entries(
+ authenticated_key.as_ref(),
+ &config,
+ &copilot_models,
+ );
+
+ match all_models.into_iter().find(|m| m.id == model_id) {
+ Some(model) => Json(gemini_model_from_entry(&model)).into_response(),
+ None => gemini_not_found(format!("model: {model_id} was not found")),
+ }
+}
+
+/// Copilot catalog pre-fetch shared by both Gemini listing handlers
+/// (async read kept out of the pure sync entry builder, mirroring
+/// `list_models` / `get_model`).
+async fn gemini_visible_copilot_models(
+ state: &AppState,
+ config: &crate::config::Config,
+) -> Vec<Model> {
+ if config
+ .providers
+ .iter()
+ .any(|p| p.provider_type == "github-copilot")
+ {
+ match &state.copilot_catalog {
+ Some(catalog) => catalog.enabled_models().await,
+ None => Vec::new(),
+ }
+ } else {
+ Vec::new()
+ }
+}
+
+/// Render one pipeline entry as a Gemini `Model` object: `name` is the
+/// `models/{id}` resource form, `displayName` derives from the id (the
+/// pipeline's `Model` carries no display name), and the door advertises
+/// exactly the three actions it serves.
+fn gemini_model_from_entry(entry: &Model) -> crate::gemini::GeminiModel {
+ crate::gemini::GeminiModel {
+ name: Some(format!("models/{}", entry.id)),
+ version: String::new(),
+ display_name: Some(entry.id.clone()),
+ description: None,
+ input_token_limit: entry.context_window.map(|window| u64::from(window)),
+ output_token_limit: entry.max_completion_tokens.map(|limit| u64::from(limit)),
+ supported_generation_methods: vec![
+ "generateContent".to_string(),
+ "streamGenerateContent".to_string(),
+ "countTokens".to_string(),
+ ],
+ extra: serde_json::Map::new(),
+ }
 }
 
 #[cfg(test)]
@@ -15423,13 +15498,228 @@ a,
 assert!(!a.contains("id:"));
 
 let done = event_to_sse_text(super::responses_journal_event(
-&None,
-"[DONE]",
-None,
-None,
-))
-.await;
-assert_eq!(done, "data: [DONE]\n\n");
+ &None,
+ "[DONE]",
+ None,
+ None,
+ ))
+ .await;
+ assert_eq!(done, "data: [DONE]\n\n");
+}
+
+// --- Gemini model listing (gemini-native-front-door Req 6) ---------------
+
+use axum::http::{Request, StatusCode};
+use tower::ServiceExt as _;
+
+/// Config fixture for the Gemini listing tests: one group with two models
+/// and an isolated (temp) SQLite path set, mirroring the `/v1/models`
+/// test fixtures (`tests/models_context_metadata.rs`).
+fn gemini_models_config(enforcement: crate::config::EnforcementMode) -> crate::config::Config {
+ let enforcement_str = match enforcement {
+ crate::config::EnforcementMode::Disabled => "disabled",
+ crate::config::EnforcementMode::Optional => "optional",
+ crate::config::EnforcementMode::Required => "required",
+ };
+ let yaml = format!(
+ r#"
+server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+  - name: "test"
+    type: "openai"
+    base_url: "http://localhost:1234"
+    manual_models: ["manual-model"]
+model_groups:
+  - name: "default"
+    models:
+      - provider: "test"
+        model: "gpt-group-model"
+        context_window: 128000
+virtual_keys:
+  enforcement: {enforcement_str}
+"#
+ );
+ let mut config: crate::config::Config = serde_yaml::from_str(&yaml).unwrap();
+ let dir = std::env::temp_dir().join(format!(
+ "obey-gw-gemini-models-{}",
+ uuid::Uuid::new_v4().simple()
+ ));
+ std::fs::create_dir_all(&dir).unwrap();
+ config.logging.database_path = dir.join("logs.db").to_string_lossy().into_owned();
+ config.virtual_keys.database_path = dir.join("keys.db").to_string_lossy().into_owned();
+ config
+}
+
+/// GET a URI through the built router, returning (status, parsed JSON).
+async fn gemini_models_get(app: axum::Router, uri: &str, key: Option<&str>) -> (StatusCode, serde_json::Value) {
+ let mut builder = Request::builder().method("GET").uri(uri);
+ if let Some(key) = key {
+ builder = builder.header("x-goog-api-key", key);
+ }
+ let response = app
+ .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+ .await
+ .unwrap();
+ let status = response.status();
+ let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+ .await
+ .unwrap();
+ (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Req 6.1: `GET /v1beta/models` reuses the shared pipeline and emits
+/// Gemini `Model` objects — `models/` name prefix, displayName derived
+/// from the id, and the three served generation methods.
+#[tokio::test]
+async fn gemini_list_models_emits_gemini_model_shape() {
+ let server = crate::gateway::GatewayServer::new(
+ gemini_models_config(crate::config::EnforcementMode::Disabled),
+ None,
+ )
+ .await
+ .unwrap();
+ let app = server.build_router();
+
+ let (status, json) = gemini_models_get(app, "/v1beta/models", None).await;
+ assert_eq!(status, StatusCode::OK);
+ let models = json["models"].as_array().expect("models array");
+ assert!(!models.is_empty(), "listing must not be empty");
+
+ let names: Vec<&str> = models
+ .iter()
+ .filter_map(|m| m["name"].as_str())
+ .collect();
+ for name in &names {
+ assert!(name.starts_with("models/"), "name must be a resource id: {name}");
+ assert_ne!(*name, "models/", "name must carry the model id");
+ }
+ // Pipeline provenance: group name, group model, and manual model all
+ // surface through the same aggregation the /v1/models door uses.
+ for expected in ["models/default", "models/gpt-group-model", "models/manual-model"] {
+ assert!(
+ names.contains(&expected),
+ "expected {expected} in listing: {names:?}"
+ );
+ }
+
+ let entry = models
+ .iter()
+ .find(|m| m["name"] == "models/gpt-group-model")
+ .expect("group model entry");
+ assert_eq!(entry["displayName"], "gpt-group-model");
+ let methods: Vec<&str> = entry["supportedGenerationMethods"]
+ .as_array()
+ .unwrap()
+ .iter()
+ .filter_map(|v| v.as_str())
+ .collect();
+ assert_eq!(
+ methods,
+ ["generateContent", "streamGenerateContent", "countTokens"]
+ );
+ // Capacity rides along in Gemini field names when config declares it.
+ assert_eq!(entry["inputTokenLimit"], 128_000_u64);
+}
+
+/// Req 6.3: `GET /v1beta/models/{model}` returns one entry; both the
+/// `{model}` and `models/{model}` input forms resolve, and unknown ids
+/// get the 404 Gemini `NOT_FOUND` envelope naming the model.
+#[tokio::test]
+async fn gemini_get_model_resolves_both_forms_and_404s_unknown() {
+ let server = crate::gateway::GatewayServer::new(
+ gemini_models_config(crate::config::EnforcementMode::Disabled),
+ None,
+ )
+ .await
+ .unwrap();
+ let app = server.build_router();
+
+ let (status, json) = gemini_models_get(app.clone(), "/v1beta/models/gpt-group-model", None).await;
+ assert_eq!(status, StatusCode::OK);
+ assert_eq!(json["name"], "models/gpt-group-model");
+ assert_eq!(json["displayName"], "gpt-group-model");
+ assert_eq!(json["supportedGenerationMethods"][0], "generateContent");
+
+ // `models/{model}` input form (URL-encoded segment, as Gemini SDKs send
+ // when they echo the full resource name into the path).
+ let (status, json) = gemini_models_get(app.clone(), "/v1beta/models/models%2Fgpt-group-model", None).await;
+ assert_eq!(status, StatusCode::OK, "`models/{{model}}` form must resolve");
+ assert_eq!(json["name"], "models/gpt-group-model");
+
+ let (status, json) = gemini_models_get(app, "/v1beta/models/does-not-exist", None).await;
+ assert_eq!(status, StatusCode::NOT_FOUND);
+ assert_eq!(json["error"]["code"], 404);
+ assert_eq!(json["error"]["status"], "NOT_FOUND");
+ let message = json["error"]["message"].as_str().unwrap();
+ assert!(
+ message.contains("does-not-exist"),
+ "404 message must name the model: {message}"
+ );
+}
+
+/// Req 6.1/6.3: the VK `model_access` visibility filter applies on the
+/// Gemini door exactly as on `/v1/models` — a restricted key sees only its
+/// allowed entries in the listing and gets 404 (not 403) for hidden ids.
+#[tokio::test]
+async fn gemini_models_listing_applies_vk_visibility_filter() {
+ let server = crate::gateway::GatewayServer::new(
+ gemini_models_config(crate::config::EnforcementMode::Optional),
+ None,
+ )
+ .await
+ .unwrap();
+ let app = server.build_router();
+
+ let key = server
+ .state
+ .virtual_key_manager
+ .create_key(crate::virtual_keys::models::CreateKeyParams {
+ name: Some("gemini-listing".to_string()),
+ budget_limit_usd: None,
+ token_budget: None,
+ budget_window: None,
+ requests_per_minute: None,
+ tokens_per_minute: None,
+ max_output_tokens: None,
+ model_access: Some(vec!["gpt-group-model".to_string()]),
+ expires_in: None,
+ loop_detection: None,
+ priority: None,
+ budget_carryover: None,
+ })
+ .await
+ .expect("create virtual key");
+
+ let (status, json) = gemini_models_get(app.clone(), "/v1beta/models", Some(&key.key)).await;
+ assert_eq!(status, StatusCode::OK);
+ let names: Vec<&str> = json["models"]
+ .as_array()
+ .unwrap()
+ .iter()
+ .filter_map(|m| m["name"].as_str())
+ .collect();
+ assert!(
+ names.contains(&"models/gpt-group-model"),
+ "allowed model must stay visible: {names:?}"
+ );
+ assert!(
+ !names.contains(&"models/manual-model"),
+ "non-allowed model must be filtered: {names:?}"
+ );
+ assert!(
+ !names.contains(&"models/default"),
+ "non-allowed group must be filtered: {names:?}"
+ );
+
+ // Hidden id on the single-model get: indistinguishable from unknown.
+ let (status, json) =
+ gemini_models_get(app, "/v1beta/models/manual-model", Some(&key.key)).await;
+ assert_eq!(status, StatusCode::NOT_FOUND);
+ assert_eq!(json["error"]["status"], "NOT_FOUND");
 }
 }
 

@@ -323,10 +323,10 @@ pub struct UsageMetadata {
 pub struct GeminiModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default = "default_model_version", skip_serializing_if = "String::is_empty")]
-    pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
+ #[serde(default = "default_model_version", skip_serializing_if = "String::is_empty")]
+ pub version: String,
+ #[serde(rename = "displayName", default, skip_serializing_if = "Option::is_none")]
+ pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(

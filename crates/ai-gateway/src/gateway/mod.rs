@@ -2727,17 +2727,27 @@ async fn gemini_front_door_routes_are_registered_and_not_shadowed() {
 let server = GatewayServer::new(minimal_config(), None).await.unwrap();
 let app = server.build_router();
 
-// Listing: distinct static route, must resolve (not 404/405).
+// Listing: distinct static route, must resolve (not 404/405) — and now
+// serves the Gemini listing (task 10).
 let request = Request::get("/v1beta/models").body(Body::empty()).unwrap();
 let response = app.clone().oneshot(request).await.unwrap();
-assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+assert_eq!(response.status(), StatusCode::OK);
+let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+ .await
+ .unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert!(
+ json["models"].as_array().is_some_and(|a| !a.is_empty()),
+ "listing must carry model entries"
+);
 
-// Single-model GET: must resolve on the param route, not 404.
+// Single-model GET: must resolve on the param route, not 404 (unknown
+// model now yields the Gemini 404 envelope, not a routing 404).
 let request = Request::get("/v1beta/models/gemini-2.5-pro")
-.body(Body::empty())
-.unwrap();
+ .body(Body::empty())
+ .unwrap();
 let response = app.clone().oneshot(request).await.unwrap();
-assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
 // POST action route: `model:generateContent` captured (query string
 // variants still hit the same route — path-only matching); the 9b
@@ -2766,13 +2776,14 @@ assert_eq!(json["error"]["status"], "NOT_FOUND", "{uri}");
 }
 
 // Cross-method discipline: GET on the action path goes to the model-get
-// stub (same param segment), POST on the listing path is a 405 —
+// handler (same param segment — the model segment before the last ':'
+// resolves/404s as a model id), POST on the listing path is a 405 —
 // neither 404s, proving both registrations are live.
 let request = Request::get("/v1beta/models/gemini-2.5-pro:generateContent")
-.body(Body::empty())
-.unwrap();
+ .body(Body::empty())
+ .unwrap();
 let response = app.clone().oneshot(request).await.unwrap();
-assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+assert_eq!(response.status(), StatusCode::NOT_FOUND);
 let request = Request::post("/v1beta/models").body(Body::from("{}")).unwrap();
 let response = app.oneshot(request).await.unwrap();
 assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
