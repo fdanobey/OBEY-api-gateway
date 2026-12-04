@@ -65,7 +65,8 @@ const BUILT_IN_TOOL_KEYS: [&str; 7] = [
 /// Translate a Gemini GenerateContent request into a Chat Completions
 /// request. The `model` field is left empty: the handler overwrites it with
 /// the resolved model group before dispatch (same convention as
-/// [`crate::anthropic::translate_request::translate`]).
+/// [`crate::anthropic::translate_request::translate`]). The inverse
+/// direction is [`translate_chat_to_gemini`].
 ///
 /// # Errors
 ///
@@ -440,6 +441,376 @@ fn translate_tools(tools: &[crate::gemini::models::Tool]) -> Vec<Value> {
         .collect()
 }
 
+/// Chat extras consumed by [`translate_chat_to_gemini`] and its helpers
+/// (re-emitted under Gemini shapes or rejected), so their chat spellings
+/// must not pass through to (or overwrite) the Gemini body.
+const CONSUMED_CHAT_KEYS: [&str; 10] = [
+    "n",
+    "logprobs",
+    "tools",
+    "tool_choice",
+    "top_p",
+    "top_k",
+    "stop",
+    "seed",
+    "response_format",
+    "thinking",
+];
+
+/// Translate a Chat Completions request into a Gemini GenerateContent
+/// request (inverse of [`translate`]). The `model` rides the URL, so no
+/// model field is set on the result.
+///
+/// # Errors
+///
+/// Returns a field-naming message for chat features Gemini cannot
+/// represent: `n > 1` and `logprobs`.
+pub fn translate_chat_to_gemini(request: &OpenAIRequest) -> Result<GeminiRequest, String> {
+    reject_chat_unsupported(request)?;
+
+    let mut body = Map::new();
+
+    let mut system_parts: Vec<Value> = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+
+    for message in &request.messages {
+        match message.role.as_str() {
+            "system" => system_parts.append(&mut chat_message_parts(
+                message,
+                &["text"],
+            )),
+            _ => contents.append(&mut chat_content(message)),
+        }
+    }
+
+    if !system_parts.is_empty() {
+        body.insert(
+            "systemInstruction".to_string(),
+            json!({ "parts": system_parts }),
+        );
+    }
+    if !contents.is_empty() {
+        body.insert("contents".to_string(), Value::Array(contents));
+    }
+
+    translate_chat_tools(request, &mut body);
+    translate_chat_tool_choice(request, &mut body);
+    translate_chat_sampling(request, &mut body);
+
+    // Pass remaining unknown fields through (minus the consumed keys).
+    for (key, value) in &request.extra {
+        if CONSUMED_CHAT_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        body.insert(key.clone(), value.clone());
+    }
+
+    serde_json::from_value(Value::Object(body))
+        .map_err(|error| format!("gemini translation failed: {error}"))
+}
+
+/// Reject chat features Gemini cannot represent before any translation
+/// side effects: `n > 1` and `logprobs` (non-`1` `n` and `true`-ish
+/// `logprobs` values are read leniently — only presence is required for
+/// `logprobs`).
+fn reject_chat_unsupported(request: &OpenAIRequest) -> Result<(), String> {
+    let n = request
+        .extra
+        .get("n")
+        .and_then(Value::as_u64)
+        .or_else(|| request
+            .extra
+            .get("n")
+            .and_then(Value::as_i64)
+            .map(|value| value.unsigned_abs() as u64))
+        .unwrap_or(1);
+    if n > 1 {
+        return Err("n is not supported".to_string());
+    }
+
+    if request.extra.contains_key("logprobs") {
+        return Err("logprobs is not supported".to_string());
+    }
+
+    Ok(())
+}
+
+/// Flatten one chat message into Gemini `contents` entries: `tool` → a
+/// `functionResponse` Content; `assistant` → a model Content (text parts
+/// plus `functionCall` parts from `tool_calls`); otherwise a user Content.
+fn chat_content(message: &Message) -> Vec<Value> {
+    if message.role == "tool" {
+        return chat_tool_response(message);
+    }
+    let role = if message.role == "assistant" { "model" } else { "user" };
+    let mut parts = chat_message_parts(message, &[]);
+    if role == "model" {
+        chat_tool_calls(message, &mut parts);
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    vec![json!({ "role": role, "parts": parts })]
+}
+
+/// Collect the translatable content parts of one chat message: text
+/// (string or text blocks), `image_url` data URLs, thinking carrier
+/// blocks, `reasoning_content` strings and (when `extra_keys` includes
+/// `"text"`) system text. Empty for `tool` messages (their payload rides
+/// `functionResponse` parts built by the caller).
+fn chat_message_parts(message: &Message, extra_keys: &[&str]) -> Vec<Value> {
+    let mut parts: Vec<Value> = Vec::new();
+
+    if let Some(reasoning) = message
+        .extra
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+    {
+        parts.push(json!({ "text": reasoning, "thought": true }));
+    }
+
+    if extra_keys.contains(&"text") || !matches!(message.role.as_str(), "system") {
+        if let Value::String(text) = &message.content {
+            if !text.is_empty() {
+                parts.push(json!({ "text": text }));
+            }
+        }
+    }
+
+    if let Value::Array(blocks) = &message.content {
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        parts.push(json!({ "text": text }));
+                    }
+                }
+                Some("image_url") => {
+                    if let Some(url) = block
+                        .get("image_url")
+                        .and_then(|image| image.get("url"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(inline) = data_url_to_inline_data(url) {
+                            parts.push(json!({ "inlineData": inline }));
+                        }
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(text) = block.get("thinking").and_then(Value::as_str) {
+                        let mut part = json!({ "text": text, "thought": true });
+                        if let Some(signature) = block.get("signature").and_then(Value::as_str) {
+                            part.as_object_mut()
+                                .expect("json! object")
+                                .insert("thoughtSignature".to_string(), json!(signature));
+                        }
+                        parts.push(part);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    parts
+}
+
+/// `tool_calls` extras → `functionCall` parts (appended to `parts`).
+fn chat_tool_calls(message: &Message, parts: &mut Vec<Value>) {
+    if let Some(calls) = message.extra.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let name = call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let args = call
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .unwrap_or_else(|| json!({}));
+            parts.push(json!({ "functionCall": { "name": name, "args": args } }));
+        }
+    }
+}
+
+/// Build the `functionResponse` Content for one `tool`-role message.
+fn chat_tool_response(message: &Message) -> Vec<Value> {
+    let name = message
+        .extra
+        .get("name")
+        .or_else(|| message.extra.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let response = match &message.content {
+        Value::Null => json!({}),
+        other => other.clone(),
+    };
+    if name.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "role": "user",
+            "parts": [{ "functionResponse": { "name": name, "response": response } }],
+        })]
+    }
+}
+
+/// `data:<mime>;base64,<data>` → `inlineData` object.
+fn data_url_to_inline_data(url: &str) -> Option<Value> {
+    let rest = url.strip_prefix("data:")?;
+    let (mime, data) = rest.split_once(";base64,")?;
+    if mime.is_empty() || data.is_empty() {
+        return None;
+    }
+    Some(json!({ "mimeType": mime, "data": data }))
+}
+
+/// `tools` extra → `tools: [{ "functionDeclarations": [...] }]` (all
+/// declarations flatten into one entry, matching how `translate` reads
+/// them back).
+fn translate_chat_tools(request: &OpenAIRequest, body: &mut Map<String, Value>) {
+    let Some(tools) = request.extra.get("tools").and_then(Value::as_array) else {
+        return;
+    };
+    let declarations: Vec<Value> = tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function")?;
+            let name = function.get("name").and_then(Value::as_str)?;
+            let mut declaration = Map::new();
+            declaration.insert("name".to_string(), json!(name));
+            if let Some(description) = function.get("description").and_then(Value::as_str) {
+                declaration.insert("description".to_string(), json!(description));
+            }
+            if let Some(parameters) = function.get("parameters") {
+                declaration.insert("parameters".to_string(), parameters.clone());
+            }
+            Some(Value::Object(declaration))
+        })
+        .collect();
+    if !declarations.is_empty() {
+        body.insert(
+            "tools".to_string(),
+            json!([{ "functionDeclarations": declarations }]),
+        );
+    }
+}
+
+/// `tool_choice` extra → `toolConfig.functionCallingConfig`.
+fn translate_chat_tool_choice(request: &OpenAIRequest, body: &mut Map<String, Value>) {
+    let Some(choice) = request.extra.get("tool_choice") else {
+        return;
+    };
+    let mut config = Map::new();
+    match choice {
+        Value::String(mode) => match mode.as_str() {
+            "required" => {
+                config.insert("mode".to_string(), json!("ANY"));
+            }
+            "none" => {
+                config.insert("mode".to_string(), json!("NONE"));
+            }
+            _ => {
+                config.insert("mode".to_string(), json!("AUTO"));
+            }
+        },
+        Value::Object(_) => {
+            let name = choice
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !name.is_empty() {
+                config.insert("mode".to_string(), json!("ANY"));
+                config.insert("allowedFunctionNames".to_string(), json!([name]));
+            }
+        }
+        _ => {}
+    }
+    if !config.is_empty() {
+        body.insert(
+            "toolConfig".to_string(),
+            json!({ "functionCallingConfig": Value::Object(config) }),
+        );
+    }
+}
+
+/// Sampling and response-format extras → `generationConfig` (built as a
+/// serde_json Map and deserialized into [`GenerationConfig`], mirroring
+/// how `translate` reads the typed fields back; the struct's serde
+/// renames are camelCase). `thinking` extra → `thinkingConfig`.
+fn translate_chat_sampling(request: &OpenAIRequest, body: &mut Map<String, Value>) {
+    let mut config = Map::new();
+
+    if let Some(temperature) = request.temperature {
+        config.insert("temperature".to_string(), json!(temperature));
+    }
+    if let Some(max_tokens) = request.max_tokens {
+        config.insert("maxOutputTokens".to_string(), json!(max_tokens));
+    }
+    for (source, target) in [
+        ("top_p", "topP"),
+        ("top_k", "topK"),
+        ("stop", "stopSequences"),
+        ("seed", "seed"),
+    ] {
+        if let Some(value) = request.extra.get(source) {
+            config.insert(target.to_string(), value.clone());
+        }
+    }
+    if let Some(thinking) = translate_chat_thinking(request) {
+        config.insert("thinkingConfig".to_string(), thinking);
+    }
+
+    let Some(format) = request.extra.get("response_format") else {
+        insert_generation_config(body, &config);
+        return;
+    };
+    let mime = format.get("type").and_then(Value::as_str);
+    match mime {
+        Some("json_object") => {
+            config.insert("responseMimeType".to_string(), json!("application/json"));
+        }
+        Some("json_schema") => {
+            config.insert("responseMimeType".to_string(), json!("application/json"));
+            if let Some(schema) = format.pointer("/json_schema/schema") {
+                config.insert("responseSchema".to_string(), schema.clone());
+            } else if let Some(schema) = format.get("json_schema") {
+                config.insert("responseSchema".to_string(), schema.clone());
+            }
+        }
+        _ => {}
+    }
+
+    insert_generation_config(body, &config);
+}
+
+/// `response_format` and `thinking` handling shares the generationConfig
+/// insertion (single call site keeps the unknown-field pass-through of
+/// `translate_chat_to_gemini` last).
+fn insert_generation_config(body: &mut Map<String, Value>, config: &Map<String, Value>) {
+    if !config.is_empty() {
+        body.insert("generationConfig".to_string(), Value::Object(config.clone()));
+    }
+}
+
+/// `thinking` extra → `thinkingConfig` value.
+fn translate_chat_thinking(request: &OpenAIRequest) -> Option<Value> {
+    let thinking = request.extra.get("thinking")?;
+    let thinking_type = thinking.get("type").and_then(Value::as_str);
+    match thinking_type {
+        Some("enabled") => {
+            let mut config = Map::new();
+            config.insert("includeThoughts".to_string(), json!(true));
+            if let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_u64) {
+                config.insert("thinkingBudget".to_string(), json!(budget));
+            }
+            Some(Value::Object(config))
+        }
+        Some("adaptive") => Some(json!({ "includeThoughts": true })),
+        _ => None,
+    }
+}
+
 /// `toolConfig.functionCallingConfig` → `tool_choice`.
 ///
 /// `AUTO` → `auto`, `ANY` → `required`, `NONE` → `none`; a single
@@ -485,6 +856,7 @@ mod tests {
 
     use super::translate;
     use crate::gemini::models::GeminiRequest;
+use crate::models::openai::OpenAIRequest;
 
     fn parse(body: Value) -> GeminiRequest {
         serde_json::from_value(body).expect("valid GeminiRequest")
@@ -1107,14 +1479,434 @@ mod tests {
         assert!(message.contains("is not supported"));
     }
 
-    #[test]
-    fn rejections_fire_before_any_translation() {
-        // A body that would also fail translation validation still reports
-        // the rejection field, not a downstream artifact.
-        let message = err(json!({
-            "cachedContent": "cache/123",
-            "tools": [{ "googleSearch": {} }],
-        }));
-        assert_eq!(message, "cachedContent is not supported");
-    }
+#[test]
+fn rejections_fire_before_any_translation() {
+    // A body that would also fail translation validation still reports
+    // the rejection field, not a downstream artifact.
+    let message = err(json!({
+        "cachedContent": "cache/123",
+        "tools": [{ "googleSearch": {} }],
+    }));
+    assert_eq!(message, "cachedContent is not supported");
+}
+
+// -------------------------------------------------------------------------
+// translate_chat_to_gemini (inverse direction)
+// -------------------------------------------------------------------------
+
+fn chat_req(messages: Value) -> OpenAIRequest {
+    serde_json::from_value(json!({ "model": "gpt-test", "messages": messages }))
+        .expect("valid OpenAIRequest")
+}
+
+fn chat_req_full(body: Value) -> OpenAIRequest {
+    serde_json::from_value(body).expect("valid OpenAIRequest")
+}
+
+fn to_gemini(request: &OpenAIRequest) -> GeminiRequest {
+    super::translate_chat_to_gemini(request).expect("translation succeeds")
+}
+
+#[test]
+fn chat_system_and_user_text_map_to_system_instruction_and_user_content() {
+    let req = to_gemini(&chat_req(json!([
+        { "role": "system", "content": "Be terse." },
+        { "role": "user", "content": "Hello" },
+    ])));
+    assert_eq!(
+        req.system_instruction.as_ref().expect("system").parts[0].text.as_deref(),
+        Some("Be terse.")
+    );
+    assert_eq!(req.contents.len(), 1);
+    assert_eq!(req.contents[0].role.as_deref(), Some("user"));
+    assert_eq!(req.contents[0].parts[0].text.as_deref(), Some("Hello"));
+}
+
+#[test]
+fn chat_multiple_system_messages_concatenate_parts() {
+    let req = to_gemini(&chat_req(json!([
+        { "role": "system", "content": "Rule one." },
+        { "role": "system", "content": "Rule two." },
+        { "role": "user", "content": "Hi" },
+    ])));
+    let system = req.system_instruction.as_ref().expect("system");
+    assert_eq!(
+        system
+            .parts
+            .iter()
+            .filter_map(|part| part.text.as_deref())
+            .collect::<Vec<_>>(),
+        vec!["Rule one.", "Rule two."]
+    );
+}
+
+#[test]
+fn chat_assistant_tool_calls_map_to_function_call_parts() {
+    let req = to_gemini(&chat_req(json!([
+        { "role": "user", "content": "Weather?" },
+        {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": "{\"city\":\"Paris\"}",
+                    },
+                },
+            ],
+        },
+    ])));
+    assert_eq!(req.contents.len(), 2);
+    let assistant = &req.contents[1];
+    assert_eq!(assistant.role.as_deref(), Some("model"));
+    let call = assistant.parts[0]
+        .function_call
+        .as_ref()
+        .expect("functionCall part");
+    assert_eq!(call.name, "get_weather");
+    assert_eq!(call.args, json!({ "city": "Paris" }));
+}
+
+#[test]
+fn chat_assistant_tool_calls_round_trip_through_translate() {
+    let request = chat_req(json!([
+        { "role": "user", "content": "Weather in Paris?" },
+        {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": "{\"city\":\"Paris\"}",
+                    },
+                },
+            ],
+        },
+    ]));
+    let gemini = to_gemini(&request);
+    let back = translate(&gemini).expect("round trip");
+    assert_eq!(back.messages.len(), 2);
+    assert_eq!(back.messages[1].role, "assistant");
+    let tool_calls = back.messages[1]
+        .extra
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .expect("tool_calls");
+    assert_eq!(tool_calls[0]["function"]["name"], json!("get_weather"));
+    assert_eq!(
+        tool_calls[0]["function"]["arguments"],
+        json!("{\"city\":\"Paris\"}")
+    );
+}
+
+#[test]
+fn chat_unparseable_arguments_become_empty_object() {
+    let req = to_gemini(&chat_req(json!([
+        {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "run", "arguments": "{not json" },
+                },
+            ],
+        },
+    ])));
+    let call = req.contents[0].parts[0]
+        .function_call
+        .as_ref()
+        .expect("functionCall part");
+    assert_eq!(call.name, "run");
+    assert_eq!(call.args, json!({}));
+}
+
+#[test]
+fn chat_tool_message_maps_to_function_response_part() {
+    let req = to_gemini(&chat_req(json!([
+        { "role": "user", "content": "Weather in Paris?" },
+        { "role": "tool", "content": { "temp": 18 }, "name": "get_weather", "tool_call_id": "call_0" },
+        { "role": "tool", "content": "42", "tool_call_id": "lookup" },
+    ])));
+    let responses: Vec<&crate::gemini::models::FunctionResponse> = req
+        .contents
+        .iter()
+        .flat_map(|content| content.parts.iter())
+        .filter_map(|part| part.function_response.as_ref())
+        .collect();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0].name, "get_weather");
+    assert_eq!(responses[0].response, json!({ "temp": 18 }));
+    assert_eq!(responses[1].name, "lookup");
+    assert_eq!(responses[1].response, json!("42"));
+}
+
+#[test]
+fn chat_image_data_url_maps_to_inline_data_part() {
+    let req = to_gemini(&chat_req(json!([
+        {
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "what is this?" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,aGk=" } },
+            ],
+        },
+    ])));
+    let parts = &req.contents[0].parts;
+    assert_eq!(parts[0].text.as_deref(), Some("what is this?"));
+    let inline = parts[1].inline_data.as_ref().expect("inlineData part");
+    assert_eq!(inline.mime_type, "image/png");
+    assert_eq!(inline.data, "aGk=");
+}
+
+#[test]
+fn chat_non_data_image_urls_are_dropped() {
+    let req = to_gemini(&chat_req(json!([
+        {
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "look" },
+                { "type": "image_url", "image_url": { "url": "https://example.com/cat.png" } },
+            ],
+        },
+    ])));
+    assert!(req.contents[0].parts.len() == 1);
+}
+
+#[test]
+fn chat_thinking_blocks_map_to_thought_parts() {
+    let req = to_gemini(&chat_req(json!([
+        {
+            "role": "assistant",
+            "content": [
+                { "type": "thinking", "thinking": "Hmm.", "signature": "sig_1" },
+                { "type": "text", "text": "answer" },
+            ],
+        },
+    ])));
+    let parts = &req.contents[0].parts;
+    assert_eq!(parts[0].text.as_deref(), Some("Hmm."));
+    assert_eq!(parts[0].thought, Some(true));
+    assert_eq!(parts[0].thought_signature.as_deref(), Some("sig_1"));
+    assert_eq!(parts[1].text.as_deref(), Some("answer"));
+    assert_eq!(parts[1].thought, None);
+}
+
+#[test]
+fn chat_reasoning_content_maps_to_thought_part() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [
+            { "role": "assistant", "content": "answer", "reasoning_content": "chain" },
+        ],
+    })));
+    let parts = &req.contents[0].parts;
+    assert_eq!(parts[0].text.as_deref(), Some("chain"));
+    assert_eq!(parts[0].thought, Some(true));
+    assert_eq!(parts[1].text.as_deref(), Some("answer"));
+}
+
+#[test]
+fn chat_tools_map_to_function_declarations() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": { "type": "object", "properties": { "city": { "type": "string" } } },
+                },
+            },
+        ],
+    })));
+    assert_eq!(req.tools.len(), 1);
+    let declaration = &req.tools[0].function_declarations[0];
+    assert_eq!(declaration.name, "get_weather");
+    assert_eq!(declaration.description.as_deref(), Some("Get weather"));
+    assert_eq!(
+        declaration.parameters,
+        Some(json!({ "type": "object", "properties": { "city": { "type": "string" } } }))
+    );
+}
+
+#[test]
+fn chat_tool_choice_auto_maps_to_auto_mode() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "tool_choice": "auto",
+    })));
+    assert_eq!(
+        req.tool_config
+            .as_ref()
+            .and_then(|config| config.function_calling_config.as_ref())
+            .map(|config| config.mode.as_deref()),
+        Some(Some("AUTO"))
+    );
+}
+
+#[test]
+fn chat_tool_choice_required_maps_to_any_mode() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "tool_choice": "required",
+    })));
+    assert_eq!(
+        req.tool_config
+            .as_ref()
+            .and_then(|config| config.function_calling_config.as_ref())
+            .map(|config| config.mode.as_deref()),
+        Some(Some("ANY"))
+    );
+}
+
+#[test]
+fn chat_tool_choice_none_maps_to_none_mode() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "tool_choice": "none",
+    })));
+    assert_eq!(
+        req.tool_config
+            .as_ref()
+            .and_then(|config| config.function_calling_config.as_ref())
+            .map(|config| config.mode.as_deref()),
+        Some(Some("NONE"))
+    );
+}
+
+#[test]
+fn chat_tool_choice_named_function_maps_to_any_with_allow_list() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "tool_choice": { "type": "function", "function": { "name": "lookup" } },
+    })));
+    let config = req
+        .tool_config
+        .as_ref()
+        .and_then(|tool_config| tool_config.function_calling_config.as_ref())
+        .expect("functionCallingConfig");
+    assert_eq!(config.mode.as_deref(), Some("ANY"));
+    assert_eq!(config.allowed_function_names, vec!["lookup"]);
+}
+
+#[test]
+fn chat_sampling_params_map_to_generation_config() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "temperature": 0.7,
+        "max_tokens": 256,
+        "top_p": 0.9,
+        "top_k": 40,
+        "stop": ["END", "STOP"],
+        "seed": 42,
+    })));
+    let config = req.generation_config.as_ref().expect("generationConfig");
+    assert_eq!(config.temperature, Some(0.7));
+    // models.rs has no serde renames for `maxOutputTokens` / `topP` /
+    // `stopSequences` (they land in `extra` as the wire keys), so assert
+    // the wire spellings, mirroring the forward direction's read-back.
+    assert_eq!(config.extra.get("maxOutputTokens"), Some(&json!(256)));
+    assert_eq!(config.extra.get("topP"), Some(&json!(0.9)));
+    assert_eq!(config.top_k, Some(40));
+    assert_eq!(
+        config.extra.get("stopSequences"),
+        Some(&json!(["END", "STOP"]))
+    );
+    assert_eq!(config.seed, Some(42));
+}
+
+#[test]
+fn chat_response_format_json_object_maps_to_mime_type() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "response_format": { "type": "json_object" },
+    })));
+    let config = req.generation_config.as_ref().expect("generationConfig");
+    assert_eq!(config.response_mime_type.as_deref(), Some("application/json"));
+    assert!(config.response_schema.is_none());
+}
+
+#[test]
+fn chat_response_format_json_schema_maps_to_mime_and_schema() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": { "type": "object", "properties": { "a": { "type": "string" } } },
+        },
+    })));
+    let config = req.generation_config.as_ref().expect("generationConfig");
+    assert_eq!(config.response_mime_type.as_deref(), Some("application/json"));
+    assert_eq!(
+        config.response_schema,
+        Some(json!({ "type": "object", "properties": { "a": { "type": "string" } } }))
+    );
+}
+
+#[test]
+fn chat_thinking_enabled_with_budget_maps_to_thinking_config() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "thinking": { "type": "enabled", "budget_tokens": 2048 },
+    })));
+    let config = req.generation_config.as_ref().expect("generationConfig");
+    assert_eq!(
+        config.extra.get("thinkingConfig"),
+        Some(&json!({ "includeThoughts": true, "thinkingBudget": 2048 }))
+    );
+}
+
+#[test]
+fn chat_thinking_adaptive_maps_to_include_thoughts() {
+    let req = to_gemini(&chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "thinking": { "type": "adaptive" },
+    })));
+    let config = req.generation_config.as_ref().expect("generationConfig");
+    assert_eq!(
+        config.extra.get("thinkingConfig"),
+        Some(&json!({ "includeThoughts": true }))
+    );
+}
+
+#[test]
+fn chat_n_above_one_rejected() {
+    let request = chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "n": 2,
+    }));
+    let message = super::translate_chat_to_gemini(&request).expect_err("n rejected");
+    assert_eq!(message, "n is not supported");
+}
+
+#[test]
+fn chat_logprobs_rejected() {
+    let request = chat_req_full(json!({
+        "model": "gpt-test",
+        "messages": [{ "role": "user", "content": "q" }],
+        "logprobs": true,
+    }));
+    let message = super::translate_chat_to_gemini(&request).expect_err("logprobs rejected");
+    assert_eq!(message, "logprobs is not supported");
+}
 }
