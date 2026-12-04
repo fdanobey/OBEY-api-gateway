@@ -25,7 +25,7 @@ server:
 #   key_path: "./key.pem"
 
 # Providers — at least one required
-# Types: openai | ollama | bedrock | groq | together | vllm | lmstudio | nvidia_nim | github-copilot | jev | laya | systemone
+# Types: openai | ollama | bedrock | groq | together | vllm | lmstudio | nvidia_nim | github-copilot | gemini | jev | laya | systemone
 providers:
   - name: "openai"
     type: "openai"
@@ -111,6 +111,14 @@ providers:
 # base_url: "https://integrate.api.nvidia.com/v1"
 # api_key_env: "NVIDIA_API_KEY"
 # timeout_seconds: 60
+
+  # Gemini CLI connects to the gateway with GOOGLE_GEMINI_BASE_URL set to
+  # http://localhost:8080/v1beta and GEMINI_API_KEY set to a gateway virtual key.
+  # - name: "gemini"
+  #   type: "gemini"
+  #   base_url: "https://generativelanguage.googleapis.com" # Default
+  #   api_key_env: "GEMINI_API_KEY" # Upstream key in the gateway process environment
+  #   timeout_seconds: 60
 
 # Decision providers (System One wire protocol) — served via POST /v1/decisions
 # (see the Decisions API wiki page). Two kinds:

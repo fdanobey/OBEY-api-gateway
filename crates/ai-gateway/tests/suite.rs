@@ -23,6 +23,8 @@ mod admin_codex_test_connection;
 mod anthropic_front_door_roundtrip;
 mod anthropic_front_door_streaming;
 mod anthropic_translation_property;
+mod gemini_front_door_roundtrip;
+mod gemini_front_door_streaming;
 mod assistants_crud;
 mod budget_persistence;
 mod budget_rollover;
