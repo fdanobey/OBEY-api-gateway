@@ -29,8 +29,13 @@
 //! Credential shapes: `Authorization: Bearer <vk_...>` everywhere, plus
 //! `x-api-key: <vk_...>` as an alias accepted ONLY on the Anthropic Messages
 //! front-door paths `/v1/messages` and `/v1/messages/count_tokens`
-//! (anthropic-messages-front-door Req 5.4, design D3); both flow through the
-//! identical `authenticate` + enforcement pipeline.`
+//! (anthropic-messages-front-door Req 5.4, design D3), plus
+//! `x-goog-api-key: <vk_...>` as an alias accepted ONLY on the Gemini
+//! front-door paths under `/v1beta/models` (gemini-native-front-door
+//! Req 9.1); both aliases flow through the identical `authenticate` +
+//! enforcement pipeline. On Gemini paths the `?key=` query parameter is
+//! structurally never consulted as a credential (Req 9.3 — secret-in-URL
+//! rejected by design).`
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -47,12 +52,16 @@ use chrono::Utc;
 use serde_json::json;
 
 use crate::anthropic::errors::{
-    error_response as anthropic_error_response, http_status as anthropic_http_status,
+error_response as anthropic_error_response, http_status as anthropic_http_status,
 };
 use crate::anthropic::models::error_types as anthropic_error_types;
 use crate::config::{Config, EnforcementMode};
 use crate::gateway::handlers::multipart_model;
 use crate::gateway::AppState;
+use crate::gemini::errors::{
+error_response as gemini_error_response, google_status as gemini_google_status,
+http_status as gemini_http_status,
+};
 
 use super::models::{AuthenticatedKey, CachedKey, KeyStatus, UsageRecord};
 use super::store::StoredVirtualKey;
@@ -115,6 +124,18 @@ impl AuthError {
             AuthError::Expired | AuthError::Revoked => anthropic_error_types::PERMISSION_ERROR,
         };
         anthropic_shaped_error(kind, self.client_message())
+    }
+
+    /// Gemini-envelope response for this error (gemini-native-front-door
+    /// Req 5.3/9.2): `InvalidKey` → 401 `UNAUTHENTICATED`;
+    /// `Expired`/`Revoked` → 403 `PERMISSION_DENIED` per the Google-RPC
+    /// mapping table.
+    fn into_gemini_response(&self) -> Response {
+        let status = match self {
+            AuthError::InvalidKey => gemini_google_status::UNAUTHENTICATED,
+            AuthError::Expired | AuthError::Revoked => gemini_google_status::PERMISSION_DENIED,
+        };
+        gemini_shaped_error(status, self.client_message())
     }
 }
 
@@ -240,6 +261,21 @@ fn is_messages_front_door_path(path: &str) -> bool {
     path == "/v1/messages" || path == "/v1/messages/count_tokens"
 }
 
+/// Whether a request path is served by the Gemini front door and therefore
+/// accepts `x-goog-api-key` as a credential alias (gemini-native-front-door
+/// Req 9.1) and renders middleware rejections in the Gemini error shape
+/// (Req 5.3).
+///
+/// Path-prefix match on `/v1beta/models`: covers the listing route
+/// (`GET /v1beta/models`), single-model get (`GET /v1beta/models/{model}`),
+/// and the action routes (`POST /v1beta/models/{model}:{action}`). Query
+/// strings (e.g. `?alt=sse`, and — deliberately — `?key=vk_...`) are
+/// excluded by callers passing `uri().path()`: the `?key=` parameter is
+/// structurally never consulted as a credential (Req 9.3).
+fn is_gemini_front_door_path(path: &str) -> bool {
+    path == "/v1beta/models" || path.starts_with("/v1beta/models/")
+}
+
 /// Extract the credential alias from the `x-api-key` header, applicable ONLY
 /// on the Messages front-door paths (Req 5.4; design D3).
 ///
@@ -249,48 +285,105 @@ fn extract_x_api_key_alias(request: &Request) -> Option<String> {
     if !is_messages_front_door_path(request.uri().path()) {
         return None;
     }
+    header_value(request, "x-api-key")
+}
+
+/// Extract the credential alias from the `x-goog-api-key` header, applicable
+/// ONLY on the Gemini front-door paths (gemini-native-front-door Req 9.1).
+///
+/// Structural mirror of [`extract_x_api_key_alias`]: returns `None` on every
+/// other path regardless of header presence. Non-`vk_` values (Google-style
+/// keys) are filtered by the caller's `vk_` prefix check — treated as absent.
+/// The `?key=` query parameter is never read here (Req 9.3).
+fn extract_x_goog_api_key_alias(request: &Request) -> Option<String> {
+    if !is_gemini_front_door_path(request.uri().path()) {
+        return None;
+    }
+    header_value(request, "x-goog-api-key")
+}
+
+/// Read a trimmed, non-empty header value as an owned `String`.
+fn header_value(request: &Request, name: &str) -> Option<String> {
     request
         .headers()
-        .get("x-api-key")
+        .get(name)
         .and_then(|v| v.to_str().ok())
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
 }
 
-/// Resolve the virtual-key credential for a request (Req 5.4).
+/// Resolve the virtual-key credential for a request (Req 5.4; Req 9.1).
 ///
 /// `Authorization: Bearer <vk_...>` wins when present and valid-shaped (i.e.
-/// `vk_`-prefixed). Otherwise, on the Messages front-door paths only, a
-/// `vk_`-prefixed `x-api-key` value is tried through the exact same
-/// `authenticate` + enforcement pipeline. Non-`vk_` values are ignored for
-/// both shapes, and non-messages paths never consult `x-api-key`.
+/// `vk_`-prefixed). Otherwise, on the Messages front-door paths, a
+/// `vk_`-prefixed `x-api-key` value is tried; on the Gemini front-door
+/// paths, a `vk_`-prefixed `x-goog-api-key` value is tried — both through
+/// the exact same `authenticate` + enforcement pipeline. Non-`vk_` values
+/// are ignored for all shapes; non-front-door paths never consult either
+/// alias header. The `?key=` query parameter is structurally ignored
+/// (Req 9.3).
 fn extract_virtual_key_credential(request: &Request) -> Option<String> {
     extract_bearer(request)
         .filter(|t| t.starts_with("vk_"))
         .or_else(|| extract_x_api_key_alias(request))
+        .or_else(|| extract_x_goog_api_key_alias(request))
         .filter(|t| t.starts_with("vk_"))
 }
 
-/// JSON 401 response used when `enforcement=required` and no valid virtual key
-/// is presented (Req 11.2). Anthropic-shaped on the Messages front-door paths
-/// (401 `authentication_error`, front-door Req 3.3); legacy envelope elsewhere.
-fn required_auth_missing_response(messages_path: bool) -> Response {
-    if messages_path {
-        let body = anthropic_error_response(
-            anthropic_error_types::AUTHENTICATION_ERROR,
-            "Virtual key authentication is required",
-        );
-        let status = StatusCode::from_u16(anthropic_http_status(
-            anthropic_error_types::AUTHENTICATION_ERROR,
-        ))
-        .unwrap_or(StatusCode::UNAUTHORIZED);
-        return (status, Json(body)).into_response();
+/// Wire shape used to render middleware rejections for a given path.
+///
+/// The Anthropic Messages front door renders its rejections in the Anthropic
+/// error envelope (front-door Req 3.3), the Gemini front door in the
+/// Google-RPC error envelope (gemini-native-front-door Req 5.3/9.2); every
+/// other route keeps the legacy `{"error": "..."}` envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoorShape {
+    Legacy,
+    Anthropic,
+    Gemini,
+}
+
+impl DoorShape {
+    /// Resolve the rejection shape from the request path.
+    fn from_path(path: &str) -> Self {
+        if is_messages_front_door_path(path) {
+            DoorShape::Anthropic
+        } else if is_gemini_front_door_path(path) {
+            DoorShape::Gemini
+        } else {
+            DoorShape::Legacy
+        }
     }
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(json!({ "error": "Virtual key authentication is required" })),
-    )
-        .into_response()
+}
+
+/// JSON 401 response used when `enforcement=required` and no valid virtual key
+/// is presented (Req 11.2; gemini Req 9.2). Anthropic-shaped on the Messages
+/// front-door paths (401 `authentication_error`, front-door Req 3.3),
+/// Gemini-shaped on the Gemini front-door paths (401 `UNAUTHENTICATED`),
+/// legacy envelope elsewhere.
+fn required_auth_missing_response(shape: DoorShape) -> Response {
+    match shape {
+        DoorShape::Anthropic => {
+            let body = anthropic_error_response(
+                anthropic_error_types::AUTHENTICATION_ERROR,
+                "Virtual key authentication is required",
+            );
+            let status = StatusCode::from_u16(anthropic_http_status(
+                anthropic_error_types::AUTHENTICATION_ERROR,
+            ))
+            .unwrap_or(StatusCode::UNAUTHORIZED);
+            (status, Json(body)).into_response()
+        }
+        DoorShape::Gemini => gemini_shaped_error(
+            gemini_google_status::UNAUTHENTICATED,
+            "Virtual key authentication is required",
+        ),
+        DoorShape::Legacy => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Virtual key authentication is required" })),
+        )
+            .into_response(),
+    }
 }
 
 /// Build an Anthropic-envelope error response (front-door Req 3.3) with the
@@ -300,6 +393,14 @@ fn anthropic_shaped_error(kind: &str, message: impl Into<String>) -> Response {
     let status =
         StatusCode::from_u16(anthropic_http_status(kind)).unwrap_or(StatusCode::BAD_REQUEST);
     (status, Json(body)).into_response()
+}
+
+/// Build a Gemini-envelope error response (gemini-native-front-door Req 5.3)
+/// with the HTTP status derived from the Google-RPC status string.
+fn gemini_shaped_error(status: &str, message: impl Into<String>) -> Response {
+    let body = gemini_error_response(gemini_http_status(status), status, message);
+    let http = StatusCode::from_u16(gemini_http_status(status)).unwrap_or(StatusCode::BAD_REQUEST);
+    (http, Json(body)).into_response()
 }
 
 /// Axum middleware enforcing the configured virtual key policy.
@@ -333,55 +434,58 @@ pub async fn virtual_key_auth_middleware(
     // Manager is always present on AppState (constructed at startup).
     let manager = Arc::clone(&state.virtual_key_manager);
 
-    // Only `vk_`-prefixed credentials are treated as virtual keys. Bearer is
-    // always considered; `x-api-key` is an alias accepted ONLY on the Messages
-    // front-door paths (Req 5.4, design D3) and is structurally unreachable on
-    // any other route. Bearer wins when present and valid-shaped.
-    let vk_token = extract_virtual_key_credential(&request);
-    // Anthropic Messages front-door paths get Anthropic-shaped middleware
-    // rejections (front-door Req 3.3); every other route keeps the legacy
-    // `{"error": "..."}` envelope.
-    let messages_path = is_messages_front_door_path(request.uri().path());
+// Only `vk_`-prefixed credentials are treated as virtual keys. Bearer is
+// always considered; `x-api-key` is an alias accepted ONLY on the Messages
+// front-door paths (Req 5.4, design D3) and `x-goog-api-key` ONLY on the
+// Gemini front-door paths (gemini Req 9.1); both are structurally
+// unreachable on any other route. Bearer wins when present and valid-shaped.
+let vk_token = extract_virtual_key_credential(&request);
+// Messages front-door paths get Anthropic-shaped middleware rejections
+// (front-door Req 3.3), Gemini front-door paths Gemini-shaped ones
+// (gemini Req 5.3/9.2); every other route keeps the legacy
+// `{"error": "..."}` envelope.
+let shape = DoorShape::from_path(request.uri().path());
 
-    match enforcement {
-        // Handled above; retained for exhaustiveness.
-        EnforcementMode::Disabled => Ok(next.run(request).await),
+match enforcement {
+    // Handled above; retained for exhaustiveness.
+    EnforcementMode::Disabled => Ok(next.run(request).await),
 
-        // `optional`: validate a presented `vk_` key; otherwise pass through
-        // using provider keys directly (Req 11.4, 2.4).
-        EnforcementMode::Optional => match vk_token {
-            Some(token) => match manager.authenticate(&token).await {
-                Ok(key) => {
-                    Ok(enforce_authenticated(&state, &manager, key, request, next).await)
-                }
-                Err(err) => Err(auth_error_response(&err, messages_path)),
-            },
-            None => Ok(next.run(request).await),
-        },
-
-        // `required`: a valid `vk_` key is mandatory (Req 11.2).
-        EnforcementMode::Required => {
-            let Some(token) = vk_token else {
-                return Err(required_auth_missing_response(messages_path));
-            };
-            match manager.authenticate(&token).await {
-                Ok(key) => {
-                    Ok(enforce_authenticated(&state, &manager, key, request, next).await)
-                }
-                Err(err) => Err(auth_error_response(&err, messages_path)),
+    // `optional`: validate a presented `vk_` key; otherwise pass through
+    // using provider keys directly (Req 11.4, 2.4).
+    EnforcementMode::Optional => match vk_token {
+        Some(token) => match manager.authenticate(&token).await {
+            Ok(key) => {
+                Ok(enforce_authenticated(&state, &manager, key, request, next).await)
             }
+            Err(err) => Err(auth_error_response(&err, shape)),
+        },
+        None => Ok(next.run(request).await),
+    },
+
+    // `required`: a valid `vk_` key is mandatory (Req 11.2; gemini 9.2).
+    EnforcementMode::Required => {
+        let Some(token) = vk_token else {
+            return Err(required_auth_missing_response(shape));
+        };
+        match manager.authenticate(&token).await {
+            Ok(key) => {
+                Ok(enforce_authenticated(&state, &manager, key, request, next).await)
+            }
+            Err(err) => Err(auth_error_response(&err, shape)),
         }
     }
 }
+}
 
 /// Render an [`AuthError`] for the client: Anthropic envelope on the Messages
-/// front-door paths (front-door Req 3.3), legacy `{"error": "..."}` envelope
+/// front-door paths (front-door Req 3.3), Gemini envelope on the Gemini
+/// front-door paths (gemini Req 5.3/9.2), legacy `{"error": "..."}` envelope
 /// elsewhere.
-fn auth_error_response(err: &AuthError, messages_path: bool) -> Response {
-    if messages_path {
-        err.into_anthropic_response()
-    } else {
-        err.clone().into_response()
+fn auth_error_response(err: &AuthError, shape: DoorShape) -> Response {
+    match shape {
+        DoorShape::Anthropic => err.into_anthropic_response(),
+        DoorShape::Gemini => err.into_gemini_response(),
+        DoorShape::Legacy => err.clone().into_response(),
     }
 }
 
@@ -413,8 +517,8 @@ async fn enforce_authenticated(
     request: Request,
     next: Next,
 ) -> Response {
-    let messages_path = is_messages_front_door_path(request.uri().path());
-    let content_type = request
+let shape = DoorShape::from_path(request.uri().path());
+let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -453,26 +557,26 @@ async fn enforce_authenticated(
             multipart_model(ct, &bytes).ok()
         };
 
-        // Req 6.4: model access is checked BEFORE budget / rate limit so denied
-        // requests consume no budget or rate-limit capacity.
-        if let Some(model) = &model {
-            if let Err(err) = manager.check_model_access(&key, model) {
-                return access_denied_response(&err, messages_path);
-            }
-        }
+// Req 6.4: model access is checked BEFORE budget / rate limit so denied
+// requests consume no budget or rate-limit capacity.
+if let Some(model) = &model {
+if let Err(err) = manager.check_model_access(&key, model) {
+return access_denied_response(&err, shape);
+}
+}
 
-        (Request::from_parts(parts, Body::from(bytes)), model)
-    } else {
-        (request, None)
-    };
+(Request::from_parts(parts, Body::from(bytes)), model)
+} else {
+(request, None)
+};
 
-    // Budget (Req 3.2 / 4.2) then per-key rate limit (Req 5.1-5.5).
-    if let Err(err) = manager.check_budget(&key) {
-        return budget_exhausted_response(&err, messages_path);
-    }
-    if let Err(err) = manager.check_rate_limit(&key) {
-        return rate_limited_response(&err, messages_path);
-    }
+// Budget (Req 3.2 / 4.2) then per-key rate limit (Req 5.1-5.5).
+if let Err(err) = manager.check_budget(&key) {
+return budget_exhausted_response(&err, shape);
+}
+if let Err(err) = manager.check_rate_limit(&key) {
+return rate_limited_response(&err, shape);
+}
 
     // Carry the authenticated key downstream (Req 2.1) and forward.
     let key_id = key.id.clone();
@@ -485,64 +589,97 @@ async fn enforce_authenticated(
 
 /// Map an [`AccessError`] to its HTTP 403 response (design HTTP Error
 /// Mapping). Anthropic `permission_error` envelope on the Messages front-door
-/// paths (front-door Req 3.3).
-fn access_denied_response(err: &AccessError, messages_path: bool) -> Response {
-    if messages_path {
-        return anthropic_shaped_error(anthropic_error_types::PERMISSION_ERROR, err.to_string());
-    }
-    let AccessError::ModelDenied { model, allowed } = err;
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({
-            "error": "Model not permitted",
-            "model": model,
-            "allowed": allowed,
-        })),
-    )
-        .into_response()
+/// paths (front-door Req 3.3), Gemini `PERMISSION_DENIED` envelope on the
+/// Gemini front-door paths (gemini Req 5.3).
+fn access_denied_response(err: &AccessError, shape: DoorShape) -> Response {
+match shape {
+DoorShape::Anthropic => {
+return anthropic_shaped_error(
+anthropic_error_types::PERMISSION_ERROR,
+err.to_string(),
+)
+}
+DoorShape::Gemini => {
+return gemini_shaped_error(gemini_google_status::PERMISSION_DENIED, err.to_string())
+}
+DoorShape::Legacy => {}
+}
+let AccessError::ModelDenied { model, allowed } = err;
+(
+StatusCode::FORBIDDEN,
+Json(json!({
+ "error": "Model not permitted",
+ "model": model,
+ "allowed": allowed,
+})),
+)
+.into_response()
 }
 
 /// Map a [`BudgetError`] to HTTP 429 (design HTTP Error Mapping).
 /// Anthropic `rate_limit_error` envelope on the Messages front-door paths
-/// (front-door Req 3.3).
-fn budget_exhausted_response(err: &BudgetError, messages_path: bool) -> Response {
-    if messages_path {
-        return anthropic_shaped_error(anthropic_error_types::RATE_LIMIT_ERROR, err.to_string());
-    }
-    let message = match err {
-        BudgetError::BudgetExhausted => "USD budget limit reached",
-        BudgetError::TokenBudgetExhausted => "Token budget limit reached",
-    };
-    (
-        StatusCode::TOO_MANY_REQUESTS,
-        Json(json!({ "error": message })),
-    )
-        .into_response()
+/// (front-door Req 3.3), Gemini `RESOURCE_EXHAUSTED` envelope on the Gemini
+/// front-door paths (gemini Req 5.3).
+fn budget_exhausted_response(err: &BudgetError, shape: DoorShape) -> Response {
+match shape {
+DoorShape::Anthropic => {
+return anthropic_shaped_error(anthropic_error_types::RATE_LIMIT_ERROR, err.to_string())
+}
+DoorShape::Gemini => {
+return gemini_shaped_error(gemini_google_status::RESOURCE_EXHAUSTED, err.to_string())
+}
+DoorShape::Legacy => {}
+}
+let message = match err {
+BudgetError::BudgetExhausted => "USD budget limit reached",
+BudgetError::TokenBudgetExhausted => "Token budget limit reached",
+};
+(
+StatusCode::TOO_MANY_REQUESTS,
+Json(json!({ "error": message })),
+)
+.into_response()
 }
 
 /// Map a [`RateLimitError`] to HTTP 429 + `Retry-After` (design HTTP Error
 /// Mapping, Req 5.2 / 5.4). Anthropic `rate_limit_error` envelope on the
 /// Messages front-door paths (front-door Req 3.3); the `Retry-After` header
 /// is preserved in both shapes.
-fn rate_limited_response(err: &RateLimitError, messages_path: bool) -> Response {
-    let (message, retry_after) = match err {
-        RateLimitError::RpmExceeded {
-            retry_after_seconds,
-        } => ("Rate limit exceeded", *retry_after_seconds),
-        RateLimitError::TpmExceeded {
-            retry_after_seconds,
-        } => ("Token rate limit exceeded", *retry_after_seconds),
-    };
-    let headers = [(header::RETRY_AFTER, retry_after.to_string())];
-    if messages_path {
-        let body = anthropic_error_response(anthropic_error_types::RATE_LIMIT_ERROR, message);
-        let status = StatusCode::from_u16(anthropic_http_status(
-            anthropic_error_types::RATE_LIMIT_ERROR,
-        ))
-        .unwrap_or(StatusCode::TOO_MANY_REQUESTS);
-        return (status, headers, Json(body)).into_response();
-    }
-    (StatusCode::TOO_MANY_REQUESTS, headers, Json(json!({ "error": message }))).into_response()
+fn rate_limited_response(err: &RateLimitError, shape: DoorShape) -> Response {
+let (message, retry_after) = match err {
+RateLimitError::RpmExceeded {
+retry_after_seconds,
+} => ("Rate limit exceeded", *retry_after_seconds),
+RateLimitError::TpmExceeded {
+retry_after_seconds,
+} => ("Token rate limit exceeded", *retry_after_seconds),
+};
+let headers = [(header::RETRY_AFTER, retry_after.to_string())];
+match shape {
+DoorShape::Anthropic => {
+let body = anthropic_error_response(anthropic_error_types::RATE_LIMIT_ERROR, message);
+let status = StatusCode::from_u16(anthropic_http_status(
+anthropic_error_types::RATE_LIMIT_ERROR,
+))
+.unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+(status, headers, Json(body)).into_response()
+}
+DoorShape::Gemini => {
+let body = gemini_error_response(
+gemini_http_status(gemini_google_status::RESOURCE_EXHAUSTED),
+gemini_google_status::RESOURCE_EXHAUSTED,
+message,
+);
+let status = StatusCode::from_u16(gemini_http_status(
+gemini_google_status::RESOURCE_EXHAUSTED,
+))
+.unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+(status, headers, Json(body)).into_response()
+}
+DoorShape::Legacy => {
+(StatusCode::TOO_MANY_REQUESTS, headers, Json(json!({ "error": message }))).into_response()
+}
+}
 }
 
 /// Record usage from a completed provider response, when possible.
@@ -1048,8 +1185,164 @@ async fn authenticated_key_carries_max_output_tokens_from_store() {
 /// same `vk_` prefix filtering the Bearer path applies (Req 5.4).
 #[test]
 fn non_vk_alias_values_are_ignored() {
-    let request = request_for("/v1/messages", &[("x-api-key", "sk-ant-upstream")]);
-    assert_eq!(extract_virtual_key_credential(&request), None);
+let request = request_for("/v1/messages", &[("x-api-key", "sk-ant-upstream")]);
+assert_eq!(extract_virtual_key_credential(&request), None);
+}
+
+// ---------------------------------------------------------------------
+// x-goog-api-key credential alias (gemini-native-front-door Req 9.1/9.3)
+// ---------------------------------------------------------------------
+
+/// Path predicate admits the Gemini front-door surface: the listing route,
+/// single-model get, and action routes (query strings ignored).
+#[test]
+fn gemini_front_door_path_predicate_is_prefix_and_path_only() {
+assert!(is_gemini_front_door_path("/v1beta/models"));
+assert!(is_gemini_front_door_path("/v1beta/models/gemini-2.5-pro"));
+assert!(is_gemini_front_door_path(
+"/v1beta/models/gemini-2.5-pro:generateContent"
+));
+// Everything else — including near-misses — is excluded.
+for path in [
+"/v1/chat/completions",
+"/v1/messages",
+"/v1beta",
+"/v1beta/model",
+"/v1beta/modelsx",
+"/v2beta/models/gemini-2.5-pro",
+] {
+assert!(!is_gemini_front_door_path(path), "{path} must not match");
+}
+}
+
+/// `x-goog-api-key` resolves on the Gemini front-door paths, with query
+/// strings ignored (Req 9.1).
+#[test]
+fn x_goog_api_key_alias_extracted_on_gemini_front_door_paths() {
+for uri in [
+"/v1beta/models",
+"/v1beta/models/gemini-2.5-pro",
+"/v1beta/models/gemini-2.5-pro:generateContent",
+"/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+] {
+let request = request_for(uri, &[("x-goog-api-key", "vk_gemini")]);
+assert_eq!(
+extract_virtual_key_credential(&request).as_deref(),
+Some("vk_gemini"),
+"alias must resolve on {uri}"
+);
+}
+}
+
+/// On non-Gemini paths the alias is structurally ignored: a request
+/// carrying ONLY `x-goog-api-key` resolves no credential (Req 9.1), so in
+/// `required` mode it still 401s and in `optional` mode it passes through
+/// unauthenticated.
+#[test]
+fn x_goog_api_key_alias_ignored_on_non_gemini_paths() {
+let request = request_for("/v1/chat/completions", &[("x-goog-api-key", "vk_gemini")]);
+assert_eq!(extract_virtual_key_credential(&request), None);
+// The Anthropic door does not accept the Google-style alias either.
+let request = request_for("/v1/messages", &[("x-goog-api-key", "vk_gemini")]);
+assert_eq!(extract_virtual_key_credential(&request), None);
+}
+
+/// Bearer wins over `x-goog-api-key` when both are present and Bearer is
+/// valid-shaped; a valid-shaped alias also wins over a non-`vk_` Bearer.
+#[test]
+fn bearer_takes_precedence_over_x_goog_api_key_alias() {
+let request = request_for(
+"/v1beta/models/gemini-2.5-pro:generateContent",
+&[("authorization", "Bearer vk_bearer"), ("x-goog-api-key", "vk_gemini")],
+);
+assert_eq!(extract_virtual_key_credential(&request).as_deref(), Some("vk_bearer"));
+
+// Non-`vk_` Bearer is not a virtual key; the front-door alias applies.
+let request = request_for(
+"/v1beta/models/gemini-2.5-pro:generateContent",
+&[("authorization", "Bearer AIza-upstream"), ("x-goog-api-key", "vk_gemini")],
+);
+assert_eq!(
+extract_virtual_key_credential(&request).as_deref(),
+Some("vk_gemini")
+);
+}
+
+/// Non-`vk_` `x-goog-api-key` values (Google-style keys) are ignored on
+/// Gemini front-door paths — treated as absent, never authenticated as a
+/// gateway key (Req 9.1).
+#[test]
+fn non_vk_x_goog_api_key_values_are_ignored() {
+let request = request_for(
+"/v1beta/models/gemini-2.5-pro:generateContent",
+&[("x-goog-api-key", "AIzaSy-google-style-key")],
+);
+assert_eq!(extract_virtual_key_credential(&request), None);
+}
+
+/// `?key=` query credentials are structurally ignored (Req 9.3): a
+/// `vk_`-valued `key` query parameter alone resolves no credential, and it
+/// never overrides or feeds the header/Bearer resolution.
+#[test]
+fn key_query_parameter_is_never_consulted() {
+// vk_-valued ?key= alone: no credential (secret-in-URL rejected).
+let request = request_for("/v1beta/models/gemini-2.5-pro:generateContent?key=vk_query", &[]);
+assert_eq!(extract_virtual_key_credential(&request), None);
+
+// ?key= does not shadow a presented alias header.
+let request = request_for(
+"/v1beta/models/gemini-2.5-pro:generateContent?key=vk_query",
+&[("x-goog-api-key", "vk_gemini")],
+);
+assert_eq!(
+extract_virtual_key_credential(&request).as_deref(),
+Some("vk_gemini")
+);
+
+// ?key= does not shadow Bearer.
+let request = request_for(
+"/v1beta/models/gemini-2.5-pro:generateContent?key=vk_query",
+&[("authorization", "Bearer vk_bearer")],
+);
+assert_eq!(
+extract_virtual_key_credential(&request).as_deref(),
+Some("vk_bearer")
+);
+}
+
+/// Gemini-shaped middleware rejections: `required` mode with no credential
+/// renders the Google-RPC envelope (Req 5.3/9.2), not the Anthropic or
+/// legacy shapes.
+#[tokio::test]
+async fn gemini_shaped_rejections_render_google_rpc_envelope() {
+let response = required_auth_missing_response(DoorShape::Gemini);
+assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+.await
+.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert_eq!(json["error"]["code"], 401);
+assert_eq!(json["error"]["status"], "UNAUTHENTICATED");
+assert!(
+json["error"]["message"].as_str().is_some_and(|m| !m.is_empty()),
+"message must be present"
+);
+
+let response = auth_error_response(&AuthError::InvalidKey, DoorShape::Gemini);
+assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+.await
+.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert_eq!(json["error"]["status"], "UNAUTHENTICATED");
+
+let response = auth_error_response(&AuthError::Expired, DoorShape::Gemini);
+assert_eq!(response.status(), StatusCode::FORBIDDEN);
+let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+.await
+.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert_eq!(json["error"]["status"], "PERMISSION_DENIED");
 }
 
 // ---------------------------------------------------------------------

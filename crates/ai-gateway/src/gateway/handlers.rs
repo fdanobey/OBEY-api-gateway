@@ -10931,11 +10931,62 @@ pub async fn anthropic_count_tokens(
         input_tokens,
         "Anthropic count_tokens"
     );
-    let mut response = Json(serde_json::json!({ "input_tokens": input_tokens })).into_response();
-    attach_trace_id_header(&mut response, &trace_id);
-    // count_tokens never dispatches to a provider: zero attempts.
-    insert_attempt_count_header(&mut response, 0);
-    response
+ let mut response = Json(serde_json::json!({ "input_tokens": input_tokens })).into_response();
+ attach_trace_id_header(&mut response, &trace_id);
+ // count_tokens never dispatches to a provider: zero attempts.
+ insert_attempt_count_header(&mut response, 0);
+ response
+}
+
+// ---------------------------------------------------------------------
+// Gemini front door (gemini-native-front-door). Minimal 9a stubs: they
+// exist only so the /v1beta routes compile and can be exercised for
+// routing; task 9b replaces these bodies with the real handler family
+// (translate → dispatch → synthesize / verbatim passthrough relay).
+// ---------------------------------------------------------------------
+
+/// POST /v1beta/models/{model_action} — stub (task 9a).
+///
+/// `model_action` carries `{model}:{action}`; the 9b handler splits on the
+/// LAST ':' (models may contain ':') and reads `alt=sse` from the query as
+/// the streaming flag.
+pub async fn gemini_generate_content(
+ State(state): State<AppState>,
+ headers: HeaderMap,
+ body: axum::body::Bytes,
+) -> Response {
+ let _ = (&state, &headers, &body);
+ gemini_stub_unimplemented()
+}
+
+/// GET /v1beta/models — stub (task 9a).
+pub async fn gemini_list_models(State(state): State<AppState>) -> Response {
+ let _ = &state;
+ gemini_stub_unimplemented()
+}
+
+/// GET /v1beta/models/{model} — stub (task 9a).
+pub async fn gemini_get_model(
+ State(state): State<AppState>,
+ Path(model): Path<String>,
+) -> Response {
+ let _ = (&state, &model);
+ gemini_stub_unimplemented()
+}
+
+/// Placeholder rejection shared by the 9a Gemini stubs: 501 with a
+/// Gemini-shaped `UNIMPLEMENTED`-style body rendered through the
+/// INVALID_ARGUMENT mapping (the door is not wired until 9b).
+fn gemini_stub_unimplemented() -> Response {
+ (
+ StatusCode::NOT_IMPLEMENTED,
+ Json(crate::gemini::errors::error_response(
+ 501,
+ crate::gemini::errors::google_status::INVALID_ARGUMENT,
+ "Gemini front door is not implemented yet (task 9b)",
+ )),
+ )
+ .into_response()
 }
 
 #[cfg(test)]

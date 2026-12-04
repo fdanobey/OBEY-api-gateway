@@ -1236,20 +1236,33 @@ get(responses_get).delete(responses_delete),
 "/v1/responses/{response_id}/input_items",
 get(responses_input_items),
 )
-            // Anthropic Messages front door (Req: anthropic-messages-front-door).
-            // Path-only matching: query strings like `?beta=true` still hit
-            // the route (axum default); `anthropic-version` handling lives in
-            // the handler. `/v1/messages/count_tokens` must be registered
-            // BEFORE `/v1/messages` so it is not shadowed.
+// Anthropic Messages front door (Req: anthropic-messages-front-door).
+// Path-only matching: query strings like `?beta=true` still hit
+// the route (axum default); `anthropic-version` handling lives in
+// the handler. `/v1/messages/count_tokens` must be registered
+// BEFORE `/v1/messages` so it is not shadowed.
 .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
 .route("/v1/messages", post(anthropic_create))
 // Anthropic message stream resume — reconnect replay (streaming-resume
 // Task 10, design Component 4, Req 6): mounted inside the same
 // virtual-key auth layer as POST /v1/messages (owner scoping, Req 9.4).
 .route(
-    "/v1/messages/{msg_id}/events",
-    get(resume_anthropic_events),
-);
+"/v1/messages/{msg_id}/events",
+get(resume_anthropic_events),
+)
+// Gemini front door (Req: gemini-native-front-door). One param route:
+// matchit normalizes `{model}` and `{model_action}` to the same segment,
+// so GET (single model get) and POST (action: `model:generateContent`,
+// split on the LAST ':' in the 9b handler) share one registration and
+// neither can shadow the other. Path-only matching: `?alt=sse` and
+// `?key=...` still hit the route; `alt` is parsed by the handler, `key`
+// is structurally never a credential (Req 9.3). The listing route
+// (`GET /v1beta/models`) is a distinct static path and unaffected.
+.route(
+"/v1beta/models/{model_action}",
+get(gemini_get_model).post(gemini_generate_content),
+)
+.route("/v1beta/models", get(gemini_list_models));
 
         let api_routes =
             api_routes.layer(crate::loop_detection::middleware::LoopDetectorLayer::new(
@@ -2676,32 +2689,86 @@ config_history: Default::default(),
         assert!(Arc::strong_count(&server.state.compression_events) >= 2);
     }
 
-    #[tokio::test]
-    async fn anthropic_routes_reject_missing_version_header() {
-        // Route registration + Req 4.1 enforcement: POST /v1/messages (with a
-        // query string — path-only matching) and /v1/messages/count_tokens
-        // must exist and return a 400 invalid_request_error Anthropic body
-        // when anthropic-version is missing.
-        let server = GatewayServer::new(minimal_config(), None).await.unwrap();
-        let app = server.build_router();
+#[tokio::test]
+async fn anthropic_routes_reject_missing_version_header() {
+// Route registration + Req 4.1 enforcement: POST /v1/messages (with a
+// query string — path-only matching) and /v1/messages/count_tokens
+// must exist and return a 400 invalid_request_error Anthropic body
+// when anthropic-version is missing.
+let server = GatewayServer::new(minimal_config(), None).await.unwrap();
+let app = server.build_router();
 
-        for uri in ["/v1/messages?beta=true", "/v1/messages/count_tokens"] {
-            let request = Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header("content-type", "application/json")
-                .body(Body::from("{}"))
-                .unwrap();
-            let response = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
-            let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
-                .await
-                .unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(json["type"], "error", "{uri}");
-            assert_eq!(json["error"]["type"], "invalid_request_error", "{uri}");
-        }
-    }
+for uri in ["/v1/messages?beta=true", "/v1/messages/count_tokens"] {
+let request = Request::builder()
+.method("POST")
+.uri(uri)
+.header("content-type", "application/json")
+.body(Body::from("{}"))
+.unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+.await
+.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert_eq!(json["type"], "error", "{uri}");
+assert_eq!(json["error"]["type"], "invalid_request_error", "{uri}");
+}
+}
+
+/// Gemini front door route registration (gemini-native-front-door 9a):
+/// the listing and single-model GET routes must not be shadowed by the
+/// action route, and the action route must capture
+/// `model:generateContent` (with query strings still hitting the route —
+/// path-only matching). Handlers are 9a stubs returning 501.
+#[tokio::test]
+async fn gemini_front_door_routes_are_registered_and_not_shadowed() {
+let server = GatewayServer::new(minimal_config(), None).await.unwrap();
+let app = server.build_router();
+
+// Listing: distinct static route, must resolve (not 404/405).
+let request = Request::get("/v1beta/models").body(Body::empty()).unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+
+// Single-model GET: must resolve on the param route, not 404.
+let request = Request::get("/v1beta/models/gemini-2.5-pro")
+.body(Body::empty())
+.unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+
+// POST action route: `model:generateContent` captured (query string
+// variants still hit the same route — path-only matching).
+for uri in [
+"/v1beta/models/gemini-2.5-pro:generateContent",
+"/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+"/v1beta/models/gemini-2.5-pro:countTokens",
+// A model containing ':' splits on the LAST ':' in the 9b handler;
+// routing must still capture the whole segment.
+"/v1beta/models/custom:model:generateContent",
+] {
+let request = Request::builder()
+.method("POST")
+.uri(uri)
+.body(Body::from("{}"))
+.unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{uri}");
+}
+
+// Cross-method discipline: GET on the action path goes to the model-get
+// stub (same param segment), POST on the listing path is a 405 —
+// neither 404s, proving both registrations are live.
+let request = Request::get("/v1beta/models/gemini-2.5-pro:generateContent")
+.body(Body::empty())
+.unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+let request = Request::post("/v1beta/models").body(Body::from("{}")).unwrap();
+let response = app.oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
 
     #[tokio::test]
     async fn api_hello_head_returns_200_empty() {
