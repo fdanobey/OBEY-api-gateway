@@ -25,6 +25,7 @@ mod anthropic_front_door_streaming;
 mod anthropic_translation_property;
 mod gemini_front_door_roundtrip;
 mod gemini_front_door_streaming;
+mod gemini_translation_property;
 mod assistants_crud;
 mod budget_persistence;
 mod budget_rollover;
