@@ -13,6 +13,8 @@
 //! relayed raw response parked under a reserved `OpenAIResponse.extra` key
 //! that the `/v1beta` handlers short-circuit on before serialization.
 
+use std::collections::HashMap;
+
 use crate::error::GatewayError;
 use crate::models::openai::{Choice, Message, OpenAIResponse, Usage};
 use crate::router::cache_cost::token_field_from;
@@ -37,11 +39,13 @@ pub const GEMINI_PASSTHROUGH_WIRE_CAP_BYTES: usize =
 /// Request-side passthrough context: the exact client JSON body (parsed
 /// once as a `serde_json::Value`, never round-tripped through typed
 /// structs so unknown fields survive) plus the resolved provider API key
-/// the dispatch seam forwards as `x-goog-api-key` (Req 7.1).
+/// the dispatch seam forwards as `x-goog-api-key` (Req 7.1) and the
+/// `x-goog-user-*` client headers forwarded verbatim (Req 7.1).
 #[derive(Clone)]
 pub struct GeminiPassthroughContext {
     pub body: serde_json::Value,
     pub api_key: String,
+    pub user_headers: HashMap<String, String>,
 }
 
 impl std::fmt::Debug for GeminiPassthroughContext {
@@ -71,8 +75,21 @@ pub struct GeminiPassthroughScope {
 impl GeminiPassthroughScope {
     pub fn new(body: serde_json::Value, api_key: String) -> Self {
         Self {
-            context: Some(GeminiPassthroughContext { body, api_key }),
+            context: Some(GeminiPassthroughContext {
+                body,
+                api_key,
+                user_headers: HashMap::new(),
+            }),
         }
+    }
+
+    /// Attach `x-goog-user-*` client headers for the dispatch seam to
+    /// forward verbatim (Req 7.1).
+    pub fn with_user_headers(mut self, user_headers: HashMap<String, String>) -> Self {
+        if let Some(context) = self.context.as_mut() {
+            context.user_headers = user_headers;
+        }
+        self
     }
 
     /// Run `fut` with the passthrough context installed.
@@ -888,14 +905,15 @@ mod tests {
         assert!(current().is_none());
     }
 
-    #[test]
-    fn context_debug_redacts_api_key() {
-        let ctx = GeminiPassthroughContext {
-            body: serde_json::json!({"model": "m"}),
-            api_key: "super-secret-key".to_string(),
-        };
-        let rendered = format!("{:?}", ctx);
-        assert!(rendered.contains("[redacted]"));
-        assert!(!rendered.contains("super-secret-key"));
-    }
+#[test]
+fn context_debug_redacts_api_key() {
+    let ctx = GeminiPassthroughContext {
+        body: serde_json::json!({"model": "m"}),
+        api_key: "super-secret-key".to_string(),
+        user_headers: HashMap::new(),
+    };
+    let rendered = format!("{:?}", ctx);
+    assert!(rendered.contains("[redacted]"));
+    assert!(!rendered.contains("super-secret-key"));
+}
 }

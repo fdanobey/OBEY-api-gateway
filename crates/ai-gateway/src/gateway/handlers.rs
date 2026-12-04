@@ -528,12 +528,21 @@ fn from_error(
 }
 
 /// Tag this log context as originating from the Anthropic Messages
-    /// front door (`/v1/messages`): sets `client_protocol = "anthropic"`
-    /// and records the Claude Code session/agent id (Req 5.5, 6.3).
+/// front door (`/v1/messages`): sets `client_protocol = "anthropic"`
+/// and records the Claude Code session/agent id (Req 5.5, 6.3).
 fn with_anthropic_protocol(mut self, claude_session_id: Option<String>) -> Self {
     self.client_protocol = Some("anthropic");
     self.claude_session_id = claude_session_id;
     self.log_path = "/v1/messages";
+    self
+}
+
+/// Tag this log context as originating from the Gemini v1beta front door
+/// (gemini-native-front-door Req 10.1/10.2): sets
+/// `client_protocol = "gemini"` and records the door's static path label.
+fn with_gemini_protocol(mut self, log_path: &'static str) -> Self {
+    self.client_protocol = Some("gemini");
+    self.log_path = log_path;
     self
 }
 
@@ -10939,54 +10948,1263 @@ pub async fn anthropic_count_tokens(
 }
 
 // ---------------------------------------------------------------------
-// Gemini front door (gemini-native-front-door). Minimal 9a stubs: they
-// exist only so the /v1beta routes compile and can be exercised for
-// routing; task 9b replaces these bodies with the real handler family
-// (translate → dispatch → synthesize / verbatim passthrough relay).
+// Gemini front door (gemini-native-front-door, task 9b).
 // ---------------------------------------------------------------------
 
-/// POST /v1beta/models/{model_action} — stub (task 9a).
+/// Log-path labels for the Gemini door (Req 10.1/10.3): static literals
+/// with the `{model}` placeholder — the log store aggregates per front
+/// door, not per model, mirroring the Anthropic door's fixed label.
+const GEMINI_LOG_PATH_GENERATE: &str = "/v1beta/models/{model}:generateContent";
+const GEMINI_LOG_PATH_STREAM: &str = "/v1beta/models/{model}:streamGenerateContent";
+
+/// 400 `INVALID_ARGUMENT` Gemini envelope (Req 1.1/5.1).
+fn gemini_invalid_request(message: impl Into<String>) -> Response {
+    let body = crate::gemini::errors::from_translator_rejection(&message.into());
+    gemini_json_error(StatusCode::BAD_REQUEST, &body)
+}
+
+/// 404 `NOT_FOUND` Gemini envelope (unknown model, Req 1.1/3.3).
+fn gemini_not_found(message: impl Into<String>) -> Response {
+    let body = crate::gemini::errors::error_response(
+        404,
+        crate::gemini::errors::google_status::NOT_FOUND,
+        message,
+    );
+    gemini_json_error(StatusCode::NOT_FOUND, &body)
+}
+
+/// Serialize a [`GeminiErrorResponse`] as a JSON HTTP response.
+fn gemini_json_error(status: StatusCode, body: &crate::gemini::errors::GeminiErrorResponse) -> Response {
+    (status, Json(body)).into_response()
+}
+
+/// Map a [`GatewayError`] onto the Gemini envelope (Req 5.1).
+fn gemini_gateway_error_response(err: &GatewayError) -> Response {
+    let body = crate::gemini::errors::from_gateway_error(err);
+    let status = StatusCode::from_u16(crate::gemini::errors::http_status(&body.error.status))
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    gemini_json_error(status, &body)
+}
+
+/// Gemini-shaped guardrail terminal outcome (Req 6.1 parity with
+/// `guardrail_error_response`): log the outcome, complete the request
+/// guard, and return the mapped Gemini error body.
+#[allow(clippy::too_many_arguments)]
+fn gemini_guardrail_error_response(
+    state: &AppState,
+    chat_request: &OpenAIRequest,
+    log_path: &'static str,
+    request_guard: &mut RequestCompleteGuard,
+    trace_id: &str,
+    active_handle: &crate::active_requests::ActiveRequestHandle,
+    client_tool: Option<String>,
+    err: GatewayError,
+) -> Response {
+    let duration_ms = request_guard.complete();
+    let log_context =
+        RequestLogContext::from_error(chat_request, trace_id.to_string(), duration_ms, &err)
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool);
+    log_outcome(state, chat_request, &log_context, Some(active_handle), request_guard.inbound_telemetry(), None);
+    tracing::warn!(
+        trace_id = %trace_id,
+        error = %err,
+        "Gemini request rejected by guardrail policy"
+    );
+    let mut response = gemini_gateway_error_response(&err);
+    // Routing never happened: zero attempt rows at this point.
+    insert_attempt_count_header(&mut response, 0);
+    response
+}
+
+/// Collect `x-goog-user-*` headers (Req 7.1) for the passthrough context.
+fn gemini_user_headers(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
+    let mut user_headers = std::collections::HashMap::new();
+    for (name, value) in headers.iter() {
+        if name.as_str().starts_with("x-goog-user-") {
+            if let Ok(value) = value.to_str() {
+                user_headers.insert(name.as_str().to_string(), value.to_string());
+            }
+        }
+    }
+    user_headers
+}
+
+/// Split a `{model}:{action}` path segment on the LAST `:` (models may
+/// contain ':'). Returns `(model, action)`; a segment without `:` is
+/// invalid (the action is mandatory on POST).
+fn gemini_split_model_action(model_action: &str) -> Option<(&str, &str)> {
+    model_action.rsplit_once(':')
+}
+
+/// POST /v1beta/models/{model_action} — Gemini GenerateContent front door
+/// (task 9b): parse → translate → dispatch through the central chat
+/// pipeline → synthesize (or relay the verbatim stashed wire).
 ///
-/// `model_action` carries `{model}:{action}`; the 9b handler splits on the
-/// LAST ':' (models may contain ':') and reads `alt=sse` from the query as
-/// the streaming flag.
+/// `model_action` carries `{model}:{action}` split on the LAST ':';
+/// supported actions are `generateContent`, `streamGenerateContent`
+/// (streaming; `alt=sse` tolerated in the query) and `countTokens`.
 pub async fn gemini_generate_content(
- State(state): State<AppState>,
- headers: HeaderMap,
- body: axum::body::Bytes,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(model_action): Path<String>,
+    authenticated_key: Option<Extension<AuthenticatedKey>>,
+    body: axum::body::Bytes,
 ) -> Response {
- let _ = (&state, &headers, &body);
- gemini_stub_unimplemented()
+    let Some((model, action)) = gemini_split_model_action(&model_action) else {
+        return gemini_invalid_request(format!(
+            "unsupported model action '{model_action}': expected '{{model}}:generateContent', '{{model}}:streamGenerateContent' or '{{model}}:countTokens'"
+        ));
+    };
+    let raw_body: serde_json::Value = match serde_json::from_slice(
+        crate::request_body_limit::bounded_by_request_limit(&body),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return gemini_invalid_request(format!("invalid JSON body: {e}"));
+        }
+    };
+    let request: crate::gemini::GeminiRequest = match serde_json::from_value(raw_body.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            return gemini_invalid_request(format!("invalid request body: {e}"));
+        }
+    };
+    let trace_id = trace_id_from_headers(&headers);
+    let memory_mode = memory_mode(&headers);
+    let inbound_telemetry =
+        super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
+
+    tracing::info!(
+        model = %model,
+        action = %action,
+        trace_id = %trace_id,
+        "Received Gemini GenerateContent request"
+    );
+
+    // Model-group resolution mirrors the chat/Anthropic handlers: unknown
+    // model → 404 Gemini envelope (Req 1.1/3.3).
+    if state.router.find_model_group(model).await.is_err() {
+        return gemini_not_found(format!("model: {model} was not found"));
+    }
+
+    match action {
+        "countTokens" => gemini_count_tokens(
+            &state,
+            model,
+            &request,
+            &headers,
+            authenticated_key.as_ref().map(|Extension(key)| key),
+            trace_id,
+        )
+        .await,
+        "generateContent" => {
+            gemini_generate(
+                state,
+                model,
+                request,
+                raw_body,
+                trace_id,
+                authenticated_key.map(|Extension(key)| key),
+                headers,
+                memory_mode,
+                inbound_telemetry,
+                false,
+            )
+            .await
+        }
+        "streamGenerateContent" => {
+            // `alt=sse` is the documented streaming transport (Req 1.2);
+            // it is tolerated in the query (path-only routing) — the
+            // action already decides the streaming arm.
+            gemini_generate(
+                state,
+                model,
+                request,
+                raw_body,
+                trace_id,
+                authenticated_key.map(|Extension(key)| key),
+                headers,
+                memory_mode,
+                inbound_telemetry,
+                true,
+            )
+            .await
+        }
+        other => gemini_invalid_request(format!(
+            "unsupported action ':{other}': expected generateContent, streamGenerateContent or countTokens"
+        )),
+    }
 }
 
-/// GET /v1beta/models — stub (task 9a).
+/// POST `/v1beta/models/{model}:countTokens` (Req 1.3): translate exactly
+/// like the generate door and count with the shared tokenizer.
+#[allow(clippy::too_many_arguments)]
+async fn gemini_count_tokens(
+    state: &AppState,
+    model: &str,
+    request: &crate::gemini::GeminiRequest,
+    headers: &HeaderMap,
+    authenticated_key: Option<&AuthenticatedKey>,
+    trace_id: String,
+) -> Response {
+    let _ = authenticated_key;
+    // Group resolution already happened in the caller; resolve the primary
+    // model for the tokenizer (mirrors anthropic_count_tokens).
+    let model_name = match state.router.first_provider_for_model(model).await {
+        Ok(Some((_provider_cfg, provider_model))) => provider_model.model.clone(),
+        _ => {
+            return gemini_not_found(format!("model: {model} was not found"));
+        }
+    };
+    let counter = crate::compression::token_counter::TokenCounter::new();
+    let total_tokens = match crate::gemini::count_tokens::count_tokens(request, &counter, &model_name) {
+        Ok(tokens) => tokens,
+        Err(reason) => {
+            return gemini_invalid_request(reason);
+        }
+    };
+    tracing::info!(
+        trace_id = %trace_id,
+        total_tokens,
+        "Gemini countTokens served"
+    );
+    let mut response = Json(serde_json::json!({ "totalTokens": total_tokens })).into_response();
+    attach_trace_id_header(&mut response, &trace_id);
+    let _ = headers;
+    // countTokens never dispatches to a provider: zero attempts.
+    insert_attempt_count_header(&mut response, 0);
+    response
+}
+
+/// Shared generate/streamGenerateContent core (Req 1.1/2.1): translate →
+/// output caps (mirrored into the raw body like the Anthropic door) →
+/// guardrail parity → buffered or streaming dispatch → verbatim relay or
+/// Gemini synthesis.
+#[allow(clippy::too_many_arguments)]
+async fn gemini_generate(
+    state: AppState,
+    model: &str,
+    request: crate::gemini::GeminiRequest,
+    mut raw_body: serde_json::Value,
+    trace_id: String,
+    authenticated_key: Option<AuthenticatedKey>,
+    headers: HeaderMap,
+    memory_mode: MemoryMode,
+    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+    stream: bool,
+) -> Response {
+    let mut chat_request = match crate::gemini::translate_request::translate(&request) {
+        Ok(translated) => translated,
+        Err(rejection) => {
+            return gemini_invalid_request(rejection);
+        }
+    };
+    chat_request.model = model.to_string();
+    chat_request.stream = false;
+
+    // Output-cap parity (Req 1.5): the clamped values are reflected into
+    // the raw body (the native door dispatches the raw body via the
+    // passthrough scope), mirroring the Anthropic door's mechanism.
+    let output_cap_application = apply_request_output_cap(
+        &state,
+        &mut chat_request,
+        authenticated_key.as_ref(),
+    )
+    .await;
+    if output_cap_application.is_some() {
+        state.metrics.record_output_cap_applied(&trace_id);
+    }
+    if let (Some(application), Some(raw_fields)) = (&output_cap_application, raw_body.as_object_mut()) {
+        for &(field, original) in &application.originals {
+            if original > application.applied_value {
+                raw_fields.insert(field.to_owned(), serde_json::json!(application.applied_value));
+            }
+        }
+    }
+    let output_cap_applied_value = output_cap_application.as_ref().map(|a| a.applied_value);
+    let output_cap_metadata = output_cap_application.as_ref().map(|app| {
+        serde_json::json!({
+            "applied_value": app.applied_value,
+            "originals": app.originals.iter().map(|(field, value)| {
+                (field.to_string(), value)
+            }).collect::<Vec<_>>()
+        })
+    });
+    let virtual_key_id = authenticated_key.map(|key| key.id);
+
+    let log_path = if stream {
+        GEMINI_LOG_PATH_STREAM
+    } else {
+        GEMINI_LOG_PATH_GENERATE
+    };
+
+    RequestOutputCapScope::new(output_cap_applied_value)
+        .with_metadata(output_cap_metadata)
+        .scope(async {
+            if stream {
+                gemini_generate_stream(
+                    state,
+                    model,
+                    chat_request,
+                    raw_body,
+                    trace_id,
+                    log_path,
+                    virtual_key_id,
+                    headers,
+                    memory_mode,
+                    inbound_telemetry,
+                )
+                .await
+            } else {
+                gemini_generate_buffered(
+                    state,
+                    model,
+                    chat_request,
+                    raw_body,
+                    trace_id,
+                    log_path,
+                    virtual_key_id,
+                    headers,
+                    memory_mode,
+                    inbound_telemetry,
+                )
+                .await
+            }
+        })
+        .await
+}
+
+/// Buffered (non-streaming) generateContent path.
+#[allow(clippy::too_many_arguments)]
+async fn gemini_generate_buffered(
+    state: AppState,
+    model: &str,
+    mut chat_request: OpenAIRequest,
+    raw_body: serde_json::Value,
+    trace_id: String,
+    log_path: &'static str,
+    virtual_key_id: Option<String>,
+    headers: HeaderMap,
+    memory_mode: MemoryMode,
+    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+) -> Response {
+    state.metrics.start_request();
+    let start = std::time::Instant::now();
+    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+    let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+    let active_handle = state.active_requests.register(build_active_request_info(
+        &trace_id,
+        model,
+        Some(&owner_id),
+        crate::active_requests::RequestKind::Chat,
+    ));
+    let mut request_guard = RequestCompleteGuard::new(
+        state.metrics.clone(),
+        start,
+        Some((state.active_requests.clone(), trace_id.clone())),
+    )
+    .with_abandon_logger(
+        AbandonLogger::new(&state, &active_handle).with_client_tool(client_tool.clone()),
+    )
+    .with_inbound_telemetry(inbound_telemetry.clone())
+    .with_telemetry(
+        state.telemetry_exporter.clone(),
+        state.telemetry_snapshot.clone(),
+    );
+
+    let guardrail_engine = state.guardrail_engine.read().await.clone();
+
+    // Tier-1 exact cache parity (Req 6.5): the translated chat form shares
+    // the chat handler's cache key space.
+    if let Some(cached_json) = state.exact_cache.get(&chat_request) {
+        if let Ok(cached_chat) =
+            serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
+        {
+            state.metrics.record_cache_hit();
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_response(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &cached_chat,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone())
+            .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+            request_guard.complete();
+            let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
+                request_model: model,
+            };
+            let response = crate::gemini::synthesize_response::synthesize_gemini_response(
+                &cached_chat,
+                &synthesis_ctx,
+            );
+            let mut http = Json(&response).into_response();
+            attach_trace_id_header(&mut http, &trace_id);
+            // Exact-cache hit: no upstream attempt (0).
+            insert_attempt_count_header(&mut http, 0);
+            return http;
+        }
+    } else if state.exact_cache.is_eligible(&chat_request) {
+        state.metrics.record_cache_miss();
+    }
+
+    // Guardrail pre-call parity (Req 6.1).
+    let mut guardrail_ctx = guardrail_engine
+        .as_ref()
+        .map(|e| e.new_context())
+        .unwrap_or_default();
+    let selector = BindingSelector::new(
+        virtual_key_id.clone(),
+        Some(chat_request.model.clone()),
+        Some(log_path.to_string()),
+    );
+    if let Some(engine) = guardrail_engine.as_ref() {
+        let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+            Some(&active_handle),
+            crate::active_requests::StallReason::GuardrailScan,
+        );
+        match engine
+            .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+            .await
+        {
+            PreCallOutcome::Proceed => {}
+            PreCallOutcome::Block(block) => {
+                let err = GatewayError::GuardrailPolicyViolation {
+                    category: block.entity_label,
+                };
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+            PreCallOutcome::InvalidAction => {
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    GatewayError::GuardrailInvalidAction,
+                );
+            }
+            PreCallOutcome::Timeout => {
+                let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+            PreCallOutcome::ServiceFailure => {
+                let err =
+                    GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+        }
+    }
+
+    // Memory injection + context-overflow compression (Req 6.1 parity).
+    chat_request = state.router.prepare_post_truncation_request(&chat_request);
+    let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+        Some(&active_handle),
+        crate::active_requests::StallReason::MemoryRecall,
+    );
+    let memory_context = preprocess_memory_request(
+        &state,
+        &mut chat_request,
+        virtual_key_id.as_deref(),
+        memory_mode,
+    )
+    .await;
+    drop(memory_stall);
+
+    let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+    let result = passthrough_scope
+        .scope(async {
+            state
+                .router
+                .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+                .await
+        })
+        .await;
+
+    match result {
+        Ok(mut chat_response) => {
+            // Post-call guardrails run on the routed chat response BEFORE
+            // verbatim relay or synthesis (Req 6.1 parity).
+            if let Some(engine) = guardrail_engine.as_ref() {
+                let tool_ctx = tool_context(&chat_request, &chat_response);
+                let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+                    Some(&active_handle),
+                    crate::active_requests::StallReason::GuardrailReview,
+                );
+                let (post_outcome, refusal_decision) = engine
+                    .run_post_call(
+                        &mut chat_response,
+                        &selector,
+                        &mut guardrail_ctx,
+                        &trace_id,
+                        &tool_ctx,
+                    )
+                    .await;
+                match post_outcome {
+                    PostCallOutcome::Proceed | PostCallOutcome::Replaced => {
+                        if !matches!(post_outcome, PostCallOutcome::Replaced)
+                            && matches!(refusal_decision, RefusalDecision::Refusal(_))
+                        {
+                            engine.reinject_response(&mut chat_response, &guardrail_ctx);
+                        }
+                    }
+                    PostCallOutcome::Block(block) => {
+                        let err = GatewayError::GuardrailPolicyViolation {
+                            category: block.entity_label,
+                        };
+                        return gemini_guardrail_error_response(
+                            &state,
+                            &chat_request,
+                            log_path,
+                            &mut request_guard,
+                            &trace_id,
+                            &active_handle,
+                            client_tool.clone(),
+                            err,
+                        );
+                    }
+                    PostCallOutcome::ServiceFailure => {
+                        let err = GatewayError::GuardrailUnavailable(
+                            "guardrail service unavailable".to_string(),
+                        );
+                        return gemini_guardrail_error_response(
+                            &state,
+                            &chat_request,
+                            log_path,
+                            &mut request_guard,
+                            &trace_id,
+                            &active_handle,
+                            client_tool.clone(),
+                            err,
+                        );
+                    }
+                }
+            }
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_response(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &chat_response,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone())
+            .with_memory(
+                memory_context
+                    .as_ref()
+                    .map(|memory| (&memory.context, &memory.injection)),
+                None,
+            );
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+            request_guard.complete();
+
+            // Verbatim relay (decision D2, Req 2.1): a stashed upstream
+            // Gemini body is emitted unchanged, including fields the
+            // gateway's own wire types do not model.
+            if let Some(raw) = chat_response
+                .extra
+                .get(crate::gemini::passthrough::VERBATIM_RESPONSE_KEY)
+            {
+                let mut http = Json(&raw).into_response();
+                attach_trace_id_header(&mut http, &trace_id);
+                // Verbatim relay: routing resolved before headers —
+                // rows + 1 for the terminal successful send.
+                insert_attempt_count_header(
+                    &mut http,
+                    attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+                );
+                return http;
+            }
+
+            let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
+                request_model: model,
+            };
+            let response = crate::gemini::synthesize_response::synthesize_gemini_response(
+                &chat_response,
+                &synthesis_ctx,
+            );
+// Cache write (Req 6.5): mirror the chat handler's gating — only
+// responses safe to replay (`should_cache_response`) on an eligible
+// translated request are stored, keyed on the translated chat form so
+// both surfaces share one entry. The verbatim-passthrough arm above
+// intentionally never writes: its body is a native Gemini payload,
+// not a chat response the chat path could replay.
+if crate::router::router::Router::should_cache_response(&chat_response) {
+                let response_json = serde_json::to_string(&chat_response).unwrap_or_default();
+                if !response_json.is_empty() {
+                    state.exact_cache.set(&chat_request, response_json);
+                }
+            }
+            let mut http = Json(&response).into_response();
+            attach_trace_id_header(&mut http, &trace_id);
+            insert_attempt_count_header(
+                &mut http,
+                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+            );
+            http
+        }
+        Err(err) => {
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_error(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &err,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone());
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+            request_guard.complete();
+            let mut response = gemini_gateway_error_response(&err);
+            insert_attempt_count_header(
+                &mut response,
+                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+            );
+            response
+        }
+    }
+}
+
+/// Streaming streamGenerateContent path: buffered dispatch through the
+/// existing streaming pipeline, chat deltas fed into
+/// [`crate::gemini::synthesize_stream::GeminiStreamAssembler`], SSE comment
+/// heartbeats while silent, no `[DONE]` sentinel; verbatim SSE relay when
+/// the stash key is present.
+#[allow(clippy::too_many_arguments)]
+async fn gemini_generate_stream(
+    state: AppState,
+    model: &str,
+    mut chat_request: OpenAIRequest,
+    raw_body: serde_json::Value,
+    trace_id: String,
+    log_path: &'static str,
+    virtual_key_id: Option<String>,
+    headers: HeaderMap,
+    memory_mode: MemoryMode,
+    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+) -> Response {
+    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+    let streaming_config = state
+        .config
+        .read()
+        .await
+        .streaming
+        .clone()
+        .unwrap_or_default();
+
+    state.metrics.start_request();
+    let start = std::time::Instant::now();
+    let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+    let active_handle = state.active_requests.register(build_active_request_info(
+        &trace_id,
+        model,
+        Some(&owner_id),
+        crate::active_requests::RequestKind::Chat,
+    ));
+    let mut request_guard = RequestCompleteGuard::new(
+        state.metrics.clone(),
+        start,
+        Some((state.active_requests.clone(), trace_id.clone())),
+    )
+    .with_abandon_logger(
+        AbandonLogger::new(&state, &active_handle).with_client_tool(client_tool.clone()),
+    )
+    .with_inbound_telemetry(inbound_telemetry.clone())
+    .with_telemetry(
+        state.telemetry_exporter.clone(),
+        state.telemetry_snapshot.clone(),
+    );
+
+    let guardrail_engine = state.guardrail_engine.read().await.clone();
+
+    // Guardrail pre-call parity (Req 6.1): terminal outcomes return a
+    // Gemini-shaped JSON error before any SSE byte is written.
+    let mut guardrail_ctx = guardrail_engine
+        .as_ref()
+        .map(|e| e.new_context())
+        .unwrap_or_default();
+    let selector = BindingSelector::new(
+        virtual_key_id.clone(),
+        Some(chat_request.model.clone()),
+        Some(log_path.to_string()),
+    );
+    let mut post_call_forces_buffered = false;
+    if let Some(engine) = guardrail_engine.as_ref() {
+        let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+            Some(&active_handle),
+            crate::active_requests::StallReason::GuardrailScan,
+        );
+        match engine
+            .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+            .await
+        {
+            PreCallOutcome::Proceed => {}
+            PreCallOutcome::Block(block) => {
+                let err = GatewayError::GuardrailPolicyViolation {
+                    category: block.entity_label,
+                };
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+            PreCallOutcome::InvalidAction => {
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    GatewayError::GuardrailInvalidAction,
+                );
+            }
+            PreCallOutcome::Timeout => {
+                let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+            PreCallOutcome::ServiceFailure => {
+                let err =
+                    GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+        }
+
+        // Mirror the chat streaming handler's buffering force.
+        let post_call_bound = engine
+            .resolver()
+            .resolve(&selector)
+            .iter()
+            .any(|s| matches!(s.phase, StagePhase::PostCall | StagePhase::ToolCall));
+        post_call_forces_buffered = post_call_bound || !guardrail_ctx.is_empty();
+    }
+
+    // Memory injection + context-overflow compression (Req 6.1 parity).
+    chat_request = state.router.prepare_post_truncation_request(&chat_request);
+    let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+        Some(&active_handle),
+        crate::active_requests::StallReason::MemoryRecall,
+    );
+    let memory_context = preprocess_memory_request(
+        &state,
+        &mut chat_request,
+        virtual_key_id.as_deref(),
+        memory_mode,
+    )
+    .await;
+    drop(memory_stall);
+
+    // Input-side usage estimate (Req 2.1): tokenizer estimate on the
+    // translated request, seeding the final chunk's usageMetadata when
+    // the provider reports none.
+    let input_usage = gemini_input_usage_estimate(&chat_request);
+
+    let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+    let result = if post_call_forces_buffered {
+        passthrough_scope
+            .scope(async {
+                state
+                    .router
+                    .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+                    .await
+                    .map(StreamingResponse::Buffered)
+            })
+            .await
+    } else {
+        passthrough_scope
+            .scope(async {
+                state
+                    .router
+                    .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+                    .await
+            })
+            .await
+    };
+
+    match result {
+        Ok(StreamingResponse::Buffered(mut chat_response)) => {
+            // Post-call guardrail parity (Req 6.1) when the pipeline forced
+            // buffered dispatch.
+            if let Some(engine) = guardrail_engine.as_ref() {
+                if post_call_forces_buffered {
+                    let tool_ctx = tool_context(&chat_request, &chat_response);
+                    let _review_stall =
+                        crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+                            Some(&active_handle),
+                            crate::active_requests::StallReason::GuardrailReview,
+                        );
+                    let (post_outcome, refusal_decision) = engine
+                        .run_post_call(
+                            &mut chat_response,
+                            &selector,
+                            &mut guardrail_ctx,
+                            &trace_id,
+                            &tool_ctx,
+                        )
+                        .await;
+                    drop(_review_stall);
+                    match post_outcome {
+                        PostCallOutcome::Proceed | PostCallOutcome::Replaced => {
+                            if !matches!(post_outcome, PostCallOutcome::Replaced)
+                                && matches!(refusal_decision, RefusalDecision::Refusal(_))
+                            {
+                                engine.reinject_response(&mut chat_response, &guardrail_ctx);
+                            }
+                        }
+                        PostCallOutcome::Block(block) => {
+                            let err = GatewayError::GuardrailPolicyViolation {
+                                category: block.entity_label,
+                            };
+                            return gemini_guardrail_error_response(
+                                &state,
+                                &chat_request,
+                                log_path,
+                                &mut request_guard,
+                                &trace_id,
+                                &active_handle,
+                                client_tool.clone(),
+                                err,
+                            );
+                        }
+                        PostCallOutcome::ServiceFailure => {
+                            let err = GatewayError::GuardrailUnavailable(
+                                "guardrail service unavailable".to_string(),
+                            );
+                            return gemini_guardrail_error_response(
+                                &state,
+                                &chat_request,
+                                log_path,
+                                &mut request_guard,
+                                &trace_id,
+                                &active_handle,
+                                client_tool.clone(),
+                                err,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Verbatim SSE relay (decision D2, Req 2.1): the stashed
+            // upstream Gemini SSE text is replayed frame-for-frame.
+            if let Some(raw_sse) = chat_response
+                .extra
+                .get(crate::gemini::passthrough::VERBATIM_SSE_KEY)
+                .and_then(|v| v.as_str())
+            {
+                let duration_ms =
+                    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let log_context = RequestLogContext::from_response(
+                    &chat_request,
+                    trace_id.clone(),
+                    duration_ms,
+                    &chat_response,
+                )
+                .with_gemini_protocol(log_path)
+                .with_client_tool(client_tool.clone())
+                .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
+                .with_memory(
+                    memory_context
+                        .as_ref()
+                        .map(|memory| (&memory.context, &memory.injection)),
+                    None,
+                );
+                log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+                request_guard.complete();
+
+                let text = raw_sse.to_string();
+                let stream = async_stream::stream! {
+                    for (event, data) in
+                        crate::gemini::passthrough::sse_relay_frames(&text)
+                    {
+                        // Event-less upstream frames relay as data-only
+                        // frames (empty name → no `event:` field emitted).
+                        let mut frame = Event::default().data(data);
+                        if !event.is_empty() {
+                            frame = frame.event(event);
+                        }
+                        yield Ok::<_, Infallible>(frame);
+                    }
+                };
+                let mut sse = Sse::new(stream)
+                    .keep_alive(build_keepalive(&streaming_config))
+                    .into_response();
+                attach_trace_id_header(&mut sse, &trace_id);
+                insert_attempt_count_header(
+                    &mut sse,
+                    attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+                );
+                return sse;
+            }
+
+            // Synthesized replay: convert the buffered response into chat
+            // streaming chunks, then feed the Gemini assembler.
+            let chunks = streaming_chunks_from_response(&chat_response);
+            let response_usage = chat_response.usage.clone();
+            let finish_reason = chat_response
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.clone());
+
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_response(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &chat_response,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone())
+            .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
+            .with_memory(
+                memory_context
+                    .as_ref()
+                    .map(|memory| (&memory.context, &memory.injection)),
+                None,
+            );
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+            request_guard.complete();
+
+            let stream = gemini_replay_stream(
+                model,
+                chunks,
+                finish_reason,
+                response_usage,
+                input_usage,
+            );
+            let mut sse = Sse::new(stream)
+                .keep_alive(build_keepalive(&streaming_config))
+                .into_response();
+            attach_trace_id_header(&mut sse, &trace_id);
+            insert_attempt_count_header(
+                &mut sse,
+                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+            );
+            sse
+        }
+        Ok(StreamingResponse::PassThrough {
+            byte_stream,
+            provider,
+            model: responded_model,
+            compression,
+            concurrency_permit: _,
+            smart_routing: _,
+        }) => {
+            let stream_trace_id = trace_id.clone();
+            let (stream_inbound_telemetry, _stream_emission) = {
+                let (inbound, emission) = request_guard.inbound_and_emission();
+                (inbound.cloned(), emission)
+            };
+let passthrough_attempt_rows = active_handle.attempt_rows_total();
+let ping_interval = keep_alive_ping_interval(&streaming_config);
+let input_token_estimate = input_usage.prompt_token_count;
+let stream_model = model.to_string();
+let stream_log_path = log_path;
+let stream = async_stream::stream! {
+let mut _guard = request_guard;
+let mut assembler = crate::gemini::synthesize_stream::GeminiStreamAssembler::new(
+&stream_model,
+None,
+input_usage,
+);
+                let mut buffer: Vec<u8> = Vec::new();
+                let mut bytes_stream = byte_stream.bytes_stream();
+                let mut final_usage: Option<crate::models::openai::Usage> = None;
+                let mut finish_reason: Option<String> = None;
+                let mut stream_error: Option<GatewayError> = None;
+                // Req 2.4: liveness during silent dispatch is an SSE
+                // comment heartbeat (`: keepalive`), emitted on every
+                // keep-alive interval elapsed with no upstream bytes.
+                let mut last_emit = std::time::Instant::now();
+                loop {
+                    let chunk_result =
+                        match tokio::time::timeout(ping_interval, bytes_stream.next()).await {
+                            Ok(chunk_result) => chunk_result,
+                            Err(_) => {
+                                if last_emit.elapsed() >= ping_interval {
+                                    last_emit = std::time::Instant::now();
+                                    yield Ok::<_, Infallible>(
+                                        Event::default().comment("keepalive"),
+                                    );
+                                }
+                                continue;
+                            }
+                        };
+                    let Some(chunk_result) = chunk_result else {
+                        break;
+                    };
+                    let bytes = match chunk_result {
+                        Ok(b) => b,
+                        Err(e) => {
+                            stream_error = Some(GatewayError::Network(e.to_string()));
+                            break;
+                        }
+                    };
+                    last_emit = std::time::Instant::now();
+                    buffer.extend_from_slice(&bytes);
+
+                    let mut cursor = 0usize;
+                    while let Some(offset) = buffer[cursor..].iter().position(|b| *b == b'\n') {
+                        let newline_idx = cursor + offset;
+                        let line_bytes: Vec<u8> = buffer[cursor..=newline_idx].to_vec();
+                        cursor = newline_idx + 1;
+                        let raw = String::from_utf8_lossy(&line_bytes);
+                        let line = raw.trim_end_matches(|c| c == '\n' || c == '\r');
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let payload = match line.strip_prefix("data:") {
+                            Some(rest) => rest.trim_start(),
+                            None => continue,
+                        };
+                        if payload == "[DONE]" {
+                            continue;
+                        }
+                        let chunk: serde_json::Value = match serde_json::from_str(payload) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        if let Some(usage) = chunk.get("usage") {
+                            if !usage.is_null() {
+                                final_usage = serde_json::from_value(usage.clone()).ok();
+                            }
+                        }
+                        if let Some(reason) = chunk
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(|v| v.as_str())
+                        {
+                            finish_reason = Some(reason.to_string());
+                        }
+                        for delta in chat_deltas_from_chunk(&chunk) {
+                            for gemini_chunk in assembler.feed(delta) {
+                                let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+                                yield Ok::<_, Infallible>(
+                                    Event::default().data(frame.trim_end_matches('\n')),
+                                );
+                            }
+                        }
+                    }
+                }
+// Final chunk: finishReason + usageMetadata only here.
+let mut logged_usage: Option<crate::models::openai::Usage> = None;
+if stream_error.is_none() {
+let mut usage = final_usage.take();
+if let Some(usage) = usage.as_mut() {
+if usage.prompt_tokens == 0 {
+usage.prompt_tokens =
+u32::try_from(input_token_estimate).unwrap_or(u32::MAX);
+}
+}
+logged_usage = usage.clone();
+for gemini_chunk in assembler.finish(finish_reason.as_deref(), usage.as_ref()) {
+                        let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+                        yield Ok::<_, Infallible>(
+                            Event::default().data(frame.trim_end_matches('\n')),
+                        );
+                    }
+                }
+let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+let (input_tokens, output_tokens) = match (&logged_usage, &stream_error) {
+(Some(usage), None) => (usage.prompt_tokens, usage.completion_tokens),
+_ => (0, 0),
+};
+                let log_context = RequestLogContext::from_streaming_success(
+                    &chat_request,
+                    stream_trace_id.clone(),
+                    duration_ms,
+                    provider.clone(),
+                    responded_model.clone(),
+                    compression.clone(),
+                )
+.with_gemini_protocol(stream_log_path)
+.with_client_tool(client_tool.clone())
+.with_usage(input_tokens, output_tokens);
+                log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
+            };
+            let mut sse = Sse::new(stream)
+                .keep_alive(build_keepalive(&streaming_config))
+                .into_response();
+            attach_trace_id_header(&mut sse, &trace_id);
+            insert_attempt_count_header(
+                &mut sse,
+                attempt_count_header_value_from_total(passthrough_attempt_rows, false),
+            );
+            sse
+        }
+        Err(err) => {
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_error(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &err,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone());
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), inbound_telemetry.as_ref(), None);
+            request_guard.complete();
+            let mut response = gemini_gateway_error_response(&err);
+            insert_attempt_count_header(
+                &mut response,
+                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+            );
+            response
+        }
+    }
+}
+
+/// Open the Gemini passthrough scope (task 9b): first provider's resolved
+/// API key, `x-goog-user-*` headers, and the raw client body.
+async fn gemini_passthrough_scope(
+    state: &AppState,
+    raw_body: &serde_json::Value,
+    model: &str,
+    headers: &HeaderMap,
+) -> crate::gemini::passthrough::GeminiPassthroughScope {
+    let api_key = match state.router.first_provider_for_model(model).await {
+        Ok(Some((provider_cfg, _))) => provider_cfg.resolve_api_key().unwrap_or_default(),
+        _ => String::new(),
+    };
+    crate::gemini::passthrough::GeminiPassthroughScope::new(raw_body.clone(), api_key)
+        .with_user_headers(gemini_user_headers(headers))
+}
+
+/// Input-side usage estimate for the Gemini door (Req 2.1): tokenizer
+/// estimate on the translated chat request, shaped as
+/// [`crate::gemini::models::UsageMetadata`].
+fn gemini_input_usage_estimate(chat_request: &OpenAIRequest) -> crate::gemini::models::UsageMetadata {
+    let counter = crate::compression::token_counter::TokenCounter::new();
+    let input_tokens = u64::from(counter.count_request(chat_request));
+    crate::gemini::models::UsageMetadata {
+        prompt_token_count: input_tokens,
+        total_token_count: Some(input_tokens),
+        ..Default::default()
+    }
+}
+
+/// Replay a buffered chat response as Gemini SSE chunks (the synthesized
+/// counterpart of [`anthropic_replay_stream`]).
+fn gemini_replay_stream(
+    model: &str,
+    chunks: Vec<serde_json::Value>,
+    finish_reason: Option<String>,
+    usage: crate::models::openai::Usage,
+    input_usage: crate::gemini::models::UsageMetadata,
+) -> impl futures::Stream<Item = Result<Event, Infallible>> + use<> {
+    let model = model.to_string();
+    let input_token_estimate = input_usage.prompt_token_count;
+    async_stream::stream! {
+        let mut assembler = crate::gemini::synthesize_stream::GeminiStreamAssembler::new(
+            &model,
+            None,
+            input_usage,
+        );
+        for chunk in chunks {
+            for delta in chat_deltas_from_chunk(&chunk) {
+                for gemini_chunk in assembler.feed(delta) {
+                    let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+                    yield Ok::<_, Infallible>(
+                        Event::default().data(frame.trim_end_matches('\n')),
+                    );
+                }
+            }
+        }
+let mut final_usage = usage;
+if final_usage.prompt_tokens == 0 {
+    final_usage.prompt_tokens =
+        u32::try_from(input_token_estimate).unwrap_or(u32::MAX);
+}
+        for gemini_chunk in assembler.finish(finish_reason.as_deref(), Some(&final_usage)) {
+            let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+            yield Ok(Event::default().data(frame.trim_end_matches('\n')));
+        }
+    }
+}
+
+/// GET /v1beta/models — stub (task 10).
 pub async fn gemini_list_models(State(state): State<AppState>) -> Response {
- let _ = &state;
- gemini_stub_unimplemented()
+    let _ = &state;
+    gemini_stub_unimplemented()
 }
 
-/// GET /v1beta/models/{model} — stub (task 9a).
+/// GET /v1beta/models/{model} — stub (task 10).
 pub async fn gemini_get_model(
- State(state): State<AppState>,
- Path(model): Path<String>,
+    State(state): State<AppState>,
+    Path(model): Path<String>,
 ) -> Response {
- let _ = (&state, &model);
- gemini_stub_unimplemented()
+    let _ = (&state, &model);
+    gemini_stub_unimplemented()
 }
 
-/// Placeholder rejection shared by the 9a Gemini stubs: 501 with a
-/// Gemini-shaped `UNIMPLEMENTED`-style body rendered through the
-/// INVALID_ARGUMENT mapping (the door is not wired until 9b).
+/// Placeholder rejection shared by the remaining (task 10) Gemini stubs:
+/// 501 with a Gemini-shaped body.
 fn gemini_stub_unimplemented() -> Response {
- (
- StatusCode::NOT_IMPLEMENTED,
- Json(crate::gemini::errors::error_response(
- 501,
- crate::gemini::errors::google_status::INVALID_ARGUMENT,
- "Gemini front door is not implemented yet (task 9b)",
- )),
- )
- .into_response()
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(crate::gemini::errors::error_response(
+            501,
+            crate::gemini::errors::google_status::INVALID_ARGUMENT,
+            "Gemini model listing is not implemented yet (task 10)",
+        )),
+    )
+    .into_response()
 }
 
 #[cfg(test)]
@@ -17850,19 +19068,96 @@ fn map_chat_usage(usage: &serde_json::Value) -> Option<ResponsesUsage> {    let 
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    Some(ResponsesUsage {
-        input_tokens: prompt_tokens,
-        output_tokens: completion_tokens,
-        total_tokens,
-        input_tokens_details: Some(InputTokensDetails {
-            cached_tokens,
-            ..Default::default()
-        }),
-        output_tokens_details: Some(OutputTokensDetails {
-            reasoning_tokens,
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
-    }
+Some(ResponsesUsage {
+input_tokens: prompt_tokens,
+output_tokens: completion_tokens,
+total_tokens,
+input_tokens_details: Some(InputTokensDetails {
+cached_tokens,
+..Default::default()
+}),
+output_tokens_details: Some(OutputTokensDetails {
+reasoning_tokens,
+..Default::default()
+}),
+..Default::default()
+})
+}
+
+// ---------------------------------------------------------------------
+// Gemini front door handler tests (task 9b)
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod gemini_door_tests {
+use super::{
+gemini_invalid_request, gemini_not_found, gemini_split_model_action,
+gemini_user_headers, gemini_input_usage_estimate,
+};
+
+#[test]
+fn gemini_split_model_action_splits_on_last_colon() {
+assert_eq!(
+gemini_split_model_action("gemini-2.5-pro:generateContent"),
+Some(("gemini-2.5-pro", "generateContent"))
+);
+// Models containing ':' split on the LAST ':' only.
+assert_eq!(
+gemini_split_model_action("custom:model:generateContent"),
+Some(("custom:model", "generateContent"))
+);
+assert_eq!(
+gemini_split_model_action("m:streamGenerateContent"),
+Some(("m", "streamGenerateContent"))
+);
+assert_eq!(
+gemini_split_model_action("m:countTokens"),
+Some(("m", "countTokens"))
+);
+// No ':' at all: not a valid action segment.
+assert_eq!(gemini_split_model_action("just-a-model"), None);
+}
+
+#[test]
+fn gemini_invalid_request_returns_400_invalid_argument_envelope() {
+let response = gemini_invalid_request("safetySettings is not supported");
+assert_eq!(response.status(), 400);
+}
+
+#[test]
+fn gemini_not_found_returns_404_not_found_envelope() {
+let response = gemini_not_found("model: nope was not found");
+assert_eq!(response.status(), 404);
+}
+
+#[test]
+fn gemini_user_headers_collects_only_x_goog_user_headers() {
+use axum::http::HeaderMap;
+let mut headers = HeaderMap::new();
+headers.insert("x-goog-user-project", "proj-1".parse().unwrap());
+headers.insert("x-goog-user-token", "tok".parse().unwrap());
+headers.insert("x-goog-api-key", "vk_1".parse().unwrap());
+headers.insert("content-type", "application/json".parse().unwrap());
+let collected = gemini_user_headers(&headers);
+assert_eq!(collected.get("x-goog-user-project"), Some(&"proj-1".to_string()));
+assert_eq!(collected.get("x-goog-user-token"), Some(&"tok".to_string()));
+assert!(!collected.contains_key("x-goog-api-key"));
+assert!(!collected.contains_key("content-type"));
+}
+
+#[test]
+fn gemini_input_usage_estimate_counts_translated_request() {
+let request: crate::models::openai::OpenAIRequest = serde_json::from_value(
+serde_json::json!({
+"model": "gpt-4",
+"messages": [{ "role": "user", "content": "Count my tokens please" }]
+}),
+)
+.unwrap();
+let estimate = gemini_input_usage_estimate(&request);
+assert!(estimate.prompt_token_count > 0);
+assert_eq!(estimate.total_token_count, Some(estimate.prompt_token_count));
+assert_eq!(estimate.candidates_token_count, None);
+}
+}
 

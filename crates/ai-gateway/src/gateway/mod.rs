@@ -2720,7 +2720,8 @@ assert_eq!(json["error"]["type"], "invalid_request_error", "{uri}");
 /// the listing and single-model GET routes must not be shadowed by the
 /// action route, and the action route must capture
 /// `model:generateContent` (with query strings still hitting the route —
-/// path-only matching). Handlers are 9a stubs returning 501.
+/// path-only matching). POST actions run the real 9b handler family:
+/// an unknown model returns the 404 Gemini envelope (NOT_FOUND).
 #[tokio::test]
 async fn gemini_front_door_routes_are_registered_and_not_shadowed() {
 let server = GatewayServer::new(minimal_config(), None).await.unwrap();
@@ -2739,7 +2740,8 @@ let response = app.clone().oneshot(request).await.unwrap();
 assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
 
 // POST action route: `model:generateContent` captured (query string
-// variants still hit the same route — path-only matching).
+// variants still hit the same route — path-only matching); the 9b
+// handler answers with the Gemini 404 envelope for the unknown model.
 for uri in [
 "/v1beta/models/gemini-2.5-pro:generateContent",
 "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
@@ -2754,7 +2756,13 @@ let request = Request::builder()
 .body(Body::from("{}"))
 .unwrap();
 let response = app.clone().oneshot(request).await.unwrap();
-assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{uri}");
+assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+.await
+.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert_eq!(json["error"]["code"], 404, "{uri}");
+assert_eq!(json["error"]["status"], "NOT_FOUND", "{uri}");
 }
 
 // Cross-method discipline: GET on the action path goes to the model-get
