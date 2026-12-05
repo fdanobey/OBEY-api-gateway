@@ -22,7 +22,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // ---------------------------------------------------------------------------
@@ -95,15 +95,18 @@ async fn sse_upstream(body: String) -> MockServer {
 }
 
 /// Mount a wiremock upstream returning an SSE body on the Gemini v1beta
-/// buffered passthrough path. The Gemini door forces buffered dispatch for
-/// streaming clients (is_gemini gate in `route_request_streaming`), and the
-/// buffered passthrough arm's `stream` flag is false, so the upstream action
-/// is always `:generateContent`; the verbatim SSE relay fires when the
-/// upstream body is SSE-shaped regardless of the action.
+/// streaming passthrough path. The Gemini door preserves `stream = true`
+/// through the router seam (the seam selects the upstream action from the
+/// request's stream flag), so a `:streamGenerateContent?alt=sse` client
+/// request posts the SSE action upstream; the buffered passthrough stashes
+/// the verbatim SSE wire and the relay arm replays it byte-for-byte.
 async fn gemini_sse_upstream(model: &str, body: String) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path(format!("/v1beta/models/{model}:generateContent")))
+        .and(path(format!(
+            "/v1beta/models/{model}:streamGenerateContent"
+        )))
+        .and(query_param("alt", "sse"))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
@@ -280,18 +283,9 @@ async fn sse_framing_data_only_frames_no_done_sentinel() {
 
 // ---------------------------------------------------------------------------
 // 2. finishReason + usageMetadata on final chunk only
-//
-// IGNORED: the synthesized (non-passthrough) streaming path in
-// `gemini_generate_stream` / `gemini_replay_stream` wraps the already
-// `data:`-prefixed `sse_frame` output in another axum `Event::data`, so the
-// client sees `data: data: {json}` and `sse_data_frames` cannot parse the
-// payloads. This is a task-9b implementation defect (the Anthropic replay
-// emits bare JSON payloads; the Gemini replay emits full frames). Unignore
-// once the replay emits bare payloads.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "blocked by task-9b defect: synthetic Gemini streaming path double-prefixes SSE frames with `data: `"]
 async fn finish_reason_appears_on_final_chunk_only() {
     let body = [
         chat_chunk(json!({ "role": "assistant", "content": "" }), None),
@@ -508,15 +502,9 @@ async fn mid_stream_client_disconnect_writes_outcome_row() {
 
 // ---------------------------------------------------------------------------
 // 6. Pre-content failover transparency
-//
-// IGNORED: the fallback's stream is synthesized through the same task-9b
-// double-`data:`-prefix defect as `finish_reason_appears_on_final_chunk_only`,
-// so the client-visible payload text cannot be parsed as Gemini chunk JSON.
-// Unignore together with that test once the replay emits bare payloads.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "blocked by task-9b defect: synthetic Gemini streaming path double-prefixes SSE frames with `data: `"]
 async fn pre_content_failover_transparent() {
     // Primary always 500s at TTFB; fallback serves the full stream.
     let primary = MockServer::start().await;

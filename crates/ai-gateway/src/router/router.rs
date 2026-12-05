@@ -356,6 +356,12 @@ struct GeminiDispatchClient {
     http_client: reqwest::Client,
     base_url: String,
     name: String,
+    /// THIS provider's resolved API key. The passthrough arm must always
+    /// send `self.api_key` (per-attempt credential): the task-local context
+    /// stashes the FIRST dispatch's key, so reading `ctx.api_key` after a
+    /// failover to a different gemini provider would leak provider A's key
+    /// to provider B.
+    api_key: String,
     custom_headers: std::collections::HashMap<String, String>,
 }
 
@@ -375,7 +381,7 @@ impl GeminiDispatchClient {
         let adapter = crate::providers::gemini::GeminiProvider::new(
             name.clone(),
             base_url.clone(),
-            api_key,
+            api_key.clone(),
             max_connections,
             timeout_seconds,
             custom_headers.clone(),
@@ -399,6 +405,7 @@ impl GeminiDispatchClient {
             http_client,
             base_url,
             name,
+            api_key,
             custom_headers,
         })
     }
@@ -415,11 +422,97 @@ impl GeminiDispatchClient {
         }
     }
 
+    /// Percent-encode a single URL path segment (the model name). RFC 3986
+    /// unreserved characters and the sub-delims that appear in model ids
+    /// pass through; everything else (spaces, `?`, `#`, `/`, `:`, `%`,
+    /// non-ASCII, control bytes) is `%XX`-encoded so the `:action` suffix
+    /// stays parseable and path traversal via `/` or `?` is impossible.
+    fn encode_model_path_segment(model: &str) -> String {
+        let mut out = String::with_capacity(model.len());
+        for byte in model.bytes() {
+            match byte {
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'=' => out.push(byte as char),
+                _ => out.push_str(&format!("%{:02X}", byte)),
+            }
+        }
+        out
+    }
+
+    /// Read an upstream passthrough body incrementally under the wire cap
+    /// (Req 7.4, mirroring the Anthropic `read_passthrough_wire` abort
+    /// semantics): a runaway upstream body must fail with
+    /// `GuardrailUnavailable`, not grow the buffer without bound. Raw bytes
+    /// are accumulated and UTF-8 decoded once over the assembled buffer so
+    /// a multi-byte char split across chunk boundaries is never corrupted.
+    async fn read_wire_capped(
+        response: reqwest::Response,
+        provider_name: &str,
+        url: &str,
+    ) -> Result<String, GatewayError> {
+        use futures::StreamExt;
+        let cap_bytes = crate::gemini::passthrough::GEMINI_PASSTHROUGH_WIRE_CAP_BYTES;
+        let chunk_timeout = std::time::Duration::from_secs(
+            crate::config::StreamingConfig::default().chunk_timeout_seconds,
+        );
+        let mut stream = response.bytes_stream();
+        let mut wire: Vec<u8> = Vec::new();
+        loop {
+            let next = tokio::time::timeout(chunk_timeout, stream.next())
+                .await
+                .map_err(|_| {
+                    tracing::warn!(
+                        provider = %provider_name,
+                        %url,
+                        "Gemini passthrough: chunk timeout while buffering upstream wire"
+                    );
+                    GatewayError::ChunkTimeout(chunk_timeout.as_secs())
+                })?;
+            let Some(chunk) = next else { break };
+            let chunk = chunk.map_err(|error| {
+                GatewayError::Network(format!("Gemini passthrough stream: {}", error))
+            })?;
+            if wire.len().saturating_add(chunk.len()) > cap_bytes {
+                tracing::warn!(
+                    provider = %provider_name,
+                    %url,
+                    cap = cap_bytes,
+                    "Gemini passthrough: buffered wire exceeded cap, aborting"
+                );
+                return Err(GatewayError::GuardrailUnavailable(format!(
+                    "Gemini passthrough buffered wire exceeded the {} byte limit",
+                    cap_bytes
+                )));
+            }
+            wire.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&wire).into_owned())
+    }
+
     /// Native Gemini passthrough (Req 7.1–7.4, mirroring the Anthropic
     /// decision D2 contract): forward `ctx.body` serialized to JSON
-    /// unchanged, model in URL path only, `x-goog-api-key` = the PROVIDER's
-    /// resolved key (never the gateway/vk credential), and relay the
-    /// upstream error body byte-for-byte (status preserved, no re-wrap).
+    /// unchanged, model in URL path only (percent-encoded), `x-goog-api-key`
+    /// = THIS client's resolved provider key (never the ctx-stashed first
+    /// attempt key, never the gateway/vk credential), `x-goog-user-*` client
+    /// metadata headers forwarded after the gateway-controlled ones, and
+    /// relay the upstream error body byte-for-byte (status preserved, no
+    /// re-wrap; the `HTTP {status}: ` message prefix carries the status).
     async fn passthrough_completion(
         &self,
         ctx: crate::gemini::passthrough::GeminiPassthroughContext,
@@ -431,15 +524,26 @@ impl GeminiDispatchClient {
         } else {
             "generateContent"
         };
-        let url = format!("{}/v1beta/models/{}:{}", self.base_url, request.model, action);
+        let url = format!(
+            "{}/v1beta/models/{}:{}",
+            self.base_url,
+            Self::encode_model_path_segment(&request.model),
+            action
+        );
+        // Auth first, then gateway-controlled headers, then the client's
+        // x-goog-user-* metadata LAST so client headers can ride along but
+        // can never override the auth or content-type the gateway set.
         let mut request_builder = self
             .http_client
             .post(&url)
-            .header("x-goog-api-key", &ctx.api_key)
+            .header("x-goog-api-key", &self.api_key)
             .header("Content-Type", "application/json");
         for (key, value) in &self.custom_headers {
             request_builder =
                 request_builder.header(key.as_str(), Self::resolve_header_value(value));
+        }
+        for (key, value) in &ctx.user_headers {
+            request_builder = request_builder.header(key.as_str(), value.as_str());
         }
         let response = request_builder.json(&ctx.body).send().await.map_err(|error| {
             tracing::warn!(
@@ -455,14 +559,20 @@ impl GeminiDispatchClient {
             // Byte-for-byte upstream Google-RPC error relay: the raw body
             // text (NOT re-wrapped, status preserved) travels inside the
             // error message exactly as the Bedrock/Anthropic passthrough
-            // error relay does; the handler family (task 9b) strips the
-            // `HTTP {status}: ` prefix to recover the verbatim body.
+            // error relay does; the handler family strips the
+            // `HTTP {status}: ` prefix to recover the verbatim body. The
+            // CONSOLE log is redacted + excerpted (300 chars, the
+            // provider_error convention) so key material can never reach
+            // the log sink; the relayed message itself stays raw.
             let text = response.text().await.unwrap_or_default();
             tracing::warn!(
                 provider = %self.name,
                 %url,
                 status = status.as_u16(),
-                upstream_body = %text,
+                upstream_body = %crate::security::redact::redact_secrets(&text)
+                    .chars()
+                    .take(300)
+                    .collect::<String>(),
                 "Gemini passthrough: rejected by upstream"
             );
             return Err(GatewayError::Provider {
@@ -471,9 +581,7 @@ impl GeminiDispatchClient {
                 status_code: Some(status.as_u16()),
             });
         }
-        let body_text = response.text().await.map_err(|error| {
-            GatewayError::Network(format!("Failed to read Gemini passthrough body: {}", error))
-        })?;
+        let body_text = Self::read_wire_capped(response, &self.name, &url).await?;
         tracing::debug!(
             provider = %self.name,
             %url,
@@ -12300,8 +12408,21 @@ outgoing
 .retain(|key, _| !GEMINI_DROPPED.contains(&key.as_str()));
 before - outgoing.extra.len()
 }
-            // Other provider types pass through unmodified
-            _ => 0,
+        // Other provider types pass through unmodified — except the
+        // Gemini-door-carried sampling key: `top_k` rides `extra` only
+        // because the Gemini translator emits it (Gemini `topK` has no
+        // Chat Completions field). A non-Gemini target has no consumer
+        // for it, and leaving it in the body sends an unknown field to
+        // providers that reject those (Req 4.4: carried for
+        // Gemini-family upstreams, dropped on other providers).
+        _ => {
+            const GEMINI_DOOR_CARRIED: &[&str] = &["top_k"];
+            let before = outgoing.extra.len();
+            outgoing
+                .extra
+                .retain(|key, _| !GEMINI_DOOR_CARRIED.contains(&key.as_str()));
+            before - outgoing.extra.len()
+        }
         }
     }
 
@@ -23667,11 +23788,316 @@ assert!(
 detail.contains("HTTP 400"),
 "status must be preserved in the relayed error: {detail}"
 );
-assert!(
-detail.contains(&upstream_error_body.to_string()),
-"upstream Google-RPC body must be relayed byte-for-byte: {detail}"
-);
-server.verify().await;
+    assert!(
+        detail.contains(&upstream_error_body.to_string()),
+        "upstream Google-RPC body must be relayed byte-for-byte: {detail}"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn gemini_passthrough_failover_sends_each_provider_its_own_key() {
+    use wiremock::matchers::{body_json, header, method, path};
+
+    // Two gemini providers, each pinned to its own wiremock upstream with
+    // its OWN key. Provider A (priority 1) is health-wired to reject with
+    // a failover-class 429 so the dispatch fails over to provider B; the
+    // ctx stashes A's key (the first provider the handler resolved), so a
+    // seam reading ctx.api_key would send A's key to B's upstream.
+    let server_a = wiremock::MockServer::start().await;
+    let server_b = wiremock::MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&server_a)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+        .and(body_json(&serde_json::json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "Hello" }] }],
+        })))
+        .and(header("x-goog-api-key", "PROVIDER-KEY-B"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "Hi from B" }] },
+                "finishReason": "STOP",
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 1,
+                "candidatesTokenCount": 1,
+                "totalTokenCount": 2,
+            },
+        })))
+        .mount(&server_b)
+        .await;
+
+let mut config = create_test_config();
+// Failover immediately: no same-provider retries, no backoff wait.
+config.retry.max_retries_per_provider = 0;
+config.retry.backoff_sequence_seconds = vec![0];
+let mut provider_a = test_provider("gemini-prov-a", server_a.uri());
+provider_a.provider_type = "gemini".to_string();
+provider_a.resolved_api_key = Some("PROVIDER-KEY-A".to_string());
+let mut provider_b = test_provider("gemini-prov-b", server_b.uri());
+provider_b.provider_type = "gemini".to_string();
+provider_b.resolved_api_key = Some("PROVIDER-KEY-B".to_string());
+    config.providers = vec![provider_a, provider_b];
+    config.model_groups = vec![test_group(vec![
+        test_model_named("gemini-prov-a", "gemini-2.5-flash", 1),
+        test_model_named("gemini-prov-b", "gemini-2.5-flash", 2),
+    ])];
+    let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+    let request = OpenAIRequest {
+        model: "test-group".to_string(),
+        messages: vec![Message {
+            role: "user".to_string(),
+            content: serde_json::json!("Hello"),
+            extra: Default::default(),
+        }],
+        stream: false,
+        temperature: None,
+        max_tokens: None,
+        extra: Default::default(),
+    };
+
+    // The ctx key is provider A's (the first resolved provider).
+    let response = crate::gemini::passthrough::GeminiPassthroughScope::new(
+        serde_json::json!({ "contents": [{ "role": "user", "parts": [{ "text": "Hello" }] }] }),
+        "PROVIDER-KEY-A".to_string(),
+    )
+    .scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+    .await
+    .expect("failover to provider B must succeed");
+    assert_eq!(
+        response.choices[0].message.content,
+        serde_json::json!("Hi from B")
+    );
+    // Both upstreams were hit (A rejected, B answered) and B received ITS
+    // OWN key — the header matcher above already enforces that; verify()
+    // asserts the mock expectations (A's key never matched on B).
+    server_a.verify().await;
+    server_b.verify().await;
+}
+
+#[tokio::test]
+async fn gemini_passthrough_forwards_user_headers_after_gateway_auth() {
+    use std::collections::HashMap;
+    use wiremock::matchers::{body_json, header, method, path};
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+        .and(body_json(&serde_json::json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "Hello" }] }],
+        })))
+        .and(header("x-goog-api-key", "PROVIDER-KEY-xyz"))
+        .and(header("x-goog-user-project", "proj-42"))
+        .and(header("x-goog-user-request-reason", "client-metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "Hi there" }] },
+                "finishReason": "STOP",
+            }],
+        })))
+        .mount(&server)
+        .await;
+
+    let (router, request) = gemini_router_fixture(&server);
+    let mut user_headers = HashMap::new();
+    user_headers.insert(
+        "x-goog-user-project".to_string(),
+        "proj-42".to_string(),
+    );
+    user_headers.insert(
+        "x-goog-user-request-reason".to_string(),
+        "client-metadata".to_string(),
+    );
+    let response = crate::gemini::passthrough::GeminiPassthroughScope::new(
+        serde_json::json!({ "contents": [{ "role": "user", "parts": [{ "text": "Hello" }] }] }),
+        "PROVIDER-KEY-xyz".to_string(),
+    )
+    .with_user_headers(user_headers)
+    .scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+    .await
+    .expect("gemini passthrough dispatch should succeed");
+    assert_eq!(
+        response.choices[0].message.content,
+        serde_json::json!("Hi there")
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn gemini_passthrough_percent_encodes_model_path_segment() {
+    use wiremock::matchers::{method, path};
+
+    // A model id with path-unsafe characters (`/`, `?`, `#`, space) must
+    // never reach the upstream raw: `/` would inject path segments and `?`
+    // would start the query string.
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/v1beta/models/gemini-2.5%20flash%2Fpreview%3Fx=1%23:generateContent",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "ok" }] },
+                "finishReason": "STOP",
+            }],
+        })))
+        .mount(&server)
+        .await;
+
+    let mut config = create_test_config();
+    let mut provider = test_provider("gemini-prov", server.uri());
+    provider.provider_type = "gemini".to_string();
+    provider.resolved_api_key = Some("PROVIDER-KEY-xyz".to_string());
+    config.providers = vec![provider];
+    config.model_groups = vec![test_group(vec![test_model_named(
+        "gemini-prov",
+        "gemini-2.5 flash/preview?x=1#",
+        1,
+    )])];
+    let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+    let request = OpenAIRequest {
+        model: "test-group".to_string(),
+        messages: vec![Message {
+            role: "user".to_string(),
+            content: serde_json::json!("Hello"),
+            extra: Default::default(),
+        }],
+        stream: false,
+        temperature: None,
+        max_tokens: None,
+        extra: Default::default(),
+    };
+
+    let response = crate::gemini::passthrough::GeminiPassthroughScope::new(
+        serde_json::json!({ "contents": [] }),
+        "PROVIDER-KEY-xyz".to_string(),
+    )
+    .scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+    .await
+    .expect("encoded model path must reach upstream");
+    assert_eq!(response.choices[0].message.content, serde_json::json!("ok"));
+    server.verify().await;
+}
+
+#[test]
+fn gemini_encode_model_path_segment_matrix() {
+    // Unreserved + sub-delims pass through untouched.
+    assert_eq!(
+        GeminiDispatchClient::encode_model_path_segment("gemini-2.5-flash"),
+        "gemini-2.5-flash"
+    );
+    assert_eq!(
+        GeminiDispatchClient::encode_model_path_segment("model.v2_beta~"),
+        "model.v2_beta~"
+    );
+    // Path/query/fragment/percent/control bytes are percent-encoded.
+    assert_eq!(
+        GeminiDispatchClient::encode_model_path_segment("a/b"),
+        "a%2Fb"
+    );
+    assert_eq!(
+        GeminiDispatchClient::encode_model_path_segment("a?b"),
+        "a%3Fb"
+    );
+    assert_eq!(
+        GeminiDispatchClient::encode_model_path_segment("a#b"),
+        "a%23b"
+    );
+    assert_eq!(
+        GeminiDispatchClient::encode_model_path_segment("a b"),
+        "a%20b"
+    );
+    assert_eq!(
+        GeminiDispatchClient::encode_model_path_segment("a%b"),
+        "a%25b"
+    );
+    assert_eq!(
+        GeminiDispatchClient::encode_model_path_segment("a:b"),
+        "a%3Ab"
+    );
+}
+
+#[tokio::test]
+async fn gemini_passthrough_aborts_when_wire_exceeds_cap() {
+    use wiremock::matchers::{method, path};
+
+    // Req 7.4: a runaway upstream body must fail (GuardrailUnavailable
+    // cap abort), never grow the read buffer without bound.
+    let server = wiremock::MockServer::start().await;
+    let oversized = "x".repeat(crate::gemini::passthrough::GEMINI_PASSTHROUGH_WIRE_CAP_BYTES + 1);
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversized))
+        .mount(&server)
+        .await;
+
+    let (router, request) = gemini_router_fixture(&server);
+    let error = crate::gemini::passthrough::GeminiPassthroughScope::new(
+        serde_json::json!({ "contents": [] }),
+        "PROVIDER-KEY-xyz".to_string(),
+    )
+    .scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+    .await
+    .expect_err("oversized wire must abort the attempt");
+
+    let matches_cap = match &error {
+        GatewayError::GuardrailUnavailable(message) => {
+            message.contains("exceeded the")
+                && message.contains(
+                    crate::gemini::passthrough::GEMINI_PASSTHROUGH_WIRE_CAP_BYTES.to_string()
+                        .as_str(),
+                )
+        }
+        // Failover may wrap the attempt error; the detail still names the
+        // cap so the class is identifiable.
+        GatewayError::AllProvidersFailed(detail) => {
+            detail.to_string().contains("exceeded the")
+        }
+        other => panic!("expected GuardrailUnavailable cap abort, got {other:?}"),
+    };
+    assert!(matches_cap, "cap abort class must be preserved: {error:?}");
+    server.verify().await;
+}
+
+#[test]
+fn gemini_sanitize_drops_top_k_for_non_gemini_targets() {
+    // Req 4.4: `top_k` rides extra only for Gemini-family upstreams
+    // (translate_chat_to_gemini consumes it); other providers must never
+    // receive it.
+    let mut request = compression_request(false);
+    request.extra.insert("top_k".to_string(), serde_json::json!(40));
+    request.extra.insert("top_p".to_string(), serde_json::json!(0.9));
+
+    let stripped_openai = Router::sanitize_request_for_provider(&mut request.clone(), "openai");
+    assert_eq!(stripped_openai, 1, "top_k must drop for openai targets");
+    assert!(
+        request.extra.contains_key("top_p"),
+        "ordinary chat keys are untouched by the non-gemini gemini-door strip"
+    );
+
+    let mut bedrock_request = compression_request(false);
+    bedrock_request
+        .extra
+        .insert("top_k".to_string(), serde_json::json!(40));
+    let stripped_bedrock = Router::sanitize_request_for_provider(&mut bedrock_request, "bedrock");
+    assert_eq!(stripped_bedrock, 1, "top_k must drop for bedrock targets");
+
+    // The gemini target arm keeps it.
+    let mut gemini_request = compression_request(false);
+    gemini_request
+        .extra
+        .insert("top_k".to_string(), serde_json::json!(40));
+    let stripped_gemini = Router::sanitize_request_for_provider(&mut gemini_request, "gemini");
+    assert_eq!(stripped_gemini, 0, "top_k must survive for gemini targets");
+    assert!(
+        gemini_request.extra.contains_key("top_k"),
+        "gemini target keeps top_k (translate_chat_to_gemini consumes it)"
+    );
 }
 
 #[tokio::test]

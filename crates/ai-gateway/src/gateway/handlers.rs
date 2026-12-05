@@ -11201,7 +11201,13 @@ async fn gemini_generate(
         }
     };
     chat_request.model = model.to_string();
-    chat_request.stream = false;
+    // The buffered arm (`:generateContent`) always runs non-streaming. The
+    // streaming arm (`:streamGenerateContent`) must keep `stream = true` on
+    // the translated chat request: the router seam selects the Gemini
+    // upstream action (`:streamGenerateContent?alt=sse` vs `:generateContent`)
+    // from this flag, and the SSE action is what makes the buffered
+    // passthrough stash the verbatim SSE wire for the relay arm to replay.
+    chat_request.stream = stream;
 
     // Output-cap parity (Req 1.5): the clamped values are reflected into
     // the raw body (the native door dispatches the raw body via the
@@ -12036,12 +12042,86 @@ input_usage,
                             for gemini_chunk in assembler.feed(delta) {
                                 let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
                                 yield Ok::<_, Infallible>(
-                                    Event::default().data(frame.trim_end_matches('\n')),
+                                    Event::default().data(frame_data_payload(&frame)),
                                 );
+                            }
+                        }
+                }
+            }
+            // Residual flush (EOF with no trailing newline): the SSE parser
+            // only processes newline-terminated records, so a final buffered
+            // line would otherwise be dropped. Mirror the anthropic door's
+            // trailing-line rule: feed the remainder through the assembler
+            // before finish().
+            if !buffer.is_empty() && stream_error.is_none() {
+                let raw = String::from_utf8_lossy(&buffer);
+                let line = raw.trim_end_matches(|c| c == '\n' || c == '\r');
+                if let Some(payload) = line.strip_prefix("data:").map(str::trim_start) {
+                    if payload != "[DONE]" {
+                        if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(payload) {
+                            if let Some(usage) = chunk.get("usage") {
+                                if !usage.is_null() {
+                                    final_usage = serde_json::from_value(usage.clone()).ok();
+                                }
+                            }
+                            if let Some(reason) = chunk
+                                .pointer("/choices/0/finish_reason")
+                                .and_then(|v| v.as_str())
+                            {
+                                finish_reason = Some(reason.to_string());
+                            }
+                            for delta in chat_deltas_from_chunk(&chunk) {
+                                for gemini_chunk in assembler.feed(delta) {
+                                    let frame =
+                                        crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+                                    yield Ok::<_, Infallible>(
+                                        Event::default().data(frame_data_payload(&frame)),
+                                    );
+                                }
                             }
                         }
                     }
                 }
+                buffer.clear();
+            }
+            // Mid-stream failure ledger (mirror of the anthropic stream
+            // handler's post-start failure accounting): the client stream
+            // just ends — no fabricated error chunk, the detail belongs in
+            // the logs with the trace id — but the failed try must appear
+            // in the attempt ledger and the terminal outcome row must be
+            // a failure, not a streaming success.
+            if let Some(err) = stream_error.take() {
+                active_handle.record_failed_attempt(ProviderAttempt::new(
+                    provider.clone(),
+                    responded_model.clone(),
+                    err.to_string(),
+                    None,
+                ));
+                let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let log_context = RequestLogContext::from_error(
+                    &chat_request,
+                    stream_trace_id.clone(),
+                    duration_ms,
+                    &err,
+                )
+                .with_gemini_protocol(stream_log_path)
+                .with_client_tool(client_tool.clone());
+                log_outcome(
+                    &state,
+                    &chat_request,
+                    &log_context,
+                    Some(&active_handle),
+                    stream_inbound_telemetry.as_ref(),
+                    None,
+                );
+                tracing::warn!(
+                    trace_id = %stream_trace_id,
+                    provider = %provider,
+                    error = %err,
+                    "Gemini streaming provider failed after stream start; closing stream (no failover)"
+                );
+                return;
+            }
 // Final chunk: finishReason + usageMetadata only here.
 let mut logged_usage: Option<crate::models::openai::Usage> = None;
 if stream_error.is_none() {
@@ -12054,11 +12134,11 @@ u32::try_from(input_token_estimate).unwrap_or(u32::MAX);
 }
 logged_usage = usage.clone();
 for gemini_chunk in assembler.finish(finish_reason.as_deref(), usage.as_ref()) {
-                        let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
-                        yield Ok::<_, Infallible>(
-                            Event::default().data(frame.trim_end_matches('\n')),
-                        );
-                    }
+let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+yield Ok::<_, Infallible>(
+Event::default().data(frame_data_payload(&frame)),
+);
+}
                 }
 let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 let (input_tokens, output_tokens) = match (&logged_usage, &stream_error) {
@@ -12139,6 +12219,17 @@ fn gemini_input_usage_estimate(chat_request: &OpenAIRequest) -> crate::gemini::m
     }
 }
 
+/// Strip the SSE framing `sse_frame` added so the payload can be handed to
+/// axum's `Event::data` (which re-adds the `data:` prefix and trailing
+/// newline). Handing the framed string to `Event::data` would produce
+/// double-prefixed `data: data: {json}` client frames.
+fn frame_data_payload(frame: &str) -> &str {
+    frame
+        .strip_prefix("data: ")
+        .map(|rest| rest.trim_end_matches('\n'))
+        .unwrap_or_else(|| frame.trim_end_matches('\n'))
+}
+
 /// Replay a buffered chat response as Gemini SSE chunks (the synthesized
 /// counterpart of [`anthropic_replay_stream`]).
 fn gemini_replay_stream(
@@ -12161,7 +12252,7 @@ fn gemini_replay_stream(
                 for gemini_chunk in assembler.feed(delta) {
                     let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
                     yield Ok::<_, Infallible>(
-                        Event::default().data(frame.trim_end_matches('\n')),
+                        Event::default().data(frame_data_payload(&frame)),
                     );
                 }
             }
@@ -12171,10 +12262,10 @@ if final_usage.prompt_tokens == 0 {
     final_usage.prompt_tokens =
         u32::try_from(input_token_estimate).unwrap_or(u32::MAX);
 }
-        for gemini_chunk in assembler.finish(finish_reason.as_deref(), Some(&final_usage)) {
-            let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
-            yield Ok(Event::default().data(frame.trim_end_matches('\n')));
-        }
+for gemini_chunk in assembler.finish(finish_reason.as_deref(), Some(&final_usage)) {
+let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+yield Ok(Event::default().data(frame_data_payload(&frame)));
+}
     }
 }
 
