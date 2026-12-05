@@ -23,6 +23,8 @@ const MAX_RESULT_CHARS: usize = 4000;
 const TRUNCATION_SUFFIX: &str = "[truncated]";
 const MAX_LOG_BODY_CHARS: usize = 500;
 const SERVER_ERROR_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+const MAX_SEARCH_QUERY_ENTRIES: usize = 4;
+const MEDIUM_UPGRADE_THRESHOLD: usize = 3;
 
 #[async_trait]
 pub trait Sleeper: Send + Sync {
@@ -91,6 +93,20 @@ impl SearchExecutor {
         }
     }
 
+/// Record an execution metric for a tool that was rejected before
+/// dispatch (e.g. argument parse or validation failure in the
+/// interceptor). Mirrors the recording performed on the executor's
+/// own error paths so rejected calls are not undercounted.
+pub fn record_rejected(&self, tool: &str) {
+ self.metrics.record_execution(tool);
+}
+
+// Reserved keys that `build_web_request` filters out of
+// `unknown_commands` before forwarding them as `commands.extra`.
+const WEB_RESERVED_COMMAND_KEYS: [&str; 5] = [
+ "search_query", "open", "find", "click", "response_length",
+];
+
 /// Execute a `codex_search` tool call.
 pub async fn execute_search(&self, args: CodexSearchArgs) -> ToolResult {
     if let Err(e) = Self::validate_search_args(&args) {
@@ -134,39 +150,58 @@ pub async fn execute_search_once(&self, args: CodexSearchArgs) -> ToolResult {
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        let commands = if let Some(c) = args.commands {
-            CodexSearchRequestCommands {
-                search_query: c.search_query,
-                open: c.open,
-                find: c.find,
-                click: c.click,
-                response_length: Some(args.response_length.unwrap_or_else(ResponseLength::medium)),
-                extra: serde_json::Map::new(),
-            }
-        } else {
-            CodexSearchRequestCommands {
-                search_query: None,
-                open: None,
-                find: None,
-                click: None,
-                response_length: Some(ResponseLength::medium()),
-                extra: serde_json::Map::new(),
-            }
-        };
+        let request = Self::build_web_request(&args, &session_id);
 
-    let request = CodexSearchRequest {
-        id: session_id.clone(),
-        model: SEARCH_MODEL.to_string(),
-        commands,
-        extra: serde_json::Map::new(),
-    };
-
-    let mut result = self.dispatch_upstream("codex_web", &request).await;
+        let mut result = self.dispatch_upstream("codex_web", &request).await;
         self.metrics.record_execution("codex_web");
         if result.session_id.is_none() {
             result.session_id = Some(session_id);
         }
         result
+    }
+
+    /// Build the upstream request for a `codex_web` call: merges forwarded
+    /// unknown commands into `commands.extra` and upgrades
+    /// `response_length` to medium when more than 3 `search_query` entries
+    /// ride along with a short or absent hint (upstream requirement).
+    fn build_web_request(args: &CodexWebArgs, session_id: &str) -> CodexSearchRequest {
+        let (search_query, open, find, click) = match &args.commands {
+            Some(c) => (c.search_query.clone(), c.open.clone(), c.find.clone(), c.click.clone()),
+            None => (None, None, None, None),
+        };
+
+        let response_length = match &search_query {
+            Some(sq) if sq.len() > MEDIUM_UPGRADE_THRESHOLD => match &args.response_length {
+                None => Some(ResponseLength::medium()),
+                Some(rl) if rl.as_str() == "short" => Some(ResponseLength::medium()),
+                other => other.clone(),
+            },
+            _ => args
+                .response_length
+                .clone()
+                .or(Some(ResponseLength::medium())),
+        };
+
+        let mut extra = args.unknown_commands.clone().unwrap_or_default();
+        extra.remove("search_query");
+        extra.remove("open");
+        extra.remove("find");
+        extra.remove("click");
+        extra.remove("response_length");
+
+        CodexSearchRequest {
+            id: session_id.to_string(),
+            model: SEARCH_MODEL.to_string(),
+            commands: CodexSearchRequestCommands {
+                search_query,
+                open,
+                find,
+                click,
+                response_length,
+                extra,
+            },
+            extra: serde_json::Map::new(),
+        }
     }
 
 fn build_search_request(args: CodexSearchArgs) -> CodexSearchRequest {
@@ -513,13 +548,32 @@ async fn dispatch_upstream_once(&self, tool: &str, request: &CodexSearchRequest)
         if let Some(commands) = &args.commands {
             Self::validate_web_commands(commands)?;
         }
-        Ok(())
+ let has_known_commands = args.commands.as_ref().is_some_and(|c| {
+ c.search_query.is_some() || c.open.is_some() || c.find.is_some() || c.click.is_some()
+ });
+ // Effective unknown set: keys in `unknown_commands` that are not
+ // reserved command keys. `build_web_request` strips the reserved
+ // keys before dispatch, so a nonempty map containing only reserved
+ // keys would otherwise pass validation and dispatch an empty
+ // command set (finding 2).
+ let has_effective_unknown_commands = args
+ .unknown_commands
+ .as_ref()
+ .is_some_and(|m| m.keys().any(|k| !Self::WEB_RESERVED_COMMAND_KEYS.contains(&k.as_str())));
+ if !has_known_commands && !has_effective_unknown_commands {
+ return Err(Self::error_tool_result(
+ "codex_web requires at least one command in commands",
+ ));
+ }
+ Ok(())
     }
 
     fn validate_web_commands(commands: &CodexWebCommands) -> Result<(), ToolResult> {
         if let Some(sq) = &commands.search_query {
-            if sq.len() > 10 {
-                return Err(Self::error_tool_result("Command array exceeds 10 entries"));
+            if sq.len() > MAX_SEARCH_QUERY_ENTRIES {
+                return Err(Self::error_tool_result(
+                    "search_query supports at most 4 entries per call",
+                ));
             }
             for cmd in sq {
                 if let Err(msg) = Self::validate_query(&cmd.q) {
@@ -669,12 +723,47 @@ fn normalize_search_response(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::codex::search::models::{
-        ClickCommand, FindCommand, OpenCommand, SearchQueryCommand,
-    };
+ use super::*;
+ use crate::codex::search::models::{
+ ClickCommand, FindCommand, OpenCommand, SearchQueryCommand,
+ };
 
-    fn domains(n: usize) -> Option<Vec<String>> {
+ fn make_executor_with_metrics(
+ metrics: &mut Arc<SearchMetrics>,
+ ) -> SearchExecutor {
+ let store = crate::oauth::OAuthTokenStore::new(
+ std::env::temp_dir().join(format!("oauth-test-{}", uuid::Uuid::new_v4())),
+ );
+ let oauth = Arc::new(OAuthManager::new(store, reqwest::Client::new()));
+ let usage_tracker = Arc::new(UsageTracker::new());
+ *metrics = Arc::new(SearchMetrics::new());
+ SearchExecutor::new(
+ reqwest::Client::new(),
+ oauth,
+ usage_tracker,
+ metrics.clone(),
+ "http://localhost/search".to_string(),
+ Duration::from_secs(15),
+ )
+ }
+
+ #[test]
+ fn record_rejected_increments_execution_metrics() {
+ let mut metrics = Arc::new(SearchMetrics::new());
+ let executor = make_executor_with_metrics(&mut metrics);
+ executor.record_rejected("codex_search");
+ executor.record_rejected("codex_web");
+ executor.record_rejected("codex_web");
+
+ let mut out = String::new();
+ metrics.write_prometheus(&mut out);
+ assert!(out
+ .contains("obey_codex_search_tool_executions_total{tool=\"codex_search\"} 1\n"));
+ assert!(out
+ .contains("obey_codex_search_tool_executions_total{tool=\"codex_web\"} 2\n"));
+ }
+
+ fn domains(n: usize) -> Option<Vec<String>> {
         Some((0..n).map(|i| format!("example{i}.com")).collect())
     }
 
@@ -791,50 +880,51 @@ mod tests {
 
     #[test]
     fn web_args_valid() {
-        let args = CodexWebArgs {
-            session_id: Some("sess123".to_string()),
-            commands: Some(CodexWebCommands {
-                search_query: Some(vec![SearchQueryCommand {
-                    q: "rust async".to_string(),
-                    domains: Some(vec!["rust-lang.org".to_string()]),
-                    recency: Some(7),
-                }]),
-        open: Some(vec![OpenCommand {
-            ref_id: "1".to_string(),
-            lineno: None,
-        }]),
-        find: Some(vec![FindCommand {
-            ref_id: "1".to_string(),
-            pattern: "tokio".to_string(),
-        }]),
-        click: Some(vec![ClickCommand {
-            ref_id: "1".to_string(),
-            id: None,
-        }]),
-            }),
-            response_length: None,
-        };
+    let args = CodexWebArgs {
+        session_id: Some("sess123".to_string()),
+        commands: Some(CodexWebCommands {
+            search_query: Some(vec![SearchQueryCommand {
+                q: "rust async".to_string(),
+                domains: Some(vec!["rust-lang.org".to_string()]),
+                recency: Some(7),
+            }]),
+            open: Some(vec![OpenCommand {
+                ref_id: "1".to_string(),
+                lineno: None,
+            }]),
+            find: Some(vec![FindCommand {
+                ref_id: "1".to_string(),
+                pattern: "tokio".to_string(),
+            }]),
+            click: Some(vec![ClickCommand {
+                ref_id: "1".to_string(),
+                id: None,
+            }]),
+        }),
+        response_length: None,
+        unknown_commands: None,
+    };
         assert!(SearchExecutor::validate_web_args(&args).is_ok());
     }
 
     #[test]
     fn web_command_array_exceeds_10_rejected() {
-        let sq: Vec<SearchQueryCommand> = std::iter::repeat_with(|| SearchQueryCommand {
-            q: "x".to_string(),
-            domains: None,
-            recency: None,
+        let open: Vec<OpenCommand> = std::iter::repeat_with(|| OpenCommand {
+            ref_id: "1".to_string(),
+            lineno: None,
         })
         .take(11)
         .collect();
         let args = CodexWebArgs {
             session_id: None,
             commands: Some(CodexWebCommands {
-                search_query: Some(sq),
-                open: None,
+                search_query: None,
+                open: Some(open),
                 find: None,
                 click: None,
             }),
             response_length: None,
+            unknown_commands: None,
         };
         let err = SearchExecutor::validate_web_args(&args).unwrap_err();
         assert!(err.is_error);
@@ -843,12 +933,13 @@ mod tests {
 
     #[test]
     fn web_session_id_too_long_rejected() {
-        let sid = "a".repeat(129);
-        let args = CodexWebArgs {
-            session_id: Some(sid),
-            commands: None,
-            response_length: None,
-        };
+    let sid = "a".repeat(129);
+    let args = CodexWebArgs {
+        session_id: Some(sid),
+        commands: None,
+        response_length: None,
+        unknown_commands: None,
+    };
         let err = SearchExecutor::validate_web_args(&args).unwrap_err();
         assert!(err.is_error);
         assert_eq!(err.content, "Session ID exceeds 128 characters");
@@ -857,12 +948,249 @@ mod tests {
     #[test]
     fn web_session_id_128_accepted() {
         let sid = "a".repeat(128);
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("weather".to_string(), serde_json::json!({"city": "Oslo"}));
         let args = CodexWebArgs {
             session_id: Some(sid),
             commands: None,
             response_length: None,
+            unknown_commands: Some(unknown),
         };
         assert!(SearchExecutor::validate_web_args(&args).is_ok());
+    }
+
+    fn search_queries(n: usize) -> Vec<SearchQueryCommand> {
+        (0..n)
+            .map(|i| SearchQueryCommand {
+                q: format!("query {i}"),
+                domains: None,
+                recency: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn web_search_query_5_entries_rejected() {
+        let args = CodexWebArgs {
+            session_id: None,
+            commands: Some(CodexWebCommands {
+                search_query: Some(search_queries(5)),
+                open: None,
+                find: None,
+                click: None,
+            }),
+            response_length: None,
+            unknown_commands: None,
+        };
+        let err = SearchExecutor::validate_web_args(&args).unwrap_err();
+        assert!(err.is_error);
+        assert_eq!(err.content, "search_query supports at most 4 entries per call");
+    }
+
+    #[test]
+    fn web_search_query_4_entries_accepted_and_response_length_upgraded() {
+        let args = CodexWebArgs {
+            session_id: None,
+            commands: Some(CodexWebCommands {
+                search_query: Some(search_queries(4)),
+                open: None,
+                find: None,
+                click: None,
+            }),
+            response_length: None,
+            unknown_commands: None,
+        };
+        assert!(SearchExecutor::validate_web_args(&args).is_ok());
+        let request = SearchExecutor::build_web_request(&args, "sess");
+        assert_eq!(
+            request.commands.response_length,
+            Some(ResponseLength::medium())
+        );
+
+        let mut short_args = args.clone();
+        short_args.response_length = Some(ResponseLength::short());
+        let request = SearchExecutor::build_web_request(&short_args, "sess");
+        assert_eq!(
+            request.commands.response_length,
+            Some(ResponseLength::medium())
+        );
+    }
+
+    #[test]
+    fn web_search_query_4_entries_long_response_length_preserved() {
+        let args = CodexWebArgs {
+            session_id: None,
+            commands: Some(CodexWebCommands {
+                search_query: Some(search_queries(4)),
+                open: None,
+                find: None,
+                click: None,
+            }),
+            response_length: Some(ResponseLength::long()),
+            unknown_commands: None,
+        };
+ let request = SearchExecutor::build_web_request(&args, "sess");
+ assert_eq!(request.commands.response_length, Some(ResponseLength::long()));
+ }
+
+#[test]
+ fn web_search_query_4_entries_unknown_response_length_preserved_verbatim() {
+ let args = CodexWebArgs {
+ session_id: None,
+ commands: Some(CodexWebCommands {
+ search_query: Some(search_queries(4)),
+ open: None,
+ find: None,
+ click: None,
+ }),
+ response_length: Some(ResponseLength::from_string("verbose".to_string())),
+ unknown_commands: None,
+ };
+ let request = SearchExecutor::build_web_request(&args, "sess");
+ assert_eq!(
+ request.commands.response_length,
+ Some(ResponseLength::from_string("verbose".to_string()))
+ );
+ }
+
+#[test]
+ fn web_search_query_3_entries_short_response_length_preserved() {
+ let args = CodexWebArgs {
+ session_id: None,
+ commands: Some(CodexWebCommands {
+ search_query: Some(search_queries(3)),
+ open: None,
+ find: None,
+ click: None,
+ }),
+ response_length: Some(ResponseLength::short()),
+ unknown_commands: None,
+ };
+ let request = SearchExecutor::build_web_request(&args, "sess");
+ assert_eq!(request.commands.response_length, Some(ResponseLength::short()));
+ }
+
+    #[test]
+    fn unknown_commands_forwarded_into_request_commands() {
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("finance".to_string(), serde_json::json!({"ticker": "AAPL"}));
+        unknown.insert("weather".to_string(), serde_json::json!({"city": "Oslo"}));
+        let args = CodexWebArgs {
+            session_id: Some("sess-forward".to_string()),
+            commands: Some(CodexWebCommands {
+                search_query: Some(search_queries(1)),
+                open: None,
+                find: None,
+                click: None,
+            }),
+            response_length: None,
+            unknown_commands: Some(unknown),
+        };
+        let request = SearchExecutor::build_web_request(&args, "sess-forward");
+        let body = serde_json::to_value(&request).unwrap();
+        let commands = body.get("commands").unwrap();
+        assert_eq!(
+            commands.get("finance"),
+            Some(&serde_json::json!({"ticker": "AAPL"}))
+        );
+        assert_eq!(
+            commands.get("weather"),
+            Some(&serde_json::json!({"city": "Oslo"}))
+        );
+        assert!(commands.get("search_query").is_some());
+    }
+
+    #[test]
+    fn unknown_commands_only_builds_valid_forward_request() {
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("sports".to_string(), serde_json::json!({"league": "NFL"}));
+        let args = CodexWebArgs {
+            session_id: None,
+            commands: None,
+            response_length: None,
+            unknown_commands: Some(unknown),
+        };
+        assert!(SearchExecutor::validate_web_args(&args).is_ok());
+        let request = SearchExecutor::build_web_request(&args, "sess-only");
+        let body = serde_json::to_value(&request).unwrap();
+        let commands = body.get("commands").unwrap();
+        assert_eq!(
+            commands.get("sports"),
+            Some(&serde_json::json!({"league": "NFL"}))
+        );
+        assert!(commands.get("search_query").is_none());
+        assert!(commands.get("open").is_none());
+        assert!(commands.get("find").is_none());
+        assert!(commands.get("click").is_none());
+    }
+
+    #[test]
+    fn web_empty_commands_rejected() {
+        let args = CodexWebArgs {
+            session_id: None,
+            commands: None,
+            response_length: None,
+            unknown_commands: None,
+        };
+        let err = SearchExecutor::validate_web_args(&args).unwrap_err();
+        assert!(err.is_error);
+        assert_eq!(err.content, "codex_web requires at least one command in commands");
+
+        let empty_unknown = CodexWebArgs {
+            session_id: None,
+            commands: None,
+            response_length: None,
+            unknown_commands: Some(serde_json::Map::new()),
+        };
+ let err = SearchExecutor::validate_web_args(&empty_unknown).unwrap_err();
+ assert!(err.is_error);
+ assert_eq!(err.content, "codex_web requires at least one command in commands");
+
+ let reserved_only = CodexWebArgs {
+ session_id: None,
+ commands: None,
+ response_length: None,
+ unknown_commands: Some({
+ let mut m = serde_json::Map::new();
+ m.insert("search_query".to_string(), serde_json::json!({"junk": true}));
+ m.insert("open".to_string(), serde_json::json!({"junk": true}));
+ m.insert("find".to_string(), serde_json::json!({"junk": true}));
+ m.insert("click".to_string(), serde_json::json!({"junk": true}));
+ m.insert("response_length".to_string(), serde_json::json!("short"));
+ m
+ }),
+ };
+ let err = SearchExecutor::validate_web_args(&reserved_only).unwrap_err();
+ assert!(err.is_error);
+ assert_eq!(err.content, "codex_web requires at least one command in commands");
+ }
+
+    #[test]
+    fn web_known_command_key_in_unknown_commands_is_dropped() {
+        // Normalization filters known keys, but the executor must not
+        // forward a colliding key even if one slips through.
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("search_query".to_string(), serde_json::json!({"junk": true}));
+        let args = CodexWebArgs {
+            session_id: None,
+            commands: Some(CodexWebCommands {
+                search_query: Some(search_queries(1)),
+                open: None,
+                find: None,
+                click: None,
+            }),
+            response_length: None,
+            unknown_commands: Some(unknown),
+        };
+        let request = SearchExecutor::build_web_request(&args, "sess");
+        assert!(!request.commands.extra.contains_key("search_query"));
+        let body = serde_json::to_value(&request).unwrap();
+        let sq = body
+            .get("commands")
+            .and_then(|c| c.get("search_query"))
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(sq.len(), 1);
     }
 
     #[test]

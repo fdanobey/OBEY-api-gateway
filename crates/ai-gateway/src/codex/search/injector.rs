@@ -68,7 +68,8 @@ static CODEX_WEB_DEFINITION: LazyLock<Value> = LazyLock::new(|| {
                         "properties": {
                             "search_query": {
                                 "type": "array",
-                                "maxItems": 10,
+                                "maxItems": 4,
+                                "description": "At most 4 search queries per call; more than 3 requires response_length medium or long",
                                 "items": {
                                     "type": "object",
                                     "properties": {
@@ -340,6 +341,44 @@ mod tests {
             .and_then(|f| f.get("name"))
             .and_then(|n| n.as_str());
         assert_eq!(web_name, Some("codex_web"));
+    }
+
+    #[test]
+    fn codex_web_search_query_max_items_is_four() {
+        let def = ToolInjector::codex_web_definition();
+        let max_items = def
+            .get("function")
+            .and_then(|f| f.get("parameters"))
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.get("commands"))
+            .and_then(|c| c.get("properties"))
+            .and_then(|p| p.get("search_query"))
+            .and_then(|s| s.get("maxItems"))
+            .and_then(|m| m.as_i64());
+        assert_eq!(max_items, Some(4));
+    }
+
+    #[test]
+    fn codex_web_search_query_description_contains_limit_text() {
+        let def = ToolInjector::codex_web_definition();
+        let desc = def
+            .get("function")
+            .and_then(|f| f.get("parameters"))
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.get("commands"))
+            .and_then(|c| c.get("properties"))
+            .and_then(|p| p.get("search_query"))
+            .and_then(|s| s.get("description"))
+            .and_then(|d| d.as_str());
+        let desc = desc.unwrap_or("");
+        assert!(
+            desc.contains("4 search queries"),
+            "description missing limit text: {desc}"
+        );
+        assert!(
+            desc.contains("response_length medium or long"),
+            "description missing response_length clause: {desc}"
+        );
     }
 
     mod property_tests {
