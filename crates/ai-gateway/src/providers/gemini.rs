@@ -31,10 +31,9 @@ fn resolve_header_value(value: &str) -> String {
 }
 
 /// Map a Gemini `finishReason` onto the chat `finish_reason` vocabulary.
-///
-/// Mirrors the private `finish_from_finish_reason` in
-/// [`crate::gemini::passthrough`] — kept here because `passthrough.rs` is
-/// not editable and its version is private.
+/// Source of truth: `gemini::passthrough::finish_from_finish_reason`.
+/// `passthrough.rs` keeps its own module-private copy; if that crate ever
+/// exposes the mapping, this duplicate should be deleted in its favor.
 fn finish_from_finish_reason(reason: &str) -> String {
     match reason {
         "MAX_TOKENS" => "length".to_string(),
@@ -218,71 +217,44 @@ impl ProviderClient for GeminiProvider {
         let provider_name = self.name.clone();
         let model_fallback = request.model.clone();
 
-        // Flatten the byte chunks into a line-buffered stream of SSE events.
-        // Each upstream chunk may contain partial lines, multiple complete
-        // lines, or both; we buffer across chunks until newlines arrive.
-        let mut buffer = String::new();
-        let sse_stream = stream
-            .map(move |chunk_result| {
-                let mut events: Vec<Result<SSEEvent, GatewayError>> = Vec::new();
-                let chunk = match chunk_result {
-                    Ok(b) => b,
-                    Err(e) => {
-                        events.push(Err(GatewayError::Network(format!(
-                            "Stream error: {}",
-                            e
-                        ))));
-                        return futures::stream::iter(events);
+        // Line-buffered SSE reassembly: upstream chunks may split lines, so
+        // bytes accumulate in `buffer` until newlines arrive. After the
+        // byte stream ends, a residual unterminated line is flushed so a
+        // final `data:` frame without a trailing newline is not dropped.
+        let sse_stream = futures::stream::unfold(
+            (Box::pin(stream), String::new(), provider_name, model_fallback, false),
+            |(mut stream, mut buffer, provider_name, model_fallback, eof)| async move {
+                if eof {
+                    return None;
+                }
+                let (events, eof) = match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        buffer.push_str(&String::from_utf8_lossy(&chunk));
+                        (
+                            drain_complete_lines(&mut buffer, &provider_name, &model_fallback),
+                            false,
+                        )
+                    }
+                    Some(Err(e)) => (
+                        vec![Err(GatewayError::Network(format!("Stream error: {}", e)))],
+                        false,
+                    ),
+                    None => {
+                        let residual = std::mem::take(&mut buffer);
+                        let mut events = Vec::new();
+                        if let Some(event) =
+                            parse_sse_line(&residual, &provider_name, &model_fallback)
+                        {
+                            events.push(event);
+                        }
+                        (events, true)
                     }
                 };
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-                while let Some(pos) = buffer.find('\n') {
-                    let line = buffer[..pos].to_string();
-                    buffer = buffer[pos + 1..].to_string();
-
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    let Some(data) = trimmed.strip_prefix("data: ") else {
-                        continue;
-                    };
-                    let data = data.trim();
-                    if data.is_empty() {
-                        continue;
-                    }
-
-                    let value: serde_json::Value = match serde_json::from_str(data) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-
-                    // Error envelope: {"error": {"message": ...}}
-                    if let Some(error) = value.get("error") {
-                        let message = error
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| {
-                                "upstream Gemini stream error".to_string()
-                            });
-                        events.push(Err(GatewayError::Provider {
-                            provider: provider_name.clone(),
-                            message: format!("Gemini stream error: {}", message),
-                            status_code: Some(502),
-                        }));
-                        continue;
-                    }
-
-                    let chunk = build_chat_chunk(&value, &model_fallback);
-                    events.push(Ok(SSEEvent::new(chunk.to_string())));
-                }
-
-                futures::stream::iter(events)
-            })
-            .flatten();
+                Some((events, (stream, buffer, provider_name, model_fallback, eof)))
+            },
+        )
+        .map(|events| futures::stream::iter(events))
+        .flatten();
 
         Ok(Box::pin(sse_stream))
     }
@@ -291,19 +263,20 @@ impl ProviderClient for GeminiProvider {
         let mut all_models = Vec::new();
         let mut page_token: Option<String> = None;
 
-        for _ in 0..50 {
-            let mut url = format!("{}/v1beta/models?pageSize=50", self.base_url);
-            if let Some(ref token) = page_token {
-                url.push_str(&format!("&pageToken={}", token));
-            }
+for _ in 0..50 {
+let mut request = self.http_client.get(format!("{}/v1beta/models", self.base_url));
+request = request.query(&[("pageSize", "50")]);
+if let Some(ref token) = page_token {
+request = request.query(&[("pageToken", token)]);
+}
 
-            let response = self
-                .apply_headers(self.http_client.get(&url))
-                .send()
-                .await
-                .map_err(|e| GatewayError::Network(format!("Request failed: {}", e)))?;
+let response = self
+.apply_headers(request)
+.send()
+.await
+.map_err(|e| GatewayError::Network(format!("Request failed: {}", e)))?;
 
-            let status = response.status();
+let status = response.status();
             if !status.is_success() {
                 let error_text = response
                     .text()
@@ -362,6 +335,69 @@ impl ProviderClient for GeminiProvider {
     fn provider_name(&self) -> &str {
         &self.name
     }
+}
+
+/// Extract the JSON payload from one SSE line, accepting `data:` with or
+/// without the optional single space, per the SSE spec.
+fn sse_data_payload(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let after = trimmed.strip_prefix("data:")?;
+    // SSE allows one optional space after the colon.
+    let after = after.strip_prefix(' ').unwrap_or(after);
+    let data = after.trim();
+    if data.is_empty() {
+        None
+    } else {
+        Some(data)
+    }
+}
+
+/// Parse a single SSE line into an event, if it is a data frame.
+fn parse_sse_line(
+    line: &str,
+    provider_name: &str,
+    model_fallback: &str,
+) -> Option<Result<SSEEvent, GatewayError>> {
+    let data = sse_data_payload(line)?;
+
+    let value: serde_json::Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+
+    // Error envelope: {"error": {"message": ...}}
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "upstream Gemini stream error".to_string());
+        return Some(Err(GatewayError::Provider {
+            provider: provider_name.to_string(),
+            message: format!("Gemini stream error: {}", message),
+            status_code: Some(502),
+        }));
+    }
+
+    let chunk = build_chat_chunk(&value, model_fallback);
+    Some(Ok(SSEEvent::new(chunk.to_string())))
+}
+
+/// Split `buffer` into complete newline-terminated lines, parsing each.
+fn drain_complete_lines(
+    buffer: &mut String,
+    provider_name: &str,
+    model_fallback: &str,
+) -> Vec<Result<SSEEvent, GatewayError>> {
+    let mut events = Vec::new();
+    while let Some(pos) = buffer.find('\n') {
+        let line = buffer[..pos].to_string();
+        buffer.drain(..pos + 1);
+        if let Some(event) = parse_sse_line(&line, provider_name, model_fallback) {
+            events.push(event);
+        }
+    }
+    events
 }
 
 /// Build a `chat.completion.chunk` JSON object from a parsed Gemini SSE frame.
@@ -843,7 +879,158 @@ mod tests {
                     "message should reference the rejected field"
                 );
             }
-            other => panic!("expected GatewayError::Provider, got {:?}", other),
-        }
+        other => panic!("expected GatewayError::Provider, got {:?}", other),
     }
+}
+
+#[tokio::test]
+async fn test_list_models_percent_encodes_page_token() {
+    let mock_server = MockServer::start().await;
+
+    // A token containing characters that require percent-encoding.
+    let token = "tok&2=+% x";
+
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .and(wiremock::matchers::query_param("pageSize", "50"))
+        .and(wiremock::matchers::query_param_is_missing("pageToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "models": [
+                {"name": "models/gemini-1.5-pro", "inputTokenLimit": 2000000, "outputTokenLimit": 8192}
+            ],
+            "nextPageToken": token
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    // query_param matches decoded pairs, so this verifies the token arrives
+    // decoded (i.e. it was correctly percent-encoded on the wire).
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .and(wiremock::matchers::query_param("pageSize", "50"))
+        .and(wiremock::matchers::query_param("pageToken", token))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "models": [
+                {"name": "models/gemini-2.0-flash", "inputTokenLimit": 1048576, "outputTokenLimit": 8192}
+            ]
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let provider = GeminiProvider::new(
+        "gemini-test".to_string(),
+        Some(mock_server.uri()),
+        "test-key".to_string(),
+        None,
+        None,
+        HashMap::new(),
+    )
+    .unwrap();
+
+    let models = provider.list_models().await.unwrap();
+
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "gemini-1.5-pro");
+    assert_eq!(models[1].id, "gemini-2.0-flash");
+}
+
+#[tokio::test]
+async fn test_stream_flushes_final_unterminated_data_line() {
+    let mock_server = MockServer::start().await;
+
+    // Final frame has NO trailing newline: `data: {...}` then EOF.
+    let frame = r#"data: {"candidates":[{"content":{"parts":[{"text":"tail"}],"role":"model"},"finishReason":"STOP","index":0}],"responseId":"resp-s","modelVersion":"gemini-test"}"#;
+
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-test:streamGenerateContent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(frame),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let provider = GeminiProvider::new(
+        "gemini-test".to_string(),
+        Some(mock_server.uri()),
+        "test-key".to_string(),
+        None,
+        None,
+        HashMap::new(),
+    )
+    .unwrap();
+
+    let mut request = make_request("gemini-test", None);
+    request.stream = true;
+
+    let stream = provider.chat_completion_stream(request).await.unwrap();
+    let collected: Vec<_> = stream.collect().await;
+
+    assert_eq!(
+        collected.len(),
+        1,
+        "EOF should flush the unterminated final data line"
+    );
+    let event = collected[0].as_ref().expect("flushed frame should be Ok");
+    let json: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+    assert_eq!(json["choices"][0]["delta"]["content"], "tail");
+    assert_eq!(json["choices"][0]["finish_reason"], "stop");
+}
+
+#[tokio::test]
+async fn test_stream_accepts_data_prefix_without_space() {
+    let mock_server = MockServer::start().await;
+
+    // `data:` with no space (one optional space per the SSE spec).
+    let frame = r#"data:{"candidates":[{"content":{"parts":[{"text":"nospace"}],"role":"model"},"index":0}],"responseId":"resp-ns"}"#;
+
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-test:streamGenerateContent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("{}\n", frame)),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let provider = GeminiProvider::new(
+        "gemini-test".to_string(),
+        Some(mock_server.uri()),
+        "test-key".to_string(),
+        None,
+        None,
+        HashMap::new(),
+    )
+    .unwrap();
+
+    let mut request = make_request("gemini-test", None);
+    request.stream = true;
+
+    let stream = provider.chat_completion_stream(request).await.unwrap();
+    let collected: Vec<_> = stream.collect().await;
+
+    assert_eq!(collected.len(), 1, "data: without space should parse");
+    let event = collected[0].as_ref().expect("frame should be Ok");
+    let json: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+    assert_eq!(json["choices"][0]["delta"]["content"], "nospace");
+}
+
+#[test]
+fn test_sse_data_payload_accepts_optional_space() {
+    assert_eq!(
+        sse_data_payload(r#"data: {"a":1}"#),
+        Some(r#"{"a":1}"#)
+    );
+    assert_eq!(sse_data_payload(r#"data:{"a":1}"#), Some(r#"{"a":1}"#));
+    assert_eq!(sse_data_payload("data:"), None);
+    assert_eq!(sse_data_payload("data:   "), None);
+    assert_eq!(sse_data_payload(": keep-alive"), None);
+    assert_eq!(sse_data_payload(""), None);
+}
 }

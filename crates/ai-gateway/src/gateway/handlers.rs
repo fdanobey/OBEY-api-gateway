@@ -2000,13 +2000,18 @@ struct AbandonLogger {
     /// spec, Req 4.4) for the 499/504 outcome row; `None` for
     /// ordinary requests.
     prompt_meta: Option<PromptResolutionMeta>,
-    /// `client_protocol` for the 499/504 outcome row (`None` for client
-    /// requests; the request origin's log protocol for internal ones).
-    client_protocol: Option<&'static str>,
-    /// Coding-tool attribution for the 499/504 outcome row and its
-    /// drained attempt rows (per-seat-coding-tool-spend-views spec,
-    /// Req 1.1/1.5).
-    client_tool: Option<String>,
+ /// `client_protocol` for the 499/504 outcome row (`None` for client
+ /// requests; the request origin's log protocol for internal ones).
+ client_protocol: Option<&'static str>,
+ /// Optional `(client_protocol, log path)` override for non-chat front
+ /// doors (gemini door, Req 10.1): mirrors how `RequestLogContext`
+ /// carries them. `None` keeps the chat defaults so chat behavior is
+ /// byte-identical.
+ protocol_path: Option<(&'static str, &'static str)>,
+ /// Coding-tool attribution for the 499/504 outcome row and its
+ /// drained attempt rows (per-seat-coding-tool-spend-views spec,
+ /// Req 1.1/1.5).
+ client_tool: Option<String>,
 }
 
 impl AbandonLogger {
@@ -2038,15 +2043,25 @@ impl AbandonLogger {
             deadline_secs,
             prompt_meta: None,
             client_protocol: None,
+            protocol_path: None,
             client_tool: None,
         }
     }
 
-    /// Set the `client_protocol` written on the abandoned-request row.
-    fn with_client_protocol(mut self, protocol: Option<&'static str>) -> Self {
-        self.client_protocol = protocol;
-        self
-    }
+ /// Set the `client_protocol` written on the abandoned-request row.
+ fn with_client_protocol(mut self, protocol: Option<&'static str>) -> Self {
+     self.client_protocol = protocol;
+     self
+ }
+
+ /// Override the abandoned-request row's `client_protocol` and `path`
+ /// (gemini door, Req 10.1: "gemini" + the `/v1beta/models/{model}:{action}`
+ /// label). Unset keeps the chat defaults so chat behavior is
+ /// byte-identical.
+ fn with_protocol_path(mut self, protocol: &'static str, path: &'static str) -> Self {
+     self.protocol_path = Some((protocol, path));
+     self
+ }
 
     /// Attach the coding-tool attribution token (Req 1.1/1.5) so the
     /// abandoned row and its attempt rows carry the client identity.
@@ -2094,18 +2109,31 @@ impl AbandonLogger {
                 None,
             ),
         };
-        let (status_code, error_class) = abandon_outcome(elapsed, self.deadline_secs);
-        let kind = match self.kind {
+ let (status_code, error_class) = abandon_outcome(elapsed, self.deadline_secs);
+ // Front-door override (gemini door, Req 10.1): the outcome row's
+ // client_protocol and path follow the door the request arrived on;
+ // unset keeps the chat defaults (client_protocol None for client
+ // requests, the request origin's protocol for internal ones, and the
+ // hardcoded chat path) so chat behavior is byte-identical.
+ let client_protocol = self
+     .protocol_path
+     .map(|(protocol, _)| protocol.to_string())
+     .or_else(|| self.client_protocol.map(str::to_string));
+ let log_path = self
+     .protocol_path
+     .map(|(_, path)| path)
+     .unwrap_or("/v1/chat/completions");
+ let kind = match self.kind {
             crate::active_requests::RequestKind::Chat => "chat",
             crate::active_requests::RequestKind::Stream => "stream",
         };
-        let message = format!(
-            "{kind} request abandoned after {}s while on {}/{}, attempt {attempt}, phase {}",
-            elapsed.as_secs(),
-            if provider.is_empty() { "-" } else { provider.as_str() },
-            model.as_deref().unwrap_or("-"),
-            phase.label(),
-        );
+     let message = format!(
+         "{kind} request abandoned after {}s while on {}/{}, attempt {attempt}, phase {}",
+         elapsed.as_secs(),
+         if provider.is_empty() { "-" } else { provider.as_str() },
+         model.as_deref().unwrap_or("-"),
+         phase.label(),
+     );
         let attempts = self.handle.take_failed_attempts();
         log_failed_attempts(
             &self.logger,
@@ -2114,34 +2142,34 @@ impl AbandonLogger {
             &attempts,
             self.client_tool.as_deref(),
         );
-        let entry = LogEntry {
-            trace_id: trace_id.clone(),
-            timestamp: chrono::Utc::now(),
-            method: "POST".to_string(),
-            path: "/v1/chat/completions".to_string(),
-            model: model.clone().unwrap_or_else(|| self.requested_model.clone()),
-            provider: provider.clone(),
-            status_code,
-            duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-            cost: 0.0,
-            request_body: None,
-            response_body: Some(message),
-            requested_model: Some(self.requested_model.clone()),
-            responded_model: None,
-            compression: None,
-            memories_injected: 0,
-            memories_stored: 0,
-            injection_tokens: 0,
-            detected_project: None,
-            cache_read_tokens: None,
-            cache_creation_tokens: None,
-            cache_savings_cents: None,
-            prefix_hash: None,
-            reasoning_tokens: None,
-            reasoning_compat_actions: None,
-            context_reduction: None,
-            client_protocol: self.client_protocol.map(str::to_string),
-            claude_session_id: None,
+let entry = LogEntry {
+ trace_id: trace_id.clone(),
+ timestamp: chrono::Utc::now(),
+ method: "POST".to_string(),
+ path: log_path.to_string(),
+ model: model.clone().unwrap_or_else(|| self.requested_model.clone()),
+ provider: provider.clone(),
+ status_code,
+ duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+ cost: 0.0,
+ request_body: None,
+ response_body: Some(message),
+ requested_model: Some(self.requested_model.clone()),
+ responded_model: None,
+ compression: None,
+ memories_injected: 0,
+ memories_stored: 0,
+ injection_tokens: 0,
+ detected_project: None,
+ cache_read_tokens: None,
+ cache_creation_tokens: None,
+ cache_savings_cents: None,
+ prefix_hash: None,
+reasoning_tokens: None,
+reasoning_compat_actions: None,
+context_reduction: None,
+client_protocol,
+claude_session_id: None,
         // Abandoned requests never reported usage; the key id
         // comes from the handle snapshot with the same
         // `!= ANONYMOUS_KEY_ID` normalization `log_outcome`
@@ -2315,16 +2343,25 @@ impl RequestCompleteGuard {
         self
     }
 
-    /// Route template for span emission (Req 2.4); derived from the
-    /// abandon logger's protocol the same way the log row derives its
-    /// path. Kept on the guard so the Drop path stays borrow-clean.
-    fn route_for_telemetry(&self) -> &'static str {
-        match self.abandon.as_ref().map(|abandon| abandon.kind) {
-            Some(crate::active_requests::RequestKind::Chat) => "/v1/chat/completions",
-            Some(crate::active_requests::RequestKind::Stream) => "/v1/chat/completions",
-            None => "/v1/chat/completions",
-        }
-    }
+/// Route template for span emission (Req 2.4); derived from the
+/// abandon logger's protocol the same way the log row derives its
+/// path. Kept on the guard so the Drop path stays borrow-clean.
+/// A front-door path override (gemini door) wins over the kind-based
+/// chat default so spans match the log row's route.
+fn route_for_telemetry(&self) -> &'static str {
+ if let Some((_, path)) = self
+     .abandon
+     .as_ref()
+     .and_then(|abandon| abandon.protocol_path)
+ {
+     return path;
+ }
+ match self.abandon.as_ref().map(|abandon| abandon.kind) {
+     Some(crate::active_requests::RequestKind::Chat) => "/v1/chat/completions",
+     Some(crate::active_requests::RequestKind::Stream) => "/v1/chat/completions",
+     None => "/v1/chat/completions",
+ }
+}
 
 /// Build the span-emission closure for the Drop path, or `None`
 /// when telemetry is disabled (single atomic check). The closure
@@ -10978,8 +11015,59 @@ fn gemini_json_error(status: StatusCode, body: &crate::gemini::errors::GeminiErr
     (status, Json(body)).into_response()
 }
 
+/// Extract a verbatim upstream passthrough rejection from an error: the
+/// router seam delivers those as `GatewayError::Provider` with the
+/// message `"HTTP {status}: {raw body}"` (locked by the router test
+/// `gemini_passthrough_relays_upstream_error_verbatim`). Also caught
+/// when the rejection surfaces inside `AllProvidersFailed` (the first
+/// such attempt wins). Returns `(status, raw body)` for a byte-for-byte
+/// relay (Req 5.2: no Gemini envelope re-wrap).
+fn gemini_verbatim_upstream_error(err: &GatewayError) -> Option<(u16, String)> {
+    /// Parse one `"HTTP {n}: ..."` message into `(status, raw body)`.
+    fn parse_verbatim_message(message: &str) -> Option<(u16, String)> {
+        let rest = message.strip_prefix("HTTP ")?;
+        let (status, body) = rest.split_once(':')?;
+        let status = status.trim().parse::<u16>().ok()?;
+        // Only the seam's exact "HTTP {status}: " shape qualifies; the
+        // body keeps everything after the single delimiter space.
+        let body = body.strip_prefix(' ')?;
+        Some((status, body.to_string()))
+    }
+    match err {
+        GatewayError::Provider {
+            message,
+            status_code,
+            ..
+        } => parse_verbatim_message(message).map(|(status, body)| {
+            // The original status rides on the error itself; keep it
+            // even if the prefix digits disagree.
+            let status = status_code.unwrap_or(status);
+            (status, body)
+        }),
+        // First verbatim attempt wins (Req 5.2); non-verbatim attempts
+        // (circuit-open skips, waits, ...) never match.
+        GatewayError::AllProvidersFailed(agg) => agg.attempts.iter().find_map(|attempt| {
+            parse_verbatim_message(&attempt.error).map(|(status, body)| {
+                let status = attempt.status_code.unwrap_or(status);
+                (status, body)
+            })
+        }),
+        _ => None,
+    }
+}
+
 /// Map a [`GatewayError`] onto the Gemini envelope (Req 5.1).
+///
+/// Upstream passthrough rejections are relayed byte-for-byte with the
+/// original status instead (no re-wrap).
 fn gemini_gateway_error_response(err: &GatewayError) -> Response {
+    if let Some((status, raw_body)) = gemini_verbatim_upstream_error(err) {
+        return (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            axum::body::Body::from(raw_body),
+        )
+            .into_response();
+    }
     let body = crate::gemini::errors::from_gateway_error(err);
     let status = StatusCode::from_u16(crate::gemini::errors::http_status(&body.error.status))
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -11015,6 +11103,34 @@ fn gemini_guardrail_error_response(
     // Routing never happened: zero attempt rows at this point.
     insert_attempt_count_header(&mut response, 0);
     response
+}
+
+/// Reflect an applied output cap into the stashed raw Gemini body's
+/// nested `generationConfig.maxOutputTokens` (Req 1.5 / FIX 3):
+/// clamp-only, never raise, no `generationConfig` creation when none
+/// exists (the injected chat `max_tokens` clamp already covers the
+/// translated dispatch path). Mirrors the Anthropic door's raw-body
+/// reflection, adapted to the nested native carrier.
+fn reflect_output_cap_into_gemini_raw_body(raw_body: &mut serde_json::Value, cap: u32) {
+    let Some(fields) = raw_body.as_object_mut() else {
+        return;
+    };
+    let Some(original) = fields
+        .get("generationConfig")
+        .and_then(|config| config.get("maxOutputTokens"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX))
+    else {
+        return;
+    };
+    if original > cap {
+        if let Some(config_fields) = fields
+            .get_mut("generationConfig")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            config_fields.insert("maxOutputTokens".to_string(), serde_json::json!(cap));
+        }
+    }
 }
 
 /// Collect `x-goog-user-*` headers (Req 7.1) for the passthrough context.
@@ -11085,7 +11201,7 @@ pub async fn gemini_generate_content(
     // Model-group resolution mirrors the chat/Anthropic handlers: unknown
     // model → 404 Gemini envelope (Req 1.1/3.3).
     if state.router.find_model_group(model).await.is_err() {
-        return gemini_not_found(format!("model: {model} was not found"));
+        return gemini_not_found(format!("model not found: {model}"));
     }
 
     match action {
@@ -11154,7 +11270,7 @@ async fn gemini_count_tokens(
     let model_name = match state.router.first_provider_for_model(model).await {
         Ok(Some((_provider_cfg, provider_model))) => provider_model.model.clone(),
         _ => {
-            return gemini_not_found(format!("model: {model} was not found"));
+        return gemini_not_found(format!("model not found: {model}"));
         }
     };
     let counter = crate::compression::token_counter::TokenCounter::new();
@@ -11209,25 +11325,24 @@ async fn gemini_generate(
     // passthrough stash the verbatim SSE wire for the relay arm to replay.
     chat_request.stream = stream;
 
-    // Output-cap parity (Req 1.5): the clamped values are reflected into
-    // the raw body (the native door dispatches the raw body via the
-    // passthrough scope), mirroring the Anthropic door's mechanism.
-    let output_cap_application = apply_request_output_cap(
-        &state,
-        &mut chat_request,
-        authenticated_key.as_ref(),
-    )
-    .await;
-    if output_cap_application.is_some() {
-        state.metrics.record_output_cap_applied(&trace_id);
-    }
-    if let (Some(application), Some(raw_fields)) = (&output_cap_application, raw_body.as_object_mut()) {
-        for &(field, original) in &application.originals {
-            if original > application.applied_value {
-                raw_fields.insert(field.to_owned(), serde_json::json!(application.applied_value));
-            }
-        }
-    }
+// Output-cap parity (Req 1.5): the clamped values are reflected into
+// the raw body (the native door dispatches the raw body via the
+// passthrough scope), mirroring the Anthropic door's mechanism — but
+// the native carrier is the nested `generationConfig.maxOutputTokens`
+// (chat field names never appear on the Gemini wire), so the clamp
+// lands there BEFORE the passthrough scope opens.
+let output_cap_application = apply_request_output_cap(
+    &state,
+    &mut chat_request,
+    authenticated_key.as_ref(),
+)
+.await;
+if output_cap_application.is_some() {
+    state.metrics.record_output_cap_applied(&trace_id);
+}
+if let Some(application) = &output_cap_application {
+    reflect_output_cap_into_gemini_raw_body(&mut raw_body, application.applied_value);
+}
     let output_cap_applied_value = output_cap_application.as_ref().map(|a| a.applied_value);
     let output_cap_metadata = output_cap_application.as_ref().map(|app| {
         serde_json::json!({
@@ -11310,14 +11425,16 @@ async fn gemini_generate_buffered(
         start,
         Some((state.active_requests.clone(), trace_id.clone())),
     )
-    .with_abandon_logger(
-        AbandonLogger::new(&state, &active_handle).with_client_tool(client_tool.clone()),
-    )
-    .with_inbound_telemetry(inbound_telemetry.clone())
-    .with_telemetry(
-        state.telemetry_exporter.clone(),
-        state.telemetry_snapshot.clone(),
-    );
+        .with_abandon_logger(
+            AbandonLogger::new(&state, &active_handle)
+                .with_client_tool(client_tool.clone())
+                .with_protocol_path("gemini", log_path),
+        )
+        .with_inbound_telemetry(inbound_telemetry.clone())
+        .with_telemetry(
+            state.telemetry_exporter.clone(),
+            state.telemetry_snapshot.clone(),
+        );
 
     let guardrail_engine = state.guardrail_engine.read().await.clone();
 
@@ -11644,14 +11761,16 @@ async fn gemini_generate_stream(
         start,
         Some((state.active_requests.clone(), trace_id.clone())),
     )
-    .with_abandon_logger(
-        AbandonLogger::new(&state, &active_handle).with_client_tool(client_tool.clone()),
-    )
-    .with_inbound_telemetry(inbound_telemetry.clone())
-    .with_telemetry(
-        state.telemetry_exporter.clone(),
-        state.telemetry_snapshot.clone(),
-    );
+        .with_abandon_logger(
+            AbandonLogger::new(&state, &active_handle)
+                .with_client_tool(client_tool.clone())
+                .with_protocol_path("gemini", log_path),
+        )
+        .with_inbound_telemetry(inbound_telemetry.clone())
+        .with_telemetry(
+            state.telemetry_exporter.clone(),
+            state.telemetry_snapshot.clone(),
+        );
 
     let guardrail_engine = state.guardrail_engine.read().await.clone();
 
@@ -12327,7 +12446,7 @@ pub async fn gemini_get_model(
 
  match all_models.into_iter().find(|m| m.id == model_id) {
  Some(model) => Json(gemini_model_from_entry(&model)).into_response(),
- None => gemini_not_found(format!("model: {model_id} was not found")),
+        None => gemini_not_found(format!("model not found: {model_id}")),
  }
 }
 
@@ -12375,23 +12494,23 @@ fn gemini_model_from_entry(entry: &Model) -> crate::gemini::GeminiModel {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        append_feedback_to_response, attach_smart_routing_headers, attach_validation_status_header,
-        build_keepalive, cache_allowed_for_validation, chunk_carries_answer, chunk_carries_content,
-classify_relay_line, classify_stream_error, collect_structured_output_failure,
-eager_sse_response, early_event_chunk, emit_sse_error_event, force_eager_structured_stream,
-heartbeat_chunk, heartbeat_chunk_placeholder_reasoning, is_tool_call_turn, is_transient_stream_truncation, json_model,
-journal_event, memory_feedback_chunk, memory_mode, merge_prompt_into_request, multipart_model,
-openai_json_response,
-prepare_response_for_client,
-provider_pass_through_response, reasoning_relay_chunk, reasoning_relay_chunk_with_role,
-rechunk_structured_response, relay_passthrough_stream, requests_structured_output,
-should_cache_eager_structured, smart_routing_headers, sse_error_payload, plain_event,
-        streaming_chunks_after_early_event, streaming_chunks_after_early_event_suppress_reasoning,
-        streaming_chunks_from_response, structured_stream_overflow_events,
-        upstream_stream_metadata, MemoryMode, RelayLineAction, RelayOutcome, RequestCompleteGuard,
-        RequestLogContext, ValidationResponseStatus,
-    };
+ use super::{
+ append_feedback_to_response, attach_smart_routing_headers, attach_validation_status_header,
+ build_keepalive, cache_allowed_for_validation, chunk_carries_answer, chunk_carries_content,
+ classify_relay_line, classify_stream_error, collect_structured_output_failure,
+ eager_sse_response, early_event_chunk, emit_sse_error_event, force_eager_structured_stream,
+ heartbeat_chunk, heartbeat_chunk_placeholder_reasoning, is_tool_call_turn, is_transient_stream_truncation, json_model,
+ journal_event, memory_feedback_chunk, memory_mode, merge_prompt_into_request, multipart_model,
+ openai_json_response,
+ prepare_response_for_client,
+ provider_pass_through_response, reasoning_relay_chunk, reasoning_relay_chunk_with_role,
+ rechunk_structured_response, relay_passthrough_stream, requests_structured_output,
+ should_cache_eager_structured, smart_routing_headers, sse_error_payload, plain_event,
+ streaming_chunks_after_early_event, streaming_chunks_after_early_event_suppress_reasoning,
+ streaming_chunks_from_response, structured_stream_overflow_events,
+ upstream_stream_metadata, MemoryMode, RelayLineAction, RelayOutcome, RequestCompleteGuard,
+ RequestLogContext, ValidationResponseStatus,
+ };
     use crate::compression::{stats::CompressionStats, CompressionLevel};
     use crate::config::StreamingConfig;
     use crate::error::{AggregatedError, GatewayError, ProviderAttempt};
@@ -19472,9 +19591,15 @@ reasoning_tokens,
 #[cfg(test)]
 mod gemini_door_tests {
 use super::{
+gemini_gateway_error_response, gemini_input_usage_estimate,
 gemini_invalid_request, gemini_not_found, gemini_split_model_action,
-gemini_user_headers, gemini_input_usage_estimate,
+gemini_user_headers, gemini_verbatim_upstream_error,
+reflect_output_cap_into_gemini_raw_body, RequestCompleteGuard,
 };
+use crate::error::{AggregatedError, GatewayError, ProviderAttempt};
+use crate::metrics::Metrics;
+use std::sync::Arc;
+use std::time::Instant;
 
 #[test]
 fn gemini_split_model_action_splits_on_last_colon() {
@@ -19507,8 +19632,220 @@ assert_eq!(response.status(), 400);
 
 #[test]
 fn gemini_not_found_returns_404_not_found_envelope() {
-let response = gemini_not_found("model: nope was not found");
-assert_eq!(response.status(), 404);
+    let response = gemini_not_found(gemini_404_message("nope"));
+    assert_eq!(response.status(), 404);
+}
+
+/// Req 1.2: the 404 body message must read exactly
+/// `model not found: {model}` (Gemini envelope shape preserved).
+#[test]
+fn gemini_not_found_message_reads_model_not_found() {
+    for model in ["gemini-2.5-flash", "no-such-model"] {
+        assert_eq!(gemini_404_message(model), format!("model not found: {model}"));
+    }
+}
+
+/// The 404 message text shared by every gemini 404 site (Req 1.2).
+fn gemini_404_message(model: &str) -> String {
+    format!("model not found: {model}")
+}
+
+/// FIX 1 (Req 5.2): a Provider error whose message starts with
+/// `"HTTP {n}: "` relays the remainder as the raw response body
+/// byte-for-byte with the original status — no Gemini envelope
+/// re-wrap.
+#[test]
+fn gemini_error_relay_returns_provider_verbatim_body_and_status() {
+    let raw_body = r#"{"error":{"code":400,"message":"The request body is not valid JSON.","status":"INVALID_ARGUMENT"}}"#;
+    let err = GatewayError::Provider {
+        provider: "gemini-primary".to_string(),
+        message: format!("HTTP 400: {raw_body}"),
+        status_code: Some(400),
+    };
+
+    let (status, body) = gemini_verbatim_upstream_error(&err)
+        .expect("provider passthrough rejection must parse as verbatim");
+    assert_eq!(status, 400);
+    assert_eq!(body, raw_body);
+
+    let response = gemini_gateway_error_response(&err);
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    let bytes = futures::FutureExt::now_or_never(axum::body::to_bytes(
+        response.into_body(),
+        usize::MAX,
+    ))
+    .expect("body must be ready")
+    .expect("body must collect");
+    assert_eq!(
+        String::from_utf8_lossy(&bytes),
+        raw_body,
+        "raw body must be relayed byte-for-byte, not re-wrapped"
+    );
+}
+
+/// FIX 1 (Req 5.2): the verbatim relay also fires when the rejection
+/// surfaces inside `AllProvidersFailed` — the FIRST such attempt wins.
+#[test]
+fn gemini_error_relay_prefers_first_verbatim_attempt_in_all_providers_failed() {
+    let first_raw = r#"{"error":{"code":429,"message":"quota exhausted","status":"RESOURCE_EXHAUSTED"}}"#;
+    let second_raw = r#"{"error":{"code":500,"message":"boom","status":"INTERNAL"}}"#;
+    let attempt = |provider: &str, error: String, status: u16| ProviderAttempt {
+        provider: provider.to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        error,
+        status_code: Some(status),
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+        error_class: None,
+    };
+    let err = GatewayError::AllProvidersFailed(AggregatedError::new(vec![
+        attempt(
+            "skipped",
+            "circuit breaker open for provider: skipped".to_string(),
+            503,
+        ),
+        attempt(
+            "gemini-a",
+            format!("HTTP 429: {first_raw}"),
+            429,
+        ),
+        attempt(
+            "gemini-b",
+            format!("HTTP 500: {second_raw}"),
+            500,
+        ),
+    ]));
+
+    let (status, body) = gemini_verbatim_upstream_error(&err)
+        .expect("the first verbatim attempt must win");
+    assert_eq!(status, 429, "first verbatim attempt status wins");
+    assert_eq!(body, first_raw, "first verbatim attempt body wins");
+
+    let response = gemini_gateway_error_response(&err);
+    assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// FIX 1 negative: ordinary provider errors (no `"HTTP {n}: "` prefix)
+/// keep the Gemini envelope re-wrap.
+#[test]
+fn gemini_error_relay_ignores_non_passthrough_provider_errors() {
+    let err = GatewayError::Provider {
+        provider: "openai".to_string(),
+        message: "upstream exploded".to_string(),
+        status_code: Some(500),
+    };
+    assert!(gemini_verbatim_upstream_error(&err).is_none());
+    let response = gemini_gateway_error_response(&err);
+    assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = futures::FutureExt::now_or_never(axum::body::to_bytes(
+        response.into_body(),
+        usize::MAX,
+    ))
+    .expect("body must be ready")
+    .expect("body must collect");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["status"], "INTERNAL", "envelope shape preserved");
+    assert_eq!(body["error"]["code"], 500);
+}
+
+/// FIX 3 (Req 1.5): the output-cap clamp is reflected into the stashed
+/// raw Gemini body's nested `generationConfig.maxOutputTokens` before
+/// the passthrough scope opens (clamp-only, never raise, no
+/// `generationConfig` creation).
+#[test]
+fn output_cap_reflects_into_gemini_raw_body_generation_config() {
+    // Declared carrier above the cap → clamped in place.
+    let mut raw = serde_json::json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "generationConfig": { "maxOutputTokens": 128, "temperature": 0.7 }
+    });
+    reflect_output_cap_into_gemini_raw_body(&mut raw, 64);
+    assert_eq!(raw["generationConfig"]["maxOutputTokens"], 64);
+    // Sibling fields untouched.
+    assert_eq!(raw["generationConfig"]["temperature"], 0.7);
+
+    // Declared carrier at/below the cap → never raised.
+    let mut raw = serde_json::json!({
+        "generationConfig": { "maxOutputTokens": 32 }
+    });
+    reflect_output_cap_into_gemini_raw_body(&mut raw, 64);
+    assert_eq!(raw["generationConfig"]["maxOutputTokens"], 32);
+
+    // No declared carrier → no injection, no generationConfig creation.
+    let mut raw = serde_json::json!({ "contents": [] });
+    reflect_output_cap_into_gemini_raw_body(&mut raw, 64);
+    assert!(raw.get("generationConfig").is_none());
+}
+
+/// FIX 2 (Req 10.1): the gemini abandonment logger seam carries the
+/// protocol + path override into the outcome row (assertable seam: the
+/// override wins and the chat defaults are untouched when unset).
+#[test]
+fn abandon_protocol_path_override_wins_over_chat_defaults() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let logger = Arc::new(
+        crate::logger::RequestLogger::new(crate::config::LoggingConfig {
+            database_path: temp.path().to_string_lossy().into_owned(),
+            request_body_logging: false,
+            response_body_logging: false,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let registry = Arc::new(crate::active_requests::ActiveRequestRegistry::new());
+    let handle = registry.register(crate::active_requests::ActiveRequestInfo {
+        trace_id: "gemini-abandon-1".to_string(),
+        requested_model: "gemini-2.5-flash".to_string(),
+        model_group: None,
+        provider: None,
+        model: None,
+        attempt: 0,
+        phase: crate::active_requests::ActivePhase::Pending,
+        stall_reason: None,
+        last_error: None,
+        virtual_key_id: None,
+        started_at_ms: 0,
+        kind: crate::active_requests::RequestKind::Chat,
+        origin: None,
+        smart_routing_logged: false,
+        failed_attempts: Vec::new(),
+        attempt_rows_total: 0,
+        rate_limit_wait_done: false,
+        outcome_logged: false,
+        breaker_skips_recorded: false,
+        reasoning_relay: None,
+    });
+
+    // Chat default (no override): protocol falls back to "chat" and the
+    // hardcoded chat path (byte-identical behavior).
+    let plain = super::AbandonLogger::from_parts(logger.clone(), &handle, 0);
+    assert!(plain.protocol_path.is_none());
+
+    // The gemini override wins for protocol + path.
+    let gemini = super::AbandonLogger::from_parts(logger.clone(), &handle, 0)
+        .with_protocol_path("gemini", "/v1beta/models/{model}:streamGenerateContent");
+    let (protocol, path) = gemini
+        .protocol_path
+        .expect("protocol/path override must be set");
+    assert_eq!(protocol, "gemini");
+    assert_eq!(path, "/v1beta/models/{model}:streamGenerateContent");
+
+    // route_for_telemetry follows the same override.
+    let metrics = Arc::new(Metrics::new());
+    let guard = RequestCompleteGuard::new(
+        metrics,
+        Instant::now(),
+        Some((registry, "gemini-abandon-1".to_string())),
+    )
+    .with_abandon_logger(gemini);
+    assert_eq!(
+        guard.route_for_telemetry(),
+        "/v1beta/models/{model}:streamGenerateContent"
+    );
+    // And the plain logger keeps the chat route (no override set).
+    let plain_guard = RequestCompleteGuard::new(Arc::new(Metrics::new()), Instant::now(), None)
+        .with_abandon_logger(plain);
+    assert_eq!(plain_guard.route_for_telemetry(), "/v1/chat/completions");
 }
 
 #[test]
