@@ -460,16 +460,12 @@ async fn vk_denials_return_gemini_error_envelopes() {
 // ---------------------------------------------------------------------------
 // 5b. Model-access denial → 403 PERMISSION_DENIED
 //
-// IGNORED: the VK middleware extracts the requested model from the JSON body
-// (`v.get("model")` in `enforce_authenticated`), but Gemini bodies carry the
-// model in the URL path (`/v1beta/models/{model}:generateContent`), so the
-// model-access check is skipped on Gemini-door paths and the request proceeds.
-// Task-9b/9a defect: the middleware needs a path-based model extraction for
-// `/v1beta/models/{model}:{action}`. Unignore once that lands.
+// The VK middleware resolves the requested model from the URL path
+// (`/v1beta/models/{model}:{action}`) on Gemini-door paths, so a key whose
+// model_access list excludes the path model is denied 403 PERMISSION_DENIED.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "blocked by task-9b defect: VK middleware skips model-access on Gemini paths (model is in the URL, not the JSON body)"]
 async fn model_access_denial_returns_403_permission_denied() {
     let test = TestServer::with_enforcement(EnforcementMode::Required).await;
     let created = test

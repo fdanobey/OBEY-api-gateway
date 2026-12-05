@@ -9,9 +9,10 @@
 //! - `systemInstruction` → a single **leading** `system` message (part texts
 //! joined with `\n`).
 //! - `contents` → messages: `user` → `user`, `model` → `assistant`;
-//! `functionResponse` parts become `tool`-role messages immediately (in part
-//! order), remaining parts accumulate into one same-role message carrying
-//! `tool_calls` when `functionCall` parts were present.
+//! `functionResponse` parts become `tool`-role messages, remaining parts
+//! accumulate into one same-role message carrying `tool_calls` when
+//! `functionCall` parts were present; the assistant message (with
+//! `tool_calls`) is emitted *before* the `tool` messages it spawned.
 //! - `inlineData` parts → `image_url` content parts
 //! (`data:<mime>;base64,<data>` URLs).
 //! - `generationConfig` subset: `temperature`, `maxOutputTokens` →
@@ -112,20 +113,18 @@ pub fn translate(req: &GeminiRequest) -> Result<OpenAIRequest, String> {
         extra.insert("tools".to_string(), json!(translate_tools(&req.tools)));
     }
 
-    if let Some(choice) = req
-        .tool_config
-        .as_ref()
-        .and_then(|config| config.function_calling_config.as_ref())
-    {
-        translate_tool_choice(choice, &mut extra);
-    }
+if let Some(choice) = req
+.tool_config
+.as_ref()
+.and_then(|config| config.function_calling_config.as_ref())
+{
+translate_tool_choice(choice, &mut extra);
+}
 
-    // Pass remaining unknown fields through (minus the rejected keys).
-    for (key, value) in &req.extra {
-        extra.insert(key.clone(), value.clone());
-    }
+// Unknown top-level fields are not copied into `extra`: they ride the
+// stashed verbatim body on the passthrough path, not the chat request.
 
-    Ok(OpenAIRequest {
+Ok(OpenAIRequest {
         model: String::new(),
         messages,
         stream: false,
@@ -216,12 +215,12 @@ fn system_text(parts: &[Part]) -> String {
 
 /// Translate one `contents[]` entry, appending one or more chat messages.
 ///
-/// `functionResponse` parts become `tool` messages immediately (in part
-/// order); remaining parts (`text`, `inlineData`, `thought`,
-/// `thoughtSignature`) accumulate into one same-role message carrying
-/// `tool_calls` when `functionCall` parts were present. This preserves the
-/// chat invariant that `tool` messages directly follow the assistant
-/// `tool_calls` message.
+/// `functionResponse` parts become `tool`-role messages; remaining parts
+/// (`text`, `inlineData`, `thought`, `thoughtSignature`) accumulate into
+/// one same-role message carrying `tool_calls` when `functionCall` parts
+/// were present. The assistant message (with `tool_calls`) is emitted
+/// *before* the `tool` messages it spawned, preserving the chat invariant
+/// that `tool` messages directly follow the assistant `tool_calls` message.
 fn translate_content(content: &crate::gemini::models::Content, out: &mut Vec<Message>) {
     let role = match content.role.as_deref() {
         Some("model") => "assistant",
@@ -230,6 +229,7 @@ fn translate_content(content: &crate::gemini::models::Content, out: &mut Vec<Mes
 
     let mut parts: Vec<Value> = Vec::new();
     let mut tool_calls: Vec<Value> = Vec::new();
+    let mut tool_messages: Vec<Message> = Vec::new();
     let mut call_seq: u64 = 0;
 
     for part in &content.parts {
@@ -244,13 +244,20 @@ fn translate_content(content: &crate::gemini::models::Content, out: &mut Vec<Mes
             }));
             call_seq += 1;
         } else if let Some(response) = &part.function_response {
-            out.push(tool_message(&response.name, &response.response));
+            tool_messages.push(tool_message(&response.name, &response.response));
         } else if part.thought.unwrap_or(false) {
             if let Some(text) = &part.text {
-                parts.push(json!({
+                let mut block = json!({
                     "type": "thinking",
                     "thinking": text,
-                }));
+                });
+                if let Some(signature) = &part.thought_signature {
+                    block
+                        .as_object_mut()
+                        .expect("json! object")
+                        .insert("signature".to_string(), json!(signature));
+                }
+                parts.push(block);
             }
         } else {
             if let Some(signature) = &part.thought_signature {
@@ -268,24 +275,24 @@ fn translate_content(content: &crate::gemini::models::Content, out: &mut Vec<Mes
         }
     }
 
-    if parts.is_empty() && tool_calls.is_empty() {
-        return;
+    if !parts.is_empty() || !tool_calls.is_empty() {
+        let mut extra = Map::new();
+        if !tool_calls.is_empty() {
+            extra.insert("tool_calls".to_string(), Value::Array(tool_calls));
+        }
+        let content_value = if parts.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(parts)
+        };
+        out.push(Message {
+            role: role.to_string(),
+            content: content_value,
+            extra,
+        });
     }
 
-    let mut extra = Map::new();
-    if !tool_calls.is_empty() {
-        extra.insert("tool_calls".to_string(), Value::Array(tool_calls));
-    }
-    let content_value = if parts.is_empty() {
-        Value::Null
-    } else {
-        Value::Array(parts)
-    };
-    out.push(Message {
-        role: role.to_string(),
-        content: content_value,
-        extra,
-    });
+    out.append(&mut tool_messages);
 }
 
 /// Build the `tool`-role message for one `functionResponse` part.
@@ -1009,35 +1016,95 @@ use crate::models::openai::OpenAIRequest;
         );
     }
 
-    #[test]
-    fn multi_turn_function_call_response_round_trips() {
-        let req = ok(json!({
-            "contents": [
-                { "role": "user", "parts": [{ "text": "Weather in Paris?" }] },
-                { "role": "model", "parts": [
-                    { "functionCall": { "name": "get_weather", "args": { "city": "Paris" } } },
-                ]},
-                { "role": "user", "parts": [
-                    { "functionResponse": { "name": "get_weather", "response": { "temp": 18 } } },
-                ]},
-                { "role": "model", "parts": [{ "text": "18C sunny" }] },
-            ],
-        }));
-        let roles: Vec<&str> = req.messages.iter().map(|m| m.role.as_str()).collect();
-        assert_eq!(roles, vec!["user", "assistant", "tool", "assistant"]);
-        assert_eq!(
-            req.messages[1].extra.get("tool_calls").unwrap()[0]["function"]["name"],
-            json!("get_weather")
-        );
-        assert_eq!(
-            req.messages[2].extra.get("tool_call_id").and_then(Value::as_str),
-            Some("get_weather")
-        );
-        assert_eq!(
-            req.messages[3].content,
-            json!([{ "type": "text", "text": "18C sunny" }])
-        );
-    }
+#[test]
+fn multi_turn_function_call_response_round_trips() {
+    let req = ok(json!({
+        "contents": [
+            { "role": "user", "parts": [{ "text": "Weather in Paris?" }] },
+            { "role": "model", "parts": [
+                { "functionCall": { "name": "get_weather", "args": { "city": "Paris" } } },
+            ]},
+            { "role": "user", "parts": [
+                { "functionResponse": { "name": "get_weather", "response": { "temp": 18 } } },
+            ]},
+            { "role": "model", "parts": [{ "text": "18C sunny" }] },
+        ],
+    }));
+    let roles: Vec<&str> = req.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, vec!["user", "assistant", "tool", "assistant"]);
+    assert_eq!(
+        req.messages[1].extra.get("tool_calls").unwrap()[0]["function"]["name"],
+        json!("get_weather")
+    );
+    assert_eq!(
+        req.messages[2].extra.get("tool_call_id").and_then(Value::as_str),
+        Some("get_weather")
+    );
+    assert_eq!(
+        req.messages[3].content,
+        json!([{ "type": "text", "text": "18C sunny" }])
+    );
+}
+
+#[test]
+fn function_response_in_same_content_as_call_still_orders_assistant_first() {
+    // A single contents entry mixing a functionCall and a functionResponse
+    // must still emit the assistant tool_calls message before the tool
+    // response (the old loop pushed tool messages during iteration and the
+    // assistant message only after it).
+    let req = ok(json!({
+        "contents": [
+            { "role": "user", "parts": [{ "text": "Weather?" }] },
+            { "role": "model", "parts": [
+                { "functionCall": { "name": "get_weather", "args": { "city": "Paris" } } },
+                { "functionResponse": { "name": "get_weather", "response": { "temp": 18 } } },
+            ]},
+        ],
+    }));
+    assert_eq!(req.messages.len(), 3);
+    assert_eq!(req.messages[0].role, "user");
+    assert_eq!(req.messages[1].role, "assistant");
+    assert!(
+        req.messages[1]
+            .extra
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .expect("tool_calls")
+            .len()
+            == 1
+    );
+    assert_eq!(req.messages[2].role, "tool");
+    assert_eq!(
+        req.messages[2].extra.get("tool_call_id").and_then(Value::as_str),
+        Some("get_weather")
+    );
+}
+
+#[test]
+fn assistant_tool_calls_precede_tool_messages_across_contents() {
+    let req = ok(json!({
+        "contents": [
+            { "role": "user", "parts": [{ "text": "Weather in Paris?" }] },
+            { "role": "model", "parts": [
+                { "functionCall": { "name": "get_weather", "args": { "city": "Paris" } } },
+            ]},
+            { "role": "user", "parts": [
+                { "functionResponse": { "name": "get_weather", "response": { "temp": 18 } } },
+            ]},
+        ],
+    }));
+    let assistant = req
+        .messages
+        .iter()
+        .position(|message| message.role == "assistant")
+        .expect("assistant message");
+    let tool = req
+        .messages
+        .iter()
+        .position(|message| message.role == "tool")
+        .expect("tool message");
+    assert!(assistant < tool, "assistant tool_calls must precede tool messages");
+}
 
     #[test]
     fn consecutive_function_responses_become_one_tool_message_each() {
@@ -1090,21 +1157,38 @@ use crate::models::openai::OpenAIRequest;
         );
     }
 
-    #[test]
-    fn thought_signature_parts_preserved_as_thinking_carrier_blocks() {
-        let req = ok(json!({
-            "contents": [{ "role": "model", "parts": [
-                { "text": "Checking.", "thoughtSignature": "sig_1" },
-            ]}],
-        }));
-        assert_eq!(
-            req.messages[0].content,
-            json!([
-                { "type": "thinking", "thinking": "sig_1", "signature": "sig_1" },
-                { "type": "text", "text": "Checking." },
-            ])
-        );
-    }
+#[test]
+fn thought_signature_parts_preserved_as_thinking_carrier_blocks() {
+    let req = ok(json!({
+        "contents": [{ "role": "model", "parts": [
+            { "text": "Checking.", "thoughtSignature": "sig_1" },
+        ]}],
+    }));
+    assert_eq!(
+        req.messages[0].content,
+        json!([
+            { "type": "thinking", "thinking": "sig_1", "signature": "sig_1" },
+            { "type": "text", "text": "Checking." }
+        ])
+    );
+}
+
+#[test]
+fn thought_with_signature_part_preserves_both() {
+    let req = ok(json!({
+        "contents": [{ "role": "model", "parts": [
+            { "text": "Hmm.", "thought": true, "thoughtSignature": "sig_2" },
+            { "text": "answer" },
+        ]}],
+    }));
+    assert_eq!(
+        req.messages[0].content,
+        json!([
+            { "type": "thinking", "thinking": "Hmm.", "signature": "sig_2" },
+            { "type": "text", "text": "answer" }
+        ])
+    );
+}
 
     #[test]
     fn thought_carriers_are_recognized_by_reasoning_compat_detect() {
@@ -1188,26 +1272,41 @@ use crate::models::openai::OpenAIRequest;
         );
     }
 
-    #[test]
-    fn sampling_and_token_params_passthrough() {
-        let req = ok(json!({
-            "contents": [{ "role": "user", "parts": [{ "text": "q" }] }],
-            "generationConfig": {
-                "temperature": 0.7,
-                "maxOutputTokens": 512,
-                "topP": 0.9,
-                "topK": 40,
-                "seed": 42,
-                "stopSequences": ["END", "STOP"],
-            },
-        }));
-        assert_eq!(req.temperature, Some(0.7));
-        assert_eq!(req.max_tokens, Some(512));
-        assert_eq!(req.extra.get("top_p"), Some(&json!(0.9)));
-        assert_eq!(req.extra.get("top_k"), Some(&json!(40)));
-        assert_eq!(req.extra.get("seed"), Some(&json!(42)));
-        assert_eq!(req.extra.get("stop"), Some(&json!(["END", "STOP"])));
-    }
+#[test]
+fn sampling_and_token_params_passthrough() {
+    let req = ok(json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "q" }] }],
+        "generationConfig": {
+            "temperature": 0.7,
+            "maxOutputTokens": 512,
+            "topP": 0.9,
+            "topK": 40,
+            "seed": 42,
+            "stopSequences": ["END", "STOP"],
+        },
+    }));
+    assert_eq!(req.temperature, Some(0.7));
+    assert_eq!(req.max_tokens, Some(512));
+    assert_eq!(req.extra.get("top_p"), Some(&json!(0.9)));
+    assert_eq!(req.extra.get("top_k"), Some(&json!(40)));
+    assert_eq!(req.extra.get("seed"), Some(&json!(42)));
+    assert_eq!(req.extra.get("stop"), Some(&json!(["END", "STOP"])));
+}
+
+#[test]
+fn unknown_top_level_fields_are_not_forwarded_via_extra() {
+    let req = ok(json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "q" }] }],
+        "generationConfig": { "topK": 40 },
+        "futureField": { "nested": true },
+        "labels": { "team": "core" },
+    }));
+    // Unknown top-level fields must not ride the chat request's extra map.
+    assert!(req.extra.get("futureField").is_none());
+    assert!(req.extra.get("labels").is_none());
+    // topK deliberately rides extra (the gemini target consumes it).
+    assert_eq!(req.extra.get("top_k"), Some(&json!(40)));
+}
 
     #[test]
     fn json_mime_with_schema_maps_to_response_format_json_schema() {

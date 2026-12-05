@@ -276,6 +276,31 @@ fn is_gemini_front_door_path(path: &str) -> bool {
     path == "/v1beta/models" || path.starts_with("/v1beta/models/")
 }
 
+/// Extract the model named in a Gemini front-door URL path.
+///
+/// Gemini door paths carry the requested model in the URL
+/// (`/v1beta/models/{model}:{action}`, `GET /v1beta/models/{model}`)
+/// rather than in the JSON body, so the middleware resolves it from the
+/// path: take the last path segment, strip the trailing `:{action}`
+/// suffix by splitting on the LAST `:` (model IDs may themselves contain
+/// `:`), and drop a leading `models/` prefix when present. The bare
+/// listing route (`/v1beta/models`) names no model; non-Gemini paths
+/// return `None` so body-based extraction keeps applying there.
+fn gemini_path_model(path: &str) -> Option<String> {
+    if !is_gemini_front_door_path(path) {
+        return None;
+    }
+    let rest = path.strip_prefix("/v1beta/models/")?;
+    let segment = rest.rsplit('/').next().unwrap_or(rest);
+    let model = segment.rsplit_once(':').map_or(segment, |(model, _)| model);
+    let model = model.strip_prefix("models/").unwrap_or(model);
+    if model.is_empty() {
+        None
+    } else {
+        Some(model.to_string())
+    }
+}
+
 /// Extract the credential alias from the `x-api-key` header, applicable ONLY
 /// on the Messages front-door paths (Req 5.4; design D3).
 ///
@@ -510,6 +535,11 @@ fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
 /// request bodies; non-JSON requests (e.g. multipart audio/file uploads) skip
 /// the model-access check but still enforce budget and rate limits. Any
 /// enforcement rejection short-circuits with the mapped 403/429 response.
+///
+/// On Gemini front-door paths the model lives in the URL
+/// (`/v1beta/models/{model}:{action}`) instead of the body, so the requested
+/// model is resolved from the path there (body extraction still applies
+/// elsewhere); see [`gemini_path_model`].
 async fn enforce_authenticated(
     state: &AppState,
     manager: &Arc<VirtualKeyManager>,
@@ -517,8 +547,9 @@ async fn enforce_authenticated(
     request: Request,
     next: Next,
 ) -> Response {
-let shape = DoorShape::from_path(request.uri().path());
-let content_type = request
+    let shape = DoorShape::from_path(request.uri().path());
+    let path = request.uri().path().to_string();
+    let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -541,33 +572,42 @@ let content_type = request
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "Invalid or oversized request body" })),
                 )
-                    .into_response();
+                .into_response();
             }
         };
         let model = if json_body {
             serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
                 .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
+                .or_else(|| gemini_path_model(&path))
         } else {
             let ct = parts
                 .headers
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            multipart_model(ct, &bytes).ok()
+            multipart_model(ct, &bytes)
+                .ok()
+                .or_else(|| gemini_path_model(&path))
         };
 
-// Req 6.4: model access is checked BEFORE budget / rate limit so denied
-// requests consume no budget or rate-limit capacity.
-if let Some(model) = &model {
-if let Err(err) = manager.check_model_access(&key, model) {
-return access_denied_response(&err, shape);
-}
-}
+        // Req 6.4: model access is checked BEFORE budget / rate limit so denied
+        // requests consume no budget or rate-limit capacity.
+        if let Some(model) = &model {
+            if let Err(err) = manager.check_model_access(&key, model) {
+                return access_denied_response(&err, shape);
+            }
+        }
 
-(Request::from_parts(parts, Body::from(bytes)), model)
+        (Request::from_parts(parts, Body::from(bytes)), model)
 } else {
-(request, None)
+// Gemini GET routes (model get, listing) name the model in the URL,
+// not a body; the listing route names none. Req 6.3: a VK-hidden model
+// is indistinguishable from an unknown one — the listing/get handlers
+// already apply the VK visibility filter and answer 404, so the
+// middleware must NOT 403 here (denial would leak which ids exist).
+// Budget and rate limits below still apply to every GET.
+(request, gemini_path_model(&path))
 };
 
 // Budget (Req 3.2 / 4.2) then per-key rate limit (Req 5.1-5.5).
@@ -1285,29 +1325,62 @@ assert_eq!(extract_virtual_key_credential(&request), None);
 /// never overrides or feeds the header/Bearer resolution.
 #[test]
 fn key_query_parameter_is_never_consulted() {
-// vk_-valued ?key= alone: no credential (secret-in-URL rejected).
-let request = request_for("/v1beta/models/gemini-2.5-pro:generateContent?key=vk_query", &[]);
-assert_eq!(extract_virtual_key_credential(&request), None);
+    // vk_-valued ?key= alone: no credential (secret-in-URL rejected).
+    let request = request_for("/v1beta/models/gemini-2.5-pro:generateContent?key=vk_query", &[]);
+    assert_eq!(extract_virtual_key_credential(&request), None);
 
-// ?key= does not shadow a presented alias header.
-let request = request_for(
-"/v1beta/models/gemini-2.5-pro:generateContent?key=vk_query",
-&[("x-goog-api-key", "vk_gemini")],
-);
-assert_eq!(
-extract_virtual_key_credential(&request).as_deref(),
-Some("vk_gemini")
-);
+    // ?key= does not shadow a presented alias header.
+    let request = request_for(
+        "/v1beta/models/gemini-2.5-pro:generateContent?key=vk_query",
+        &[("x-goog-api-key", "vk_gemini")],
+    );
+    assert_eq!(
+        extract_virtual_key_credential(&request).as_deref(),
+        Some("vk_gemini")
+    );
 
-// ?key= does not shadow Bearer.
-let request = request_for(
-"/v1beta/models/gemini-2.5-pro:generateContent?key=vk_query",
-&[("authorization", "Bearer vk_bearer")],
-);
-assert_eq!(
-extract_virtual_key_credential(&request).as_deref(),
-Some("vk_bearer")
-);
+    // ?key= does not shadow Bearer.
+    let request = request_for(
+        "/v1beta/models/gemini-2.5-pro:generateContent?key=vk_query",
+        &[("authorization", "Bearer vk_bearer")],
+    );
+    assert_eq!(
+        extract_virtual_key_credential(&request).as_deref(),
+        Some("vk_bearer")
+    );
+}
+
+/// Model extraction from Gemini door paths: the model is the last segment
+/// with the trailing `:{action}` stripped at the LAST colon, so models that
+/// themselves contain `:` survive; a leading `models/` is stripped too.
+#[test]
+fn gemini_path_model_extracts_model_from_url() {
+    for (path, expected) in [
+        ("/v1beta/models/gemini-2.5-pro:generateContent", Some("gemini-2.5-pro")),
+        (
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            Some("gemini-2.5-pro"),
+        ),
+        ("/v1beta/models/gemini-2.5-pro:countTokens", Some("gemini-2.5-pro")),
+        ("/v1beta/models/gemini-2.5-pro", Some("gemini-2.5-pro")),
+        ("/v1beta/models/models/gemini-2.5-pro", Some("gemini-2.5-pro")),
+        // Model IDs may contain ':' — only the LAST colon splits the action.
+        ("/v1beta/models/custom:tier:generateContent", Some("custom:tier")),
+        // Bare listing route names no model.
+        ("/v1beta/models", None),
+        ("/v1beta/models/", None),
+    ] {
+        assert_eq!(
+            gemini_path_model(path).as_deref(),
+            expected,
+            "path {path} must resolve model {expected:?}"
+        );
+    }
+
+    // Non-Gemini paths never resolve a path model.
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1beta/model"] {
+        assert_eq!(gemini_path_model(path), None, "path {path} must have no model");
+    }
 }
 
 /// Gemini-shaped middleware rejections: `required` mode with no credential
