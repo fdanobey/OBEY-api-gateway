@@ -20,10 +20,12 @@
 - [Tool Definition Compression](Tool-Definition-Compression)
 - [Structured Output](Structured-Output)
 - [Output Caps](Output-Caps)
+- [Config History & Rollback](Config-History-and-Rollback)
 - [Web Search Injection](Web-Search-Injection)
 - [Persistent Memory](Persistent-Memory)
 ### Access Control
 - [Virtual Keys](Virtual-Keys)
+- [Budget Carryover](Budget-Carryover)
 - [Budgets & Alerts](Budgets-and-Alerts)
 - [Spend Pace Forecasting](Spend-Pace-Forecasting)
 - [Model Deprecation Alerts](Model-Deprecation-Alerts)

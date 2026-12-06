@@ -1549,6 +1549,7 @@ mod tests {
         model_deprecations: Default::default(),
         performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
             tool_compression: Default::default(),
             smart_routing: Default::default(),
             memory: None,

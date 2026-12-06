@@ -158,18 +158,22 @@ impl ProviderBudgetAlerts {
             Some((forecast, boundary)) => (Some(forecast), Some(boundary)),
             None => (None, None),
         };
-        let input = EvalInput {
-            scope: ScopeRef::Provider {
-                name: provider.to_string(),
-            },
-            limit_usd,
-            spent_usd: durable_spend_usd,
-            warn_percent,
-            window_anchor,
-            window: Some(window_label(policy)),
-            forecast,
-            forecast_boundary,
-        };
+let input = EvalInput {
+scope: ScopeRef::Provider {
+name: provider.to_string(),
+},
+limit_usd,
+spent_usd: durable_spend_usd,
+warn_percent,
+window_anchor,
+window: Some(window_label(policy)),
+forecast,
+forecast_boundary,
+// Provider-budget scopes carry no carryover facts (Req 4.4:
+// fields surface only for carryover-on virtual-key scopes).
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+};
         // evaluate() returns at most one warn + one exhausted event per
         // accrual (Reqs 1.3-1.5); emit() spawns the delivery task
         // (Req 1.10).
@@ -202,75 +206,98 @@ impl ProviderBudgetAlerts {
         self.notifier.emit(event).await;
     }
 
-    /// Evaluate thresholds for one virtual key after a durable accrual
-    /// (Task 6; Reqs 1.2-1.4): the record_usage call site resolves the
-    /// key's durable budget facts (limit, spend including the
-    /// just-recorded usage, window anchor) and calls this from inside
-    /// its existing off-path spawn (design D4 — never the request
-    /// path). Warn threshold is the fixed default 80: virtual keys
-    /// have no per-key override (design D9). All limit/window facts
-    /// arrive as values, so config is read only for the dormancy
-    /// check (Req 3.3). No limit configured (`limit_usd <= 0`) →
-    /// no evaluation (Req 1.9).
-    pub async fn evaluate_virtual_key(
-        &self,
-        config: &Arc<RwLock<Config>>,
-        key_id: &str,
-        key_name: &str,
-        limit_usd: f64,
-        spent_usd: f64,
-        window_anchor: i64,
-        window: Option<crate::virtual_keys::models::BudgetWindow>,
-        logs_db_path: &str,
-    ) {
-        // Dormancy contract first (Req 3.3): zero endpoints → no
-        // evaluation, no ledger writes — and no forecast derivation
-        // either (the ledger read only happens when delivery is live).
-        if !self.is_active(config).await {
-            return;
-        }
-        if limit_usd <= 0.0 {
-            return;
-        }
-        // Per-scope turnstile (see `turnstile`): same ordering
-        // guarantee as the provider path for key scopes. The forecast
-        // derivation runs INSIDE the turnstile (closure) so the
-        // read-then-evaluate sequence stays serialized in durable-write
-        // order and the blocking ledger read cannot start while dormant.
-        let turnstile = self.turnstile(format!("k:{key_id}"));
-        let _turn = turnstile.lock().await;
-        let (forecast, forecast_boundary) = match crate::virtual_keys::usage::virtual_key_forecast(
-            window.clone(),
-            limit_usd,
-            spent_usd,
-            window_anchor,
-            logs_db_path,
-            key_id,
-        )
-        .await
-        {
-            Some((projection, boundary)) => (Some(projection), Some(boundary)),
-            None => (None, None),
-        };
-        let input = EvalInput {
-            scope: ScopeRef::VirtualKey {
-                key_id: key_id.to_string(),
-                name: key_name.to_string(),
-            },
-            limit_usd,
-            spent_usd,
-            // Fixed default warn (design D9): no per-key threshold config.
-            warn_percent: 80,
-            window_anchor,
-            window: Some(match window {
-                Some(crate::virtual_keys::models::BudgetWindow::Daily) => "daily".to_string(),
-                Some(crate::virtual_keys::models::BudgetWindow::Weekly) => "weekly".to_string(),
-                Some(crate::virtual_keys::models::BudgetWindow::Monthly) => "monthly".to_string(),
-                None => "lifetime".to_string(),
-            }),
-            forecast,
-            forecast_boundary,
-        };
+/// Evaluate thresholds for one virtual key after a durable accrual
+/// (Task 6; Reqs 1.2-1.4): the record_usage call site resolves the
+/// key's durable budget facts (limit, spend including the
+/// just-recorded usage, window anchor) and calls this from inside
+/// its existing off-path spawn (design D4 — never the request
+/// path). Warn threshold is the fixed default 80: virtual keys
+/// have no per-key override (design D9). All limit/window facts
+/// arrive as values, so config is read only for the dormancy
+/// check (Req 3.3). No limit configured (`limit_usd <= 0`) →
+/// no evaluation (Req 1.9).
+///
+/// Carryover (budget-carryover, design D5 / Req 4.3): a
+/// carryover-on key evaluates thresholds AND the spend-pace
+/// forecast against the effective limit (base + credit, clamped by
+/// the pure helper), so alerts and projections never fire as if
+/// the base limit were the whole allowance. Flag-off keys keep the
+/// base limit and their payloads omit every carryover field
+/// (byte-identical pre-feature shape, Req 4.4).
+pub async fn evaluate_virtual_key(
+&self,
+config: &Arc<RwLock<Config>>,
+key_id: &str,
+key_name: &str,
+limit_usd: f64,
+spent_usd: f64,
+window_anchor: i64,
+window: Option<crate::virtual_keys::models::BudgetWindow>,
+logs_db_path: &str,
+budget_carryover: bool,
+carryover_credit: f64,
+) {
+// Dormancy contract first (Req 3.3): zero endpoints → no
+// evaluation, no ledger writes — and no forecast derivation
+// either (the ledger read only happens when delivery is live).
+if !self.is_active(config).await {
+return;
+}
+if limit_usd <= 0.0 {
+return;
+}
+// budget-carryover (Req 4.3): resolve the evaluation limit. The
+// reported credit is the clamped credit actually baked into the
+// effective limit, so the payload's effective limit always equals
+// base limit + reported credit.
+let (eval_limit, carryover_credit_usd, carryover_effective_limit_usd) = if budget_carryover {
+let effective =
+crate::virtual_keys::budget::effective_limit(limit_usd, carryover_credit);
+(effective, Some(effective - limit_usd), Some(effective))
+} else {
+(limit_usd, None, None)
+};
+// Per-scope turnstile (see `turnstile`): same ordering
+// guarantee as the provider path for key scopes. The forecast
+// derivation runs INSIDE the turnstile (closure) so the
+// read-then-evaluate sequence stays serialized in durable-write
+// order and the blocking ledger read cannot start while dormant.
+let turnstile = self.turnstile(format!("k:{key_id}"));
+let _turn = turnstile.lock().await;
+let (forecast, forecast_boundary) = match crate::virtual_keys::usage::virtual_key_forecast(
+window.clone(),
+eval_limit,
+spent_usd,
+window_anchor,
+logs_db_path,
+key_id,
+)
+.await
+{
+Some((projection, boundary)) => (Some(projection), Some(boundary)),
+None => (None, None),
+};
+let input = EvalInput {
+scope: ScopeRef::VirtualKey {
+key_id: key_id.to_string(),
+name: key_name.to_string(),
+},
+limit_usd: eval_limit,
+spent_usd,
+// Fixed default warn (design D9): no per-key threshold config.
+warn_percent: 80,
+window_anchor,
+window: Some(match window {
+Some(crate::virtual_keys::models::BudgetWindow::Daily) => "daily".to_string(),
+Some(crate::virtual_keys::models::BudgetWindow::Weekly) => "weekly".to_string(),
+Some(crate::virtual_keys::models::BudgetWindow::Monthly) => "monthly".to_string(),
+None => "lifetime".to_string(),
+}),
+forecast,
+forecast_boundary,
+carryover_credit_usd,
+carryover_effective_limit_usd,
+};
         // evaluate() returns at most one warn + one exhausted event per
         // accrual (Reqs 1.3-1.5); emit() spawns the delivery task
         // (Req 1.10).
@@ -433,11 +460,32 @@ async fn provider_forecast(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+use super::*;
 
-    #[test]
-    fn window_label_maps_policy() {
-        assert_eq!(window_label(BudgetResetPolicy::Daily), "daily");
-        assert_eq!(window_label(BudgetResetPolicy::Manual), "manual");
-    }
+#[test]
+fn window_label_maps_policy() {
+assert_eq!(window_label(BudgetResetPolicy::Daily), "daily");
+assert_eq!(window_label(BudgetResetPolicy::Manual), "manual");
+}
+
+/// budget-carryover Task 5 (Req 4.3): provider-budget scopes are
+/// untouched by carryover — `seed_projection` and the provider
+/// forecast path keep consuming the base limit unchanged.
+#[test]
+fn seed_projection_uses_base_limit_for_provider_scopes() {
+// The boundary is the BASE limit: spend exactly at 100 is
+// AlreadyExhausted; just below it stays a pace projection.
+let spent_up = seed_projection(BudgetResetPolicy::Daily, 100.0, 100.0, 1_735_689_600);
+let spent_up = spent_up.expect("windowed projection derives");
+assert_eq!(
+spent_up.status,
+crate::metrics::forecast::ForecastStatus::AlreadyExhausted
+);
+let on_pace = seed_projection(BudgetResetPolicy::Daily, 100.0, 95.0, 1_735_689_600)
+.expect("windowed projection derives");
+assert_eq!(
+on_pace.status,
+crate::metrics::forecast::ForecastStatus::WithinWindow
+);
+}
 }

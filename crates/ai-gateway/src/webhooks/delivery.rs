@@ -1126,20 +1126,22 @@ mod tests {
         }
     }
 
-    fn warning_event() -> BudgetAlertEvent {
-        BudgetAlertEvent::warning(BudgetEventData {
-            scope: Scope::Provider,
-            name: Some("openai".to_string()),
-            key_id: None,
-            limit_usd: Some(10.0),
-            spent_usd: Some(8.0),
-            percent: Some(80),
-            window: Some("daily".to_string()),
-            window_start: Some(1_735_689_600),
-            reset_source: None,
-            forecast: None,
-        })
-    }
+fn warning_event() -> BudgetAlertEvent {
+BudgetAlertEvent::warning(BudgetEventData {
+scope: Scope::Provider,
+name: Some("openai".to_string()),
+key_id: None,
+limit_usd: Some(10.0),
+spent_usd: Some(8.0),
+percent: Some(80),
+window: Some("daily".to_string()),
+window_start: Some(1_735_689_600),
+reset_source: None,
+forecast: None,
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+})
+}
 
 async fn notifier(
     endpoints: Vec<WebhookEndpoint>,

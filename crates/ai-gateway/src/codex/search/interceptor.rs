@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::codex::search::executor::SearchExecutor;
-use crate::codex::search::models::{CodexSearchArgs, CodexWebArgs, ToolResult};
+use crate::codex::search::models::{normalize_web_args, CodexSearchArgs, ToolResult};
 use crate::error::GatewayError;
 use crate::models::openai::{Message, OpenAIRequest, OpenAIResponse};
 use crate::providers::{ProviderClient, ProviderResponse};
@@ -217,42 +217,56 @@ impl ToolInterceptor {
                 .and_then(|n| n.as_str())
                 .unwrap_or("")
                 .to_string();
-            let args_str = tc
-                .get("function")
-                .and_then(|f| f.get("arguments"))
-                .and_then(|a| a.as_str())
-                .unwrap_or("{}");
-        let args_value: Value =
-            serde_json::from_str(args_str).unwrap_or(Value::Object(Default::default()));
+ let args_str = tc
+ .get("function")
+ .and_then(|f| f.get("arguments"))
+ .and_then(|a| a.as_str())
+ .unwrap_or("{}");
 
-        let mut query: Option<String> = None;
-        let result = match tool_name.as_str() {
-            "codex_search" => {
-            let parsed: CodexSearchArgs = serde_json::from_value(args_value.clone())
-                .unwrap_or(CodexSearchArgs {
-                    q: String::new(),
-                    domains: None,
-                    recency: None,
-                    response_length: None,
-                });
-                query = Some(parsed.q.clone());
-                self.executor.execute_search(parsed).await
-            }
-                "codex_web" => {
-                    let parsed: CodexWebArgs = serde_json::from_value(args_value.clone())
-                        .unwrap_or(CodexWebArgs {
-                            session_id: None,
-                            commands: None,
-                            response_length: None,
-                        });
-                    self.executor.execute_web(parsed).await
-                }
-                _ => ToolResult {
-                    content: "Unknown gateway tool".to_string(),
-                    is_error: true,
-                    session_id: None,
-                },
-            };
+ let mut query: Option<String> = None;
+ let result = match serde_json::from_str::<Value>(args_str) {
+ Err(err) => {
+ let content = format!("{tool_name} arguments are not valid JSON: {err}");
+ self.executor.record_rejected(&tool_name);
+ ToolResult {
+ content,
+ is_error: true,
+ session_id: None,
+ }
+ }
+ Ok(args_value) => match tool_name.as_str() {
+ "codex_search" => match serde_json::from_value::<CodexSearchArgs>(args_value.clone()) {
+ Ok(parsed) => {
+ query = Some(parsed.q.clone());
+ self.executor.execute_search(parsed).await
+ }
+ Err(err) => {
+ self.executor.record_rejected("codex_search");
+ ToolResult {
+ content: format!("codex_search arguments invalid: {err}"),
+ is_error: true,
+ session_id: None,
+ }
+ }
+ },
+ "codex_web" => match normalize_web_args(&args_value) {
+ Ok(parsed) => self.executor.execute_web(parsed).await,
+ Err(msg) => {
+ self.executor.record_rejected("codex_web");
+ ToolResult {
+ content: format!("codex_web arguments invalid: {msg}"),
+ is_error: true,
+ session_id: None,
+ }
+ }
+ },
+ _ => ToolResult {
+ content: "Unknown gateway tool".to_string(),
+ is_error: true,
+ session_id: None,
+ },
+ },
+ };
 
         let tool_message = build_tool_message(&call_id, &result);
         let mut executed = json!({
@@ -1109,4 +1123,105 @@ async fn continuation_nudge_revives_client_tool_call() {
         Some("client_custom_tool")
     );
 }
+
+#[tokio::test]
+async fn codex_web_invalid_args_returns_error_tool_result() {
+    let executor = make_executor();
+    // max_iterations=1: the single resubmit slot carries the is_error tool
+    // message back to the model, and the final text stop returns without a
+    // continuation nudge (mirrors continuation_nudge_respects_iteration_budget).
+    let interceptor = test_interceptor(executor, 1, false);
+    // `commands` as a string fails normalization; the parse failure must
+    // surface as an is_error tool result instead of an empty upstream call.
+    let web_call = make_tool_call("call_1", "codex_web", r#"{"commands":"oops"}"#);
+    let provider = MockProvider::new(vec![make_final_response("answer")]);
+
+    let initial = make_response_with_tool_calls(vec![web_call]);
+    let result = interceptor
+        .intercept(&provider, make_request(), initial)
+        .await
+        .unwrap();
+
+    // The error round-trip happens (the is_error result is resubmitted so
+    // the model can correct the arguments), then the final answer returns.
+ assert_eq!(provider.calls(), 1);
+ let results = result
+ .response
+ .extra
+ .get("codex_search_tool_results")
+ .and_then(|v| v.as_array())
+ .expect("executed gateway results should be returned");
+ assert_eq!(results.len(), 1);
+ assert!(results[0].get("is_error").and_then(Value::as_bool).unwrap_or(false));
+ let content = results[0]
+ .get("content")
+ .and_then(Value::as_str)
+ .unwrap_or_default();
+ assert!(content.starts_with("codex_web arguments invalid: "), "{content}");
+ assert!(content.contains("commands"), "{content}");
+}
+
+#[tokio::test]
+async fn codex_search_invalid_args_returns_error_tool_result() {
+    let executor = make_executor();
+    // max_iterations=1: same single-resubmit shape as the codex_web test.
+    let interceptor = test_interceptor(executor, 1, false);
+    // `q` as a number fails deserialization; the parse failure must surface
+    // as an is_error tool result instead of the `q: ""` fallback.
+    let search_call = make_tool_call("call_1", "codex_search", r#"{"q":42}"#);
+    let provider = MockProvider::new(vec![make_final_response("answer")]);
+
+    let initial = make_response_with_tool_calls(vec![search_call]);
+    let result = interceptor
+        .intercept(&provider, make_request(), initial)
+        .await
+        .unwrap();
+
+ assert_eq!(provider.calls(), 1);
+ let results = result
+ .response
+ .extra
+ .get("codex_search_tool_results")
+ .and_then(|v| v.as_array())
+ .expect("executed gateway results should be returned");
+ assert_eq!(results.len(), 1);
+ assert!(results[0].get("is_error").and_then(Value::as_bool).unwrap_or(false));
+ let content = results[0]
+ .get("content")
+ .and_then(Value::as_str)
+ .unwrap_or_default();
+ assert!(content.starts_with("codex_search arguments invalid: "), "{content}");
+ assert!(content.contains("expected a string"), "{content}");
+ }
+
+ #[tokio::test]
+ async fn invalid_json_arguments_returns_error_tool_result() {
+ let executor = make_executor();
+ let interceptor = test_interceptor(executor, 1, false);
+ // Malformed arguments string: must surface as an is_error tool result
+ // naming the actual tool, not silently become `{}` and dispatch.
+ let web_call = make_tool_call("call_1", "codex_web", "not json {");
+ let provider = MockProvider::new(vec![make_final_response("answer")]);
+
+ let initial = make_response_with_tool_calls(vec![web_call]);
+ let result = interceptor
+ .intercept(&provider, make_request(), initial)
+ .await
+ .unwrap();
+
+ assert_eq!(provider.calls(), 1);
+ let results = result
+ .response
+ .extra
+ .get("codex_search_tool_results")
+ .and_then(|v| v.as_array())
+ .expect("executed gateway results should be returned");
+ assert_eq!(results.len(), 1);
+ assert!(results[0].get("is_error").and_then(Value::as_bool).unwrap_or(false));
+ let content = results[0]
+ .get("content")
+ .and_then(Value::as_str)
+ .unwrap_or_default();
+ assert!(content.starts_with("codex_web arguments are not valid JSON: "), "{content}");
+ }
 }

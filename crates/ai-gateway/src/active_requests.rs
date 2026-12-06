@@ -117,19 +117,24 @@ pub enum RequestOrigin {
 }
 
 impl RequestOrigin {
-    /// Short human label for the dashboard pill.
-    pub fn label(&self) -> &'static str {
-        match self {
-            RequestOrigin::MemoryConsolidation => "memory consolidation",
-        }
-    }
+/// Short human label for the dashboard pill.
+pub fn label(&self) -> &'static str {
+match self {
+RequestOrigin::MemoryConsolidation => "memory consolidation",
+}
+}
 
-    /// Value written to the request log's `client_protocol` column.
-    pub fn log_protocol(&self) -> &'static str {
-        match self {
-            RequestOrigin::MemoryConsolidation => "memory_consolidation",
-        }
-    }
+/// Value written to the request log's `client_protocol` column.
+///
+/// Client-facing front doors write their own `client_protocol` values
+/// ("chat", "responses", "anthropic", "gemini"); this method covers only
+/// gateway-internal origins, which are distinguishable from every client
+/// protocol by construction.
+pub fn log_protocol(&self) -> &'static str {
+match self {
+RequestOrigin::MemoryConsolidation => "memory_consolidation",
+}
+}
 }
 
 /// Snapshot of a single in-flight request, surfaced to the dashboard.

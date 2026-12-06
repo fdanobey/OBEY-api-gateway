@@ -211,6 +211,8 @@ table.vk-table tbody tr:hover{background:rgba(13,110,253,.04)}
 .vk-status-expired{background:rgba(108,117,125,.12);color:var(--text-muted);border:1px solid rgba(108,117,125,.3)}
 .vk-status-revoked{background:rgba(220,53,69,.1);color:var(--danger);border:1px solid rgba(220,53,69,.25)}
 .vk-warn{color:#664d03;background:#fff3cd;border:1px solid #ffe69c;border-radius:var(--radius);padding:.1rem .4rem;font-weight:600}
+/* Budget carryover credit line in key rows/detail (budget-carryover spec Req 5.3) */
+.vk-carryover{font-size:.75rem;color:var(--text-muted);margin-top:.15rem}
 .vk-pagination{display:flex;align-items:center;gap:1rem;margin-top:1rem}
 .vk-pagination .vk-page-info{font-size:.8rem;color:var(--text-muted)}
 /* Virtual Keys create/edit modal (Req 12.3, 12.4, 12.5, 12.11) */
@@ -383,6 +385,21 @@ table.pl-table tbody tr:hover{background:rgba(13,110,253,.04)}
 .pl-diff-removed{background:rgba(220,53,69,.1);color:var(--danger)}
 .pl-diff-unchanged{color:var(--text-muted)}
 .pl-back{margin-bottom:.75rem}
+/* Config History (config-change-safety-net, Task 7) */
+.ch-drift{border:1px solid rgba(255,193,7,.4);background:#fff3cd;color:#664d03;border-radius:var(--radius);padding:.6rem .75rem;font-size:.8rem;margin-bottom:.75rem}
+.ch-diff-entries{max-height:420px;overflow:auto;border:1px solid var(--border);border-radius:var(--radius)}
+.ch-diff-row{padding:.4rem .6rem;border-bottom:1px solid var(--border);font-size:.8rem}
+.ch-diff-row:last-child{border-bottom:none}
+.ch-diff-path{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}
+.ch-diff-values{display:flex;gap:.5rem;align-items:baseline;flex-wrap:wrap;margin-top:.15rem}
+.ch-diff-old{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.75rem;overflow-wrap:anywhere;color:var(--text-muted)}
+.ch-diff-arrow{color:var(--text-muted)}
+.ch-diff-new{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.75rem;overflow-wrap:anywhere}
+.ch-badge{display:inline-block;font-size:.7rem;padding:.15rem .5rem;border-radius:999px;font-weight:600;margin-right:.35rem}
+.ch-badge-added{background:rgba(25,135,84,.1);color:var(--success);border:1px solid rgba(25,135,84,.25)}
+.ch-badge-removed{background:rgba(220,53,69,.1);color:var(--danger);border:1px solid rgba(220,53,69,.25)}
+.ch-badge-changed{background:rgba(13,110,253,.08);color:var(--primary);border:1px solid rgba(13,110,253,.2)}
+.ch-diff-empty{padding:1rem;text-align:center;color:var(--text-muted);font-size:.85rem}
 /* Security exposure banner (Req 1.8) */
 .sec-banner{position:fixed;top:0;left:0;right:0;z-index:9999;background:#7f1d1d;color:#fff;padding:.6rem 1rem;display:flex;align-items:center;gap:1rem;font-size:.9rem;box-shadow:var(--shadow)}
 .sec-banner .sec-banner-msg{flex:1}
@@ -648,14 +665,72 @@ body.sec-banner-active{padding-top:3.2rem}
 <div class="hint">Appends executed search results to the assistant message content so they persist in chat history instead of tool-call metadata. Recommended when using tool compression.</div>
 </div>
 </fieldset>
-    <div class="actions">
-      <button class="btn btn-primary" data-action="save">Save</button>
-      <button class="btn btn-secondary" data-action="reset">Reset</button>
-      <button class="btn btn-secondary" data-action="reload">Reload Config</button>
-      <button class="btn btn-secondary" data-action="export">Export YAML</button>
-      <button class="btn btn-secondary" data-action="import">Import YAML</button>
-    </div>
-  </section>
+
+<!-- Config History (config-change-safety-net, Task 7) -->
+<fieldset><legend>Config History</legend>
+<div id="ch-disabled" hidden>
+<p class="hint">History disabled — set <code>config_history.max_snapshots</code> in config.yaml to enable.</p>
+</div>
+<div id="ch-content">
+<div class="ch-drift" id="ch-drift" role="alert" hidden>Config file changed on disk since last apply</div>
+<div class="pl-controls">
+<div class="form-group">
+<label for="ch-diff-from">Compare From</label>
+<select id="ch-diff-from" aria-label="Diff source snapshot"></select>
+</div>
+<div class="form-group">
+<label for="ch-diff-to">Compare To</label>
+<select id="ch-diff-to" aria-label="Diff target snapshot"></select>
+</div>
+<div class="form-group" style="display:flex;align-items:flex-end">
+<button type="button" class="btn btn-primary btn-sm" id="ch-diff-btn">Show diff</button>
+<button type="button" class="btn btn-secondary btn-sm" id="ch-refresh" style="margin-left:.5rem">Refresh</button>
+</div>
+</div>
+<div class="pl-error" id="ch-error" role="alert" hidden></div>
+<div class="pl-table-wrap">
+<table class="pl-table" id="ch-table">
+<caption class="sr-only">Config snapshots</caption>
+<thead>
+<tr>
+<th scope="col">Time</th>
+<th scope="col">Source</th>
+<th scope="col">Summary</th>
+<th scope="col">Size</th>
+<th scope="col">Actions</th>
+</tr>
+</thead>
+<tbody id="ch-tbody"></tbody>
+</table>
+</div>
+<div class="pl-empty" id="ch-empty" hidden>No snapshots yet</div>
+<div class="vk-pagination">
+<button class="btn btn-secondary btn-sm" id="ch-prev" disabled>&larr; Prev</button>
+<button class="btn btn-secondary btn-sm" id="ch-next" disabled>Next &rarr;</button>
+<span class="vk-page-info" id="ch-page-info" aria-live="polite"></span>
+</div>
+</div>
+</fieldset>
+
+<!-- Config History diff modal (config-change-safety-net, Task 7) -->
+<div class="vk-modal-backdrop" id="ch-diff-backdrop">
+<div class="vk-modal" role="dialog" aria-modal="true" aria-labelledby="ch-diff-title" id="ch-diff-modal" style="max-width:720px">
+<h3 id="ch-diff-title">Config Diff</h3>
+<div class="hint" id="ch-diff-subtitle" style="margin-bottom:.75rem"></div>
+<div class="ch-diff-entries" id="ch-diff-entries"></div>
+<div class="actions">
+<button type="button" class="btn btn-secondary" id="ch-diff-close">Close</button>
+</div>
+</div>
+</div>
+<div class="actions">
+<button class="btn btn-primary" data-action="save">Save</button>
+<button class="btn btn-secondary" data-action="reset">Reset</button>
+<button class="btn btn-secondary" data-action="reload">Reload Config</button>
+<button class="btn btn-secondary" data-action="export">Export YAML</button>
+<button class="btn btn-secondary" data-action="import">Import YAML</button>
+</div>
+</section>
 
   <!-- Providers (Req 13.4) -->
   <section class="page" id="page-providers" role="tabpanel" aria-labelledby="tab-providers">
@@ -686,6 +761,7 @@ body.sec-banner-active{padding-top:3.2rem}
               <option value="lmstudio">LM Studio</option>
               <option value="nvidia_nim">NVIDIA NIM</option>
 <option value="github-copilot">GitHub Copilot (Device Login)</option>
+<option value="gemini">Google Gemini</option>
 <option value="jev">Jev (TypeSafe)</option>
 <option value="laya">Laya (Convai Innovations)</option>
 <option value="systemone">System One (Generic)</option>
@@ -2156,15 +2232,34 @@ body.sec-banner-active{padding-top:3.2rem}
         <input type="checkbox" id="stream-retry-stream-truncation" checked>
         <label for="stream-retry-stream-truncation">Retry on pre-content stream truncation</label>
       </div>
-      <div class="hint" style="margin-top:-.5rem;margin-bottom:1rem;margin-left:1.5rem">When the upstream drops the connection mid-body before any content is sent (e.g. <code>unexpected EOF during chunk size line</code>), retry the same provider once before failing over. Handles transient transport failures.</div>
-    </fieldset>
-    <div class="actions">
-      <button class="btn btn-primary" data-action="save">Save</button>
-      <button class="btn btn-secondary" data-action="reset">Reset</button>
-    </div>
-  </section>
+<div class="hint" style="margin-top:-.5rem;margin-bottom:1rem;margin-left:1.5rem">When the upstream drops the connection mid-body before any content is sent (e.g. <code>unexpected EOF during chunk size line</code>), retry the same provider once before failing over. Handles transient transport failures.</div>
+</fieldset>
+<fieldset><legend>Stream Resume</legend>
+<div class="form-check">
+<input type="checkbox" id="stream-resume-enabled" checked>
+<label for="stream-resume-enabled">Enable stream resume journaling</label>
+</div>
+<div class="hint" style="margin-top:-.5rem;margin-bottom:1rem;margin-left:1.5rem">Numbers every data event and journals it before send, so a reconnect with a cursor (<code>?after=N</code> / <code>starting_after</code>) replays the missed events instead of re-dispatching the request.</div>
+<div class="form-row">
+<div class="form-group">
+<label for="stream-resume-ttl">Resume TTL (seconds)</label>
+<input type="number" id="stream-resume-ttl" value="900" min="60" max="86400">
+<div class="hint">60–86400. How long a stream's journal stays replayable after the last event before the cursor expires.</div>
+</div>
+<div class="form-group">
+<label for="stream-resume-max-bytes">Resume Max Bytes per Stream</label>
+<input type="number" id="stream-resume-max-bytes" value="16777216" min="65536">
+<div class="hint">At least 65536 (64 KiB). Per-stream byte ceiling on the journal; oldest events are evicted first when exceeded.</div>
+</div>
+</div>
+</fieldset>
+<div class="actions">
+<button class="btn btn-primary" data-action="save">Save</button>
+<button class="btn btn-secondary" data-action="reset">Reset</button>
+</div>
+</section>
 
-  <section class="page" id="page-loop-detection" role="tabpanel" aria-labelledby="tab-loop-detection">
+<section class="page" id="page-loop-detection" role="tabpanel" aria-labelledby="tab-loop-detection">
     <h2>Loop Detection</h2>
     <p class="hint">Detect repeating agent behavior and progressively warn, slow, redirect, or stop requests.</p>
     <div class="form-check"><input type="checkbox" id="loop-enabled"><label for="loop-enabled">Enable loop detection</label></div>
@@ -2304,14 +2399,22 @@ body.sec-banner-active{padding-top:3.2rem}
                 <option value="monthly">Monthly</option>
               </select>
             </div>
-            <div class="form-group">
-              <label for="vk-f-expires">Expiration</label>
-              <select id="vk-f-expires"></select>
-            </div>
-          </div>
-            <div class="form-row">
-              <div class="form-group">
-                <label for="vk-f-rpm">Requests / minute</label>
+<div class="form-group">
+<label for="vk-f-expires">Expiration</label>
+<select id="vk-f-expires"></select>
+</div>
+</div>
+<div class="form-group">
+<div class="form-check">
+<input type="checkbox" id="vk-f-carryover" aria-describedby="vk-f-carryover-hint">
+<label for="vk-f-carryover">Budget carryover</label>
+</div>
+<div class="hint" id="vk-f-carryover-hint">Unspent USD rolls into the next window; effective budget capped at 2&times; the limit.</div>
+<div class="hint" id="vk-f-carryover-prereq" hidden></div>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label for="vk-f-rpm">Requests / minute</label>
                 <input type="number" id="vk-f-rpm" min="1" max="100000" step="1" placeholder="Unlimited" aria-describedby="vk-f-rpm-error">
                 <div class="hint">1&ndash;100,000. Blank = unlimited.</div>
                 <div class="error" id="vk-f-rpm-error" role="alert"></div>
@@ -3406,6 +3509,7 @@ if (pageId === 'cost-reports') { crOnOpen(); }
 if (pageId === 'prompts') { plOnOpen(); }
  if (pageId === 'circuit-breaker') { loadCircuitBreakerStates(); }
  if (pageId === 'providers') { refreshProvBudgetsBulk(); refreshCopilotStatuses(); }
+ if (pageId === 'server') { chLoad(); }
     updateActiveGroupIndicator(pageId);
     expandGroupForPage(pageId);
 }
@@ -4104,14 +4208,20 @@ var ok = true;
 var ka = document.getElementById('stream-keepalive');
 var ct = document.getElementById('stream-chunk-timeout');
 var hb = document.getElementById('stream-heartbeat');
+var rt = document.getElementById('stream-resume-ttl');
+var rb = document.getElementById('stream-resume-max-bytes');
 if (!validateNonNegativeInt(ka, 'Keep-alive interval')) ok = false;
 else if (parseInt(ka.value, 10) > 60) { showError(ka, 'Must be between 0 and 60'); ok = false; }
 if (!validateNonNegativeInt(hb, 'Heartbeat interval')) ok = false;
 else if (parseInt(hb.value, 10) > 120) { showError(hb, 'Must be between 0 and 120'); ok = false; }
 if (!validatePositiveInt(ct, 'Chunk timeout')) ok = false;
-    else if (parseInt(ct.value, 10) < 5) { showError(ct, 'Must be at least 5 seconds'); ok = false; }
-    return ok;
-  }
+else if (parseInt(ct.value, 10) < 5) { showError(ct, 'Must be at least 5 seconds'); ok = false; }
+if (!validatePositiveInt(rt, 'Resume TTL')) ok = false;
+else if (parseInt(rt.value, 10) < 60 || parseInt(rt.value, 10) > 86400) { showError(rt, 'Must be between 60 and 86400 seconds'); ok = false; }
+if (!validatePositiveInt(rb, 'Resume max bytes')) ok = false;
+else if (parseInt(rb.value, 10) < 65536) { showError(rb, 'Must be at least 65536 bytes (64 KiB)'); ok = false; }
+return ok;
+}
 
   // --- Structured Output Validation ---
   function populateStructuredOutput(so) {
@@ -5475,7 +5585,7 @@ if(cfg.cors){document.getElementById('cors-enabled').checked=!!cfg.cors.enabled;
     if(cfg.semantic_cache){document.getElementById('cache-enabled').checked=!!cfg.semantic_cache.enabled; document.getElementById('cache-qdrant-url').value=cfg.semantic_cache.qdrant_url||''; document.getElementById('cache-collection').value=cfg.semantic_cache.collection_name||'ai_gateway_cache'; document.getElementById('cache-threshold').value=cfg.semantic_cache.similarity_threshold||0.95; document.getElementById('cache-ttl').value=cfg.semantic_cache.ttl_seconds||3600; document.getElementById('cache-max-entries').value=cfg.semantic_cache.max_cache_size||10000;}
     if(cfg.context){document.getElementById('context-enabled').checked=!!cfg.context.enabled; document.getElementById('context-strategy').value=cfg.context.truncation_strategy||'remove_oldest'; document.getElementById('context-window-size').value=populateNonNegativeInt('context-window-size',cfg.context.sliding_window_size,10); document.getElementById('context-cache-ttl').value=populateNonNegativeInt('context-cache-ttl',cfg.context.capabilities_cache_ttl_seconds,3600); document.getElementById('context-max-retries').value=populateNonNegativeInt('context-max-retries',cfg.context.max_truncation_retries,3); document.getElementById('context-default-window').value=populateNonNegativeInt('context-default-window',cfg.context.default_context_window,32768); document.getElementById('context-proactive').checked=!!cfg.context.proactive_enforcement; document.getElementById('context-overflow-policy').value=cfg.context.overflow_policy||'reduce'; document.getElementById('context-reduction-strategy').value=cfg.context.reduction_strategy||'remove_oldest'; document.getElementById('context-tool-keep-recent').value=populateNonNegativeInt('context-tool-keep-recent',cfg.context.tool_result_keep_recent,3); document.getElementById('context-tool-exclude').value=(cfg.context.tool_result_exclude_tools||[]).join(', '); document.getElementById('context-tool-placeholder').value=cfg.context.tool_result_placeholder!=null?cfg.context.tool_result_placeholder:'[Earlier tool output omitted to meet the context budget.]'; document.getElementById('context-summarize-trigger').value=populateNonNegativeInt('context-summarize-trigger',cfg.context.summarize_trigger_percent,80); document.getElementById('context-summarize-target').value=populateNonNegativeInt('context-summarize-target',cfg.context.summarize_target_percent,65); document.getElementById('context-summarize-timeout').value=populateNonNegativeInt('context-summarize-timeout',cfg.context.summarize_timeout_seconds,10); populateContextSummarizeModels(cfg.context.summarize_model||''); updateContextOverflowVisibility();}
     populateCompression(cfg.compression || COMPRESSION_DEFAULTS);
-    var sc=cfg.streaming||{};document.getElementById('stream-early-event').checked=sc.emit_early_event!==false;document.getElementById('stream-keepalive').value=sc.keepalive_interval_seconds!=null?sc.keepalive_interval_seconds:5;document.getElementById('stream-heartbeat').value=sc.heartbeat_interval_seconds!=null?sc.heartbeat_interval_seconds:15;document.getElementById('stream-placeholder-reasoning').checked=!!sc.placeholder_reasoning;document.getElementById('stream-passthrough').checked=sc.passthrough_enabled!==false;document.getElementById('stream-chunk-timeout').value=sc.chunk_timeout_seconds||60;document.getElementById('stream-retry-truncation').checked=sc.retry_on_truncation!==false;document.getElementById('stream-retry-stream-truncation').checked=sc.retry_on_stream_truncation!==false;document.getElementById('stream-relay-reasoning').checked=sc.relay_reasoning_progress!==false;
+    var sc=cfg.streaming||{};document.getElementById('stream-early-event').checked=sc.emit_early_event!==false;document.getElementById('stream-keepalive').value=sc.keepalive_interval_seconds!=null?sc.keepalive_interval_seconds:5;document.getElementById('stream-heartbeat').value=sc.heartbeat_interval_seconds!=null?sc.heartbeat_interval_seconds:15;document.getElementById('stream-placeholder-reasoning').checked=!!sc.placeholder_reasoning;document.getElementById('stream-passthrough').checked=sc.passthrough_enabled!==false;document.getElementById('stream-chunk-timeout').value=sc.chunk_timeout_seconds||60;document.getElementById('stream-retry-truncation').checked=sc.retry_on_truncation!==false;document.getElementById('stream-retry-stream-truncation').checked=sc.retry_on_stream_truncation!==false;document.getElementById('stream-relay-reasoning').checked=sc.relay_reasoning_progress!==false;var sr=sc.resume||{};document.getElementById('stream-resume-enabled').checked=sr.enabled!==false;document.getElementById('stream-resume-ttl').value=sr.resume_ttl_seconds!=null?sr.resume_ttl_seconds:900;document.getElementById('stream-resume-max-bytes').value=sr.resume_max_bytes_per_stream!=null?sr.resume_max_bytes_per_stream:16777216;
     populateLoopDetection(cfg.loop_detection||LOOP_DEFAULTS);
     populateProviderSelects();
     if(cfg.semantic_cache&&cfg.semantic_cache.embedding_provider){
@@ -5673,7 +5783,7 @@ cfg.reasoning_compat=collectReasoningCompat();
     cfg.compression=collectCompression();
     cfg.tool_compression=collectToolCompression();
     cfg.memory=collectMemory();
-    cfg.streaming={emit_early_event:document.getElementById('stream-early-event').checked,keepalive_interval_seconds:parseInt(document.getElementById('stream-keepalive').value,10),heartbeat_interval_seconds:parseInt(document.getElementById('stream-heartbeat').value,10),placeholder_reasoning:document.getElementById('stream-placeholder-reasoning').checked,passthrough_enabled:document.getElementById('stream-passthrough').checked,chunk_timeout_seconds:parseInt(document.getElementById('stream-chunk-timeout').value,10),retry_on_truncation:document.getElementById('stream-retry-truncation').checked,retry_on_stream_truncation:document.getElementById('stream-retry-stream-truncation').checked,relay_reasoning_progress:document.getElementById('stream-relay-reasoning').checked};
+    cfg.streaming={emit_early_event:document.getElementById('stream-early-event').checked,keepalive_interval_seconds:parseInt(document.getElementById('stream-keepalive').value,10),heartbeat_interval_seconds:parseInt(document.getElementById('stream-heartbeat').value,10),placeholder_reasoning:document.getElementById('stream-placeholder-reasoning').checked,passthrough_enabled:document.getElementById('stream-passthrough').checked,chunk_timeout_seconds:parseInt(document.getElementById('stream-chunk-timeout').value,10),retry_on_truncation:document.getElementById('stream-retry-truncation').checked,retry_on_stream_truncation:document.getElementById('stream-retry-stream-truncation').checked,relay_reasoning_progress:document.getElementById('stream-relay-reasoning').checked,resume:{enabled:document.getElementById('stream-resume-enabled').checked,resume_ttl_seconds:parseInt(document.getElementById('stream-resume-ttl').value,10),resume_max_bytes_per_stream:parseInt(document.getElementById('stream-resume-max-bytes').value,10)}};
     cfg.loop_detection=collectLoopDetection();
     cfg.guardrails=collectGuardrails();
     if(document.getElementById('so-enabled').checked || (config && config.structured_output)){cfg.structured_output=collectStructuredOutput();}else{delete cfg.structured_output;}
@@ -6860,16 +6970,22 @@ showToast('Failed to reset spend: ' + err.message, true);
       var l = document.createElement('div'); l.className = 'vk-stat-label'; l.textContent = label;
       d.appendChild(v); d.appendChild(l); return d;
     }
-    var inTok = Number(summary.total_input_tokens || 0);
-    var outTok = Number(summary.total_output_tokens || 0);
-    var card = document.createElement('div');
-    card.className = 'vk-usage-card';
-    card.appendChild(stat('Total spend', vkFmtUsd(summary.total_spend_usd)));
-    card.appendChild(stat('Total tokens', vkFmtNum(inTok + outTok)));
-    card.appendChild(stat('Input tokens', vkFmtNum(inTok)));
-    card.appendChild(stat('Output tokens', vkFmtNum(outTok)));
-    card.appendChild(stat('Requests', vkFmtNum(summary.total_requests)));
-    body.appendChild(card);
+var inTok = Number(summary.total_input_tokens || 0);
+var outTok = Number(summary.total_output_tokens || 0);
+var card = document.createElement('div');
+card.className = 'vk-usage-card';
+card.appendChild(stat('Total spend', vkFmtUsd(summary.total_spend_usd)));
+card.appendChild(stat('Total tokens', vkFmtNum(inTok + outTok)));
+card.appendChild(stat('Input tokens', vkFmtNum(inTok)));
+card.appendChild(stat('Output tokens', vkFmtNum(outTok)));
+card.appendChild(stat('Requests', vkFmtNum(summary.total_requests)));
+// Carryover credit / effective budget, only for carryover keys (Req 5.3).
+var dk = vkDetailState.key;
+if (dk && dk.budget_carryover) {
+card.appendChild(stat('Carryover credit', vkFmtUsd(dk.carryover_credit_usd)));
+card.appendChild(stat('Effective budget', vkFmtUsd(dk.carryover_effective_limit_usd)));
+}
+body.appendChild(card);
 
     var controls = document.createElement('div');
     controls.className = 'vk-chart-controls';
@@ -7005,21 +7121,28 @@ showToast('Failed to reset spend: ' + err.message, true);
     tdStatus.appendChild(badge);
     tr.appendChild(tdStatus);
 
-    // Spend / Budget (Req 12.9: warn when spend > 80% of budget)
-    var tdSpend = document.createElement('td');
-    var budget = k.budget_limit_usd;
-    var spendText = vkFmtUsd(k.current_spend_usd) + ' / ' + (budget != null ? vkFmtUsd(budget) : VK_INFINITY);
-    var overBudget = budget != null && Number(budget) > 0 && Number(k.current_spend_usd || 0) / Number(budget) > 0.8;
-    if (overBudget) {
-      var ws = document.createElement('span');
-      ws.className = 'vk-warn';
-      ws.title = 'Spend exceeds 80% of budget';
-      ws.textContent = spendText;
-      tdSpend.appendChild(ws);
-    } else {
-      tdSpend.textContent = spendText;
-    }
-    tr.appendChild(tdSpend);
+// Spend / Budget (Req 12.9: warn when spend > 80% of budget)
+var tdSpend = document.createElement('td');
+var budget = k.budget_limit_usd;
+var spendText = vkFmtUsd(k.current_spend_usd) + ' / ' + (budget != null ? vkFmtUsd(budget) : VK_INFINITY);
+var overBudget = budget != null && Number(budget) > 0 && Number(k.current_spend_usd || 0) / Number(budget) > 0.8;
+if (overBudget) {
+var ws = document.createElement('span');
+ws.className = 'vk-warn';
+ws.title = 'Spend exceeds 80% of budget';
+ws.textContent = spendText;
+tdSpend.appendChild(ws);
+} else {
+tdSpend.textContent = spendText;
+}
+// Carryover credit / effective budget, only for carryover keys (Req 5.3).
+if (k.budget_carryover) {
+var co = document.createElement('div');
+co.className = 'vk-carryover';
+co.textContent = vkFmtUsd(k.carryover_credit_usd) + ' credit / ' + vkFmtUsd(k.carryover_effective_limit_usd) + ' effective';
+tdSpend.appendChild(co);
+}
+tr.appendChild(tdSpend);
 
     // Tokens / Token Budget
     tr.appendChild(vkTd(vkFmtNum(k.current_tokens_used) + ' / ' + (k.token_budget != null ? vkFmtNum(k.token_budget) : VK_INFINITY)));
@@ -7137,15 +7260,16 @@ showToast('Failed to reset spend: ' + err.message, true);
   /** Seam for tasks 14.2/14.3: reload the list after a mutation. */
   function vkReload() { vkLoad(); }
 
-  // ---- Create / Edit Key forms (task 14.2, Req 12.3, 12.4, 12.5, 12.11, 12.12) ----
-  var vkModalState = { mode: 'create', id: null, lastFocus: null };
+// ---- Create / Edit Key forms (task 14.2, Req 12.3, 12.4, 12.5, 12.11, 12.12) ----
+var vkModalState = { mode: 'create', id: null, lastFocus: null, carryoverInitial: false };
 
   function vkFormEls() {
     return {
       name: document.getElementById('vk-f-name'),
-      budget: document.getElementById('vk-f-budget'),
-      tokenBudget: document.getElementById('vk-f-token-budget'),
-      window: document.getElementById('vk-f-window'),
+budget: document.getElementById('vk-f-budget'),
+tokenBudget: document.getElementById('vk-f-token-budget'),
+window: document.getElementById('vk-f-window'),
+carryover: document.getElementById('vk-f-carryover'),
       rpm: document.getElementById('vk-f-rpm'),
       tpm: document.getElementById('vk-f-tpm'),
       maxOutput: document.getElementById('vk-f-max-output'),
@@ -7162,13 +7286,41 @@ showToast('Failed to reset spend: ' + err.message, true);
     };
   }
 
-  /** Map a server error field name to its form input element. */
-  function vkFieldEl(field) {
-      var map = { name: 'vk-f-name', budget_limit_usd: 'vk-f-budget', token_budget: 'vk-f-token-budget',
+/** Map a server error field name to its form input element. */
+function vkFieldEl(field) {
+var map = { name: 'vk-f-name', budget_limit_usd: 'vk-f-budget', token_budget: 'vk-f-token-budget',
 budget_window: 'vk-f-window', requests_per_minute: 'vk-f-rpm', tokens_per_minute: 'vk-f-tpm',
 priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: 'vk-f-models', expires_in: 'vk-f-expires', loop_detection: 'vk-f-loop-enabled' };
-    return map[field] ? document.getElementById(map[field]) : null;
-  }
+return map[field] ? document.getElementById(map[field]) : null;
+}
+
+/**
+* Carryover requires a USD budget limit and a non-lifetime budget window (Req 5.1).
+* Re-evaluated on input changes, form reset, and edit-populate.
+*/
+function vkUpdateCarryover() {
+var f = vkFormEls();
+var cb = f.carryover;
+var prereq = document.getElementById('vk-f-carryover-prereq');
+if (!cb || !prereq) { return; }
+var limitRaw = f.budget.value.trim();
+var win = f.window.value;
+var limitOk = limitRaw !== '' && isFinite(Number(limitRaw));
+var windowOk = win !== 'none' && win !== '';
+var eligible = limitOk && windowOk;
+cb.disabled = !eligible;
+if (!eligible) {
+cb.checked = false;
+var needs = [];
+if (!limitOk) { needs.push('a budget limit'); }
+if (!windowOk) { needs.push('a non-lifetime budget window'); }
+prereq.textContent = 'Requires ' + needs.join(' and ') + '.';
+prereq.hidden = false;
+} else {
+prereq.textContent = '';
+prereq.hidden = true;
+}
+}
 
   /** Ensure global config (with model_groups) is loaded, then run cb. */
   function vkEnsureConfig(cb) {
@@ -7228,10 +7380,13 @@ priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: '
     document.getElementById('vk-key-reveal').hidden = true;
     document.getElementById('vk-created-key').value = '';
     document.getElementById('vk-form-submit').disabled = false;
-    document.getElementById('vk-f-loop-enabled').checked=false;
-    document.getElementById('vk-loop-fields').hidden=true;
-    vkClearLoopFields();
-  }
+document.getElementById('vk-f-loop-enabled').checked=false;
+document.getElementById('vk-loop-fields').hidden=true;
+vkClearLoopFields();
+vkModalState.carryoverInitial = false;
+// form.reset() clears #vk-f-carryover; re-evaluate eligibility for the empty create state.
+vkUpdateCarryover();
+}
 
   /** Fill the form fields from a VirtualKeyInfo-shaped object (edit mode). */
   function vkFillForm(d) {
@@ -7243,11 +7398,14 @@ priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: '
     f.rpm.value = (d.requests_per_minute != null) ? d.requests_per_minute : '';
     f.tpm.value = (d.tokens_per_minute != null) ? d.tokens_per_minute : '';
     f.maxOutput.value = (d.max_output_tokens != null) ? d.max_output_tokens : '';
-    f.priority.value = (d.priority != null && d.priority !== 0) ? d.priority : '';
-    vkPopulateModels(d.model_access || []);
-    vkPopulateLoopOverrides(d.loop_detection || null);
-    // Expiration stays on "Keep current" unless the admin picks a new value.
-  }
+f.priority.value = (d.priority != null && d.priority !== 0) ? d.priority : '';
+f.carryover.checked = !!d.budget_carryover;
+vkModalState.carryoverInitial = !!d.budget_carryover;
+vkPopulateModels(d.model_access || []);
+vkPopulateLoopOverrides(d.loop_detection || null);
+vkUpdateCarryover();
+// Expiration stays on "Keep current" unless the admin picks a new value.
+}
 
   function vkParseNumbers(value, expected){var values=value.split(',').map(function(item){return Number(item.trim());});return values.length===expected&&values.every(Number.isFinite)?values:null;}
   function vkClearLoopFields(){['vk-loop-thresholds','vk-loop-counts','vk-loop-weights','vk-loop-delay','vk-loop-template'].forEach(function(id){document.getElementById(id).value='';});document.getElementById('vk-loop-strategy').value='';document.getElementById('vk-loop-error').textContent='';}
@@ -7331,25 +7489,28 @@ priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: '
       if (moRaw !== '') { body.max_output_tokens = parseInt(moRaw, 10); }
       if (priorityRaw !== '') { body.priority = Number(priorityRaw); }
       if (models.length) { body.model_access = models; }
-      body.expires_in = (expires && expires !== 'never') ? expires : 'never';
-      if (f.loopEnabled.checked) { body.loop_detection = vkCollectLoopOverrides(); }
-    } else {
-      // Edit: what you see is what you set. Blank clears the limit (null).
-      if (nameV !== '') { body.name = nameV; }
-      body.budget_limit_usd = budgetRaw !== '' ? Number(budgetRaw) : null;
-      body.token_budget = tbRaw !== '' ? parseInt(tbRaw, 10) : null;
-      body.budget_window = win !== 'none' ? win : null;
-      body.requests_per_minute = rpmRaw !== '' ? parseInt(rpmRaw, 10) : null;
+body.expires_in = (expires && expires !== 'never') ? expires : 'never';
+if (f.loopEnabled.checked) { body.loop_detection = vkCollectLoopOverrides(); }
+if (f.carryover.checked) { body.budget_carryover = true; }
+} else {
+// Edit: what you see is what you set. Blank clears the limit (null).
+if (nameV !== '') { body.name = nameV; }
+body.budget_limit_usd = budgetRaw !== '' ? Number(budgetRaw) : null;
+body.token_budget = tbRaw !== '' ? parseInt(tbRaw, 10) : null;
+body.budget_window = win !== 'none' ? win : null;
+body.requests_per_minute = rpmRaw !== '' ? parseInt(rpmRaw, 10) : null;
       body.tokens_per_minute = tpmRaw !== '' ? parseInt(tpmRaw, 10) : null;
       body.max_output_tokens = moRaw !== '' ? parseInt(moRaw, 10) : null;
       body.priority = priorityRaw !== '' ? Number(priorityRaw) : null;
       body.model_access = models.length ? models : null;
-      // Only send expires_in when the admin explicitly picked a new value.
-      if (expires && expires !== 'keep') { body.expires_in = expires; }
-      body.loop_detection = f.loopEnabled.checked ? vkCollectLoopOverrides() : null;
-    }
-    return body;
-  }
+// Only send expires_in when the admin explicitly picked a new value.
+if (expires && expires !== 'keep') { body.expires_in = expires; }
+body.loop_detection = f.loopEnabled.checked ? vkCollectLoopOverrides() : null;
+// Carryover: untouched checkbox omits the field; toggled sends true/false (Req 5.2).
+if (f.carryover.checked !== vkModalState.carryoverInitial) { body.budget_carryover = f.carryover.checked; }
+}
+return body;
+}
 
   /** Render a failed create/edit response, mapping field errors (Req 12.12). */
   function vkHandleError(res) {
@@ -7530,12 +7691,18 @@ priority: 'vk-f-priority', max_output_tokens: 'vk-f-max-output', model_access: '
     var bd = document.getElementById('vk-modal-backdrop');
     if (bd) { bd.addEventListener('click', function (e) { if (e.target === bd) { vkHideModal(); } }); }
 
-    // Clear inline errors as the admin corrects each field.
-    ['vk-f-name', 'vk-f-budget', 'vk-f-token-budget', 'vk-f-rpm', 'vk-f-tpm', 'vk-f-max-output', 'vk-f-priority'].forEach(function (id) {
-      var el = document.getElementById(id);
-      if (el) { el.addEventListener('input', function () { clearError(el); }); }
-    });
-  })();
+// Clear inline errors as the admin corrects each field.
+['vk-f-name', 'vk-f-budget', 'vk-f-token-budget', 'vk-f-rpm', 'vk-f-tpm', 'vk-f-max-output', 'vk-f-priority'].forEach(function (id) {
+var el = document.getElementById(id);
+if (el) { el.addEventListener('input', function () { clearError(el); }); }
+});
+
+// Carryover eligibility follows the budget-limit and budget-window inputs (Req 5.1).
+['vk-f-budget', 'vk-f-window'].forEach(function (id) {
+var el = document.getElementById(id);
+if (el) { el.addEventListener('input', vkUpdateCarryover); el.addEventListener('change', vkUpdateCarryover); }
+});
+})();
 
   /** Load current enforcement mode from config (Req 12.10). */
   function vkLoadEnforcement() {
@@ -8492,17 +8659,20 @@ mem.qdrant.vector_dimension = parseInt(vdVal, 10) || null;
         document.getElementById('mem-stat-relevance').textContent = s.average_relevance_score != null ? s.average_relevance_score.toFixed(3) : '—';
         document.getElementById('mem-stat-size').textContent = s.storage_size_bytes != null ? formatBytes(s.storage_size_bytes) : '—';
 document.getElementById('mem-stat-decay').textContent = s.last_decay_cycle ? new Date(s.last_decay_cycle).toLocaleString() : 'Never';
-var lastPass = s.consolidation_last_pass;
-document.getElementById('mem-stat-consolidation').textContent = lastPass
-? new Date(lastPass.completed_at || lastPass.completed_at_ms).toLocaleString()
+// Flat last-pass summary from GET /admin/memory/stats; null until a pass
+// completes in this process (in-memory only, reset on restart).
+var lastPass = s.consolidation;
+var passCount = function(key) { return lastPass[key] != null ? lastPass[key] : '?'; };
+document.getElementById('mem-stat-consolidation').textContent = lastPass && lastPass.last_run
+? new Date(lastPass.last_run).toLocaleString()
 : 'Never';
 document.getElementById('mem-stat-consolidation').title = lastPass
-? 'Merged ' + (lastPass.counts && lastPass.counts.merged != null ? lastPass.counts.merged : '?')
-+ ', superseded ' + (lastPass.counts && lastPass.counts.superseded != null ? lastPass.counts.superseded : '?')
-+ ', kept ' + (lastPass.counts && lastPass.counts.kept != null ? lastPass.counts.kept : '?')
-+ ', skipped batches ' + (lastPass.counts && lastPass.counts.skipped_batches != null ? lastPass.counts.skipped_batches : '?')
-+ ', provider errors ' + (lastPass.counts && lastPass.counts.provider_errors != null ? lastPass.counts.provider_errors : '?')
-: '';
+? 'Merged ' + passCount('merged')
++ ', superseded ' + passCount('superseded')
++ ', kept ' + passCount('kept')
++ ', skipped batches ' + passCount('skipped_batches')
++ ', provider errors ' + passCount('provider_errors')
+: 'No consolidation pass since the gateway started';
 })
 .catch(function() {
 document.getElementById('mem-stat-total').textContent = '—';
@@ -10837,6 +11007,301 @@ plLogSearch(document.getElementById('log-tool').value || null, document.getEleme
 }); }
 })();
 
+// --- Config History UI (config-change-safety-net, Task 7, Req 6.1-6.6) ---
+// Uses textContent/createElement only for all snapshot-derived data (XSS
+// discipline shared with the vk/pl tables). RedactedValue serializes as the
+// raw JSON scalar ("Value"), the string "Redacted", or null ("Unset"); the
+// renderer maps null → "—" and the string → "[redacted]".
+var chState = { offset: 0, limit: 20, total: 0, snapshots: [], enabled: true, drift: false, loaded: false };
+var CH_SOURCE_LABELS = { 'api-save': 'api-save', 'reload': 'reload', 'startup': 'startup', 'restore': 'restore' };
+
+function chShowError(message) {
+var el = document.getElementById('ch-error');
+if (!message) { el.hidden = true; el.textContent = ''; return; }
+el.textContent = message;
+el.hidden = false;
+}
+
+function chTd(text, cls) {
+var td = document.createElement('td');
+if (cls) td.className = cls;
+td.textContent = text;
+return td;
+}
+
+/** Client-side summary in the panel's own words: counts by change kind +
+* the first few changed paths, mirroring summarize()'s shape. */
+function chSummarize(entries) {
+if (!entries || !entries.length) return 'no changes';
+var counts = { added: 0, removed: 0, changed: 0 };
+var paths = [];
+entries.forEach(function(e) {
+if (!e) return;
+if (e.path === '(truncated)') return;
+if (counts[e.change] != null) counts[e.change]++;
+if (paths.indexOf(e.path) === -1) paths.push(e.path);
+});
+var parts = [];
+['changed', 'added', 'removed'].forEach(function(kind) {
+if (counts[kind] > 0) parts.push(counts[kind] + ' ' + kind);
+});
+if (!parts.length) return 'no changes';
+var summary = parts.join(', ') + ' — ';
+var shown = paths.slice(0, 2);
+summary += shown.join(', ');
+if (paths.length > shown.length) summary += ' +' + (paths.length - shown.length) + ' more';
+return summary;
+}
+
+function chFmtTime(epochSeconds) {
+var n = Number(epochSeconds);
+if (!isFinite(n) || n <= 0) return '—';
+return new Date(n * 1000).toLocaleString();
+}
+
+function chSnapshotLabel(s) {
+return '#' + s.id + ' · ' + chFmtTime(s.created_at) + ' · ' + (CH_SOURCE_LABELS[s.source] || s.source);
+}
+
+/** Fill the two diff selects: every loaded snapshot + "current" on top. */
+function chRenderDiffSelects() {
+var from = document.getElementById('ch-diff-from');
+var to = document.getElementById('ch-diff-to');
+var keepFrom = from.value;
+var keepTo = to.value;
+from.textContent = '';
+to.textContent = '';
+var cur = document.createElement('option');
+cur.value = 'current';
+cur.textContent = 'Now (current config)';
+var cur2 = document.createElement('option');
+cur2.value = 'current';
+cur2.textContent = 'Now (current config)';
+from.appendChild(cur);
+to.appendChild(cur2);
+chState.snapshots.forEach(function(s) {
+var label = chSnapshotLabel(s);
+var o1 = document.createElement('option');
+o1.value = String(s.id);
+o1.textContent = label;
+from.appendChild(o1);
+var o2 = document.createElement('option');
+o2.value = String(s.id);
+o2.textContent = label;
+to.appendChild(o2);
+});
+// Defaults: newest snapshot → current; keep prior selections when valid.
+if (chState.snapshots.length) {
+from.value = (keepFrom && (keepFrom === 'current' || chState.snapshots.some(function(s) { return String(s.id) === keepFrom; }))) ? keepFrom : String(chState.snapshots[0].id);
+to.value = (keepTo && (keepTo === 'current' || chState.snapshots.some(function(s) { return String(s.id) === keepTo; }))) ? keepTo : 'current';
+} else {
+from.value = 'current';
+to.value = 'current';
+}
+}
+
+function chRenderPagination() {
+var prev = document.getElementById('ch-prev');
+var next = document.getElementById('ch-next');
+var info = document.getElementById('ch-page-info');
+var start = chState.total === 0 ? 0 : chState.offset + 1;
+var end = Math.min(chState.offset + chState.limit, chState.total);
+info.textContent = 'Showing ' + start + '\u2013' + end + ' of ' + chState.total;
+prev.disabled = chState.offset <= 0;
+next.disabled = chState.offset + chState.limit >= chState.total;
+}
+
+function chRender() {
+var tbody = document.getElementById('ch-tbody');
+var empty = document.getElementById('ch-empty');
+var drift = document.getElementById('ch-drift');
+drift.hidden = !(chState.enabled && chState.drift === true);
+tbody.innerHTML = ''; /* xss-audit: static */
+var items = chState.snapshots;
+if (chState.enabled && chState.total === 0) {
+empty.textContent = 'No snapshots yet';
+empty.hidden = false;
+} else {
+empty.hidden = true;
+}
+items.forEach(function(s) {
+var tr = document.createElement('tr');
+tr.appendChild(chTd(chFmtTime(s.created_at)));
+tr.appendChild(chTd(CH_SOURCE_LABELS[s.source] || s.source));
+tr.appendChild(chTd(chSummarize(s.summary)));
+tr.appendChild(chTd(s.size_bytes != null ? formatBytes(s.size_bytes) : '—'));
+var act = document.createElement('td');
+act.style.whiteSpace = 'nowrap';
+var restore = document.createElement('button');
+restore.type = 'button';
+restore.className = 'btn btn-secondary btn-sm';
+restore.textContent = 'Restore';
+restore.setAttribute('aria-label', 'Restore snapshot #' + s.id);
+restore.addEventListener('click', function (e) { e.stopPropagation(); chRestore(s); });
+act.appendChild(restore);
+tr.appendChild(act);
+tbody.appendChild(tr);
+});
+chRenderDiffSelects();
+chRenderPagination();
+}
+
+function chLoad() {
+chShowError('');
+setStatus('Loading config history\u2026');
+fetch(apiUrl('config/history') + '?limit=' + chState.limit + '&offset=' + chState.offset)
+.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+.then(function(data) {
+chState.snapshots = (data && data.snapshots) || [];
+chState.total = (data && typeof data.total === 'number') ? data.total : chState.snapshots.length;
+chState.enabled = !(data && data.enabled === false);
+chState.drift = !!(data && data.drift);
+chState.loaded = true;
+document.getElementById('ch-disabled').hidden = chState.enabled;
+document.getElementById('ch-content').hidden = !chState.enabled;
+if (chState.offset > 0 && chState.snapshots.length === 0 && chState.total > 0) {
+// Page past the end after a prune: fall back to the first page.
+chState.offset = 0;
+chLoad();
+return;
+}
+chRender();
+setStatus('Loaded config history (' + chState.total + ' snapshot(s))');
+})
+.catch(function(err) {
+chState.snapshots = []; chState.total = 0;
+chRender();
+setStatus('Failed to load config history: ' + err.message);
+showToast('Failed to load config history: ' + err.message, true);
+});
+}
+
+function chRestore(s) {
+vkConfirm({
+title: 'Restore config snapshot',
+message: 'Restore snapshot #' + s.id + ' (' + (CH_SOURCE_LABELS[s.source] || s.source) + ', ' + chFmtTime(s.created_at) + ')? Applying a restored configuration resets runtime state (circuit breakers, rate limiters, retry budgets, sticky cache, HTTP clients) exactly like any config reload.',
+confirmLabel: 'Restore', danger: true,
+onConfirm: function () {
+setStatus('Restoring config snapshot #' + s.id + '\u2026');
+fetch(apiUrl('config/history/' + encodeURIComponent(s.id) + '/restore'), { method: 'POST' })
+.then(function(r) { return r.text().then(function(text) { var data = null; try { data = text ? JSON.parse(text) : null; } catch (_) {} if (!r.ok) throw new Error((data && data.error && ((data.error.details || []).join(' ') || data.error.message)) || text || ('HTTP ' + r.status)); return data; }); })
+.then(function(data) {
+var disclosure = (data && data.disclosure) || '';
+setStatus('Configuration restored from snapshot #' + s.id);
+showToast('Config restored from snapshot #' + s.id + (disclosure ? ' — ' + disclosure : ''));
+chLoad();
+loadConfig();
+})
+.catch(function(err) {
+setStatus('Restore failed: ' + err.message);
+showToast('Restore failed: ' + err.message, true);
+});
+}
+});
+}
+
+/** Render a RedactedValue: serde's externally tagged form is {"Value": v},
+* the strings "Redacted"/"Unset", or (unwrapped) the raw JSON scalar. Null
+* renders as "—"; redacted material never reaches the UI as plaintext. */
+function chFmtValue(v) {
+if (v == null) return '—';
+if (typeof v === 'string') {
+if (v === 'Redacted') return '[redacted]';
+if (v === 'Unset') return '—';
+return v;
+}
+if (typeof v === 'object' && !Array.isArray(v)) {
+var keys = Object.keys(v);
+if (keys.length === 1 && keys[0] === 'Value') return chFmtValue(v.Value);
+}
+try { return JSON.stringify(v); } catch (_) { return String(v); }
+}
+
+function chDiffRow(entry) {
+var row = document.createElement('div');
+row.className = 'ch-diff-row';
+var head = document.createElement('div');
+head.className = 'ch-diff-path';
+var badge = document.createElement('span');
+badge.className = 'ch-badge ch-badge-' + (entry.change || 'changed');
+badge.textContent = entry.change || 'changed';
+head.appendChild(badge);
+var path = document.createElement('span');
+path.className = 'ch-diff-path';
+path.textContent = entry.path || '';
+head.appendChild(path);
+row.appendChild(head);
+var values = document.createElement('div');
+values.className = 'ch-diff-values';
+var old = document.createElement('span');
+old.className = 'ch-diff-old';
+old.textContent = chFmtValue(entry.old);
+var arrow = document.createElement('span');
+arrow.className = 'ch-diff-arrow';
+arrow.textContent = '\u2192';
+var nw = document.createElement('span');
+nw.className = 'ch-diff-new';
+nw.textContent = chFmtValue(entry.new);
+values.appendChild(old);
+values.appendChild(arrow);
+values.appendChild(nw);
+row.appendChild(values);
+return row;
+}
+
+function chRunDiff() {
+var fromSel = document.getElementById('ch-diff-from');
+var toSel = document.getElementById('ch-diff-to');
+var from = fromSel.value;
+var to = toSel.value;
+var entries = document.getElementById('ch-diff-entries');
+var subtitle = document.getElementById('ch-diff-subtitle');
+entries.textContent = '';
+subtitle.textContent = 'Loading diff\u2026';
+document.getElementById('ch-diff-backdrop').classList.add('open');
+fetch(apiUrl('config/history/diff') + '?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to))
+.then(function(r) { return r.text().then(function(text) { var data = null; try { data = text ? JSON.parse(text) : null; } catch (_) {} if (!r.ok) throw new Error((data && data.error && data.error.message) || text || ('HTTP ' + r.status)); return data; }); })
+.then(function(data) {
+var list = (data && Array.isArray(data.entries)) ? data.entries : [];
+subtitle.textContent = fromSel.options[fromSel.selectedIndex].textContent + ' \u2192 ' + toSel.options[toSel.selectedIndex].textContent;
+if (!list.length) {
+var none = document.createElement('div');
+none.className = 'ch-diff-empty';
+none.textContent = 'No differences.';
+entries.appendChild(none);
+} else {
+list.forEach(function(entry) { entries.appendChild(chDiffRow(entry)); });
+}
+})
+.catch(function(err) {
+subtitle.textContent = '';
+var fail = document.createElement('div');
+fail.className = 'ch-diff-empty';
+fail.textContent = 'Failed to load diff: ' + err.message;
+entries.appendChild(fail);
+});
+}
+
+function chHideDiff() {
+document.getElementById('ch-diff-backdrop').classList.remove('open');
+}
+
+(function chWire() {
+document.getElementById('ch-refresh').addEventListener('click', chLoad);
+document.getElementById('ch-diff-btn').addEventListener('click', chRunDiff);
+document.getElementById('ch-diff-close').addEventListener('click', chHideDiff);
+document.getElementById('ch-diff-backdrop').addEventListener('click', function (e) { if (e.target === this) { chHideDiff(); } });
+document.addEventListener('keydown', function (e) {
+if (e.key === 'Escape' && document.getElementById('ch-diff-backdrop').classList.contains('open')) { e.preventDefault(); chHideDiff(); }
+}, true);
+document.getElementById('ch-prev').addEventListener('click', function () {
+if (chState.offset > 0) { chState.offset = Math.max(0, chState.offset - chState.limit); chLoad(); }
+});
+document.getElementById('ch-next').addEventListener('click', function () {
+if (chState.offset + chState.limit < chState.total) { chState.offset = chState.offset + chState.limit; chLoad(); }
+});
+})();
+
 
 // --- Security exposure banner (Req 1.8) ---
   var SEC_BANNER_KEY = 'sec-banner-dismissed';
@@ -10873,11 +11338,14 @@ plLogSearch(document.getElementById('log-tool').value || null, document.getEleme
       .catch(function(err) { console.debug('security-status unavailable', err && err.message); });
   }
 
-  // --- Init: load config on startup ---
-  restoreGroups();
-  handleHashChange();
-  initSecurityBanner();
-  loadConfig();
+// --- Init: load config on startup ---
+restoreGroups();
+handleHashChange();
+initSecurityBanner();
+loadConfig();
+// The Server page (home of the Config History card) is default-active
+// without a switchPage call, so prime it once at boot too.
+chLoad();
 })();
 </script>
 </body>

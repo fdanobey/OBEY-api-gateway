@@ -211,6 +211,8 @@ fn authenticated_key() -> AuthenticatedKey {
         expires_at: None,
         loop_detection: None,
         priority: 0,
+        budget_carryover: false,
+        carryover_credit: 0.0,
     }
 }
 

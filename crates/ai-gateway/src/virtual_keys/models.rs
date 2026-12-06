@@ -167,10 +167,18 @@ pub struct CreateKeyParams {
     pub expires_in: Option<ExpiresIn>,
     #[serde(default)]
     pub loop_detection: Option<crate::loop_detection::VkLoopConfig>,
- /// Admission priority class (0-1000); higher values are admitted first
- /// when provider capacity is contended. Defaults to 0.
- #[serde(default, skip_serializing_if = "Option::is_none")]
- pub priority: Option<u16>,
+    /// Admission priority class (0-1000); higher values are admitted first
+    /// when provider capacity is contended. Defaults to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u16>,
+    /// Budget carryover flag (budget-carryover, design D6): `None` behaves
+    /// as `false` (pre-feature behavior); `true` requires `budget_limit_usd`
+    /// and a non-lifetime `budget_window` on the created key (validated by
+    /// the manager).
+    ///
+    /// _Requirements: 1.1, 1.2, 1.5_
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_carryover: Option<bool>,
 }
 
 /// Response from key creation (includes the plaintext key exactly once).
@@ -225,7 +233,16 @@ pub struct UpdateKeyParams {
     /// an absent field (Req 1 AC 4).
     #[serde(default, deserialize_with = "deserialize_priority_double_option")]
     pub priority: Option<Option<u16>>,
-    }
+    /// Budget carryover flag (budget-carryover, design D6): `None` leaves
+    /// the flag unchanged, `Some(true)` enables it (requires a merged state
+    /// with `budget_limit_usd` and a non-lifetime `budget_window`),
+    /// `Some(false)` disables it and zeroes stored credit in the same
+    /// update transaction (Req 1.4).
+    ///
+    /// _Requirements: 1.1, 1.2, 1.4, 1.5_
+    #[serde(default)]
+    pub budget_carryover: Option<bool>,
+}
 
     /// Deserialize an `Option<Option<u16>>` with explicit three-state semantics:
     /// an absent field yields `None` (unchanged), JSON `null` yields `Some(None)`
@@ -282,6 +299,17 @@ pub struct AuthenticatedKey {
     pub loop_detection: Option<crate::loop_detection::VkLoopConfig>,
     /// Admission priority class (0-1000); 0 is the default class.
     pub priority: u16,
+    /// Budget carryover flag (budget-carryover, design D5): rides the
+    /// existing single auth-path key read — no extra SQL per request.
+    ///
+    /// _Requirements: 2.2_
+    pub budget_carryover: bool,
+    /// Durable accrued carryover credit, USD. Always `0.0` while the flag
+    /// is off; capped so the effective limit never exceeds 2× the base
+    /// limit (design D3).
+    ///
+    /// _Requirements: 2.2, 2.3_
+    pub carryover_credit: f64,
 }
 
 /// Cached key entry stored in the DashMap for fast authentication lookups.
@@ -362,6 +390,27 @@ pub struct VirtualKeyInfo {
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
+    /// Budget carryover flag (budget-carryover, design D6): present (and
+    /// `true`) only when carryover is enabled on the key; omitted for every
+    /// flag-off key so pre-feature response shapes are unchanged.
+    ///
+    /// _Requirements: 4.1_
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_carryover: Option<bool>,
+    /// Durable accrued carryover credit, USD. Present only when carryover is
+    /// enabled. The remaining allowance is derivable as
+    /// `carryover_effective_limit_usd − current_spend_usd` (Req 4.1).
+    ///
+    /// _Requirements: 4.1_
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carryover_credit_usd: Option<f64>,
+    /// Effective USD budget for enforcement: the base limit plus the stored
+    /// credit, never more than 2× the base limit. Present only when carryover
+    /// is enabled. Remaining allowance = this value − `current_spend_usd`.
+    ///
+    /// _Requirements: 4.1, 2.2_
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carryover_effective_limit_usd: Option<f64>,
 }
 
 /// A page of virtual keys plus the total count in the store, returned by

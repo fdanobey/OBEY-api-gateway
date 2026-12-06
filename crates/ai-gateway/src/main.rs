@@ -612,10 +612,22 @@ async fn run_tray_mode(config: config::Config, config_path: PathBuf) -> anyhow::
             }
         }
 
-        let mut persisted = config.clone();
-        persisted.first_launch_completed = true;
-        config::save_config(&config_path, &persisted).map_err(|error| anyhow::anyhow!(error))?;
-        tray_manager.mark_first_launch_complete().await;
+ let mut persisted = config.clone();
+ persisted.first_launch_completed = true;
+ // Config-history safety net (config-change-safety-net, Task 4):
+ // capture the pre-overwrite bytes (source Startup — the persist is
+ // part of the tray boot flow, not an admin save) before the write,
+ // then record the applied hash afterwards. Best-effort: capture
+ // failures never fail the first-launch persist.
+ ai_gateway::config_history::capture_before_overwrite(
+ &server.state,
+ ai_gateway::config_history::SnapshotSource::Startup,
+ &persisted,
+ )
+ .await;
+ config::save_config(&config_path, &persisted).map_err(|error| anyhow::anyhow!(error))?;
+ ai_gateway::config_history::record_applied_hash_for_current(&server.state).await;
+ tray_manager.mark_first_launch_complete().await;
     }
 
     tokio::select! {

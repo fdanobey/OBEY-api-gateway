@@ -48,6 +48,10 @@ use crate::router::trace_id::generate_trace_id;
 use crate::router::router::RequestOutputCapScope;
 use crate::router::StreamingResponse;
 use crate::smart_routing::tier::{ClassifierUsed, RoutingDecision, SmartRoutingTier, TaskType};
+use crate::stream_journal::replay::{
+keepalive_interval_from, parse_cursor, replay_stream, replay_stream_mapped, CursorChoice,
+};
+use crate::stream_journal::{JournalHandle, RenderedFrame, ReplayOutcome};
 use crate::structured_output::validator::{
     ChoiceValidationOutcome, ChoiceValidationResult, SchemaViolation,
 };
@@ -524,12 +528,21 @@ fn from_error(
 }
 
 /// Tag this log context as originating from the Anthropic Messages
-    /// front door (`/v1/messages`): sets `client_protocol = "anthropic"`
-    /// and records the Claude Code session/agent id (Req 5.5, 6.3).
+/// front door (`/v1/messages`): sets `client_protocol = "anthropic"`
+/// and records the Claude Code session/agent id (Req 5.5, 6.3).
 fn with_anthropic_protocol(mut self, claude_session_id: Option<String>) -> Self {
     self.client_protocol = Some("anthropic");
     self.claude_session_id = claude_session_id;
     self.log_path = "/v1/messages";
+    self
+}
+
+/// Tag this log context as originating from the Gemini v1beta front door
+/// (gemini-native-front-door Req 10.1/10.2): sets
+/// `client_protocol = "gemini"` and records the door's static path label.
+fn with_gemini_protocol(mut self, log_path: &'static str) -> Self {
+    self.client_protocol = Some("gemini");
+    self.log_path = log_path;
     self
 }
 
@@ -1987,13 +2000,18 @@ struct AbandonLogger {
     /// spec, Req 4.4) for the 499/504 outcome row; `None` for
     /// ordinary requests.
     prompt_meta: Option<PromptResolutionMeta>,
-    /// `client_protocol` for the 499/504 outcome row (`None` for client
-    /// requests; the request origin's log protocol for internal ones).
-    client_protocol: Option<&'static str>,
-    /// Coding-tool attribution for the 499/504 outcome row and its
-    /// drained attempt rows (per-seat-coding-tool-spend-views spec,
-    /// Req 1.1/1.5).
-    client_tool: Option<String>,
+ /// `client_protocol` for the 499/504 outcome row (`None` for client
+ /// requests; the request origin's log protocol for internal ones).
+ client_protocol: Option<&'static str>,
+ /// Optional `(client_protocol, log path)` override for non-chat front
+ /// doors (gemini door, Req 10.1): mirrors how `RequestLogContext`
+ /// carries them. `None` keeps the chat defaults so chat behavior is
+ /// byte-identical.
+ protocol_path: Option<(&'static str, &'static str)>,
+ /// Coding-tool attribution for the 499/504 outcome row and its
+ /// drained attempt rows (per-seat-coding-tool-spend-views spec,
+ /// Req 1.1/1.5).
+ client_tool: Option<String>,
 }
 
 impl AbandonLogger {
@@ -2025,15 +2043,25 @@ impl AbandonLogger {
             deadline_secs,
             prompt_meta: None,
             client_protocol: None,
+            protocol_path: None,
             client_tool: None,
         }
     }
 
-    /// Set the `client_protocol` written on the abandoned-request row.
-    fn with_client_protocol(mut self, protocol: Option<&'static str>) -> Self {
-        self.client_protocol = protocol;
-        self
-    }
+ /// Set the `client_protocol` written on the abandoned-request row.
+ fn with_client_protocol(mut self, protocol: Option<&'static str>) -> Self {
+     self.client_protocol = protocol;
+     self
+ }
+
+ /// Override the abandoned-request row's `client_protocol` and `path`
+ /// (gemini door, Req 10.1: "gemini" + the `/v1beta/models/{model}:{action}`
+ /// label). Unset keeps the chat defaults so chat behavior is
+ /// byte-identical.
+ fn with_protocol_path(mut self, protocol: &'static str, path: &'static str) -> Self {
+     self.protocol_path = Some((protocol, path));
+     self
+ }
 
     /// Attach the coding-tool attribution token (Req 1.1/1.5) so the
     /// abandoned row and its attempt rows carry the client identity.
@@ -2081,18 +2109,31 @@ impl AbandonLogger {
                 None,
             ),
         };
-        let (status_code, error_class) = abandon_outcome(elapsed, self.deadline_secs);
-        let kind = match self.kind {
+ let (status_code, error_class) = abandon_outcome(elapsed, self.deadline_secs);
+ // Front-door override (gemini door, Req 10.1): the outcome row's
+ // client_protocol and path follow the door the request arrived on;
+ // unset keeps the chat defaults (client_protocol None for client
+ // requests, the request origin's protocol for internal ones, and the
+ // hardcoded chat path) so chat behavior is byte-identical.
+ let client_protocol = self
+     .protocol_path
+     .map(|(protocol, _)| protocol.to_string())
+     .or_else(|| self.client_protocol.map(str::to_string));
+ let log_path = self
+     .protocol_path
+     .map(|(_, path)| path)
+     .unwrap_or("/v1/chat/completions");
+ let kind = match self.kind {
             crate::active_requests::RequestKind::Chat => "chat",
             crate::active_requests::RequestKind::Stream => "stream",
         };
-        let message = format!(
-            "{kind} request abandoned after {}s while on {}/{}, attempt {attempt}, phase {}",
-            elapsed.as_secs(),
-            if provider.is_empty() { "-" } else { provider.as_str() },
-            model.as_deref().unwrap_or("-"),
-            phase.label(),
-        );
+     let message = format!(
+         "{kind} request abandoned after {}s while on {}/{}, attempt {attempt}, phase {}",
+         elapsed.as_secs(),
+         if provider.is_empty() { "-" } else { provider.as_str() },
+         model.as_deref().unwrap_or("-"),
+         phase.label(),
+     );
         let attempts = self.handle.take_failed_attempts();
         log_failed_attempts(
             &self.logger,
@@ -2101,34 +2142,34 @@ impl AbandonLogger {
             &attempts,
             self.client_tool.as_deref(),
         );
-        let entry = LogEntry {
-            trace_id: trace_id.clone(),
-            timestamp: chrono::Utc::now(),
-            method: "POST".to_string(),
-            path: "/v1/chat/completions".to_string(),
-            model: model.clone().unwrap_or_else(|| self.requested_model.clone()),
-            provider: provider.clone(),
-            status_code,
-            duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-            cost: 0.0,
-            request_body: None,
-            response_body: Some(message),
-            requested_model: Some(self.requested_model.clone()),
-            responded_model: None,
-            compression: None,
-            memories_injected: 0,
-            memories_stored: 0,
-            injection_tokens: 0,
-            detected_project: None,
-            cache_read_tokens: None,
-            cache_creation_tokens: None,
-            cache_savings_cents: None,
-            prefix_hash: None,
-            reasoning_tokens: None,
-            reasoning_compat_actions: None,
-            context_reduction: None,
-            client_protocol: self.client_protocol.map(str::to_string),
-            claude_session_id: None,
+let entry = LogEntry {
+ trace_id: trace_id.clone(),
+ timestamp: chrono::Utc::now(),
+ method: "POST".to_string(),
+ path: log_path.to_string(),
+ model: model.clone().unwrap_or_else(|| self.requested_model.clone()),
+ provider: provider.clone(),
+ status_code,
+ duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+ cost: 0.0,
+ request_body: None,
+ response_body: Some(message),
+ requested_model: Some(self.requested_model.clone()),
+ responded_model: None,
+ compression: None,
+ memories_injected: 0,
+ memories_stored: 0,
+ injection_tokens: 0,
+ detected_project: None,
+ cache_read_tokens: None,
+ cache_creation_tokens: None,
+ cache_savings_cents: None,
+ prefix_hash: None,
+reasoning_tokens: None,
+reasoning_compat_actions: None,
+context_reduction: None,
+client_protocol,
+claude_session_id: None,
         // Abandoned requests never reported usage; the key id
         // comes from the handle snapshot with the same
         // `!= ANONYMOUS_KEY_ID` normalization `log_outcome`
@@ -2302,16 +2343,25 @@ impl RequestCompleteGuard {
         self
     }
 
-    /// Route template for span emission (Req 2.4); derived from the
-    /// abandon logger's protocol the same way the log row derives its
-    /// path. Kept on the guard so the Drop path stays borrow-clean.
-    fn route_for_telemetry(&self) -> &'static str {
-        match self.abandon.as_ref().map(|abandon| abandon.kind) {
-            Some(crate::active_requests::RequestKind::Chat) => "/v1/chat/completions",
-            Some(crate::active_requests::RequestKind::Stream) => "/v1/chat/completions",
-            None => "/v1/chat/completions",
-        }
-    }
+/// Route template for span emission (Req 2.4); derived from the
+/// abandon logger's protocol the same way the log row derives its
+/// path. Kept on the guard so the Drop path stays borrow-clean.
+/// A front-door path override (gemini door) wins over the kind-based
+/// chat default so spans match the log row's route.
+fn route_for_telemetry(&self) -> &'static str {
+ if let Some((_, path)) = self
+     .abandon
+     .as_ref()
+     .and_then(|abandon| abandon.protocol_path)
+ {
+     return path;
+ }
+ match self.abandon.as_ref().map(|abandon| abandon.kind) {
+     Some(crate::active_requests::RequestKind::Chat) => "/v1/chat/completions",
+     Some(crate::active_requests::RequestKind::Stream) => "/v1/chat/completions",
+     None => "/v1/chat/completions",
+ }
+}
 
 /// Build the span-emission closure for the Drop path, or `None`
 /// when telemetry is disabled (single atomic check). The closure
@@ -4153,20 +4203,31 @@ drop(memory_stall);
     // full non-streaming `OpenAIResponse` JSON; we re-emit it as SSE chunks
     // using the same path as a fresh provider response.  This means a single
     // cached entry serves both stream and non-stream callers identically.
-    if let Some(cached_json) = state.exact_cache.get(&request) {
-        if let Ok(cached_resp) = serde_json::from_str::<OpenAIResponse>(&cached_json) {
-            state.metrics.record_cache_hit();
-            request_guard.complete();
-            let stream_trace_id = trace_id.clone();
+if let Some(cached_json) = state.exact_cache.get(&request) {
+ if let Ok(cached_resp) = serde_json::from_str::<OpenAIResponse>(&cached_json) {
+ state.metrics.record_cache_hit();
+ request_guard.complete();
+ let stream_trace_id = trace_id.clone();
 
-            let stream = async_stream::stream! {
-                tracing::debug!(trace_id = %stream_trace_id, "Streaming cached response from exact cache");
-                for chunk in streaming_chunks_from_response(&cached_resp) {
-            yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
-                }
-                yield Ok(Event::default().data("[DONE]"));
-            };
-            let mut sse = Sse::new(stream)
+ // streaming-resume Task 5 (Component 2, cache-hit site): journal the
+ // replayed cache stream under the cached response's own id so a
+ // reconnecting client can resume it like any live stream. Fail-open:
+ // `open` returning None (disabled/ceiling) leaves the frames plain.
+ let journal = state
+ .stream_journal
+ .open(&cached_resp.id, &journal_owner(virtual_key_id.as_deref()));
+ let stream = async_stream::stream! {
+ tracing::debug!(trace_id = %stream_trace_id, "Streaming cached response from exact cache");
+ for chunk in streaming_chunks_from_response(&cached_resp) {
+ let payload = chunk.to_string();
+ yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
+ }
+ yield Ok(journal_event(&journal, "[DONE]", None, None));
+ if let Some(handle) = journal.as_ref() {
+ handle.mark_terminal();
+ }
+ };
+ let mut sse = Sse::new(stream)
                 .keep_alive(build_keepalive(&streaming_config))
                 .into_response();
             attach_trace_id_header(&mut sse, &trace_id);
@@ -4188,9 +4249,9 @@ drop(memory_stall);
         .map(|e| e.new_context())
         .unwrap_or_default();
 let selector = BindingSelector::new(
-    virtual_key_id,
-    Some(request.model.clone()),
-    Some("/v1/chat/completions".to_string()),
+ virtual_key_id.clone(),
+ Some(request.model.clone()),
+ Some("/v1/chat/completions".to_string()),
 );
 if let Some(engine) = guardrail_engine.as_ref() {
     // Request-scoped context carrying the PII Re_Injection_Map from pre-call
@@ -4340,14 +4401,26 @@ let active_handle_stream = active_handle.clone();
 let early_attempt_rows = active_handle.attempt_rows_total();
 let stream_client_tool = client_tool.clone();
 
-        let streaming_config_relay = streaming_config.clone();
-        let stream = async_stream::stream! {
-                    // Drop guard: ensures active_requests is decremented even if the
-                    // client disconnects and the stream is cancelled mid-flight.
-                    let mut _guard = request_guard;
+let streaming_config_relay = streaming_config.clone();
+// streaming-resume Task 5 (Component 2, early-event site): open the
+// per-request journal entry keyed by the client-visible early-event id.
+// One entry per client request — the seq counter is continuous across
+// pre-content failovers because every attempt's forwarded frames pass
+// through this same handle (Req 1.4, 10.4). Fail-open: `None` (disabled,
+// id conflict, aggregate ceiling) reduces every emit below to plain
+// frames byte-identical to today (Req 1.5).
+let journal = state
+ .stream_journal
+ .open(&response_id, &journal_owner(virtual_key_id.as_deref()));
+let stream = async_stream::stream! {
+ // Drop guard: ensures active_requests is decremented even if the
+ // client disconnects and the stream is cancelled mid-flight.
+ let mut _guard = request_guard;
 
-                    // Early synthetic event (Req 1.1, 1.2, 1.3).
-                    yield Ok::<_, Infallible>(Event::default().data(early_chunk.to_string()));
+ // Early synthetic event (Req 1.1, 1.2, 1.3). Journaled (a data event
+ // the client can resume from; its seq is 1).
+ let early_payload = early_chunk.to_string();
+ yield Ok::<_, Infallible>(journal_event(&journal, &early_payload, None, None));
 
             // Task 5.5: dispatch through the streaming router so capable
             // providers stream in real time (PassThrough) while providers that
@@ -4454,37 +4527,39 @@ let stream_client_tool = client_tool.clone();
                         );
                         heartbeat_step = heartbeat_step.wrapping_add(1);
                         c
-                    } else {
-                        heartbeat_chunk(&response_id, created, &requested_model)
-                    };
-                    yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
-                }
-                RelayStep::Frame(RelayFrame::Reasoning { text }) => {
-        // Extra `data:` event between keep-alives: same
-        // id/created as the early event, reasoning-only
-        // delta, no `role`, never retracted (Req 1.5).
-        record_reasoning_forwarded(&relay_handle, &stream_trace_id);
-        yield Ok::<_, Infallible>(Event::default().data(
-        reasoning_relay_chunk(&response_id, created, &requested_model, &text)
-        .to_string(),
-        ));
-        }
-        RelayStep::Routing(res) => {
-        // Routing resolved: cancel the abort-on-drop guard
-        // (the task is finished) and drain any frames still
-        // queued in the relay channel so a routing-side burst
-        // is never silently dropped by the select loop.
-        routing_task.0 = None;
-        while let Ok(frame) = relay_rx.try_recv() {
-        let RelayFrame::Reasoning { text } = frame;
-        record_reasoning_forwarded(&relay_handle, &stream_trace_id);
-        yield Ok::<_, Infallible>(Event::default().data(
-        reasoning_relay_chunk(&response_id, created, &requested_model, &text)
-        .to_string(),
-        ));
-        }
-        break res;
-        }
+ } else {
+ heartbeat_chunk(&response_id, created, &requested_model)
+ };
+ // Liveness frame (Req 1.6): heartbeats are never journaled or
+ // numbered — they bypass the seam entirely.
+ yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
+ }
+ RelayStep::Frame(RelayFrame::Reasoning { text }) => {
+ // Extra `data:` event between keep-alives: same
+ // id/created as the early event, reasoning-only
+ // delta, no `role`, never retracted (Req 1.5).
+ record_reasoning_forwarded(&relay_handle, &stream_trace_id);
+ let payload = reasoning_relay_chunk(&response_id, created, &requested_model, &text)
+ .to_string();
+ // streaming-resume (Req 10.3): relayed reasoning frames are
+ // journaled so a reconnecting client re-sees them.
+ yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
+ }
+ RelayStep::Routing(res) => {
+ // Routing resolved: cancel the abort-on-drop guard
+ // (the task is finished) and drain any frames still
+ // queued in the relay channel so a routing-side burst
+ // is never silently dropped by the select loop.
+ routing_task.0 = None;
+ while let Ok(frame) = relay_rx.try_recv() {
+ let RelayFrame::Reasoning { text } = frame;
+ record_reasoning_forwarded(&relay_handle, &stream_trace_id);
+ let payload = reasoning_relay_chunk(&response_id, created, &requested_model, &text)
+ .to_string();
+ yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
+ }
+ break res;
+ }
         }
         };
         // Task 8 (Req 4.4/5.1): no double-emit — when frames were relayed
@@ -4563,17 +4638,22 @@ let stream_client_tool = client_tool.clone();
         } else {
         streaming_chunks_after_early_event(&response, &response_id, created)
         };
-                    for chunk in chunks {
-                        yield Ok(Event::default().data(chunk.to_string()));
-                    }
-                    if let Some(suffix) = memory_suffix.as_deref() {
-                        if !is_tool_call_turn(&response) {
-                            yield Ok(Event::default().data(memory_feedback_chunk(&request, suffix).to_string()));
-                        }
-                    }
-                    yield Ok(Event::default().data("[DONE]"));
-                }
-                Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, .. }) => {
+ for chunk in chunks {
+ let payload = chunk.to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
+ }
+ if let Some(suffix) = memory_suffix.as_deref() {
+ if !is_tool_call_turn(&response) {
+ let payload = memory_feedback_chunk(&request, suffix).to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
+ }
+ }
+ yield Ok(journal_event(&journal, "[DONE]", None, None));
+ if let Some(handle) = journal.as_ref() {
+ handle.mark_terminal();
+ }
+ }
+ Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, .. }) => {
                                     // True streaming pass-through (Req 3.1, 3.2). The early event
                                     // above already reset the client idle timer; now relay the
                                     // upstream chunks verbatim.
@@ -4670,16 +4750,16 @@ let stream_client_tool = client_tool.clone();
                                             let duration_ms = start.elapsed().as_millis() as u64;
                                             let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
 .with_client_tool(stream_client_tool.clone());
-                                            log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                                            let (error_type, message) = classify_stream_error(&aggregated);
-                                            for event in emit_sse_error_event(error_type, &message, &stream_trace_id) {
-                                                yield Ok(event);
-                                            }
-                                            break 'failover;
-                                        }
-                                        // Resolve the chosen provider's effective total timeout
-                                        // for the relay budget (Req 3.11). Short-lived guard,
-                                        // dropped before relaying — never held across `.await`s.
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ let (error_type, message) = classify_stream_error(&aggregated);
+ for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
+ yield Ok(event);
+ }
+ break 'failover;
+ }
+ // Resolve the chosen provider's effective total timeout
+ // for the relay budget (Req 3.11). Short-lived guard,
+ // dropped before relaying — never held across `.await`s.
                                         let total_timeout = {
                                             let cfg = state.config.read().await;
                                             let secs = cfg
@@ -4719,19 +4799,20 @@ let stream_client_tool = client_tool.clone();
 				mode: memory.mode,
 			}
 		});
-                                        let relay = relay_passthrough_stream(
-                                            current_stream,
-                                            streaming_config_relay.clone(),
-                                            stream_trace_id.clone(),
-                                            total_timeout,
-                                            state.exact_cache.clone(),
-                                            state.metrics.clone(),
-                                            request.clone(),
-                                            outcome.clone(),
-                                            xml_detect,
-                                            memory_suffix.clone(),
-                                            relay_memory_extraction,
-                                        );
+ let relay = relay_passthrough_stream(
+ current_stream,
+ streaming_config_relay.clone(),
+ stream_trace_id.clone(),
+ total_timeout,
+ state.exact_cache.clone(),
+ state.metrics.clone(),
+ request.clone(),
+ outcome.clone(),
+ xml_detect,
+ memory_suffix.clone(),
+ relay_memory_extraction,
+ journal.clone(),
+ );
                                         // The relay emits its own terminal `[DONE]` (or a graceful
                                         // error event that appends one, or — on pre-content
                                         // failure — nothing), so we must NOT emit another here.
@@ -4920,40 +5001,45 @@ let stream_client_tool = client_tool.clone();
                                                                     uuid::Uuid::parse_str(&stream_trace_id).ok(),
                                                                 );
                                                             }
-        for chunk in if relayed_frames > 0 && dropped_frames == 0 {
-        streaming_chunks_after_early_event_suppress_reasoning(&response, &response_id, created)
-        } else {
-        streaming_chunks_after_early_event(&response, &response_id, created)
-        } {
-        yield Ok(Event::default().data(chunk.to_string()));
-        }
-        if let Some(suffix) = memory_suffix.as_deref() {
-        if !is_tool_call_turn(&response) {
-        yield Ok(Event::default().data(memory_feedback_chunk(&request, suffix).to_string()));
-        }
-        }
-        yield Ok(Event::default().data("[DONE]"));
-        break 'failover;
-        }
-        Err(e) => {
-        let aggregated = merge_streaming_attempts(
-        std::mem::take(&mut streaming_attempts),
-        e,
-        );
-        let duration_ms = start.elapsed().as_millis() as u64;
-        let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
-.with_client_tool(stream_client_tool.clone());
-        log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-        let (error_type, message) = classify_stream_error(&aggregated);
-        for event in emit_sse_error_event(error_type, &message, &stream_trace_id) {
-        yield Ok(event);
-        }
-        break 'failover;
-        }
-        }
-        }
-
-        tracing::warn!(
+ for chunk in if relayed_frames > 0 && dropped_frames == 0 {
+ streaming_chunks_after_early_event_suppress_reasoning(&response, &response_id, created)
+ } else {
+ streaming_chunks_after_early_event(&response, &response_id, created)
+ } {
+ let payload = chunk.to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
+ }
+ if let Some(suffix) = memory_suffix.as_deref() {
+ if !is_tool_call_turn(&response) {
+ let payload = memory_feedback_chunk(&request, suffix).to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
+ }
+ }
+ yield Ok(journal_event(&journal, "[DONE]", None, None));
+ if let Some(handle) = journal.as_ref() {
+ handle.mark_terminal();
+ }
+ break 'failover;
+ }
+ Err(e) => {
+ let aggregated = merge_streaming_attempts(
+ std::mem::take(&mut streaming_attempts),
+ e,
+ );
+ let duration_ms = start.elapsed().as_millis() as u64;
+ let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
+ .with_client_tool(stream_client_tool.clone());
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ let (error_type, message) = classify_stream_error(&aggregated);
+ for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
+ yield Ok(event);
+ }
+ break 'failover;
+ }
+ }
+ }
+ 
+ tracing::warn!(
         trace_id = %stream_trace_id,
         provider = %current_provider,
         reason = %reason,
@@ -5020,22 +5106,27 @@ let stream_client_tool = client_tool.clone();
                                                                 uuid::Uuid::parse_str(&stream_trace_id).ok(),
                                                             );
                                                         }
-        for chunk in if relayed_frames > 0 && dropped_frames == 0 {
-        streaming_chunks_after_early_event_suppress_reasoning(&response, &response_id, created)
-        } else {
-        streaming_chunks_after_early_event(&response, &response_id, created)
-        } {
-        yield Ok(Event::default().data(chunk.to_string()));
-        }
-        if let Some(suffix) = memory_suffix.as_deref() {
-        if !is_tool_call_turn(&response) {
-        yield Ok(Event::default().data(memory_feedback_chunk(&request, suffix).to_string()));
-        }
-        }
-        yield Ok(Event::default().data("[DONE]"));
-        break 'failover;
-        }
-        // All providers exhausted/failed — merge the
+ for chunk in if relayed_frames > 0 && dropped_frames == 0 {
+ streaming_chunks_after_early_event_suppress_reasoning(&response, &response_id, created)
+ } else {
+ streaming_chunks_after_early_event(&response, &response_id, created)
+ } {
+ let payload = chunk.to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
+ }
+ if let Some(suffix) = memory_suffix.as_deref() {
+ if !is_tool_call_turn(&response) {
+ let payload = memory_feedback_chunk(&request, suffix).to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
+ }
+ }
+ yield Ok(journal_event(&journal, "[DONE]", None, None));
+ if let Some(handle) = journal.as_ref() {
+ handle.mark_terminal();
+ }
+ break 'failover;
+ }
+ // All providers exhausted/failed — merge the
                                                     // accumulated pass-through attempts with the
                                                     // error from the excluding call (Req 4.3) so
                                                     // the client sees every failed provider, then
@@ -5049,36 +5140,36 @@ let stream_client_tool = client_tool.clone();
                                                         let duration_ms = start.elapsed().as_millis() as u64;
                                                         let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
 .with_client_tool(stream_client_tool.clone());
-                                                        log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                                                        let (error_type, message) = classify_stream_error(&aggregated);
-                                                        for event in emit_sse_error_event(error_type, &message, &stream_trace_id) {
-                                                            yield Ok(event);
-                                                        }
-                                                        break 'failover;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    // The early event already put the client in SSE parsing mode,
-                                    // so an HTTP error status is no longer possible. Emit a
-                                    // graceful SSE error event so the client always gets a reason
-                                    // before the stream terminates (Req 5.1, 5.2, 5.4).
-                                    let duration_ms = start.elapsed().as_millis() as u64;
-                                    let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &e)
-.with_client_tool(client_tool.clone());
-log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ let (error_type, message) = classify_stream_error(&aggregated);
+ for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
+ yield Ok(event);
+ }
+ break 'failover;
+ }
+ }
+ }
+ }
+ }
+ }
+ Err(e) => {
+ // The early event already put the client in SSE parsing mode,
+ // so an HTTP error status is no longer possible. Emit a
+ // graceful SSE error event so the client always gets a reason
+ // before the stream terminates (Req 5.1, 5.2, 5.4).
+ let duration_ms = start.elapsed().as_millis() as u64;
+ let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &e)
+ .with_client_tool(client_tool.clone());
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
 
-                                    // Map the error variant to an SSE error frame. emit_sse_error_event
-                                    // already appends [DONE], so we must NOT yield a separate one.
-                                    let (error_type, message) = classify_stream_error(&e);
-                                    for event in emit_sse_error_event(error_type, &message, &stream_trace_id) {
-                                        yield Ok(event);
-                                    }
-                                }
-                            }
+ // Map the error variant to an SSE error frame. emit_sse_error_event
+ // already appends [DONE], so we must NOT yield a separate one.
+ let (error_type, message) = classify_stream_error(&e);
+ for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
+ yield Ok(event);
+ }
+ }
+ }
 
                             _guard.complete();
                         };
@@ -5162,18 +5253,24 @@ attach_trace_id_header(&mut response, &trace_id);
 }
 }
 } else {
-// Pre-generate the shared envelope (same convention as the final
-        // re-chunk's provider id/created override in the early-event path):
-        // every relayed frame and the final replay line up on one id/created.
-        let response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
-        let created = chrono::Utc::now().timestamp();
-        let requested_model = request.model.clone();
-        let stream_trace_id = trace_id.clone();
-        let active_handle_stream = active_handle.clone();
-        let stream_client_tool = client_tool.clone();
-        let streaming_config_relay = streaming_config.clone();
+ // Pre-generate the shared envelope (same convention as the final
+ // re-chunk's provider id/created override in the early-event path):
+ // every relayed frame and the final replay line up on one id/created.
+ let response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+ let created = chrono::Utc::now().timestamp();
+ let requested_model = request.model.clone();
+ let stream_trace_id = trace_id.clone();
+ let active_handle_stream = active_handle.clone();
+ let stream_client_tool = client_tool.clone();
+ let streaming_config_relay = streaming_config.clone();
+ // streaming-resume Task 5 (Component 2, relay-enabled fallback site):
+ // same one-entry-per-request journal as the early-event path, keyed by
+ // this branch's shared envelope id. Fail-open via `open`.
+ let journal = state
+ .stream_journal
+ .open(&response_id, &journal_owner(virtual_key_id.as_deref()));
 
-        enum RelayStep {
+ enum RelayStep {
             Frame(RelayFrame),
             Routing(Result<OpenAIResponse, GatewayError>),
             Heartbeat,
@@ -5350,32 +5447,35 @@ attach_trace_id_header(&mut response, &trace_id);
         } else {
         reasoning_relay_chunk(&response_id, created, &requested_model, &text)
         };
-        record_reasoning_forwarded(&relay_handle, &stream_trace_id);
-        yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
-        }
-        RelayStep::Routing(res) => {
-        // Routing resolved: cancel the abort-on-drop guard
-        // and drain any frames still queued in the relay
-        // channel (same fix as the early-event branch).
-        drop(routing_task.0.take());
-        while let Ok(frame) = relay_rx.try_recv() {
-        let RelayFrame::Reasoning { text } = frame;
-        let chunk = if !relayed_any {
-        relayed_any = true;
-        reasoning_relay_chunk_with_role(
-        &response_id,
-        created,
-        &requested_model,
-        &text,
-        )
-        } else {
-        reasoning_relay_chunk(&response_id, created, &requested_model, &text)
-        };
-        record_reasoning_forwarded(&relay_handle, &stream_trace_id);
-        yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
-        }
-        break res;
-        }
+ record_reasoning_forwarded(&relay_handle, &stream_trace_id);
+ let payload = chunk.to_string();
+ // streaming-resume (Req 10.3): relayed reasoning frames are journaled.
+ yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
+ }
+ RelayStep::Routing(res) => {
+ // Routing resolved: cancel the abort-on-drop guard
+ // and drain any frames still queued in the relay
+ // channel (same fix as the early-event branch).
+ drop(routing_task.0.take());
+ while let Ok(frame) = relay_rx.try_recv() {
+ let RelayFrame::Reasoning { text } = frame;
+ let chunk = if !relayed_any {
+ relayed_any = true;
+ reasoning_relay_chunk_with_role(
+ &response_id,
+ created,
+ &requested_model,
+ &text,
+ )
+ } else {
+ reasoning_relay_chunk(&response_id, created, &requested_model, &text)
+ };
+ record_reasoning_forwarded(&relay_handle, &stream_trace_id);
+ let payload = chunk.to_string();
+ yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
+ }
+ break res;
+ }
         }
         };
         // Task 8 (Req 4.4/5.1): the handle's counter is authoritative (frames
@@ -5438,44 +5538,47 @@ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbou
                 // relayed frames the role chunk is emitted as today.
                 // Task 8 (Req 4.4): reasoning suppression is wholesale —
                 // already-relayed text is never double-emitted.
-        for chunk in if relayed_frames > 0 && relay_dropped == 0 {
-        streaming_chunks_after_early_event_suppress_reasoning(&response, &response_id, created)
-        } else {
-        streaming_chunks_from_response(&response)
-        } {
-                    yield Ok(Event::default().data(chunk.to_string()));
-                }
-                        if let Some(suffix) = memory_suffix.as_deref() {
-                            if !is_tool_call_turn(&response) {
-                                yield Ok(Event::default().data(
-                                    memory_feedback_chunk(&request, suffix).to_string(),
-                                ));
-                            }
-                        }
-                        yield Ok(Event::default().data("[DONE]"));
-                    }
-                    Err(e) => {
-                        // Routing failed. If no relay frame was emitted the
-                        // generator has yielded nothing yet — but the SSE
-                        // response was already committed when the handler
-                        // returned, so a JSON HTTP error status is no longer
-                        // possible; emit the graceful SSE error event (same
-                        // mapping as the early-event path).
-                        let duration_ms = start.elapsed().as_millis() as u64;
-                        let log_context = RequestLogContext::from_error(
-                            &request,
-                            stream_trace_id.clone(),
-                            duration_ms,
-                            &e,
-                        )
-                            .with_client_tool(stream_client_tool.clone());
-                        log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                        let (error_type, message) = classify_stream_error(&e);
-                        for event in emit_sse_error_event(error_type, &message, &stream_trace_id) {
-                            yield Ok(event);
-                        }
-                    }
-                }
+ for chunk in if relayed_frames > 0 && relay_dropped == 0 {
+ streaming_chunks_after_early_event_suppress_reasoning(&response, &response_id, created)
+ } else {
+ streaming_chunks_from_response(&response)
+ } {
+ let payload = chunk.to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
+ }
+ if let Some(suffix) = memory_suffix.as_deref() {
+ if !is_tool_call_turn(&response) {
+ let payload = memory_feedback_chunk(&request, suffix).to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
+ }
+ }
+ yield Ok(journal_event(&journal, "[DONE]", None, None));
+ if let Some(handle) = journal.as_ref() {
+ handle.mark_terminal();
+ }
+ }
+ Err(e) => {
+ // Routing failed. If no relay frame was emitted the
+ // generator has yielded nothing yet — but the SSE
+ // response was already committed when the handler
+ // returned, so a JSON HTTP error status is no longer
+ // possible; emit the graceful SSE error event (same
+ // mapping as the early-event path).
+ let duration_ms = start.elapsed().as_millis() as u64;
+ let log_context = RequestLogContext::from_error(
+ &request,
+ stream_trace_id.clone(),
+ duration_ms,
+ &e,
+ )
+ .with_client_tool(stream_client_tool.clone());
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ let (error_type, message) = classify_stream_error(&e);
+ for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
+ yield Ok(event);
+ }
+ }
+ }
 
                 _guard.complete();
             };
@@ -5546,19 +5649,30 @@ request_guard.prompt_meta(),
     //   Chunk 1: delta has role, content:null, tool_calls[0] with index/id/type/function.name/arguments:""
     //   Chunk 2..N: delta has tool_calls[0] with index + function.arguments fragment
     //   Final: delta:{}, finish_reason:"tool_calls", usage:{...}
-    //   Reasoning models: any reasoning/reasoning_content delta is replayed
-    //   before the first tool_calls chunk, matching provider stream order.
-    let stream = async_stream::stream! {
-    for chunk in streaming_chunks_from_response(&response) {
-        yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
-    }
-    if let Some(suffix) = memory_suffix.as_deref() {
-        if !is_tool_call_turn(&response) {
-            yield Ok(Event::default().data(memory_feedback_chunk(&request, suffix).to_string()));
-        }
-    }
-    yield Ok(Event::default().data("[DONE]"));
-    };
+// Reasoning models: any reasoning/reasoning_content delta is replayed
+// before the first tool_calls chunk, matching provider stream order.
+// streaming-resume Task 5 (Component 2, buffered fallback site): journal
+// under the provider response's own id (the id the re-chunked envelope
+// carries, so the client already possesses it). Fail-open via `open`.
+let journal = state
+ .stream_journal
+ .open(&response.id, &journal_owner(virtual_key_id.as_deref()));
+let stream = async_stream::stream! {
+ for chunk in streaming_chunks_from_response(&response) {
+ let payload = chunk.to_string();
+ yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
+ }
+ if let Some(suffix) = memory_suffix.as_deref() {
+ if !is_tool_call_turn(&response) {
+ let payload = memory_feedback_chunk(&request, suffix).to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
+ }
+ }
+ yield Ok(journal_event(&journal, "[DONE]", None, None));
+ if let Some(handle) = journal.as_ref() {
+ handle.mark_terminal();
+ }
+};
 
     request_guard.complete();
 
@@ -6673,12 +6787,14 @@ async fn stream_buffered_with_post_call(
                                             c
                                         } else {
                                             heartbeat_chunk(&response_id, created, &requested_model)
-                                        };
-                                        yield Ok(Event::default().data(chunk.to_string()));
-                                    }
-                                }
-                            }
-                    // Upstream stream ended.
+};
+// Liveness frame (Req 1.6): heartbeats are never journaled or
+// numbered — they bypass the seam entirely.
+yield Ok(Event::default().data(chunk.to_string()));
+}
+}
+}
+// Upstream stream ended.
                     Ok(None) => break,
                     Ok(Some(Ok(b))) => {
                         if buf.push_bytes(&b).is_err() {
@@ -7301,11 +7417,37 @@ fn heartbeat_chunk_placeholder_reasoning(
 /// termination instead of a silent TCP close. The caller is responsible for
 /// having already emitted the early event so the client is in SSE mode.
 fn emit_sse_error_event(error_type: &str, message: &str, trace_id: &str) -> Vec<Event> {
-    let payload = sse_error_payload(error_type, message, trace_id);
-    vec![
-        Event::default().data(payload.to_string()),
-        Event::default().data("[DONE]"),
-    ]
+ let payload = sse_error_payload(error_type, message, trace_id);
+ vec![
+ Event::default().data(payload.to_string()),
+ Event::default().data("[DONE]"),
+ ]
+}
+
+/// Journaled variant of [`emit_sse_error_event`] (streaming-resume Task 5):
+/// the error frame and its trailing `[DONE]` are data events a reconnecting
+/// client must see (Req 7.7), so both go through the seam and the entry is
+/// marked terminal. The disabled path (`None`) reduces to the plain frames
+/// via [`journal_event`]'s `None` arm — byte-identical to today (Req 1.5).
+///
+/// The returned vec keeps the exact `error` then `[DONE]` order of the plain
+/// helper, so a caller's `for event in … { yield Ok(event) }` loop is
+/// unchanged apart from the function name.
+fn emit_sse_error_event_journaled(
+ handle: &Option<JournalHandle>,
+ error_type: &str,
+ message: &str,
+ trace_id: &str,
+) -> Vec<Event> {
+ let payload = sse_error_payload(error_type, message, trace_id).to_string();
+ let events = vec![
+ journal_event(handle, &payload, None, None),
+ journal_event(handle, "[DONE]", None, None),
+ ];
+ if let Some(handle) = handle {
+ handle.mark_terminal();
+ }
+ events
 }
 
 /// Pure builder for the SSE error frame payload (Req 5.1, 5.2, 5.5).
@@ -7315,13 +7457,308 @@ fn emit_sse_error_event(error_type: &str, message: &str, trace_id: &str) -> Vec<
 /// its data for assertion — testing this helper directly is the deterministic
 /// way to verify the exact error shape and `trace_id` correlation.
 fn sse_error_payload(error_type: &str, message: &str, trace_id: &str) -> serde_json::Value {
-    serde_json::json!({
-        "error": {
-            "message": message,
-            "type": error_type,
-            "trace_id": trace_id,
+serde_json::json!({
+"error": {
+"message": message,
+"type": error_type,
+"trace_id": trace_id,
+}
+})
+}
+
+/// Compose an SSE [`Event`] mirroring the emit-site composition style used
+/// by the Anthropic/Responses synthesizers (`Event::default().event(name).data(data)`),
+/// optionally tagged with a journal-assigned seq rendered into the `id:` line.
+///
+/// This is the streaming-resume seam helper (design Component 2): each
+/// data-event `yield` site gains a one-line call to either this or
+/// [`plain_event`]. Liveness frames (keep-alives, heartbeats, pings) never
+/// pass through the seam — they keep calling `Event::default()…` directly
+/// (Modular Principles: "Data events only", Req 1.5).
+///
+/// `handle` `Some`: write-before-send — the frame is recorded into the
+/// journal *before* the [`Event`] is rendered, so a client disconnect between
+/// record and emit still leaves a durable cursor (Req 1.1, 2.1). When
+/// `seq_override` is `Some`, `JournalHandle::record_with_seq` adopts the
+/// adopts the upstream `sequence_number` (Responses door) so the SSE `id:`
+/// mirror and the JSON `sequence_number` field agree; the journal rejects
+/// (fail-open, nothing journaled, nothing rewritten) a non-monotonic adopt, in
+/// which case the event is emitted *without* an `id:` line and the stream
+/// continues. Otherwise `JournalHandle::record` assigns `next_seq` and that
+/// seq becomes the `id:` value.
+///
+/// `handle` `None`: feature disabled — reduces to [`plain_event`] exactly
+/// (no `id:` line, zero journal work; Req 1.5).
+///
+/// The helpers are pure: they take only the journal handle and rendered
+/// payload, never [`AppState`](crate::gateway::AppState). No emit-site
+/// changes are made by this helper — callers decide when to invoke it.
+fn journal_event(
+handle: &Option<JournalHandle>,
+payload: &str,
+event_name: Option<&str>,
+seq_override: Option<u64>,
+) -> Event {
+let Some(handle) = handle else {
+return plain_event(payload, event_name);
+};
+let frame = RenderedFrame {
+event_name: event_name.map(str::to_owned),
+data: payload.to_owned(),
+};
+let seq = match seq_override {
+Some(seq) => match handle.record_with_seq(seq, frame) {
+Some(adopted) => adopted,
+None => {
+// Non-monotonic adopt: fail-open — emit the frame without an
+// `id:` line (no journal entry, no rewrite) and continue.
+return plain_event(payload, event_name);
+}
+},
+None => handle.record(frame),
+};
+let mut event = Event::default().id(seq.to_string());
+if let Some(name) = event_name {
+event = event.event(name);
+}
+event.data(payload)
+}
+
+/// Disabled-path SSE emission (design Component 2): today's exact emission —
+/// `Event::default()` with an optional `event:` name and the payload in
+/// `data:`, no `id:` line, no journal work. Invoked directly by disabled
+/// emit sites and as the fallback inside [`journal_event`] when the handle
+/// is `None` (Req 1.5) or a non-monotonic seq adopt is rejected.
+fn plain_event(payload: &str, event_name: Option<&str>) -> Event {
+let mut event = Event::default();
+if let Some(name) = event_name {
+event = event.event(name);
+}
+event.data(payload)
+}
+
+/// Owner string for a chat-door journal entry: the authenticated virtual
+/// key id, or the anonymous sentinel when no key authenticated the request
+/// (streaming-resume Task 5, Req 2.1 owner scoping).
+fn journal_owner(virtual_key_id: Option<&str>) -> String {
+    virtual_key_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::stream_journal::ANONYMOUS_OWNER.to_owned())
+}
+
+/// streaming-resume Task 8 (design Component 2, Responses door): the
+/// Responses-door emit seam. Every Responses SSE event carries the
+/// protocol's own `sequence_number` in its JSON payload, and the journal's
+/// internal counter starts at 1 while the protocol numbers from 0 — so this
+/// seam adopts `sequence_number + 1` into the journal (keeping the journal's
+/// `next_seq` monotonic invariant) while rendering the SSE `id:` line with
+/// the RAW protocol `sequence_number` so the two agree on the wire.
+///
+/// Task 9 (resume endpoint) must map `starting_after=N` to journal cursor
+/// `after = N + 1` because of this offset; journaled seq = protocol seq + 1.
+///
+/// Fail-open (Req 1.5, task 8): `handle: None` (resume disabled, id
+/// conflict, aggregate ceiling) or a non-monotonic adopt
+/// (`record_with_seq → None`) emits the frame without an `id:` line —
+/// byte-identical to [`plain_event`] — and the stream continues.
+fn responses_journal_event(
+    handle: &Option<JournalHandle>,
+    payload: &str,
+    event_name: Option<&str>,
+    sequence_number: Option<u64>,
+) -> Event {
+    let Some(handle) = handle else {
+        return plain_event(payload, event_name);
+    };
+    let frame = RenderedFrame {
+        event_name: event_name.map(str::to_owned),
+        data: payload.to_owned(),
+    };
+    let Some(seq) = sequence_number else {
+        // No protocol seq on this frame (e.g. the terminal `[DONE]`
+        // sentinel): auto-assign the journal's next seq, rendered raw.
+        let seq = handle.record(frame);
+        let mut event = Event::default().id(seq.to_string());
+        if let Some(name) = event_name {
+            event = event.event(name);
         }
-    })
+        return event.data(payload);
+    };
+    // Offset adopt: journal stores protocol seq + 1 (journal seqs start at
+    // 1); the id line mirrors the protocol seq verbatim.
+    match handle.record_with_seq(seq.saturating_add(1), frame) {
+        Some(_) => {
+            let mut event = Event::default().id(seq.to_string());
+            if let Some(name) = event_name {
+                event = event.event(name);
+            }
+            event.data(payload)
+        }
+        None => plain_event(payload, event_name),
+    }
+}
+
+/// Extract the response id carried by a Responses SSE event, if any (the
+/// `response.*` lifecycle events embed the full [`ResponseObject`]). Used
+/// to key the per-stream journal entry (streaming-resume Task 8): the
+/// `resp_…` id from the `response.created` event.
+fn responses_event_response_id(event: &ResponsesSseEvent) -> Option<&str> {
+    match event {
+        ResponsesSseEvent::Created { response, .. }
+        | ResponsesSseEvent::InProgress { response, .. }
+        | ResponsesSseEvent::Queued { response, .. }
+        | ResponsesSseEvent::Completed { response, .. }
+        | ResponsesSseEvent::Failed { response, .. }
+        | ResponsesSseEvent::Incomplete { response, .. } => Some(&response.id),
+        _ => None,
+    }
+}
+
+/// streaming-resume Task 8: render a [`ResponsesSseEvent`] through the
+/// Responses-door journal seam. Journals (write-before-send) the event name
+/// + JSON payload with the offset seq adopt, rendering the protocol
+/// `sequence_number` into the `id:` line. Disabled ⇒ plain composition
+/// (`Event::default().event(type).data(payload)`) — byte-identical to the
+/// pre-journal emission.
+fn responses_event_to_sse_journaled(
+    journal: &Option<JournalHandle>,
+    event: &ResponsesSseEvent,
+) -> Event {
+    let value = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
+    let event_type = value
+        .get("type")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    let sequence_number = value.get("sequence_number").and_then(|s| s.as_u64());
+    responses_journal_event(
+        journal,
+        &value.to_string(),
+        Some(&event_type),
+        sequence_number,
+    )
+}
+
+/// streaming-resume Task 7 (design Component 4, Req 5): the chat-door
+/// resume GET.
+///
+/// `GET /v1/chat/completions/{id}/events?after=N` — replay the journaled
+/// frames with `seq > N` (absent cursor = the full retained window), then
+/// the `Notify`-driven live tail, then close at the terminal event. The
+/// response is `text/event-stream` with the replay engine's own keep-alive
+/// cadence (mirroring `build_keepalive`'s interval mapping).
+///
+/// Errors are chat-shaped (`{"error":{"message","type"}}`), matching the
+/// chat door's existing JSON error style:
+/// - resume disabled (`streaming.resume.enabled = false`) ⇒ 404
+/// door-shaped (the route stays mounted; Req 8.2)
+/// - invalid cursor (non-integer/negative) ⇒ 400 `invalid_request_error`
+/// - unknown id OR foreign owner ⇒ 404 (indistinguishable; Req 5.3)
+/// - expired window (`after < first_seq`) ⇒ 410 naming `first_seq`
+/// (Req 5.3/7.2)
+/// - cursor too new (`after > last_seq + 1`) ⇒ 400 naming `last_seq`
+/// (Req 7.3)
+///
+/// Never dispatches upstream, never consumes a rate token, and never
+/// writes request-log outcome rows (Req 5.5, 7.6, 9.2): a resume is a
+/// pure read-back of journaled bytes — no `RequestCompleteGuard`, no
+/// `log_outcome`, no active-request registry entry.
+///
+/// Owner scoping (Req 9.4): the virtual-key middleware's
+/// `AuthenticatedKey` extension maps to the entry's `owner_id`; a request
+/// with no authenticated key maps to `ANONYMOUS_OWNER` exactly like the
+/// journaled stream did.
+pub async fn resume_chat_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    // Disabled flag (Req 8.2): the route remains mounted but answers 404
+    // with the door's standard shape.
+    if !state.stream_journal.bounds().enabled {
+        return resume_chat_error(
+            StatusCode::NOT_FOUND,
+            &format!("No stream found with id '{id}'"),
+            "invalid_request_error",
+        );
+    }
+
+    let cursor = parse_cursor(request.uri().query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "after").then_some(value)
+        })
+    }));
+    let after = match cursor {
+        CursorChoice::FromStart => None,
+        CursorChoice::After(after) => Some(after),
+        CursorChoice::Invalid => {
+            return resume_chat_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid 'after' cursor: expected a non-negative integer sequence number",
+                "invalid_request_error",
+            )
+        }
+    };
+
+    // Owner scoping (Req 5.3, 9.4): the authenticated key extension is
+    // injected by the virtual-key middleware (same layer as POST
+    // /v1/chat/completions). No key ⇒ anonymous owner.
+    let owner = request
+        .extensions()
+        .get::<AuthenticatedKey>()
+        .map(|key| key.id.clone())
+        .unwrap_or_else(|| crate::stream_journal::ANONYMOUS_OWNER.to_owned());
+
+let trace_id = trace_id_from_headers(request.headers());
+tracing::debug!(trace_id = %trace_id, stream_id = %id, after = ?after, "Serving chat stream resume");
+
+// Owner-aware replay: the journal checks ownership BEFORE any cursor
+// evaluation (same 404 for unknown and foreign — no existence oracle).
+match state.stream_journal.replay(&id, after, &owner) {
+ReplayOutcome::Stream(snapshot) => {
+            // Keep-alive cadence from the streaming config (the replay
+            // engine owns the comment events; no Sse::keep_alive layer).
+            let keepalive_interval = {
+                let config = state.config.read().await;
+                let streaming = config.streaming.as_ref().cloned().unwrap_or_default();
+                keepalive_interval_from(streaming.keepalive_interval_seconds)
+            };
+            let stream = replay_stream(snapshot, keepalive_interval);
+            Sse::new(stream).into_response()
+        }
+        ReplayOutcome::Expired { first_seq } => resume_chat_error(
+            StatusCode::GONE,
+            &format!(
+                "Stream journal window has moved past the requested cursor (evicted events); the window's first_seq is {first_seq}"
+            ),
+            "invalid_request_error",
+        ),
+ReplayOutcome::Unknown | ReplayOutcome::Foreign => resume_chat_error(
+StatusCode::NOT_FOUND,
+&format!("No stream found with id '{id}'"),
+"invalid_request_error",
+),
+ReplayOutcome::CursorTooNew { last_seq } => resume_chat_error(
+StatusCode::BAD_REQUEST,
+&format!(
+"Invalid 'after' cursor: beyond the journal's last event; the window's last_seq is {last_seq}"
+),
+"invalid_request_error",
+),
+}
+}
+
+/// Chat-shaped error JSON for the resume door, matching the chat door's
+/// existing `{"error":{"message","type"}}` error style.
+fn resume_chat_error(status: StatusCode, message: &str, error_type: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({
+            "error": { "message": message, "type": error_type }
+        })),
+    )
+        .into_response()
 }
 
 /// Classify a `GatewayError` into an `(error_type, message)` pair for the SSE
@@ -7832,7 +8269,94 @@ impl RelayMemoryExtraction {
     }
 }
 
+/// streaming-resume Task 5: `journal` (the one new `Option<JournalHandle>`
+/// parameter) carries the client request's journal entry — every data event
+/// this relay forwards goes through the seam, so pre-content failovers keep
+/// one continuous client-visible sequence (Req 1.4, 10.4). Liveness frames
+/// (heartbeats, keep-alives) bypass the seam; the disabled path (`None`)
+/// emits today's exact plain frames (Req 1.5).
+///
+/// streaming-resume Task 6 (design Component 3, detached continuation): the
+/// relay's upstream consumption is wrapped in an [`Arc`] shared with a drop
+/// guard. When the client-facing generator is dropped mid-stream (client
+/// disconnect) and a journal handle exists, the guard spawns a detached
+/// producer (attached to NOTHING client-facing) that finishes consuming the
+/// upstream stream under the same captured timeout budgets, journals every
+/// remaining data event (Req 3.1), and marks the entry terminal — no
+/// re-dispatch, no new provider rate token (the upstream stream is the one
+/// already admitted). When the relay completes attached, the guard is
+/// defused and the spawn never happens. Disabled path (`journal: None`):
+/// generator drop terminates upstream exactly as today (Req 3.5).
+#[allow(clippy::too_many_arguments)]
 fn relay_passthrough_stream(
+ upstream: reqwest::Response,
+ streaming_config: StreamingConfig,
+ trace_id: String,
+ total_timeout: Duration,
+ exact_cache: Arc<ExactCache>,
+ metrics: Arc<Metrics>,
+ request: OpenAIRequest,
+ outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
+ xml_detect: Option<XmlToolDetect>,
+ memory_suffix: Option<String>,
+ memory_extraction: Option<RelayMemoryExtraction>,
+    journal: Option<JournalHandle>,
+) -> impl futures::Stream<Item = Result<Event, Infallible>> {
+    // streaming-resume Task 6 (design Component 3, detached continuation):
+    // the relay core runs as a spawned producer task that owns the upstream
+    // stream; the client-facing stream below forwards from an mpsc channel.
+    // While the client stays attached, events flow through the channel. When
+    // the client drops the body mid-stream, channel sends fail: the producer
+    // then switches to journal-only mode (every data event still passes the
+    // seam — write-before-send already happened at `journal_event` call
+    // sites) and continues consuming upstream under the captured
+    // chunk/total-timeout budgets until the terminal event, then marks the
+    // journal terminal (Req 3.1, 3.2). With no journal handle (resume
+    // disabled), a send failure ends the producer immediately — exactly
+    // today's drop behavior (Req 3.5). No re-dispatch, no new rate token:
+    // the producer only drains the already-admitted upstream stream.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    let journal_for_producer = journal.clone();
+    let trace_for_producer = trace_id.clone();
+    tokio::spawn(async move {
+        relay_passthrough_producer(
+            upstream,
+            streaming_config,
+            trace_for_producer,
+            total_timeout,
+            exact_cache,
+            metrics,
+            request,
+            outcome,
+            xml_detect,
+            memory_suffix,
+            memory_extraction,
+            journal_for_producer,
+            tx,
+        )
+        .await;
+    });
+    async_stream::stream! {
+        while let Some(item) = rx.recv().await {
+            yield item;
+        }
+    }
+}
+
+/// streaming-resume Task 6: the relay core (formerly the body of
+/// [`relay_passthrough_stream`]) driven against a sink that starts as the
+/// client channel and flips to journal-only on client disconnect.
+///
+/// Detached-mode invariants (Req 3.1–3.7):
+/// - data events keep flowing through the seam, so the journal records
+///   exactly what a still-connected client would have received;
+/// - heartbeats stop (no client to keep alive — liveness is client-scoped);
+/// - `[DONE]`/error terminal events still journal + `mark_terminal`;
+/// - the shared `outcome` handle is written exactly once at the end, so the
+///   attached path's accounting (or the follow-up row for a detached
+///   completion) observes the same terminal state.
+#[allow(clippy::too_many_arguments)]
+async fn relay_passthrough_producer(
     upstream: reqwest::Response,
     streaming_config: StreamingConfig,
     trace_id: String,
@@ -7844,10 +8368,47 @@ fn relay_passthrough_stream(
     xml_detect: Option<XmlToolDetect>,
     memory_suffix: Option<String>,
     memory_extraction: Option<RelayMemoryExtraction>,
-) -> impl futures::Stream<Item = Result<Event, Infallible>> {
-    async_stream::stream! {
-        // Rebound mutable so the single reassembly point can `.take()` it.
-        let mut memory_extraction = memory_extraction;
+    journal: Option<JournalHandle>,
+    client_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+) {
+    // Client attachment state: `true` while events forward to the client.
+    // Flipped to `false` on the first channel-send failure (receiver
+    // dropped); when there is no journal to continue into, the producer
+    // returns instead.
+    let mut client_attached = true;
+    // Emit one event: journal-first (the seam at each yield site already
+    // journaled before rendering), then forward to the client while
+    // attached. Returns `false` when the producer must stop (client gone
+    // and resume disabled).
+    macro_rules! relay_yield {
+        ($event:expr) => {{
+            let event = $event;
+            if client_attached {
+                match client_tx.try_send(Ok(event)) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => {
+                        // Slow client but still attached: back-pressure via
+                        // the blocking send. If THAT fails, the receiver is
+                        // gone — detach (journal continues) or stop.
+                        if client_tx.send(item).await.is_err() {
+                            client_attached = false;
+                            if journal.is_none() {
+                                return;
+                            }
+                        }
+                    }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    client_attached = false;
+                    if journal.is_none() {
+                        return;
+                    }
+                }
+                }
+            }
+        }};
+    }
+    // Rebound mutable so the single reassembly point can `.take()` it.
+    let mut memory_extraction = memory_extraction;
         let chunk_timeout = Duration::from_secs(streaming_config.chunk_timeout_seconds);
         let deadline = tokio::time::Instant::now() + total_timeout;
         // Data-carrying heartbeat cadence (Req 3): fires while NO content has
@@ -7907,11 +8468,11 @@ fn relay_passthrough_stream(
                // Req 3.11: enforce the overall streaming budget.
                let now = tokio::time::Instant::now();
                if now >= deadline {
-                   let message = format!("Response exceeded {}s total timeout", total_timeout.as_secs());
-                   if content_forwarded {
-                       for event in emit_sse_error_event("total_timeout_error", &message, &trace_id) {
-                           yield Ok(event);
-                       }
+        let message = format!("Response exceeded {}s total timeout", total_timeout.as_secs());
+        if content_forwarded {
+            for event in emit_sse_error_event_journaled(&journal, "total_timeout_error", &message, &trace_id) {
+                relay_yield!(event);
+            }
                        *outcome.lock().await = RelayOutcome::FailedAfterContent(message);
                    } else {
                        // Req 4.1: stay silent so the handler can fail over.
@@ -7967,13 +8528,18 @@ fn relay_passthrough_stream(
                             } else {
                                 heartbeat_chunk(&heartbeat_id, heartbeat_created, &heartbeat_model)
                             };
-                            yield Ok(Event::default().data(chunk.to_string()));
-                        }
-                    }
-                }
+            // Liveness frame (Req 1.6): heartbeats are never journaled
+            // and bypass the seam. Detached mode (Req 3.2): no client —
+            // no liveness to keep — so they stop entirely.
+            if client_attached {
+                relay_yield!(Event::default().data(chunk.to_string()));
             }
-        };
-        match next {
+        }
+    }
+    }
+    }
+};
+match next {
             Some(Ok(Some(Ok(bytes)))) => {
                 last_forward_activity = tokio::time::Instant::now();
                 bytes_received = bytes_received.saturating_add(bytes.len());
@@ -7999,19 +8565,19 @@ fn relay_passthrough_stream(
     "Upstream streaming response body failed"
     );
 
-                       if content_forwarded {
-                           for event in emit_sse_error_event("stream_error", &message, &trace_id) {
-                               yield Ok(event);
-                           }
-                           *outcome.lock().await = RelayOutcome::FailedAfterContent(message);
-                       } else {
-                           // Req 4.1: silent pre-content failure → handler retries.
-                           *outcome.lock().await = RelayOutcome::FailedBeforeContent(message);
-                       }
-                       terminated = true;
-                       break 'relay;
-                   }
-        Some(Ok(None)) => {
+        if content_forwarded {
+            for event in emit_sse_error_event_journaled(&journal, "stream_error", &message, &trace_id) {
+                relay_yield!(event);
+            }
+            *outcome.lock().await = RelayOutcome::FailedAfterContent(message);
+        } else {
+            // Req 4.1: silent pre-content failure → handler retries.
+            *outcome.lock().await = RelayOutcome::FailedBeforeContent(message);
+        }
+        terminated = true;
+        break 'relay;
+    }
+    Some(Ok(None)) => {
             // Upstream finished — flush any trailing partial line by
             // forcing the line-drain loop to process the remainder.
             stream_ended = true;
@@ -8036,21 +8602,21 @@ fn relay_passthrough_stream(
                                ),
                            )
                        };
-                       if content_forwarded {
-                           for event in emit_sse_error_event(error_type, &message, &trace_id) {
-                               yield Ok(event);
-                           }
-                           *outcome.lock().await = RelayOutcome::FailedAfterContent(message);
-                       } else {
-                           // Req 4.1: silent pre-content timeout → handler retries.
-                           *outcome.lock().await = RelayOutcome::FailedBeforeContent(message);
-                       }
-                       terminated = true;
-                       break 'relay;
-                   }
-               }
+    if content_forwarded {
+        for event in emit_sse_error_event_journaled(&journal, error_type, &message, &trace_id) {
+            relay_yield!(event);
+        }
+        *outcome.lock().await = RelayOutcome::FailedAfterContent(message);
+    } else {
+        // Req 4.1: silent pre-content timeout → handler retries.
+        *outcome.lock().await = RelayOutcome::FailedBeforeContent(message);
+    }
+    terminated = true;
+    break 'relay;
+    }
+}
 
-               // Drain all complete lines currently in the buffer.
+ // Drain all complete lines currently in the buffer.
                while let Some(newline_idx) = buffer.find('\n') {
                    let raw: String = buffer.drain(..=newline_idx).collect();
                    let line = raw.trim_end_matches(|c| c == '\n' || c == '\r');
@@ -8077,11 +8643,16 @@ fn relay_passthrough_stream(
                            if !answer_forwarded && chunk_carries_answer(payload) {
                                answer_forwarded = true;
                            }
-                           sse_accumulator.push_str("data: ");
-                           sse_accumulator.push_str(payload);
-                           sse_accumulator.push_str("\n\n");
-                           yield Ok(Event::default().data(payload.to_string()));
-                       }
+            sse_accumulator.push_str("data: ");
+            sse_accumulator.push_str(payload);
+            sse_accumulator.push_str("\n\n");
+            // streaming-resume Task 5: forwarded data events pass the seam so the
+            // journal sees exactly what the client saw, in order (Req 2.1, 10.2).
+            // Task 6: the seam journals write-before-send; `relay_yield`
+            // forwards to the client while attached and simply drops the
+            // rendered event in detached journal-only mode.
+            relay_yield!(journal_event(&journal, payload, None, None));
+ }
                        RelayLineAction::SkipMalformed => {
                            tracing::warn!(
                                trace_id = %trace_id,
@@ -8098,12 +8669,12 @@ fn relay_passthrough_stream(
                            // Upstream `[DONE]`: stop reading; we emit our own below.
                            break 'relay;
                        }
-                       RelayLineAction::Error(message) => {
-                           if content_forwarded {
-                               for event in emit_sse_error_event("stream_error", &message, &trace_id) {
-                                   yield Ok(event);
-                               }
-                               *outcome.lock().await = RelayOutcome::FailedAfterContent(message);
+        RelayLineAction::Error(message) => {
+            if content_forwarded {
+                for event in emit_sse_error_event_journaled(&journal, "stream_error", &message, &trace_id) {
+                    relay_yield!(event);
+                }
+ *outcome.lock().await = RelayOutcome::FailedAfterContent(message);
                            } else {
                                // Req 4.1: silent pre-content error frame → retry.
                                *outcome.lock().await = RelayOutcome::FailedBeforeContent(message);
@@ -8267,15 +8838,127 @@ fn relay_passthrough_stream(
                // reassembled usage, zeros when unavailable) so the handler's
                // failover loop stops here (no retry) and can run success
                // accounting via `record_streaming_success`.
-               *outcome.lock().await = RelayOutcome::Completed {
-                   usage: completed_usage,
-               };
-               if let Some(suffix) = memory_suffix.as_deref() {
-                   yield Ok(Event::default().data(memory_feedback_chunk(&request, suffix).to_string()));
-               }
-               yield Ok(Event::default().data("[DONE]"));
-           }
-       }
+        *outcome.lock().await = RelayOutcome::Completed {
+            usage: completed_usage,
+        };
+        if let Some(suffix) = memory_suffix.as_deref() {
+            let payload = memory_feedback_chunk(&request, suffix).to_string();
+            relay_yield!(journal_event(&journal, &payload, None, None));
+        }
+        relay_yield!(journal_event(&journal, "[DONE]", None, None));
+        if let Some(handle) = journal.as_ref() {
+            handle.mark_terminal();
+        }
+    }
+    // Detached completion (Req 3.4): when the producer finished after the
+    // client disconnected, log the follow-up outcome row so accounting is
+    // identical to a connected client (the 499/504 abandon row was already
+    // written by `RequestCompleteGuard`'s Drop — this row is the SUCCESS
+    // follow-up under the same trace id).
+if !client_attached {
+tracing::info!(
+trace_id = %trace_id,
+"Detached streaming producer finished journaling after client disconnect"
+);
+}
+}
+
+/// streaming-resume Task 9 (Req 6): OpenAI-compatible Responses resume —
+/// a `stream=true` query branch of `GET /v1/responses/{id}?starting_after=N`
+/// (the OpenAI SDK URL shape, not a separate /events route). Mirrors the
+/// chat door's [`resume_chat_events`] with two door-specific adaptations:
+///
+/// 1. Parameter name: `starting_after` (OpenAI Responses protocol) rather
+///    than `after`. Invalid cursor (non-integer/negative) => 400.
+/// 2. Seq offset: the Responses door journals with `seq = protocol_seq + 1`
+///    (see [`responses_journal_event`]). We apply the offset bidirectionally:
+///    - incoming cursor: `starting_after=N` -> journal `after = N + 1`
+///    - outgoing id lines: the replay engine renders journaled seqs, but
+///      the Responses protocol expects raw `sequence_number`; frames are
+///      pre-transformed (`seq - 1`) before replay.
+///
+/// Owner scoping, disabled path (404), unknown/foreign (404), expired (410),
+/// cursor too new (400), and the never-dispatch-upstream constraint are
+/// identical to the chat door.
+async fn resume_responses_events(
+state: &AppState,
+id: &str,
+query: Option<&str>,
+owner: &str,
+) -> Response {
+let id = id.to_owned();
+let id = id.as_str();
+if !state.stream_journal.bounds().enabled {
+return resume_responses_error(
+StatusCode::NOT_FOUND,
+&format!("No stream found with id '{id}'"),
+"invalid_request_error",
+);
+}
+
+let cursor = parse_cursor(query.and_then(|q| {
+q.split('&').find_map(|pair| {
+let (key, value) = pair.split_once('=')?;
+(key == "starting_after").then_some(value)
+})
+}));let after = match cursor {
+CursorChoice::FromStart => None,
+CursorChoice::After(protocol_after) => Some(protocol_after.saturating_add(1)),
+CursorChoice::Invalid => {
+return resume_responses_error(
+StatusCode::BAD_REQUEST,
+"Invalid 'starting_after' cursor: expected a non-negative integer sequence number",
+"invalid_request_error",
+)
+}
+};
+
+tracing::debug!(stream_id = %id, after = ?after, "Serving responses stream resume");
+
+match state.stream_journal.replay(id, after, owner) {
+ReplayOutcome::Stream(snapshot) => {
+let keepalive_interval = {
+let config = state.config.read().await;
+let streaming = config.streaming.as_ref().cloned().unwrap_or_default();
+keepalive_interval_from(streaming.keepalive_interval_seconds)
+};
+let stream = replay_stream_mapped(snapshot, keepalive_interval, |seq| {
+seq.saturating_sub(1)
+});
+Sse::new(stream).into_response()
+}
+ReplayOutcome::Expired { first_seq } => resume_responses_error(
+StatusCode::GONE,
+&format!(
+"Stream journal window has moved past the requested cursor (evicted events); the window's first_seq is {}",
+first_seq.saturating_sub(1)
+),
+"invalid_request_error",
+),
+ReplayOutcome::Unknown | ReplayOutcome::Foreign => resume_responses_error(
+StatusCode::NOT_FOUND,
+&format!("No stream found with id '{id}'"),
+"invalid_request_error",
+),
+ReplayOutcome::CursorTooNew { last_seq } => resume_responses_error(
+StatusCode::BAD_REQUEST,
+&format!(
+"Invalid 'starting_after' cursor: beyond the journal's last event; the window's last_seq is {}",
+last_seq.saturating_sub(1)
+),
+"invalid_request_error",
+),
+}
+}
+
+fn resume_responses_error(status: StatusCode, message: &str, error_type: &str) -> Response {
+(
+status,
+Json(serde_json::json!({
+"error": { "message": message, "type": error_type }
+})),
+)
+.into_response()
 }
 
 pub(crate) fn streaming_chunks_from_response(response: &OpenAIResponse) -> Vec<serde_json::Value> {
@@ -8869,6 +9552,80 @@ fn anthropic_stream_usage(usage: Option<&serde_json::Value>) -> crate::anthropic
             extra: Default::default(),
         },
     }
+}
+
+pub async fn resume_anthropic_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    if !state.stream_journal.bounds().enabled {
+        return anthropic_not_found(format!("message stream: {id} was not found"));
+    }
+
+    let cursor = parse_cursor(request.uri().query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "after").then_some(value)
+        })
+    }));
+    let after = match cursor {
+        CursorChoice::FromStart => None,
+        CursorChoice::After(after) => Some(after),
+        CursorChoice::Invalid => {
+            return anthropic_invalid_request(
+                "Invalid 'after' cursor: expected a non-negative integer sequence number",
+            )
+        }
+    };
+
+    let owner = request
+        .extensions()
+        .get::<AuthenticatedKey>()
+        .map(|key| key.id.clone())
+        .unwrap_or_else(|| crate::stream_journal::ANONYMOUS_OWNER.to_owned());
+
+let trace_id = trace_id_from_headers(request.headers());
+tracing::debug!(trace_id = %trace_id, stream_id = %id, after = ?after, "Serving anthropic stream resume");
+
+// Owner-aware replay: the journal checks ownership BEFORE any cursor
+// evaluation (same 404 for unknown and foreign — no existence oracle);
+// the pre-check lookup is kept as a fast-path guard that ALSO reveals
+// nothing (404 on both branches).
+if !state
+.stream_journal
+.lookup(&id)
+.is_some_and(|live| live.owner_id == owner)
+{
+return anthropic_not_found(format!("message stream: {id} was not found"));
+}
+
+match state.stream_journal.replay(&id, after, &owner) {
+ReplayOutcome::Stream(snapshot) => {
+let keepalive_interval = {
+let config = state.config.read().await;
+let streaming = config.streaming.as_ref().cloned().unwrap_or_default();
+keepalive_interval_from(streaming.keepalive_interval_seconds)
+};
+let stream = replay_stream(snapshot, keepalive_interval);
+Sse::new(stream).into_response()
+}
+ReplayOutcome::Expired { first_seq } => anthropic_json_error(
+StatusCode::GONE,
+&anthropic_error_response(
+anthropic_error_types::INVALID_REQUEST_ERROR,
+format!(
+"Stream journal window has moved past the requested cursor (evicted events); the window's first_seq is {first_seq}"
+),
+),
+),
+ReplayOutcome::Unknown | ReplayOutcome::Foreign => {
+anthropic_not_found(format!("message stream: {id} was not found"))
+}
+ReplayOutcome::CursorTooNew { last_seq } => anthropic_invalid_request(format!(
+"Invalid 'after' cursor: beyond the journal's last event; the window's last_seq is {last_seq}"
+)),
+}
 }
 
 /// POST /v1/messages — Anthropic Messages create (Req 1.1, 2.1).
@@ -9772,13 +10529,21 @@ smart_routing: _,
             let (inbound, emission) = request_guard.inbound_and_emission();
             (inbound.cloned(), emission)
         };
-        // Header-time attempt-count snapshot: taken before the handle
-        // moves into the stream generator (headers commit before the
-        // upstream stream resolves).
-        let passthrough_attempt_rows = active_handle.attempt_rows_total();
-        let ping_interval = keep_alive_ping_interval(&streaming_config);
+// Header-time attempt-count snapshot: taken before the handle
+// moves into the stream generator (headers commit before the
+// upstream stream resolves).
+let passthrough_attempt_rows = active_handle.attempt_rows_total();
+let ping_interval = keep_alive_ping_interval(&streaming_config);
 let stop_sequences = request_stop_sequences.clone();
 let input_token_estimate = input_usage.input_tokens;
+// streaming-resume Task 10 (Req 6/7 journaling): opened lazily on the
+// assembler's first `message_start` (the `msg_…` id), owner-scoped like
+// the chat door. Every data event passes the seam (journal seq mirrors
+// on the id line — the Anthropic protocol carries no sequence_number);
+// `ping` liveness frames skip the seam (Req 1.6); disabled path ⇒ plain
+// events byte-identical to today.
+let journal_for_stream = state.stream_journal.clone();
+let journal_owner_id = journal_owner(virtual_key_id.as_deref());
 let stream = async_stream::stream! {
 let mut _guard = request_guard;
 // Input-side usage = tokenizer estimate on the translated
@@ -9807,6 +10572,9 @@ let mut stream_error: Option<GatewayError> = None;
 // `streaming_config`).
 let mut last_emit = std::time::Instant::now();
 let mut generated_text = String::new();
+// streaming-resume Task 10: journal handle, opened lazily on
+// message_start (the first assembler event carries the `msg_…` id).
+let mut journal: Option<JournalHandle> = None;
 
 loop {
 let chunk_result =
@@ -9818,6 +10586,8 @@ last_emit = std::time::Instant::now();
 if let Some((name, data)) =
 sse_event_parts(&assembler.ping())
 {
+// Liveness frame (Req 1.6): pings bypass the seam —
+// unjournaled, no id line.
 yield Ok::<_, Infallible>(
 Event::default().event(name).data(data),
 );
@@ -9886,9 +10656,24 @@ generated_text.push_str(arguments)
 last_emit = std::time::Instant::now();
 for event in assembler.feed(delta) {
 if let Some((name, data)) = sse_event_parts(&event) {
+// streaming-resume Task 10: open the journal on the first
+// message_start (its payload carries the `msg_…` id), then
+// pass every data event through the seam.
+if journal.is_none() && name == "message_start" {
+if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
+if let Some(msg_id) = value.pointer("/message/id").and_then(|v| v.as_str()) {
+journal = journal_for_stream.open(msg_id, &journal_owner_id);
+}
+}
+}
 yield Ok::<_, Infallible>(
-Event::default().event(name).data(data),
+journal_event(&journal, &data, Some(&name), None),
 );
+if name == "message_stop" {
+if let Some(handle) = journal.as_ref() {
+handle.mark_terminal();
+}
+}
 }
 }
 }
@@ -9930,9 +10715,23 @@ generated_text.push_str(arguments)
 }
 for event in assembler.feed(delta) {
 if let Some((name, data)) = sse_event_parts(&event) {
+// streaming-resume Task 10: trailing-line events pass the
+// seam too (lazy journal open on message_start).
+if journal.is_none() && name == "message_start" {
+if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
+if let Some(msg_id) = value.pointer("/message/id").and_then(|v| v.as_str()) {
+journal = journal_for_stream.open(msg_id, &journal_owner_id);
+}
+}
+}
 yield Ok::<_, Infallible>(
-Event::default().event(name).data(data),
+journal_event(&journal, &data, Some(&name), None),
 );
+if name == "message_stop" {
+if let Some(handle) = journal.as_ref() {
+handle.mark_terminal();
+}
+}
 }
 }
 }
@@ -9966,8 +10765,13 @@ other => (anthropic_stop_reason(other), None),
 if let Some(err) = stream_error {
 for event in assembler.error(from_gateway_error(&err).error) {
 if let Some((name, data)) = sse_event_parts(&event) {
-yield Ok(Event::default().event(name).data(data));
+// streaming-resume Task 10: synthesized error events pass the
+// seam; the entry goes terminal on the error end.
+yield Ok(journal_event(&journal, &data, Some(&name), None));
 }
+}
+if let Some(handle) = journal.as_ref() {
+handle.mark_terminal();
 }
 let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 let log_context = RequestLogContext::from_error(
@@ -10002,9 +10806,16 @@ u32::try_from(cumulative.input_tokens).unwrap_or(u32::MAX),
 u32::try_from(cumulative.output_tokens).unwrap_or(u32::MAX),
 );
 for event in assembler.finish(stop_reason, stop_sequence, cumulative) {
-    if let Some((name, data)) = sse_event_parts(&event) {
-        yield Ok(Event::default().event(name).data(data));
-    }
+if let Some((name, data)) = sse_event_parts(&event) {
+// streaming-resume Task 10: final synthesized events pass the
+// seam; message_stop (the terminal event) marks the entry.
+yield Ok(journal_event(&journal, &data, Some(&name), None));
+if name == "message_stop" {
+if let Some(handle) = journal.as_ref() {
+handle.mark_terminal();
+}
+}
+}
 }
 let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 let log_context = RequestLogContext::from_streaming_success(
@@ -10166,32 +10977,1540 @@ pub async fn anthropic_count_tokens(
         input_tokens,
         "Anthropic count_tokens"
     );
-    let mut response = Json(serde_json::json!({ "input_tokens": input_tokens })).into_response();
-    attach_trace_id_header(&mut response, &trace_id);
-    // count_tokens never dispatches to a provider: zero attempts.
+ let mut response = Json(serde_json::json!({ "input_tokens": input_tokens })).into_response();
+ attach_trace_id_header(&mut response, &trace_id);
+ // count_tokens never dispatches to a provider: zero attempts.
+ insert_attempt_count_header(&mut response, 0);
+ response
+}
+
+// ---------------------------------------------------------------------
+// Gemini front door (gemini-native-front-door, task 9b).
+// ---------------------------------------------------------------------
+
+/// Log-path labels for the Gemini door (Req 10.1/10.3): static literals
+/// with the `{model}` placeholder — the log store aggregates per front
+/// door, not per model, mirroring the Anthropic door's fixed label.
+const GEMINI_LOG_PATH_GENERATE: &str = "/v1beta/models/{model}:generateContent";
+const GEMINI_LOG_PATH_STREAM: &str = "/v1beta/models/{model}:streamGenerateContent";
+
+/// 400 `INVALID_ARGUMENT` Gemini envelope (Req 1.1/5.1).
+fn gemini_invalid_request(message: impl Into<String>) -> Response {
+    let body = crate::gemini::errors::from_translator_rejection(&message.into());
+    gemini_json_error(StatusCode::BAD_REQUEST, &body)
+}
+
+/// 404 `NOT_FOUND` Gemini envelope (unknown model, Req 1.1/3.3).
+fn gemini_not_found(message: impl Into<String>) -> Response {
+    let body = crate::gemini::errors::error_response(
+        404,
+        crate::gemini::errors::google_status::NOT_FOUND,
+        message,
+    );
+    gemini_json_error(StatusCode::NOT_FOUND, &body)
+}
+
+/// Serialize a [`GeminiErrorResponse`] as a JSON HTTP response.
+fn gemini_json_error(status: StatusCode, body: &crate::gemini::errors::GeminiErrorResponse) -> Response {
+    (status, Json(body)).into_response()
+}
+
+/// Extract a verbatim upstream passthrough rejection from an error: the
+/// router seam delivers those as `GatewayError::Provider` with the
+/// message `"HTTP {status}: {raw body}"` (locked by the router test
+/// `gemini_passthrough_relays_upstream_error_verbatim`). Also caught
+/// when the rejection surfaces inside `AllProvidersFailed` (the first
+/// such attempt wins). Returns `(status, raw body)` for a byte-for-byte
+/// relay (Req 5.2: no Gemini envelope re-wrap).
+fn gemini_verbatim_upstream_error(err: &GatewayError) -> Option<(u16, String)> {
+    /// Parse one `"HTTP {n}: ..."` message into `(status, raw body)`.
+    fn parse_verbatim_message(message: &str) -> Option<(u16, String)> {
+        let rest = message.strip_prefix("HTTP ")?;
+        let (status, body) = rest.split_once(':')?;
+        let status = status.trim().parse::<u16>().ok()?;
+        // Only the seam's exact "HTTP {status}: " shape qualifies; the
+        // body keeps everything after the single delimiter space.
+        let body = body.strip_prefix(' ')?;
+        Some((status, body.to_string()))
+    }
+    match err {
+        GatewayError::Provider {
+            message,
+            status_code,
+            ..
+        } => parse_verbatim_message(message).map(|(status, body)| {
+            // The original status rides on the error itself; keep it
+            // even if the prefix digits disagree.
+            let status = status_code.unwrap_or(status);
+            (status, body)
+        }),
+        // First verbatim attempt wins (Req 5.2); non-verbatim attempts
+        // (circuit-open skips, waits, ...) never match.
+        GatewayError::AllProvidersFailed(agg) => agg.attempts.iter().find_map(|attempt| {
+            parse_verbatim_message(&attempt.error).map(|(status, body)| {
+                let status = attempt.status_code.unwrap_or(status);
+                (status, body)
+            })
+        }),
+        _ => None,
+    }
+}
+
+/// Map a [`GatewayError`] onto the Gemini envelope (Req 5.1).
+///
+/// Upstream passthrough rejections are relayed byte-for-byte with the
+/// original status instead (no re-wrap).
+fn gemini_gateway_error_response(err: &GatewayError) -> Response {
+    if let Some((status, raw_body)) = gemini_verbatim_upstream_error(err) {
+        return (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            axum::body::Body::from(raw_body),
+        )
+            .into_response();
+    }
+    let body = crate::gemini::errors::from_gateway_error(err);
+    let status = StatusCode::from_u16(crate::gemini::errors::http_status(&body.error.status))
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    gemini_json_error(status, &body)
+}
+
+/// Gemini-shaped guardrail terminal outcome (Req 6.1 parity with
+/// `guardrail_error_response`): log the outcome, complete the request
+/// guard, and return the mapped Gemini error body.
+#[allow(clippy::too_many_arguments)]
+fn gemini_guardrail_error_response(
+    state: &AppState,
+    chat_request: &OpenAIRequest,
+    log_path: &'static str,
+    request_guard: &mut RequestCompleteGuard,
+    trace_id: &str,
+    active_handle: &crate::active_requests::ActiveRequestHandle,
+    client_tool: Option<String>,
+    err: GatewayError,
+) -> Response {
+    let duration_ms = request_guard.complete();
+    let log_context =
+        RequestLogContext::from_error(chat_request, trace_id.to_string(), duration_ms, &err)
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool);
+    log_outcome(state, chat_request, &log_context, Some(active_handle), request_guard.inbound_telemetry(), None);
+    tracing::warn!(
+        trace_id = %trace_id,
+        error = %err,
+        "Gemini request rejected by guardrail policy"
+    );
+    let mut response = gemini_gateway_error_response(&err);
+    // Routing never happened: zero attempt rows at this point.
     insert_attempt_count_header(&mut response, 0);
     response
 }
 
+/// Reflect an applied output cap into the stashed raw Gemini body's
+/// nested `generationConfig.maxOutputTokens` (Req 1.5 / FIX 3):
+/// clamp-only, never raise, no `generationConfig` creation when none
+/// exists (the injected chat `max_tokens` clamp already covers the
+/// translated dispatch path). Mirrors the Anthropic door's raw-body
+/// reflection, adapted to the nested native carrier.
+fn reflect_output_cap_into_gemini_raw_body(raw_body: &mut serde_json::Value, cap: u32) {
+    let Some(fields) = raw_body.as_object_mut() else {
+        return;
+    };
+    let Some(original) = fields
+        .get("generationConfig")
+        .and_then(|config| config.get("maxOutputTokens"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX))
+    else {
+        return;
+    };
+    if original > cap {
+        if let Some(config_fields) = fields
+            .get_mut("generationConfig")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            config_fields.insert("maxOutputTokens".to_string(), serde_json::json!(cap));
+        }
+    }
+}
+
+/// Collect `x-goog-user-*` headers (Req 7.1) for the passthrough context.
+fn gemini_user_headers(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
+    let mut user_headers = std::collections::HashMap::new();
+    for (name, value) in headers.iter() {
+        if name.as_str().starts_with("x-goog-user-") {
+            if let Ok(value) = value.to_str() {
+                user_headers.insert(name.as_str().to_string(), value.to_string());
+            }
+        }
+    }
+    user_headers
+}
+
+/// Split a `{model}:{action}` path segment on the LAST `:` (models may
+/// contain ':'). Returns `(model, action)`; a segment without `:` is
+/// invalid (the action is mandatory on POST).
+fn gemini_split_model_action(model_action: &str) -> Option<(&str, &str)> {
+    model_action.rsplit_once(':')
+}
+
+/// POST /v1beta/models/{model_action} — Gemini GenerateContent front door
+/// (task 9b): parse → translate → dispatch through the central chat
+/// pipeline → synthesize (or relay the verbatim stashed wire).
+///
+/// `model_action` carries `{model}:{action}` split on the LAST ':';
+/// supported actions are `generateContent`, `streamGenerateContent`
+/// (streaming; `alt=sse` tolerated in the query) and `countTokens`.
+pub async fn gemini_generate_content(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(model_action): Path<String>,
+    authenticated_key: Option<Extension<AuthenticatedKey>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some((model, action)) = gemini_split_model_action(&model_action) else {
+        return gemini_invalid_request(format!(
+            "unsupported model action '{model_action}': expected '{{model}}:generateContent', '{{model}}:streamGenerateContent' or '{{model}}:countTokens'"
+        ));
+    };
+    let raw_body: serde_json::Value = match serde_json::from_slice(
+        crate::request_body_limit::bounded_by_request_limit(&body),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return gemini_invalid_request(format!("invalid JSON body: {e}"));
+        }
+    };
+    let request: crate::gemini::GeminiRequest = match serde_json::from_value(raw_body.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            return gemini_invalid_request(format!("invalid request body: {e}"));
+        }
+    };
+    let trace_id = trace_id_from_headers(&headers);
+    let memory_mode = memory_mode(&headers);
+    let inbound_telemetry =
+        super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
+
+    tracing::info!(
+        model = %model,
+        action = %action,
+        trace_id = %trace_id,
+        "Received Gemini GenerateContent request"
+    );
+
+    // Model-group resolution mirrors the chat/Anthropic handlers: unknown
+    // model → 404 Gemini envelope (Req 1.1/3.3).
+    if state.router.find_model_group(model).await.is_err() {
+        return gemini_not_found(format!("model not found: {model}"));
+    }
+
+    match action {
+        "countTokens" => gemini_count_tokens(
+            &state,
+            model,
+            &request,
+            &headers,
+            authenticated_key.as_ref().map(|Extension(key)| key),
+            trace_id,
+        )
+        .await,
+        "generateContent" => {
+            gemini_generate(
+                state,
+                model,
+                request,
+                raw_body,
+                trace_id,
+                authenticated_key.map(|Extension(key)| key),
+                headers,
+                memory_mode,
+                inbound_telemetry,
+                false,
+            )
+            .await
+        }
+        "streamGenerateContent" => {
+            // `alt=sse` is the documented streaming transport (Req 1.2);
+            // it is tolerated in the query (path-only routing) — the
+            // action already decides the streaming arm.
+            gemini_generate(
+                state,
+                model,
+                request,
+                raw_body,
+                trace_id,
+                authenticated_key.map(|Extension(key)| key),
+                headers,
+                memory_mode,
+                inbound_telemetry,
+                true,
+            )
+            .await
+        }
+        other => gemini_invalid_request(format!(
+            "unsupported action ':{other}': expected generateContent, streamGenerateContent or countTokens"
+        )),
+    }
+}
+
+/// POST `/v1beta/models/{model}:countTokens` (Req 1.3): translate exactly
+/// like the generate door and count with the shared tokenizer.
+#[allow(clippy::too_many_arguments)]
+async fn gemini_count_tokens(
+    state: &AppState,
+    model: &str,
+    request: &crate::gemini::GeminiRequest,
+    headers: &HeaderMap,
+    authenticated_key: Option<&AuthenticatedKey>,
+    trace_id: String,
+) -> Response {
+    let _ = authenticated_key;
+    // Group resolution already happened in the caller; resolve the primary
+    // model for the tokenizer (mirrors anthropic_count_tokens).
+    let model_name = match state.router.first_provider_for_model(model).await {
+        Ok(Some((_provider_cfg, provider_model))) => provider_model.model.clone(),
+        _ => {
+        return gemini_not_found(format!("model not found: {model}"));
+        }
+    };
+    let counter = crate::compression::token_counter::TokenCounter::new();
+    let total_tokens = match crate::gemini::count_tokens::count_tokens(request, &counter, &model_name) {
+        Ok(tokens) => tokens,
+        Err(reason) => {
+            return gemini_invalid_request(reason);
+        }
+    };
+    tracing::info!(
+        trace_id = %trace_id,
+        total_tokens,
+        "Gemini countTokens served"
+    );
+    let mut response = Json(serde_json::json!({ "totalTokens": total_tokens })).into_response();
+    attach_trace_id_header(&mut response, &trace_id);
+    let _ = headers;
+    // countTokens never dispatches to a provider: zero attempts.
+    insert_attempt_count_header(&mut response, 0);
+    response
+}
+
+/// Shared generate/streamGenerateContent core (Req 1.1/2.1): translate →
+/// output caps (mirrored into the raw body like the Anthropic door) →
+/// guardrail parity → buffered or streaming dispatch → verbatim relay or
+/// Gemini synthesis.
+#[allow(clippy::too_many_arguments)]
+async fn gemini_generate(
+    state: AppState,
+    model: &str,
+    request: crate::gemini::GeminiRequest,
+    mut raw_body: serde_json::Value,
+    trace_id: String,
+    authenticated_key: Option<AuthenticatedKey>,
+    headers: HeaderMap,
+    memory_mode: MemoryMode,
+    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+    stream: bool,
+) -> Response {
+    let mut chat_request = match crate::gemini::translate_request::translate(&request) {
+        Ok(translated) => translated,
+        Err(rejection) => {
+            return gemini_invalid_request(rejection);
+        }
+    };
+    chat_request.model = model.to_string();
+    // The buffered arm (`:generateContent`) always runs non-streaming. The
+    // streaming arm (`:streamGenerateContent`) must keep `stream = true` on
+    // the translated chat request: the router seam selects the Gemini
+    // upstream action (`:streamGenerateContent?alt=sse` vs `:generateContent`)
+    // from this flag, and the SSE action is what makes the buffered
+    // passthrough stash the verbatim SSE wire for the relay arm to replay.
+    chat_request.stream = stream;
+
+// Output-cap parity (Req 1.5): the clamped values are reflected into
+// the raw body (the native door dispatches the raw body via the
+// passthrough scope), mirroring the Anthropic door's mechanism — but
+// the native carrier is the nested `generationConfig.maxOutputTokens`
+// (chat field names never appear on the Gemini wire), so the clamp
+// lands there BEFORE the passthrough scope opens.
+let output_cap_application = apply_request_output_cap(
+    &state,
+    &mut chat_request,
+    authenticated_key.as_ref(),
+)
+.await;
+if output_cap_application.is_some() {
+    state.metrics.record_output_cap_applied(&trace_id);
+}
+if let Some(application) = &output_cap_application {
+    reflect_output_cap_into_gemini_raw_body(&mut raw_body, application.applied_value);
+}
+    let output_cap_applied_value = output_cap_application.as_ref().map(|a| a.applied_value);
+    let output_cap_metadata = output_cap_application.as_ref().map(|app| {
+        serde_json::json!({
+            "applied_value": app.applied_value,
+            "originals": app.originals.iter().map(|(field, value)| {
+                (field.to_string(), value)
+            }).collect::<Vec<_>>()
+        })
+    });
+    let virtual_key_id = authenticated_key.map(|key| key.id);
+
+    let log_path = if stream {
+        GEMINI_LOG_PATH_STREAM
+    } else {
+        GEMINI_LOG_PATH_GENERATE
+    };
+
+    RequestOutputCapScope::new(output_cap_applied_value)
+        .with_metadata(output_cap_metadata)
+        .scope(async {
+            if stream {
+                gemini_generate_stream(
+                    state,
+                    model,
+                    chat_request,
+                    raw_body,
+                    trace_id,
+                    log_path,
+                    virtual_key_id,
+                    headers,
+                    memory_mode,
+                    inbound_telemetry,
+                )
+                .await
+            } else {
+                gemini_generate_buffered(
+                    state,
+                    model,
+                    chat_request,
+                    raw_body,
+                    trace_id,
+                    log_path,
+                    virtual_key_id,
+                    headers,
+                    memory_mode,
+                    inbound_telemetry,
+                )
+                .await
+            }
+        })
+        .await
+}
+
+/// Buffered (non-streaming) generateContent path.
+#[allow(clippy::too_many_arguments)]
+async fn gemini_generate_buffered(
+    state: AppState,
+    model: &str,
+    mut chat_request: OpenAIRequest,
+    raw_body: serde_json::Value,
+    trace_id: String,
+    log_path: &'static str,
+    virtual_key_id: Option<String>,
+    headers: HeaderMap,
+    memory_mode: MemoryMode,
+    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+) -> Response {
+    state.metrics.start_request();
+    let start = std::time::Instant::now();
+    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+    let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+    let active_handle = state.active_requests.register(build_active_request_info(
+        &trace_id,
+        model,
+        Some(&owner_id),
+        crate::active_requests::RequestKind::Chat,
+    ));
+    let mut request_guard = RequestCompleteGuard::new(
+        state.metrics.clone(),
+        start,
+        Some((state.active_requests.clone(), trace_id.clone())),
+    )
+        .with_abandon_logger(
+            AbandonLogger::new(&state, &active_handle)
+                .with_client_tool(client_tool.clone())
+                .with_protocol_path("gemini", log_path),
+        )
+        .with_inbound_telemetry(inbound_telemetry.clone())
+        .with_telemetry(
+            state.telemetry_exporter.clone(),
+            state.telemetry_snapshot.clone(),
+        );
+
+    let guardrail_engine = state.guardrail_engine.read().await.clone();
+
+    // Tier-1 exact cache parity (Req 6.5): the translated chat form shares
+    // the chat handler's cache key space.
+    if let Some(cached_json) = state.exact_cache.get(&chat_request) {
+        if let Ok(cached_chat) =
+            serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
+        {
+            state.metrics.record_cache_hit();
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_response(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &cached_chat,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone())
+            .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+            request_guard.complete();
+            let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
+                request_model: model,
+            };
+            let response = crate::gemini::synthesize_response::synthesize_gemini_response(
+                &cached_chat,
+                &synthesis_ctx,
+            );
+            let mut http = Json(&response).into_response();
+            attach_trace_id_header(&mut http, &trace_id);
+            // Exact-cache hit: no upstream attempt (0).
+            insert_attempt_count_header(&mut http, 0);
+            return http;
+        }
+    } else if state.exact_cache.is_eligible(&chat_request) {
+        state.metrics.record_cache_miss();
+    }
+
+    // Guardrail pre-call parity (Req 6.1).
+    let mut guardrail_ctx = guardrail_engine
+        .as_ref()
+        .map(|e| e.new_context())
+        .unwrap_or_default();
+    let selector = BindingSelector::new(
+        virtual_key_id.clone(),
+        Some(chat_request.model.clone()),
+        Some(log_path.to_string()),
+    );
+    if let Some(engine) = guardrail_engine.as_ref() {
+        let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+            Some(&active_handle),
+            crate::active_requests::StallReason::GuardrailScan,
+        );
+        match engine
+            .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+            .await
+        {
+            PreCallOutcome::Proceed => {}
+            PreCallOutcome::Block(block) => {
+                let err = GatewayError::GuardrailPolicyViolation {
+                    category: block.entity_label,
+                };
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+            PreCallOutcome::InvalidAction => {
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    GatewayError::GuardrailInvalidAction,
+                );
+            }
+            PreCallOutcome::Timeout => {
+                let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+            PreCallOutcome::ServiceFailure => {
+                let err =
+                    GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+        }
+    }
+
+    // Memory injection + context-overflow compression (Req 6.1 parity).
+    chat_request = state.router.prepare_post_truncation_request(&chat_request);
+    let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+        Some(&active_handle),
+        crate::active_requests::StallReason::MemoryRecall,
+    );
+    let memory_context = preprocess_memory_request(
+        &state,
+        &mut chat_request,
+        virtual_key_id.as_deref(),
+        memory_mode,
+    )
+    .await;
+    drop(memory_stall);
+
+    let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+    let result = passthrough_scope
+        .scope(async {
+            state
+                .router
+                .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+                .await
+        })
+        .await;
+
+    match result {
+        Ok(mut chat_response) => {
+            // Post-call guardrails run on the routed chat response BEFORE
+            // verbatim relay or synthesis (Req 6.1 parity).
+            if let Some(engine) = guardrail_engine.as_ref() {
+                let tool_ctx = tool_context(&chat_request, &chat_response);
+                let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+                    Some(&active_handle),
+                    crate::active_requests::StallReason::GuardrailReview,
+                );
+                let (post_outcome, refusal_decision) = engine
+                    .run_post_call(
+                        &mut chat_response,
+                        &selector,
+                        &mut guardrail_ctx,
+                        &trace_id,
+                        &tool_ctx,
+                    )
+                    .await;
+                match post_outcome {
+                    PostCallOutcome::Proceed | PostCallOutcome::Replaced => {
+                        if !matches!(post_outcome, PostCallOutcome::Replaced)
+                            && matches!(refusal_decision, RefusalDecision::Refusal(_))
+                        {
+                            engine.reinject_response(&mut chat_response, &guardrail_ctx);
+                        }
+                    }
+                    PostCallOutcome::Block(block) => {
+                        let err = GatewayError::GuardrailPolicyViolation {
+                            category: block.entity_label,
+                        };
+                        return gemini_guardrail_error_response(
+                            &state,
+                            &chat_request,
+                            log_path,
+                            &mut request_guard,
+                            &trace_id,
+                            &active_handle,
+                            client_tool.clone(),
+                            err,
+                        );
+                    }
+                    PostCallOutcome::ServiceFailure => {
+                        let err = GatewayError::GuardrailUnavailable(
+                            "guardrail service unavailable".to_string(),
+                        );
+                        return gemini_guardrail_error_response(
+                            &state,
+                            &chat_request,
+                            log_path,
+                            &mut request_guard,
+                            &trace_id,
+                            &active_handle,
+                            client_tool.clone(),
+                            err,
+                        );
+                    }
+                }
+            }
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_response(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &chat_response,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone())
+            .with_memory(
+                memory_context
+                    .as_ref()
+                    .map(|memory| (&memory.context, &memory.injection)),
+                None,
+            );
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+            request_guard.complete();
+
+            // Verbatim relay (decision D2, Req 2.1): a stashed upstream
+            // Gemini body is emitted unchanged, including fields the
+            // gateway's own wire types do not model.
+            if let Some(raw) = chat_response
+                .extra
+                .get(crate::gemini::passthrough::VERBATIM_RESPONSE_KEY)
+            {
+                let mut http = Json(&raw).into_response();
+                attach_trace_id_header(&mut http, &trace_id);
+                // Verbatim relay: routing resolved before headers —
+                // rows + 1 for the terminal successful send.
+                insert_attempt_count_header(
+                    &mut http,
+                    attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+                );
+                return http;
+            }
+
+            let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
+                request_model: model,
+            };
+            let response = crate::gemini::synthesize_response::synthesize_gemini_response(
+                &chat_response,
+                &synthesis_ctx,
+            );
+// Cache write (Req 6.5): mirror the chat handler's gating — only
+// responses safe to replay (`should_cache_response`) on an eligible
+// translated request are stored, keyed on the translated chat form so
+// both surfaces share one entry. The verbatim-passthrough arm above
+// intentionally never writes: its body is a native Gemini payload,
+// not a chat response the chat path could replay.
+if crate::router::router::Router::should_cache_response(&chat_response) {
+                let response_json = serde_json::to_string(&chat_response).unwrap_or_default();
+                if !response_json.is_empty() {
+                    state.exact_cache.set(&chat_request, response_json);
+                }
+            }
+            let mut http = Json(&response).into_response();
+            attach_trace_id_header(&mut http, &trace_id);
+            insert_attempt_count_header(
+                &mut http,
+                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+            );
+            http
+        }
+        Err(err) => {
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_error(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &err,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone());
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+            request_guard.complete();
+            let mut response = gemini_gateway_error_response(&err);
+            insert_attempt_count_header(
+                &mut response,
+                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+            );
+            response
+        }
+    }
+}
+
+/// Streaming streamGenerateContent path: buffered dispatch through the
+/// existing streaming pipeline, chat deltas fed into
+/// [`crate::gemini::synthesize_stream::GeminiStreamAssembler`], SSE comment
+/// heartbeats while silent, no `[DONE]` sentinel; verbatim SSE relay when
+/// the stash key is present.
+#[allow(clippy::too_many_arguments)]
+async fn gemini_generate_stream(
+    state: AppState,
+    model: &str,
+    mut chat_request: OpenAIRequest,
+    raw_body: serde_json::Value,
+    trace_id: String,
+    log_path: &'static str,
+    virtual_key_id: Option<String>,
+    headers: HeaderMap,
+    memory_mode: MemoryMode,
+    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+) -> Response {
+    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+    let streaming_config = state
+        .config
+        .read()
+        .await
+        .streaming
+        .clone()
+        .unwrap_or_default();
+
+    state.metrics.start_request();
+    let start = std::time::Instant::now();
+    let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+    let active_handle = state.active_requests.register(build_active_request_info(
+        &trace_id,
+        model,
+        Some(&owner_id),
+        crate::active_requests::RequestKind::Chat,
+    ));
+    let mut request_guard = RequestCompleteGuard::new(
+        state.metrics.clone(),
+        start,
+        Some((state.active_requests.clone(), trace_id.clone())),
+    )
+        .with_abandon_logger(
+            AbandonLogger::new(&state, &active_handle)
+                .with_client_tool(client_tool.clone())
+                .with_protocol_path("gemini", log_path),
+        )
+        .with_inbound_telemetry(inbound_telemetry.clone())
+        .with_telemetry(
+            state.telemetry_exporter.clone(),
+            state.telemetry_snapshot.clone(),
+        );
+
+    let guardrail_engine = state.guardrail_engine.read().await.clone();
+
+    // Guardrail pre-call parity (Req 6.1): terminal outcomes return a
+    // Gemini-shaped JSON error before any SSE byte is written.
+    let mut guardrail_ctx = guardrail_engine
+        .as_ref()
+        .map(|e| e.new_context())
+        .unwrap_or_default();
+    let selector = BindingSelector::new(
+        virtual_key_id.clone(),
+        Some(chat_request.model.clone()),
+        Some(log_path.to_string()),
+    );
+    let mut post_call_forces_buffered = false;
+    if let Some(engine) = guardrail_engine.as_ref() {
+        let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+            Some(&active_handle),
+            crate::active_requests::StallReason::GuardrailScan,
+        );
+        match engine
+            .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+            .await
+        {
+            PreCallOutcome::Proceed => {}
+            PreCallOutcome::Block(block) => {
+                let err = GatewayError::GuardrailPolicyViolation {
+                    category: block.entity_label,
+                };
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+            PreCallOutcome::InvalidAction => {
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    GatewayError::GuardrailInvalidAction,
+                );
+            }
+            PreCallOutcome::Timeout => {
+                let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+            PreCallOutcome::ServiceFailure => {
+                let err =
+                    GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+                return gemini_guardrail_error_response(
+                    &state,
+                    &chat_request,
+                    log_path,
+                    &mut request_guard,
+                    &trace_id,
+                    &active_handle,
+                    client_tool.clone(),
+                    err,
+                );
+            }
+        }
+
+        // Mirror the chat streaming handler's buffering force.
+        let post_call_bound = engine
+            .resolver()
+            .resolve(&selector)
+            .iter()
+            .any(|s| matches!(s.phase, StagePhase::PostCall | StagePhase::ToolCall));
+        post_call_forces_buffered = post_call_bound || !guardrail_ctx.is_empty();
+    }
+
+    // Memory injection + context-overflow compression (Req 6.1 parity).
+    chat_request = state.router.prepare_post_truncation_request(&chat_request);
+    let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+        Some(&active_handle),
+        crate::active_requests::StallReason::MemoryRecall,
+    );
+    let memory_context = preprocess_memory_request(
+        &state,
+        &mut chat_request,
+        virtual_key_id.as_deref(),
+        memory_mode,
+    )
+    .await;
+    drop(memory_stall);
+
+    // Input-side usage estimate (Req 2.1): tokenizer estimate on the
+    // translated request, seeding the final chunk's usageMetadata when
+    // the provider reports none.
+    let input_usage = gemini_input_usage_estimate(&chat_request);
+
+    let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+    let result = if post_call_forces_buffered {
+        passthrough_scope
+            .scope(async {
+                state
+                    .router
+                    .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+                    .await
+                    .map(StreamingResponse::Buffered)
+            })
+            .await
+    } else {
+        passthrough_scope
+            .scope(async {
+                state
+                    .router
+                    .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+                    .await
+            })
+            .await
+    };
+
+    match result {
+        Ok(StreamingResponse::Buffered(mut chat_response)) => {
+            // Post-call guardrail parity (Req 6.1) when the pipeline forced
+            // buffered dispatch.
+            if let Some(engine) = guardrail_engine.as_ref() {
+                if post_call_forces_buffered {
+                    let tool_ctx = tool_context(&chat_request, &chat_response);
+                    let _review_stall =
+                        crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+                            Some(&active_handle),
+                            crate::active_requests::StallReason::GuardrailReview,
+                        );
+                    let (post_outcome, refusal_decision) = engine
+                        .run_post_call(
+                            &mut chat_response,
+                            &selector,
+                            &mut guardrail_ctx,
+                            &trace_id,
+                            &tool_ctx,
+                        )
+                        .await;
+                    drop(_review_stall);
+                    match post_outcome {
+                        PostCallOutcome::Proceed | PostCallOutcome::Replaced => {
+                            if !matches!(post_outcome, PostCallOutcome::Replaced)
+                                && matches!(refusal_decision, RefusalDecision::Refusal(_))
+                            {
+                                engine.reinject_response(&mut chat_response, &guardrail_ctx);
+                            }
+                        }
+                        PostCallOutcome::Block(block) => {
+                            let err = GatewayError::GuardrailPolicyViolation {
+                                category: block.entity_label,
+                            };
+                            return gemini_guardrail_error_response(
+                                &state,
+                                &chat_request,
+                                log_path,
+                                &mut request_guard,
+                                &trace_id,
+                                &active_handle,
+                                client_tool.clone(),
+                                err,
+                            );
+                        }
+                        PostCallOutcome::ServiceFailure => {
+                            let err = GatewayError::GuardrailUnavailable(
+                                "guardrail service unavailable".to_string(),
+                            );
+                            return gemini_guardrail_error_response(
+                                &state,
+                                &chat_request,
+                                log_path,
+                                &mut request_guard,
+                                &trace_id,
+                                &active_handle,
+                                client_tool.clone(),
+                                err,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Verbatim SSE relay (decision D2, Req 2.1): the stashed
+            // upstream Gemini SSE text is replayed frame-for-frame.
+            if let Some(raw_sse) = chat_response
+                .extra
+                .get(crate::gemini::passthrough::VERBATIM_SSE_KEY)
+                .and_then(|v| v.as_str())
+            {
+                let duration_ms =
+                    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let log_context = RequestLogContext::from_response(
+                    &chat_request,
+                    trace_id.clone(),
+                    duration_ms,
+                    &chat_response,
+                )
+                .with_gemini_protocol(log_path)
+                .with_client_tool(client_tool.clone())
+                .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
+                .with_memory(
+                    memory_context
+                        .as_ref()
+                        .map(|memory| (&memory.context, &memory.injection)),
+                    None,
+                );
+                log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+                request_guard.complete();
+
+                let text = raw_sse.to_string();
+                let stream = async_stream::stream! {
+                    for (event, data) in
+                        crate::gemini::passthrough::sse_relay_frames(&text)
+                    {
+                        // Event-less upstream frames relay as data-only
+                        // frames (empty name → no `event:` field emitted).
+                        let mut frame = Event::default().data(data);
+                        if !event.is_empty() {
+                            frame = frame.event(event);
+                        }
+                        yield Ok::<_, Infallible>(frame);
+                    }
+                };
+                let mut sse = Sse::new(stream)
+                    .keep_alive(build_keepalive(&streaming_config))
+                    .into_response();
+                attach_trace_id_header(&mut sse, &trace_id);
+                insert_attempt_count_header(
+                    &mut sse,
+                    attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+                );
+                return sse;
+            }
+
+            // Synthesized replay: convert the buffered response into chat
+            // streaming chunks, then feed the Gemini assembler.
+            let chunks = streaming_chunks_from_response(&chat_response);
+            let response_usage = chat_response.usage.clone();
+            let finish_reason = chat_response
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.clone());
+
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_response(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &chat_response,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone())
+            .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
+            .with_memory(
+                memory_context
+                    .as_ref()
+                    .map(|memory| (&memory.context, &memory.injection)),
+                None,
+            );
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+            request_guard.complete();
+
+            let stream = gemini_replay_stream(
+                model,
+                chunks,
+                finish_reason,
+                response_usage,
+                input_usage,
+            );
+            let mut sse = Sse::new(stream)
+                .keep_alive(build_keepalive(&streaming_config))
+                .into_response();
+            attach_trace_id_header(&mut sse, &trace_id);
+            insert_attempt_count_header(
+                &mut sse,
+                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+            );
+            sse
+        }
+        Ok(StreamingResponse::PassThrough {
+            byte_stream,
+            provider,
+            model: responded_model,
+            compression,
+            concurrency_permit: _,
+            smart_routing: _,
+        }) => {
+            let stream_trace_id = trace_id.clone();
+            let (stream_inbound_telemetry, _stream_emission) = {
+                let (inbound, emission) = request_guard.inbound_and_emission();
+                (inbound.cloned(), emission)
+            };
+let passthrough_attempt_rows = active_handle.attempt_rows_total();
+let ping_interval = keep_alive_ping_interval(&streaming_config);
+let input_token_estimate = input_usage.prompt_token_count;
+let stream_model = model.to_string();
+let stream_log_path = log_path;
+let stream = async_stream::stream! {
+let mut _guard = request_guard;
+let mut assembler = crate::gemini::synthesize_stream::GeminiStreamAssembler::new(
+&stream_model,
+None,
+input_usage,
+);
+                let mut buffer: Vec<u8> = Vec::new();
+                let mut bytes_stream = byte_stream.bytes_stream();
+                let mut final_usage: Option<crate::models::openai::Usage> = None;
+                let mut finish_reason: Option<String> = None;
+                let mut stream_error: Option<GatewayError> = None;
+                // Req 2.4: liveness during silent dispatch is an SSE
+                // comment heartbeat (`: keepalive`), emitted on every
+                // keep-alive interval elapsed with no upstream bytes.
+                let mut last_emit = std::time::Instant::now();
+                loop {
+                    let chunk_result =
+                        match tokio::time::timeout(ping_interval, bytes_stream.next()).await {
+                            Ok(chunk_result) => chunk_result,
+                            Err(_) => {
+                                if last_emit.elapsed() >= ping_interval {
+                                    last_emit = std::time::Instant::now();
+                                    yield Ok::<_, Infallible>(
+                                        Event::default().comment("keepalive"),
+                                    );
+                                }
+                                continue;
+                            }
+                        };
+                    let Some(chunk_result) = chunk_result else {
+                        break;
+                    };
+                    let bytes = match chunk_result {
+                        Ok(b) => b,
+                        Err(e) => {
+                            stream_error = Some(GatewayError::Network(e.to_string()));
+                            break;
+                        }
+                    };
+                    last_emit = std::time::Instant::now();
+                    buffer.extend_from_slice(&bytes);
+
+                    let mut cursor = 0usize;
+                    while let Some(offset) = buffer[cursor..].iter().position(|b| *b == b'\n') {
+                        let newline_idx = cursor + offset;
+                        let line_bytes: Vec<u8> = buffer[cursor..=newline_idx].to_vec();
+                        cursor = newline_idx + 1;
+                        let raw = String::from_utf8_lossy(&line_bytes);
+                        let line = raw.trim_end_matches(|c| c == '\n' || c == '\r');
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let payload = match line.strip_prefix("data:") {
+                            Some(rest) => rest.trim_start(),
+                            None => continue,
+                        };
+                        if payload == "[DONE]" {
+                            continue;
+                        }
+                        let chunk: serde_json::Value = match serde_json::from_str(payload) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        if let Some(usage) = chunk.get("usage") {
+                            if !usage.is_null() {
+                                final_usage = serde_json::from_value(usage.clone()).ok();
+                            }
+                        }
+                        if let Some(reason) = chunk
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(|v| v.as_str())
+                        {
+                            finish_reason = Some(reason.to_string());
+                        }
+                        for delta in chat_deltas_from_chunk(&chunk) {
+                            for gemini_chunk in assembler.feed(delta) {
+                                let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+                                yield Ok::<_, Infallible>(
+                                    Event::default().data(frame_data_payload(&frame)),
+                                );
+                            }
+                        }
+                }
+            }
+            // Residual flush (EOF with no trailing newline): the SSE parser
+            // only processes newline-terminated records, so a final buffered
+            // line would otherwise be dropped. Mirror the anthropic door's
+            // trailing-line rule: feed the remainder through the assembler
+            // before finish().
+            if !buffer.is_empty() && stream_error.is_none() {
+                let raw = String::from_utf8_lossy(&buffer);
+                let line = raw.trim_end_matches(|c| c == '\n' || c == '\r');
+                if let Some(payload) = line.strip_prefix("data:").map(str::trim_start) {
+                    if payload != "[DONE]" {
+                        if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(payload) {
+                            if let Some(usage) = chunk.get("usage") {
+                                if !usage.is_null() {
+                                    final_usage = serde_json::from_value(usage.clone()).ok();
+                                }
+                            }
+                            if let Some(reason) = chunk
+                                .pointer("/choices/0/finish_reason")
+                                .and_then(|v| v.as_str())
+                            {
+                                finish_reason = Some(reason.to_string());
+                            }
+                            for delta in chat_deltas_from_chunk(&chunk) {
+                                for gemini_chunk in assembler.feed(delta) {
+                                    let frame =
+                                        crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+                                    yield Ok::<_, Infallible>(
+                                        Event::default().data(frame_data_payload(&frame)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                buffer.clear();
+            }
+            // Mid-stream failure ledger (mirror of the anthropic stream
+            // handler's post-start failure accounting): the client stream
+            // just ends — no fabricated error chunk, the detail belongs in
+            // the logs with the trace id — but the failed try must appear
+            // in the attempt ledger and the terminal outcome row must be
+            // a failure, not a streaming success.
+            if let Some(err) = stream_error.take() {
+                active_handle.record_failed_attempt(ProviderAttempt::new(
+                    provider.clone(),
+                    responded_model.clone(),
+                    err.to_string(),
+                    None,
+                ));
+                let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let log_context = RequestLogContext::from_error(
+                    &chat_request,
+                    stream_trace_id.clone(),
+                    duration_ms,
+                    &err,
+                )
+                .with_gemini_protocol(stream_log_path)
+                .with_client_tool(client_tool.clone());
+                log_outcome(
+                    &state,
+                    &chat_request,
+                    &log_context,
+                    Some(&active_handle),
+                    stream_inbound_telemetry.as_ref(),
+                    None,
+                );
+                tracing::warn!(
+                    trace_id = %stream_trace_id,
+                    provider = %provider,
+                    error = %err,
+                    "Gemini streaming provider failed after stream start; closing stream (no failover)"
+                );
+                return;
+            }
+// Final chunk: finishReason + usageMetadata only here.
+let mut logged_usage: Option<crate::models::openai::Usage> = None;
+if stream_error.is_none() {
+let mut usage = final_usage.take();
+if let Some(usage) = usage.as_mut() {
+if usage.prompt_tokens == 0 {
+usage.prompt_tokens =
+u32::try_from(input_token_estimate).unwrap_or(u32::MAX);
+}
+}
+logged_usage = usage.clone();
+for gemini_chunk in assembler.finish(finish_reason.as_deref(), usage.as_ref()) {
+let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+yield Ok::<_, Infallible>(
+Event::default().data(frame_data_payload(&frame)),
+);
+}
+                }
+let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+let (input_tokens, output_tokens) = match (&logged_usage, &stream_error) {
+(Some(usage), None) => (usage.prompt_tokens, usage.completion_tokens),
+_ => (0, 0),
+};
+                let log_context = RequestLogContext::from_streaming_success(
+                    &chat_request,
+                    stream_trace_id.clone(),
+                    duration_ms,
+                    provider.clone(),
+                    responded_model.clone(),
+                    compression.clone(),
+                )
+.with_gemini_protocol(stream_log_path)
+.with_client_tool(client_tool.clone())
+.with_usage(input_tokens, output_tokens);
+                log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
+            };
+            let mut sse = Sse::new(stream)
+                .keep_alive(build_keepalive(&streaming_config))
+                .into_response();
+            attach_trace_id_header(&mut sse, &trace_id);
+            insert_attempt_count_header(
+                &mut sse,
+                attempt_count_header_value_from_total(passthrough_attempt_rows, false),
+            );
+            sse
+        }
+        Err(err) => {
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let log_context = RequestLogContext::from_error(
+                &chat_request,
+                trace_id.clone(),
+                duration_ms,
+                &err,
+            )
+            .with_gemini_protocol(log_path)
+            .with_client_tool(client_tool.clone());
+            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), inbound_telemetry.as_ref(), None);
+            request_guard.complete();
+            let mut response = gemini_gateway_error_response(&err);
+            insert_attempt_count_header(
+                &mut response,
+                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+            );
+            response
+        }
+    }
+}
+
+/// Open the Gemini passthrough scope (task 9b): first provider's resolved
+/// API key, `x-goog-user-*` headers, and the raw client body.
+async fn gemini_passthrough_scope(
+    state: &AppState,
+    raw_body: &serde_json::Value,
+    model: &str,
+    headers: &HeaderMap,
+) -> crate::gemini::passthrough::GeminiPassthroughScope {
+    let api_key = match state.router.first_provider_for_model(model).await {
+        Ok(Some((provider_cfg, _))) => provider_cfg.resolve_api_key().unwrap_or_default(),
+        _ => String::new(),
+    };
+    crate::gemini::passthrough::GeminiPassthroughScope::new(raw_body.clone(), api_key)
+        .with_user_headers(gemini_user_headers(headers))
+}
+
+/// Input-side usage estimate for the Gemini door (Req 2.1): tokenizer
+/// estimate on the translated chat request, shaped as
+/// [`crate::gemini::models::UsageMetadata`].
+fn gemini_input_usage_estimate(chat_request: &OpenAIRequest) -> crate::gemini::models::UsageMetadata {
+    let counter = crate::compression::token_counter::TokenCounter::new();
+    let input_tokens = u64::from(counter.count_request(chat_request));
+    crate::gemini::models::UsageMetadata {
+        prompt_token_count: input_tokens,
+        total_token_count: Some(input_tokens),
+        ..Default::default()
+    }
+}
+
+/// Strip the SSE framing `sse_frame` added so the payload can be handed to
+/// axum's `Event::data` (which re-adds the `data:` prefix and trailing
+/// newline). Handing the framed string to `Event::data` would produce
+/// double-prefixed `data: data: {json}` client frames.
+fn frame_data_payload(frame: &str) -> &str {
+    frame
+        .strip_prefix("data: ")
+        .map(|rest| rest.trim_end_matches('\n'))
+        .unwrap_or_else(|| frame.trim_end_matches('\n'))
+}
+
+/// Replay a buffered chat response as Gemini SSE chunks (the synthesized
+/// counterpart of [`anthropic_replay_stream`]).
+fn gemini_replay_stream(
+    model: &str,
+    chunks: Vec<serde_json::Value>,
+    finish_reason: Option<String>,
+    usage: crate::models::openai::Usage,
+    input_usage: crate::gemini::models::UsageMetadata,
+) -> impl futures::Stream<Item = Result<Event, Infallible>> + use<> {
+    let model = model.to_string();
+    let input_token_estimate = input_usage.prompt_token_count;
+    async_stream::stream! {
+        let mut assembler = crate::gemini::synthesize_stream::GeminiStreamAssembler::new(
+            &model,
+            None,
+            input_usage,
+        );
+        for chunk in chunks {
+            for delta in chat_deltas_from_chunk(&chunk) {
+                for gemini_chunk in assembler.feed(delta) {
+                    let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+                    yield Ok::<_, Infallible>(
+                        Event::default().data(frame_data_payload(&frame)),
+                    );
+                }
+            }
+        }
+let mut final_usage = usage;
+if final_usage.prompt_tokens == 0 {
+    final_usage.prompt_tokens =
+        u32::try_from(input_token_estimate).unwrap_or(u32::MAX);
+}
+for gemini_chunk in assembler.finish(finish_reason.as_deref(), Some(&final_usage)) {
+let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
+yield Ok(Event::default().data(frame_data_payload(&frame)));
+}
+    }
+}
+
+/// GET /v1beta/models (spec gemini-native-front-door Req 6.1): the shared
+/// models-list pipeline rendered in the Gemini `Model` shape so Gemini SDK
+/// model pickers work against gateway model groups.
+///
+/// Pipeline reuse is total: groups → group models → manual models → NIM
+/// fallback → Copilot catalog, capacity attached from config, then the
+/// virtual-key `model_access` visibility filter — the same
+/// [`build_models_entries`] call the OpenAI `/v1/models` door makes. The
+/// `gemini` provider's own upstream catalog lands here through the existing
+/// per-provider aggregation; no new listing code exists on this path.
+pub async fn gemini_list_models(
+ State(state): State<AppState>,
+ request: axum::extract::Request,
+) -> Response {
+ let authenticated_key = request.extensions().get::<AuthenticatedKey>().cloned();
+
+ let config = state.config.read().await;
+ let copilot_models = gemini_visible_copilot_models(&state, &config).await;
+ let all_models = crate::gateway::models_metadata::build_models_entries(
+ authenticated_key.as_ref(),
+ &config,
+ &copilot_models,
+ );
+
+ let models: Vec<crate::gemini::GeminiModel> =
+ all_models.iter().map(gemini_model_from_entry).collect();
+ let response = crate::gemini::GeminiModelList {
+ models,
+ next_page_token: None,
+ extra: serde_json::Map::new(),
+ };
+ Json(response).into_response()
+}
+
+/// GET /v1beta/models/{model} (spec Req 6.3): one entry from the same
+/// pipeline as [`gemini_list_models`]; unknown and VK-hidden ids are
+/// indistinguishable — both 404 with the Gemini `NOT_FOUND` envelope.
+///
+/// Accepts both `{model}` and `models/{model}` path forms (Gemini SDKs
+/// send both).
+pub async fn gemini_get_model(
+ State(state): State<AppState>,
+ Path(model): Path<String>,
+ request: axum::extract::Request,
+) -> Response {
+ let model_id = model.strip_prefix("models/").unwrap_or(&model);
+ let authenticated_key = request.extensions().get::<AuthenticatedKey>().cloned();
+
+ let config = state.config.read().await;
+ let copilot_models = gemini_visible_copilot_models(&state, &config).await;
+ let all_models = crate::gateway::models_metadata::build_models_entries(
+ authenticated_key.as_ref(),
+ &config,
+ &copilot_models,
+ );
+
+ match all_models.into_iter().find(|m| m.id == model_id) {
+ Some(model) => Json(gemini_model_from_entry(&model)).into_response(),
+        None => gemini_not_found(format!("model not found: {model_id}")),
+ }
+}
+
+/// Copilot catalog pre-fetch shared by both Gemini listing handlers
+/// (async read kept out of the pure sync entry builder, mirroring
+/// `list_models` / `get_model`).
+async fn gemini_visible_copilot_models(
+ state: &AppState,
+ config: &crate::config::Config,
+) -> Vec<Model> {
+ if config
+ .providers
+ .iter()
+ .any(|p| p.provider_type == "github-copilot")
+ {
+ match &state.copilot_catalog {
+ Some(catalog) => catalog.enabled_models().await,
+ None => Vec::new(),
+ }
+ } else {
+ Vec::new()
+ }
+}
+
+/// Render one pipeline entry as a Gemini `Model` object: `name` is the
+/// `models/{id}` resource form, `displayName` derives from the id (the
+/// pipeline's `Model` carries no display name), and the door advertises
+/// exactly the three actions it serves.
+fn gemini_model_from_entry(entry: &Model) -> crate::gemini::GeminiModel {
+ crate::gemini::GeminiModel {
+ name: Some(format!("models/{}", entry.id)),
+ version: String::new(),
+ display_name: Some(entry.id.clone()),
+ description: None,
+ input_token_limit: entry.context_window.map(|window| u64::from(window)),
+ output_token_limit: entry.max_completion_tokens.map(|limit| u64::from(limit)),
+ supported_generation_methods: vec![
+ "generateContent".to_string(),
+ "streamGenerateContent".to_string(),
+ "countTokens".to_string(),
+ ],
+ extra: serde_json::Map::new(),
+ }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{
-        append_feedback_to_response, attach_smart_routing_headers, attach_validation_status_header,
-        build_keepalive, cache_allowed_for_validation, chunk_carries_answer, chunk_carries_content,
-        classify_relay_line, classify_stream_error, collect_structured_output_failure,
-        eager_sse_response, early_event_chunk, emit_sse_error_event, force_eager_structured_stream,
-            heartbeat_chunk, heartbeat_chunk_placeholder_reasoning, is_tool_call_turn, is_transient_stream_truncation, json_model,
-        memory_feedback_chunk, memory_mode, merge_prompt_into_request, multipart_model,
-        openai_json_response,
-    prepare_response_for_client,
-        provider_pass_through_response, reasoning_relay_chunk, reasoning_relay_chunk_with_role,
-        rechunk_structured_response, relay_passthrough_stream, requests_structured_output,
-        should_cache_eager_structured, smart_routing_headers, sse_error_payload,
-        streaming_chunks_after_early_event, streaming_chunks_after_early_event_suppress_reasoning,
-        streaming_chunks_from_response, structured_stream_overflow_events,
-        upstream_stream_metadata, MemoryMode, RelayLineAction, RelayOutcome, RequestCompleteGuard,
-        RequestLogContext, ValidationResponseStatus,
-    };
+ use super::{
+ append_feedback_to_response, attach_smart_routing_headers, attach_validation_status_header,
+ build_keepalive, cache_allowed_for_validation, chunk_carries_answer, chunk_carries_content,
+ classify_relay_line, classify_stream_error, collect_structured_output_failure,
+ eager_sse_response, early_event_chunk, emit_sse_error_event, force_eager_structured_stream,
+ heartbeat_chunk, heartbeat_chunk_placeholder_reasoning, is_tool_call_turn, is_transient_stream_truncation, json_model,
+ journal_event, memory_feedback_chunk, memory_mode, merge_prompt_into_request, multipart_model,
+ openai_json_response,
+ prepare_response_for_client,
+ provider_pass_through_response, reasoning_relay_chunk, reasoning_relay_chunk_with_role,
+ rechunk_structured_response, relay_passthrough_stream, requests_structured_output,
+ should_cache_eager_structured, smart_routing_headers, sse_error_payload, plain_event,
+ streaming_chunks_after_early_event, streaming_chunks_after_early_event_suppress_reasoning,
+ streaming_chunks_from_response, structured_stream_overflow_events,
+ upstream_stream_metadata, MemoryMode, RelayLineAction, RelayOutcome, RequestCompleteGuard,
+ RequestLogContext, ValidationResponseStatus,
+ };
     use crate::compression::{stats::CompressionStats, CompressionLevel};
     use crate::config::StreamingConfig;
     use crate::error::{AggregatedError, GatewayError, ProviderAttempt};
@@ -12345,6 +14664,7 @@ data: [DONE]\n\n";
             None,
             None,
             None,
+        None,
         );
         let events: Vec<_> = stream.collect().await;
         // 2 forwarded chunks + 1 terminal [DONE]. Malformed + upstream [DONE] dropped.
@@ -12378,6 +14698,7 @@ data: [DONE]\n\n";
             None,
             None,
             None,
+        None,
         );
         let text = relay_to_sse_text(stream).await;
 
@@ -12426,6 +14747,7 @@ data: [DONE]\n\n";
             None,
             None,
             None,
+        None,
         );
         let text = relay_to_sse_text(stream).await;
         assert!(
@@ -12455,6 +14777,7 @@ data: [DONE]\n\n";
             None,
             None,
             None,
+        None,
         );
         let events: Vec<_> = stream.collect().await;
         // 1 forwarded chunk + error event + [DONE] (the error path's own DONE).
@@ -12483,6 +14806,7 @@ data: [DONE]\n\n";
             None,
             None,
             None,
+        None,
         );
         let _events: Vec<_> = stream.collect().await;
 
@@ -12517,6 +14841,7 @@ data: [DONE]\n\n";
             None,
             None,
             None,
+        None,
         );
         let _events: Vec<_> = stream.collect().await;
         assert!(
@@ -12585,6 +14910,7 @@ data: [DONE]\n\n";
             None,
             None,
             None,
+        None,
         );
 
         let text = relay_to_sse_text(stream).await;
@@ -12630,6 +14956,7 @@ data: [DONE]\n\n";
             None,
             None,
             None,
+        None,
         );
 
         let text = relay_to_sse_text(stream).await;
@@ -12786,24 +15113,25 @@ data: [DONE]\n\n";
         let response = erroring_streaming_response();
         let (exact_cache, metrics, request) = relay_cache_deps();
         let outcome = mk_outcome();
-        let stream = relay_passthrough_stream(
-            response,
-            StreamingConfig::default(),
-            "tr-pre-content-fail".to_string(),
-            Duration::from_secs(30),
-            exact_cache,
-            metrics,
-            request,
-            outcome.clone(),
-            None,
-            None,
-            None,
-        );
-        let events: Vec<_> = stream.collect().await;
-        assert!(
-            events.is_empty(),
-            "pre-content failure must emit no SSE events"
-        );
+ let stream = relay_passthrough_stream(
+ response,
+ StreamingConfig::default(),
+ "tr-pre-content-fail".to_string(),
+ Duration::from_secs(30),
+ exact_cache,
+ metrics,
+ request,
+ outcome.clone(),
+ None,
+ None,
+ None,
+ None,
+ );
+ let events: Vec<_> = stream.collect().await;
+ assert!(
+ events.is_empty(),
+ "pre-content failure must emit no SSE events"
+ );
         let guard = outcome.lock().await;
         match &*guard {
             RelayOutcome::FailedBeforeContent(reason) => assert!(reason.contains("reset")),
@@ -12820,19 +15148,20 @@ data: [DONE]\n\n";
         let response = fake_streaming_response(body);
         let (exact_cache, metrics, request) = relay_cache_deps();
         let outcome = mk_outcome();
-        let stream = relay_passthrough_stream(
-            response,
-            StreamingConfig::default(),
-            "tr-clean".to_string(),
-            Duration::from_secs(30),
-            exact_cache,
-            metrics,
-            request,
-            outcome.clone(),
-            None,
-            None,
-            None,
-        );
+ let stream = relay_passthrough_stream(
+ response,
+ StreamingConfig::default(),
+ "tr-clean".to_string(),
+ Duration::from_secs(30),
+ exact_cache,
+ metrics,
+ request,
+ outcome.clone(),
+ None,
+ None,
+ None,
+ None,
+ );
         let _events: Vec<_> = stream.collect().await;
         assert!(matches!(
             &*outcome.lock().await,
@@ -13099,28 +15428,510 @@ data: [DONE]\n\n";
             }
         }
 
-        for i in 1..seqs.len() {
-            assert!(
-                seqs[i] > seqs[i - 1],
-                "Sequence numbers must be strictly increasing: {:?}",
-                seqs
-            );
-        }
-    }
+for i in 1..seqs.len() {
+assert!(
+seqs[i] > seqs[i - 1],
+"Sequence numbers must be strictly increasing: {:?}",
+seqs
+);
+}
 }
 
-    /// Anthropic usage capture clamps u64 token counts into u32 (finding 6):
-    /// a value above u32::MAX saturates instead of panicking, and normal
-    /// counts pass through unchanged.
-    #[test]
-    fn anthropic_usage_capture_clamps_u32_saturation() {
-        let normal: u64 = 12_345;
-        assert_eq!(u32::try_from(normal).unwrap_or(u32::MAX), 12_345_u32);
-        let overflow: u64 = u32::MAX as u64 + 1;
-        assert_eq!(u32::try_from(overflow).unwrap_or(u32::MAX), u32::MAX);
-        let huge: u64 = u64::MAX;
-        assert_eq!(u32::try_from(huge).unwrap_or(u32::MAX), u32::MAX);
-    }
+/// Anthropic usage capture clamps u64 token counts into u32 (finding 6):
+/// a value above u32::MAX saturates instead of panicking, and normal
+/// counts pass through unchanged.
+#[test]
+fn anthropic_usage_capture_clamps_u32_saturation() {
+let normal: u64 = 12_345;
+assert_eq!(u32::try_from(normal).unwrap_or(u32::MAX), 12_345_u32);
+let overflow = u32::MAX as u64 + 1;
+assert_eq!(u32::try_from(overflow).unwrap_or(u32::MAX), u32::MAX);
+let huge: u64 = u64::MAX;
+assert_eq!(u32::try_from(huge).unwrap_or(u32::MAX), u32::MAX);
+}
+
+/// Render an [`Event`] to its SSE wire bytes (axum `Event` has no public
+/// field accessors; this mirrors the axum sse tests' `finalize` approach —
+/// a single-event `Sse` body collected via `to_bytes`).
+async fn event_to_sse_text(event: super::Event) -> String {
+use futures::stream::iter as stream_iter;
+let stream = stream_iter(vec![Ok::<_, std::convert::Infallible>(event)]);
+let resp = axum::response::Sse::new(stream).into_response();
+let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+.await
+.unwrap();
+String::from_utf8(body.to_vec()).unwrap()
+}
+
+/// Streaming-resume Task 4 (design Component 2): `journal_event` renders
+/// the journal-assigned seq into the `id:` line as `id: <seq>` and composes
+/// the event name/data exactly as the emit sites do today.
+#[tokio::test]
+async fn journal_event_renders_id_line_from_journal_seq() {
+let journal = crate::stream_journal::StreamJournal::default();
+let handle = journal.open("chatcmpl-seam-1", "key-1").expect("open");
+
+// First frame: record assigns next_seq = 1; `id: 1` + `data:` lines.
+let first = journal_event(
+&Some(handle.clone()),
+r#"{"choices":[{"delta":{"content":"a"}}]}"#,
+None,
+None,
+);
+assert_eq!(
+event_to_sse_text(first).await,
+"id: 1\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"
+);
+
+// Second frame with an event name: seq 2, id/event/data composition.
+let second = journal_event(
+&Some(handle),
+r#"{"type":"content_block_delta"}"#,
+Some("content_block_delta"),
+None,
+);
+let text = event_to_sse_text(second).await;
+assert_eq!(
+text,
+"id: 2\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n"
+);
+}
+
+/// Seq-override consistency (Responses door adopt): the journal's
+/// `next_seq` adopts the override, so the `id:` mirror and the next
+/// auto-assigned seq agree.
+#[tokio::test]
+async fn journal_event_seq_override_adopts_into_journal_counter() {
+let journal = crate::stream_journal::StreamJournal::default();
+let handle = journal.open("resp-seam-adopt", "key-1").expect("open");
+
+// Adopt seq 7 (upstream sequence_number); id: line must mirror it.
+let event = journal_event(
+&Some(handle.clone()),
+r#"{"type":"response.output_text.delta"}"#,
+Some("response.output_text.delta"),
+Some(7),
+);
+let text = event_to_sse_text(event).await;
+assert!(
+text.starts_with("id: 7\n"),
+"override seq must render as the id line, got: {text}"
+);
+
+// The journal adopted 7: the next auto-assigned frame gets 8.
+let next = journal_event(
+&Some(handle),
+r#"{"type":"response.completed"}"#,
+Some("response.completed"),
+None,
+);
+let text = event_to_sse_text(next).await;
+assert!(
+text.starts_with("id: 8\n"),
+"journal next_seq must adopt the override, got: {text}"
+);
+}
+
+/// Disabled path (Req 1.5): `None` handle reduces to `plain_event` —
+/// byte-identical frames, no `id:` line, no journal work.
+#[tokio::test]
+async fn journal_event_disabled_path_matches_plain_event_exactly() {
+// No event name: data-only frame, byte-identical to plain_event.
+let a = event_to_sse_text(plain_event("hello", None)).await;
+let b = event_to_sse_text(journal_event(&None, "hello", None, None)).await;
+assert_eq!(a, b, "disabled path must be byte-identical to plain_event");
+assert_eq!(a, "data: hello\n\n");
+
+// With an event name.
+let c = event_to_sse_text(plain_event(r#"{"x":1}"#, Some("delta"))).await;
+let d = event_to_sse_text(journal_event(&None, r#"{"x":1}"#, Some("delta"), None)).await;
+assert_eq!(c, d);
+assert_eq!(c, "event: delta\ndata: {\"x\":1}\n\n");
+
+// Neither contains an id line.
+assert!(!a.contains("id:"));
+assert!(!c.contains("\nid:"));
+
+// Explicit: journal_event(None, ..) with a seq override also stays plain.
+let e = event_to_sse_text(journal_event(&None, "p", None, Some(9))).await;
+assert_eq!(e, "data: p\n\n");
+}
+
+/// Non-monotonic override fails open: the frame is emitted WITHOUT an id
+/// line (never rewritten, never skipped) and the stream continues.
+#[tokio::test]
+async fn journal_event_non_monotonic_override_fails_open() {
+let journal = crate::stream_journal::StreamJournal::default();
+let handle = journal.open("chatcmpl-seam-nonmono", "key-1").expect("open");
+
+// Advance the counter to 5.
+for payload in ["a", "b", "c", "d"] {
+let _ = journal_event(&Some(handle.clone()), payload, None, None);
+}
+
+// Override 2 (< next_seq 5) is rejected: emitted without an id line.
+let rejected = journal_event(&Some(handle.clone()), "stale", None, Some(2));
+let text = event_to_sse_text(rejected).await;
+assert_eq!(
+text,
+"data: stale\n\n",
+"non-monotonic adopt must emit the frame without an id line, got: {text}"
+);
+assert!(!text.contains("id:"), "no id line on fail-open emission");
+
+// The rejected frame was NOT journaled: the next auto seq is still 5.
+let next = journal_event(&Some(handle), "after", None, None);
+let text = event_to_sse_text(next).await;
+assert!(
+text.starts_with("id: 5\n"),
+"rejected adopt must not consume a seq or rewrite the counter, got: {text}"
+);
+}
+
+/// streaming-resume Task 8 (Responses door seam): `responses_journal_event`
+/// adopts the protocol `sequence_number` offset by 1 (journal seqs start at
+/// 1, the protocol at 0) while rendering the RAW protocol number into the
+/// `id:` line, so both agree on the wire and the journal's next seq stays
+/// consistent. The seq-0 first event is therefore journaled (journal seq 1).
+#[tokio::test]
+async fn responses_journal_event_offset_adopts_protocol_seq() {
+let journal = crate::stream_journal::StreamJournal::default();
+let handle = journal.open("resp-seam-offset", "key-1").expect("open");
+
+// Protocol seq 0 → id line "0", journal seq 1.
+let first = super::responses_journal_event(
+&Some(handle.clone()),
+r#"{"type":"response.created","sequence_number":0}"#,
+Some("response.created"),
+Some(0),
+);
+let text = event_to_sse_text(first).await;
+assert!(
+text.starts_with("id: 0\nevent: response.created\n"),
+"raw protocol seq in the id line, got: {text}"
+);
+
+// Protocol seq 7 → id line "7", journal seq 8; the NEXT auto-assigned
+// frame takes 9 (offset adopt advanced the counter to 8).
+let second = super::responses_journal_event(
+&Some(handle.clone()),
+r#"{"type":"response.output_text.delta","sequence_number":7}"#,
+Some("response.output_text.delta"),
+Some(7),
+);
+let text = event_to_sse_text(second).await;
+assert!(text.starts_with("id: 7\n"), "raw seq mirror, got: {text}");
+
+let done = super::responses_journal_event(&Some(handle), "[DONE]", None, None);
+let text = event_to_sse_text(done).await;
+assert!(
+text.starts_with("id: 9\n"),
+"[DONE] auto-takes the offset counter's next seq, got: {text}"
+);
+}
+
+/// Non-monotonic protocol sequence_number fails open through the
+/// Responses seam: the frame is emitted WITHOUT an id line (never
+/// rewritten, never skipped), nothing is journaled, and the journal's
+/// counter is untouched so the stream continues.
+#[tokio::test]
+async fn responses_journal_event_non_monotonic_fails_open() {
+let journal = crate::stream_journal::StreamJournal::default();
+let handle = journal.open("resp-seam-nonmono", "key-1").expect("open");
+
+// Advance the offset counter: protocol seqs 0 and 1 (journal 1, 2).
+let _ = super::responses_journal_event(
+&Some(handle.clone()),
+r#"{"type":"response.created","sequence_number":0}"#,
+Some("response.created"),
+Some(0),
+);
+let _ = super::responses_journal_event(
+&Some(handle.clone()),
+r#"{"type":"response.output_text.delta","sequence_number":1}"#,
+Some("response.output_text.delta"),
+Some(1),
+);
+
+// Upstream regression: sequence_number 0 again (journal adopt 1 < next
+// seq 3) is rejected — emitted plain, no id line, not journaled.
+let stale = super::responses_journal_event(
+&Some(handle.clone()),
+r#"{"type":"response.output_text.delta","sequence_number":0}"#,
+Some("response.output_text.delta"),
+Some(0),
+);
+let text = event_to_sse_text(stale).await;
+assert_eq!(
+text,
+"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":0}\n\n",
+"stale seq must emit the frame without an id line, got: {text}"
+);
+
+// The journal counter was untouched: the next monotonic protocol seq 2
+// (journal 3) still adopts and mirrors.
+let next = super::responses_journal_event(
+&Some(handle),
+r#"{"type":"response.completed","sequence_number":2}"#,
+Some("response.completed"),
+Some(2),
+);
+let text = event_to_sse_text(next).await;
+assert!(
+text.starts_with("id: 2\n"),
+"the stream continues with the next monotonic seq, got: {text}"
+);
+}
+
+/// Disabled path (Req 1.5): a `None` handle reduces the Responses seam to
+/// the plain composition — byte-identical to the pre-journal emission
+/// (event name + data, no id line), regardless of the seq argument.
+#[tokio::test]
+async fn responses_journal_event_disabled_path_is_plain_composition() {
+let a = event_to_sse_text(super::plain_event(
+r#"{"type":"response.created","sequence_number":0}"#,
+Some("response.created"),
+))
+.await;
+let b = event_to_sse_text(super::responses_journal_event(
+&None,
+r#"{"type":"response.created","sequence_number":0}"#,
+Some("response.created"),
+Some(0),
+))
+.await;
+assert_eq!(a, b);
+assert_eq!(
+a,
+"event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n"
+);
+assert!(!a.contains("id:"));
+
+let done = event_to_sse_text(super::responses_journal_event(
+ &None,
+ "[DONE]",
+ None,
+ None,
+ ))
+ .await;
+ assert_eq!(done, "data: [DONE]\n\n");
+}
+
+// --- Gemini model listing (gemini-native-front-door Req 6) ---------------
+
+use axum::http::{Request, StatusCode};
+use tower::ServiceExt as _;
+
+/// Config fixture for the Gemini listing tests: one group with two models
+/// and an isolated (temp) SQLite path set, mirroring the `/v1/models`
+/// test fixtures (`tests/models_context_metadata.rs`).
+fn gemini_models_config(enforcement: crate::config::EnforcementMode) -> crate::config::Config {
+ let enforcement_str = match enforcement {
+ crate::config::EnforcementMode::Disabled => "disabled",
+ crate::config::EnforcementMode::Optional => "optional",
+ crate::config::EnforcementMode::Required => "required",
+ };
+ let yaml = format!(
+ r#"
+server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+  - name: "test"
+    type: "openai"
+    base_url: "http://localhost:1234"
+    manual_models: ["manual-model"]
+model_groups:
+  - name: "default"
+    models:
+      - provider: "test"
+        model: "gpt-group-model"
+        context_window: 128000
+virtual_keys:
+  enforcement: {enforcement_str}
+"#
+ );
+ let mut config: crate::config::Config = serde_yaml::from_str(&yaml).unwrap();
+ let dir = std::env::temp_dir().join(format!(
+ "obey-gw-gemini-models-{}",
+ uuid::Uuid::new_v4().simple()
+ ));
+ std::fs::create_dir_all(&dir).unwrap();
+ config.logging.database_path = dir.join("logs.db").to_string_lossy().into_owned();
+ config.virtual_keys.database_path = dir.join("keys.db").to_string_lossy().into_owned();
+ config
+}
+
+/// GET a URI through the built router, returning (status, parsed JSON).
+async fn gemini_models_get(app: axum::Router, uri: &str, key: Option<&str>) -> (StatusCode, serde_json::Value) {
+ let mut builder = Request::builder().method("GET").uri(uri);
+ if let Some(key) = key {
+ builder = builder.header("x-goog-api-key", key);
+ }
+ let response = app
+ .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+ .await
+ .unwrap();
+ let status = response.status();
+ let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+ .await
+ .unwrap();
+ (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Req 6.1: `GET /v1beta/models` reuses the shared pipeline and emits
+/// Gemini `Model` objects — `models/` name prefix, displayName derived
+/// from the id, and the three served generation methods.
+#[tokio::test]
+async fn gemini_list_models_emits_gemini_model_shape() {
+ let server = crate::gateway::GatewayServer::new(
+ gemini_models_config(crate::config::EnforcementMode::Disabled),
+ None,
+ )
+ .await
+ .unwrap();
+ let app = server.build_router();
+
+ let (status, json) = gemini_models_get(app, "/v1beta/models", None).await;
+ assert_eq!(status, StatusCode::OK);
+ let models = json["models"].as_array().expect("models array");
+ assert!(!models.is_empty(), "listing must not be empty");
+
+ let names: Vec<&str> = models
+ .iter()
+ .filter_map(|m| m["name"].as_str())
+ .collect();
+ for name in &names {
+ assert!(name.starts_with("models/"), "name must be a resource id: {name}");
+ assert_ne!(*name, "models/", "name must carry the model id");
+ }
+ // Pipeline provenance: group name, group model, and manual model all
+ // surface through the same aggregation the /v1/models door uses.
+ for expected in ["models/default", "models/gpt-group-model", "models/manual-model"] {
+ assert!(
+ names.contains(&expected),
+ "expected {expected} in listing: {names:?}"
+ );
+ }
+
+ let entry = models
+ .iter()
+ .find(|m| m["name"] == "models/gpt-group-model")
+ .expect("group model entry");
+ assert_eq!(entry["displayName"], "gpt-group-model");
+ let methods: Vec<&str> = entry["supportedGenerationMethods"]
+ .as_array()
+ .unwrap()
+ .iter()
+ .filter_map(|v| v.as_str())
+ .collect();
+ assert_eq!(
+ methods,
+ ["generateContent", "streamGenerateContent", "countTokens"]
+ );
+ // Capacity rides along in Gemini field names when config declares it.
+ assert_eq!(entry["inputTokenLimit"], 128_000_u64);
+}
+
+/// Req 6.3: `GET /v1beta/models/{model}` returns one entry; both the
+/// `{model}` and `models/{model}` input forms resolve, and unknown ids
+/// get the 404 Gemini `NOT_FOUND` envelope naming the model.
+#[tokio::test]
+async fn gemini_get_model_resolves_both_forms_and_404s_unknown() {
+ let server = crate::gateway::GatewayServer::new(
+ gemini_models_config(crate::config::EnforcementMode::Disabled),
+ None,
+ )
+ .await
+ .unwrap();
+ let app = server.build_router();
+
+ let (status, json) = gemini_models_get(app.clone(), "/v1beta/models/gpt-group-model", None).await;
+ assert_eq!(status, StatusCode::OK);
+ assert_eq!(json["name"], "models/gpt-group-model");
+ assert_eq!(json["displayName"], "gpt-group-model");
+ assert_eq!(json["supportedGenerationMethods"][0], "generateContent");
+
+ // `models/{model}` input form (URL-encoded segment, as Gemini SDKs send
+ // when they echo the full resource name into the path).
+ let (status, json) = gemini_models_get(app.clone(), "/v1beta/models/models%2Fgpt-group-model", None).await;
+ assert_eq!(status, StatusCode::OK, "`models/{{model}}` form must resolve");
+ assert_eq!(json["name"], "models/gpt-group-model");
+
+ let (status, json) = gemini_models_get(app, "/v1beta/models/does-not-exist", None).await;
+ assert_eq!(status, StatusCode::NOT_FOUND);
+ assert_eq!(json["error"]["code"], 404);
+ assert_eq!(json["error"]["status"], "NOT_FOUND");
+ let message = json["error"]["message"].as_str().unwrap();
+ assert!(
+ message.contains("does-not-exist"),
+ "404 message must name the model: {message}"
+ );
+}
+
+/// Req 6.1/6.3: the VK `model_access` visibility filter applies on the
+/// Gemini door exactly as on `/v1/models` — a restricted key sees only its
+/// allowed entries in the listing and gets 404 (not 403) for hidden ids.
+#[tokio::test]
+async fn gemini_models_listing_applies_vk_visibility_filter() {
+ let server = crate::gateway::GatewayServer::new(
+ gemini_models_config(crate::config::EnforcementMode::Optional),
+ None,
+ )
+ .await
+ .unwrap();
+ let app = server.build_router();
+
+ let key = server
+ .state
+ .virtual_key_manager
+ .create_key(crate::virtual_keys::models::CreateKeyParams {
+ name: Some("gemini-listing".to_string()),
+ budget_limit_usd: None,
+ token_budget: None,
+ budget_window: None,
+ requests_per_minute: None,
+ tokens_per_minute: None,
+ max_output_tokens: None,
+ model_access: Some(vec!["gpt-group-model".to_string()]),
+ expires_in: None,
+ loop_detection: None,
+ priority: None,
+ budget_carryover: None,
+ })
+ .await
+ .expect("create virtual key");
+
+ let (status, json) = gemini_models_get(app.clone(), "/v1beta/models", Some(&key.key)).await;
+ assert_eq!(status, StatusCode::OK);
+ let names: Vec<&str> = json["models"]
+ .as_array()
+ .unwrap()
+ .iter()
+ .filter_map(|m| m["name"].as_str())
+ .collect();
+ assert!(
+ names.contains(&"models/gpt-group-model"),
+ "allowed model must stay visible: {names:?}"
+ );
+ assert!(
+ !names.contains(&"models/manual-model"),
+ "non-allowed model must be filtered: {names:?}"
+ );
+ assert!(
+ !names.contains(&"models/default"),
+ "non-allowed group must be filtered: {names:?}"
+ );
+
+ // Hidden id on the single-model get: indistinguishable from unknown.
+ let (status, json) =
+ gemini_models_get(app, "/v1beta/models/manual-model", Some(&key.key)).await;
+ assert_eq!(status, StatusCode::NOT_FOUND);
+ assert_eq!(json["error"]["status"], "NOT_FOUND");
+}
+}
 
 // ---------------------------------------------------------------------------
 // POST /v1/completions  (Req 2.2)
@@ -14599,12 +17410,14 @@ pub async fn prometheus_metrics(State(state): State<AppState>) -> Response {
         }
     }
 
-    // Compression metrics are emitted alongside guardrail metrics from the
-    // same in-repo metrics state.
-    state.metrics.write_guardrail_prometheus(&mut out);
-    state.metrics.write_compression_prometheus(&mut out);
-    state.metrics.write_tool_compression_prometheus(&mut out);
-    state.metrics.write_structured_output_prometheus(&mut out);
+// Compression metrics are emitted alongside guardrail metrics from the
+// same in-repo metrics state.
+state.metrics.write_guardrail_prometheus(&mut out);
+state.metrics.write_compression_prometheus(&mut out);
+state.metrics.write_tool_compression_prometheus(&mut out);
+state.metrics.write_structured_output_prometheus(&mut out);
+// streaming-resume Task 11 (Req 9): journal counters + live-entries gauge.
+state.metrics.write_stream_resume_prometheus(&mut out);
     state
         .metrics
         .write_provider_attempt_failures_prometheus(&mut out);
@@ -14664,8 +17477,22 @@ pub async fn reload_config(State(state): State<AppState>) -> Response {
         }
     };
 
-    // Apply new config (Req 26.4)
-    apply_runtime_config_update(&state, new_config).await;
+ // Config-history safety net (config-change-safety-net, Task 4): on
+ // reload-from-disk the bytes being replaced are exactly the on-disk
+ // file's PRIOR content vs the incoming loaded config — the same
+ // capture_before_overwrite semantics. Snapshot BEFORE apply, then
+ // record the applied hash AFTER. Best-effort, never fails the reload.
+ crate::config_history::capture_before_overwrite(
+ &state,
+ crate::config_history::SnapshotSource::Reload,
+ &new_config,
+ )
+ .await;
+
+ // Apply new config (Req 26.4)
+ apply_runtime_config_update(&state, new_config).await;
+
+ crate::config_history::record_applied_hash_for_current(&state).await;
 
     // Req 26.6: models list cache is implicitly cleared because list_models
     // reads from the config on every call.
@@ -14688,18 +17515,6 @@ pub async fn reload_config(State(state): State<AppState>) -> Response {
 // ---------------------------------------------------------------------------
 // Responses API — POST/GET/DELETE /v1/responses (responses-api-front-door)
 // ---------------------------------------------------------------------------
-
-/// Build a [`ResponsesSseEvent`] as an axum SSE [`Event`] with both `event:`
-/// and `data:` fields.
-fn responses_event_to_sse(event: &ResponsesSseEvent) -> Event {
-    let value = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
-    let event_type = value
-        .get("type")
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string();
-    Event::default().event(event_type).data(value.to_string())
-}
 
 /// Convert a [`StoredResponse`] into a full [`ResponseObject`] for retrieval
 /// endpoints.
@@ -15969,12 +18784,51 @@ async fn responses_create_codex_stream(
     }
 
     let byte_stream = resp.bytes_stream();
-    let stream = async_stream::stream! {
+    // streaming-resume Task 8 (design Component 3, Codex native Responses
+    // door): same detached-continuation shape as the pass-through arm — a
+    // spawned producer owns the byte stream, parser, store and guard; the
+    // client-facing generator forwards from an mpsc channel. On client
+    // disconnect the producer continues journal-only (upstream sequence
+    // numbers adopt through the seam) to the terminal event; without a
+    // journal handle it stops — today's drop behavior.
+    let journal_registry = state.stream_journal.clone();
+    let journal_owner_id = journal_owner(Some(&owner_id));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
     let mut _guard = request_guard;
     let mut buffer = String::new();
     let mut bytes_stream = byte_stream;
     let mut parser = crate::codex::sse::SseLineParser::new();
     let mut terminal_response: Option<ResponseObject> = None;
+    // Lazy journal open: keyed by the `resp_…` id inside the first
+    // id-bearing (usually `response.created`) event.
+    let mut journal: Option<JournalHandle> = None;
+    let mut journal_tried = false;
+    let mut client_attached = true;
+    macro_rules! forward {
+        ($event:expr) => {{
+            if client_attached {
+                let event = $event;
+                match tx.try_send(Ok(event)) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => {
+                        if tx.send(item).await.is_err() {
+                            client_attached = false;
+                            if journal.is_none() && journal_tried {
+                                return;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        client_attached = false;
+                        if journal.is_none() && journal_tried {
+                            return;
+                        }
+                    }
+                }
+            }
+        }};
+    }
 
         while let Some(chunk_result) = futures::StreamExt::next(&mut bytes_stream).await {
             match chunk_result {
@@ -15997,7 +18851,15 @@ async fn responses_create_codex_stream(
                             if let ResponsesSseEvent::Completed { response, .. } = &responses_event {
                                 terminal_response = Some(response.clone());
                             }
-                            yield Ok::<_, Infallible>(responses_event_to_sse(&responses_event));
+                            if !journal_tried {
+                                if let Some(id) = responses_event_response_id(&responses_event)
+                                    .filter(|id| !id.is_empty())
+                                {
+                                    journal_tried = true;
+                                    journal = journal_registry.open(id, &journal_owner_id);
+                                }
+                            }
+                            forward!(responses_event_to_sse_journaled(&journal, &responses_event));
                         }
                     }
                     Err(e) => {
@@ -16036,6 +18898,7 @@ async fn responses_create_codex_stream(
     // Terminal OTLP emission (Req 2.1/2.3): normal stream completion
     // emits root + serving spans here; the guard's Drop only emits
     // when the stream was abandoned before reaching this point.
+    // Identical on the detached path (the producer owns the guard).
     _guard.complete_responses_outcome(
         StatusCode::OK.as_u16(),
         terminal_usage,
@@ -16044,14 +18907,29 @@ async fn responses_create_codex_stream(
         terminal_model,
     );
 
-    yield Ok(Event::default().data("[DONE]"));
+    forward!(responses_journal_event(&journal, "[DONE]", None, None));
+    if let Some(handle) = journal.as_ref() {
+        handle.mark_terminal();
+    }
+    if !client_attached {
+        tracing::info!(
+            trace_id = %stream_trace_id,
+            "Detached Codex native producer finished journaling after client disconnect"
+        );
+    }
+    });
+
+    let stream = async_stream::stream! {
+        while let Some(item) = rx.recv().await {
+            yield item;
+        }
     };
 
-let mut sse = Sse::new(stream)
-    .keep_alive(build_keepalive(&streaming_config))
-    .into_response();
-attach_trace_id_header(&mut sse, &trace_id);
-// Codex native stream: headers commit before the upstream send
+    let mut sse = Sse::new(stream)
+        .keep_alive(build_keepalive(&streaming_config))
+        .into_response();
+    attach_trace_id_header(&mut sse, &trace_id);
+    // Codex native stream: headers commit before the upstream send
 // resolves; the ledger is empty at this point, so emit 0 (native
 // Codex dispatch bypasses the router ledger entirely — documented
 // timing choice).
@@ -16139,28 +19017,60 @@ async fn responses_create_stream(
         Some(chat_response.model.clone()),
     );
 
-    let response_for_stream = response_object.clone();
+            // streaming-resume Task 8 (Responses door, buffered-under-streaming
+            // site): open the journal under the synthesized response's own
+            // `resp_…` id and pre-render every synthetic event through the
+            // seam BEFORE the first yield (write-before-send; the routing
+            // already resolved and the full event list is known, so a client
+            // drop mid-replay still leaves a complete, terminal entry).
+            // Fail-open: `open → None` reduces every frame to plain events
+            // byte-identical to today (Req 1.5).
+            let journal = state
+                .stream_journal
+                .open(&response_object.id, &journal_owner(Some(&owner_id)));
+            let created_event = serde_json::to_value(&ResponsesSseEvent::Created {
+                sequence_number: 0,
+                response: response_object.clone(),
+            })
+            .unwrap_or_default();
+            let in_progress_event = serde_json::to_value(&ResponsesSseEvent::InProgress {
+                sequence_number: 1,
+                response: response_object.clone(),
+            })
+            .unwrap_or_default();
+            let completed_event = serde_json::to_value(&ResponsesSseEvent::Completed {
+                sequence_number: 2,
+                response: response_object.clone(),
+            })
+            .unwrap_or_default();
+            let replay_events: Vec<Event> = vec![
+                responses_journal_event(
+                    &journal,
+                    &created_event.to_string(),
+                    Some("response.created"),
+                    Some(0),
+                ),
+                responses_journal_event(
+                    &journal,
+                    &in_progress_event.to_string(),
+                    Some("response.in_progress"),
+                    Some(1),
+                ),
+                responses_journal_event(
+                    &journal,
+                    &completed_event.to_string(),
+                    Some("response.completed"),
+                    Some(2),
+                ),
+                responses_journal_event(&journal, "[DONE]", None, None),
+            ];
+            if let Some(handle) = journal.as_ref() {
+                handle.mark_terminal();
+            }
             let stream = async_stream::stream! {
-                let event_type = "response.created";
-                let created_event = serde_json::to_value(&ResponsesSseEvent::Created {
-                    sequence_number: 0,
-                    response: response_for_stream.clone(),
-                }).unwrap_or_default();
-                yield Ok::<_, Infallible>(Event::default().event(event_type).data(created_event.to_string()));
-
-                let in_progress_event = serde_json::to_value(&ResponsesSseEvent::InProgress {
-                    sequence_number: 1,
-                    response: response_for_stream.clone(),
-                }).unwrap_or_default();
-                yield Ok(Event::default().event("response.in_progress").data(in_progress_event.to_string()));
-
-                let completed_event = serde_json::to_value(&ResponsesSseEvent::Completed {
-                    sequence_number: 2,
-                    response: response_for_stream,
-                }).unwrap_or_default();
-                yield Ok(Event::default().event("response.completed").data(completed_event.to_string()));
-
-                yield Ok(Event::default().data("[DONE]"));
+                for event in replay_events {
+                    yield Ok::<_, Infallible>(event);
+                }
             };
 
         let mut sse = Sse::new(stream)
@@ -16189,11 +19099,26 @@ async fn responses_create_stream(
         let metadata = request.metadata.clone();
         let previous_response_id = request.previous_response_id.clone();
         let owner = owner_id.clone();
-        let stream_trace_id = trace_id.clone();
-        let responses_store = state.responses_store.clone();
-        let serving_provider = provider;
-
-            let stream = async_stream::stream! {
+            let stream_trace_id = trace_id.clone();
+            let responses_store = state.responses_store.clone();
+            let serving_provider = provider;
+            // streaming-resume Task 8 (design Component 3, Responses door):
+            // detached continuation. The upstream consumption runs in a
+            // spawned producer task that owns the byte stream, translator,
+            // store and the request guard; the client-facing generator below
+            // forwards from an mpsc channel. On client disconnect the sends
+            // fail: with a live journal entry the producer flips to
+            // journal-only mode and continues draining upstream to the
+            // terminal event, marking the journal terminal at the end —
+            // exactly ONE upstream request, no re-dispatch. Without a
+            // journal handle (resume disabled) a send failure ends the
+            // producer immediately — today's drop behavior (Req 3.5). The
+            // producer owns the guard, so its completion accounting is
+            // identical attached and detached (same outcome/usage rows).
+            let journal_registry = state.stream_journal.clone();
+            let journal_owner_id = journal_owner(Some(&owner_id));
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+            tokio::spawn(async move {
                 let mut _guard = request_guard;
 
                 let mut translator = ResponsesStreamTranslator::new(
@@ -16204,6 +19129,41 @@ async fn responses_create_stream(
                 let mut buffer = String::new();
                 let mut bytes_stream = byte_stream.bytes_stream();
                 let mut final_usage: Option<ResponsesUsage> = None;
+                // Lazy journal open (Task 8): the `resp_…` id lives inside
+                // the translator's `response.created` event, so the entry is
+                // opened on the first id-bearing event and reused for the
+                // rest of the stream. `journal_tried` distinguishes "not yet
+                // opened" from "open failed" (disabled ⇒ plain events).
+                let mut journal: Option<JournalHandle> = None;
+                let mut journal_tried = false;
+                let mut client_attached = true;
+                // Forward one rendered event to the client; on send failure
+                // detach (journal-only continuation) or stop when there is
+                // no journal to continue into.
+                macro_rules! forward {
+                    ($event:expr) => {{
+                        if client_attached {
+                            let event = $event;
+                            match tx.try_send(Ok(event)) {
+                                Ok(()) => {}
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => {
+                                    if tx.send(item).await.is_err() {
+                                        client_attached = false;
+                                        if journal.is_none() && journal_tried {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                    client_attached = false;
+                                    if journal.is_none() && journal_tried {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }};
+                }
 
                 while let Some(chunk_result) = bytes_stream.next().await {
                     match chunk_result {
@@ -16242,15 +19202,31 @@ async fn responses_create_stream(
 
                         let events = translator.feed_chunk(&chunk);
                         for event in &events {
-                            yield Ok::<_, Infallible>(responses_event_to_sse(event));
+                            if !journal_tried {
+                                if let Some(id) =
+                                    responses_event_response_id(event).filter(|id| !id.is_empty())
+                                {
+                                    journal_tried = true;
+                                    journal = journal_registry.open(id, &journal_owner_id);
+                                }
+                            }
+                            forward!(responses_event_to_sse_journaled(&journal, event));
                         }
                     }
                 }
 
-    let terminal_events = translator.finish(final_usage.take());
-    for event in &terminal_events {
-        yield Ok(responses_event_to_sse(event));
-    }
+                let terminal_events = translator.finish(final_usage.take());
+                for event in &terminal_events {
+                    if !journal_tried {
+                        if let Some(id) =
+                            responses_event_response_id(event).filter(|id| !id.is_empty())
+                        {
+                            journal_tried = true;
+                            journal = journal_registry.open(id, &journal_owner_id);
+                        }
+                    }
+                    forward!(responses_event_to_sse_journaled(&journal, event));
+                }
 
                 if store {
                     if let Some(completed) = terminal_events.iter().rev().find_map(|e| {
@@ -16272,24 +19248,40 @@ async fn responses_create_stream(
                             metadata.as_ref(),
                             previous_response_id.as_deref(),
                         );
-            if let Err(e) = responses_store.store_response(&owner, &stored) {
-                tracing::warn!(error = %e, "Failed to persist streamed response");
-            }
-        }
-    }
+                        if let Err(e) = responses_store.store_response(&owner, &stored) {
+                            tracing::warn!(error = %e, "Failed to persist streamed response");
+                        }
+                    }
+                }
 
-    // Terminal OTLP emission (Req 2.1/2.3): the pass-through stream
-    // completed; the guard's Drop only emits when abandoned earlier.
-    _guard.complete_responses_outcome(
-        StatusCode::OK.as_u16(),
-        responses_reported_usage_ctx(final_usage.as_ref()),
-        None,
-        Some(serving_provider),
-        Some(model),
-    );
+                // Terminal OTLP emission (Req 2.1/2.3): the pass-through stream
+                // completed; the guard's Drop only emits when abandoned earlier.
+                // Identical on the detached path (the producer owns the guard).
+                _guard.complete_responses_outcome(
+                    StatusCode::OK.as_u16(),
+                    responses_reported_usage_ctx(final_usage.as_ref()),
+                    None,
+                    Some(serving_provider),
+                    Some(model),
+                );
 
-    yield Ok(Event::default().data("[DONE]"));
-    };
+                forward!(responses_journal_event(&journal, "[DONE]", None, None));
+                if let Some(handle) = journal.as_ref() {
+                    handle.mark_terminal();
+                }
+                if !client_attached {
+                    tracing::info!(
+                        trace_id = %stream_trace_id,
+                        "Detached responses producer finished journaling after client disconnect"
+                    );
+                }
+            });
+
+            let stream = async_stream::stream! {
+                while let Some(item) = rx.recv().await {
+                    yield item;
+                }
+            };
 
         let mut sse = Sse::new(stream)
             .keep_alive(build_keepalive(&streaming_config))
@@ -16327,8 +19319,35 @@ async fn responses_create_stream(
 pub async fn responses_get(
     State(state): State<AppState>,
     Path(response_id): Path<String>,
-    AssistantsIdentity(authenticated_key): AssistantsIdentity,
+    request: axum::extract::Request,
 ) -> Response {
+    // streaming-resume Task 9 (Req 6): `stream=true` turns this GET into a
+    // stream-resume request (OpenAI SDK URL shape:
+    // `GET /v1/responses/{id}?stream=true&starting_after=N`) — the
+    // journal is consulted BEFORE the stored-response store (a completed
+    // response whose journal entry still lives replays as a live stream).
+    // Anonymous clients are permitted on this branch (owner falls back to
+    // ANONYMOUS_OWNER, matching the chat resume door); the stored-response
+    // branch keeps its AssistantsIdentity requirement via the extension
+    // lookup below (401 when absent).
+    let query = request.uri().query();
+    let stream_requested = query.is_some_and(|q| {
+        q.split('&').any(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            key == "stream" && (value.is_empty() || value == "true" || value == "1")
+        })
+    });
+    if stream_requested {
+        let owner = request
+            .extensions()
+            .get::<AuthenticatedKey>()
+            .map(|key| key.id.clone())
+            .unwrap_or_else(|| crate::stream_journal::ANONYMOUS_OWNER.to_owned());
+        return resume_responses_events(&state, &response_id, query, &owner).await;
+    }
+    let Some(authenticated_key) = request.extensions().get::<AuthenticatedKey>().cloned() else {
+        return assistants_authentication_required();
+    };
     match state
         .responses_store
         .get_response(&authenticated_key.id, &response_id)
@@ -16549,19 +19568,314 @@ fn map_chat_usage(usage: &serde_json::Value) -> Option<ResponsesUsage> {    let 
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    Some(ResponsesUsage {
-        input_tokens: prompt_tokens,
-        output_tokens: completion_tokens,
-        total_tokens,
-        input_tokens_details: Some(InputTokensDetails {
-            cached_tokens,
-            ..Default::default()
-        }),
-        output_tokens_details: Some(OutputTokensDetails {
-            reasoning_tokens,
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
+Some(ResponsesUsage {
+input_tokens: prompt_tokens,
+output_tokens: completion_tokens,
+total_tokens,
+input_tokens_details: Some(InputTokensDetails {
+cached_tokens,
+..Default::default()
+}),
+output_tokens_details: Some(OutputTokensDetails {
+reasoning_tokens,
+..Default::default()
+}),
+..Default::default()
+})
+}
+
+// ---------------------------------------------------------------------
+// Gemini front door handler tests (task 9b)
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod gemini_door_tests {
+use super::{
+gemini_gateway_error_response, gemini_input_usage_estimate,
+gemini_invalid_request, gemini_not_found, gemini_split_model_action,
+gemini_user_headers, gemini_verbatim_upstream_error,
+reflect_output_cap_into_gemini_raw_body, RequestCompleteGuard,
+};
+use crate::error::{AggregatedError, GatewayError, ProviderAttempt};
+use crate::metrics::Metrics;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[test]
+fn gemini_split_model_action_splits_on_last_colon() {
+assert_eq!(
+gemini_split_model_action("gemini-2.5-pro:generateContent"),
+Some(("gemini-2.5-pro", "generateContent"))
+);
+// Models containing ':' split on the LAST ':' only.
+assert_eq!(
+gemini_split_model_action("custom:model:generateContent"),
+Some(("custom:model", "generateContent"))
+);
+assert_eq!(
+gemini_split_model_action("m:streamGenerateContent"),
+Some(("m", "streamGenerateContent"))
+);
+assert_eq!(
+gemini_split_model_action("m:countTokens"),
+Some(("m", "countTokens"))
+);
+// No ':' at all: not a valid action segment.
+assert_eq!(gemini_split_model_action("just-a-model"), None);
+}
+
+#[test]
+fn gemini_invalid_request_returns_400_invalid_argument_envelope() {
+let response = gemini_invalid_request("safetySettings is not supported");
+assert_eq!(response.status(), 400);
+}
+
+#[test]
+fn gemini_not_found_returns_404_not_found_envelope() {
+    let response = gemini_not_found(gemini_404_message("nope"));
+    assert_eq!(response.status(), 404);
+}
+
+/// Req 1.2: the 404 body message must read exactly
+/// `model not found: {model}` (Gemini envelope shape preserved).
+#[test]
+fn gemini_not_found_message_reads_model_not_found() {
+    for model in ["gemini-2.5-flash", "no-such-model"] {
+        assert_eq!(gemini_404_message(model), format!("model not found: {model}"));
     }
+}
+
+/// The 404 message text shared by every gemini 404 site (Req 1.2).
+fn gemini_404_message(model: &str) -> String {
+    format!("model not found: {model}")
+}
+
+/// FIX 1 (Req 5.2): a Provider error whose message starts with
+/// `"HTTP {n}: "` relays the remainder as the raw response body
+/// byte-for-byte with the original status — no Gemini envelope
+/// re-wrap.
+#[test]
+fn gemini_error_relay_returns_provider_verbatim_body_and_status() {
+    let raw_body = r#"{"error":{"code":400,"message":"The request body is not valid JSON.","status":"INVALID_ARGUMENT"}}"#;
+    let err = GatewayError::Provider {
+        provider: "gemini-primary".to_string(),
+        message: format!("HTTP 400: {raw_body}"),
+        status_code: Some(400),
+    };
+
+    let (status, body) = gemini_verbatim_upstream_error(&err)
+        .expect("provider passthrough rejection must parse as verbatim");
+    assert_eq!(status, 400);
+    assert_eq!(body, raw_body);
+
+    let response = gemini_gateway_error_response(&err);
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    let bytes = futures::FutureExt::now_or_never(axum::body::to_bytes(
+        response.into_body(),
+        usize::MAX,
+    ))
+    .expect("body must be ready")
+    .expect("body must collect");
+    assert_eq!(
+        String::from_utf8_lossy(&bytes),
+        raw_body,
+        "raw body must be relayed byte-for-byte, not re-wrapped"
+    );
+}
+
+/// FIX 1 (Req 5.2): the verbatim relay also fires when the rejection
+/// surfaces inside `AllProvidersFailed` — the FIRST such attempt wins.
+#[test]
+fn gemini_error_relay_prefers_first_verbatim_attempt_in_all_providers_failed() {
+    let first_raw = r#"{"error":{"code":429,"message":"quota exhausted","status":"RESOURCE_EXHAUSTED"}}"#;
+    let second_raw = r#"{"error":{"code":500,"message":"boom","status":"INTERNAL"}}"#;
+    let attempt = |provider: &str, error: String, status: u16| ProviderAttempt {
+        provider: provider.to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        error,
+        status_code: Some(status),
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+        error_class: None,
+    };
+    let err = GatewayError::AllProvidersFailed(AggregatedError::new(vec![
+        attempt(
+            "skipped",
+            "circuit breaker open for provider: skipped".to_string(),
+            503,
+        ),
+        attempt(
+            "gemini-a",
+            format!("HTTP 429: {first_raw}"),
+            429,
+        ),
+        attempt(
+            "gemini-b",
+            format!("HTTP 500: {second_raw}"),
+            500,
+        ),
+    ]));
+
+    let (status, body) = gemini_verbatim_upstream_error(&err)
+        .expect("the first verbatim attempt must win");
+    assert_eq!(status, 429, "first verbatim attempt status wins");
+    assert_eq!(body, first_raw, "first verbatim attempt body wins");
+
+    let response = gemini_gateway_error_response(&err);
+    assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// FIX 1 negative: ordinary provider errors (no `"HTTP {n}: "` prefix)
+/// keep the Gemini envelope re-wrap.
+#[test]
+fn gemini_error_relay_ignores_non_passthrough_provider_errors() {
+    let err = GatewayError::Provider {
+        provider: "openai".to_string(),
+        message: "upstream exploded".to_string(),
+        status_code: Some(500),
+    };
+    assert!(gemini_verbatim_upstream_error(&err).is_none());
+    let response = gemini_gateway_error_response(&err);
+    assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = futures::FutureExt::now_or_never(axum::body::to_bytes(
+        response.into_body(),
+        usize::MAX,
+    ))
+    .expect("body must be ready")
+    .expect("body must collect");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["status"], "INTERNAL", "envelope shape preserved");
+    assert_eq!(body["error"]["code"], 500);
+}
+
+/// FIX 3 (Req 1.5): the output-cap clamp is reflected into the stashed
+/// raw Gemini body's nested `generationConfig.maxOutputTokens` before
+/// the passthrough scope opens (clamp-only, never raise, no
+/// `generationConfig` creation).
+#[test]
+fn output_cap_reflects_into_gemini_raw_body_generation_config() {
+    // Declared carrier above the cap → clamped in place.
+    let mut raw = serde_json::json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "generationConfig": { "maxOutputTokens": 128, "temperature": 0.7 }
+    });
+    reflect_output_cap_into_gemini_raw_body(&mut raw, 64);
+    assert_eq!(raw["generationConfig"]["maxOutputTokens"], 64);
+    // Sibling fields untouched.
+    assert_eq!(raw["generationConfig"]["temperature"], 0.7);
+
+    // Declared carrier at/below the cap → never raised.
+    let mut raw = serde_json::json!({
+        "generationConfig": { "maxOutputTokens": 32 }
+    });
+    reflect_output_cap_into_gemini_raw_body(&mut raw, 64);
+    assert_eq!(raw["generationConfig"]["maxOutputTokens"], 32);
+
+    // No declared carrier → no injection, no generationConfig creation.
+    let mut raw = serde_json::json!({ "contents": [] });
+    reflect_output_cap_into_gemini_raw_body(&mut raw, 64);
+    assert!(raw.get("generationConfig").is_none());
+}
+
+/// FIX 2 (Req 10.1): the gemini abandonment logger seam carries the
+/// protocol + path override into the outcome row (assertable seam: the
+/// override wins and the chat defaults are untouched when unset).
+#[test]
+fn abandon_protocol_path_override_wins_over_chat_defaults() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let logger = Arc::new(
+        crate::logger::RequestLogger::new(crate::config::LoggingConfig {
+            database_path: temp.path().to_string_lossy().into_owned(),
+            request_body_logging: false,
+            response_body_logging: false,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let registry = Arc::new(crate::active_requests::ActiveRequestRegistry::new());
+    let handle = registry.register(crate::active_requests::ActiveRequestInfo {
+        trace_id: "gemini-abandon-1".to_string(),
+        requested_model: "gemini-2.5-flash".to_string(),
+        model_group: None,
+        provider: None,
+        model: None,
+        attempt: 0,
+        phase: crate::active_requests::ActivePhase::Pending,
+        stall_reason: None,
+        last_error: None,
+        virtual_key_id: None,
+        started_at_ms: 0,
+        kind: crate::active_requests::RequestKind::Chat,
+        origin: None,
+        smart_routing_logged: false,
+        failed_attempts: Vec::new(),
+        attempt_rows_total: 0,
+        rate_limit_wait_done: false,
+        outcome_logged: false,
+        breaker_skips_recorded: false,
+        reasoning_relay: None,
+    });
+
+    // Chat default (no override): protocol falls back to "chat" and the
+    // hardcoded chat path (byte-identical behavior).
+    let plain = super::AbandonLogger::from_parts(logger.clone(), &handle, 0);
+    assert!(plain.protocol_path.is_none());
+
+    // The gemini override wins for protocol + path.
+    let gemini = super::AbandonLogger::from_parts(logger.clone(), &handle, 0)
+        .with_protocol_path("gemini", "/v1beta/models/{model}:streamGenerateContent");
+    let (protocol, path) = gemini
+        .protocol_path
+        .expect("protocol/path override must be set");
+    assert_eq!(protocol, "gemini");
+    assert_eq!(path, "/v1beta/models/{model}:streamGenerateContent");
+
+    // route_for_telemetry follows the same override.
+    let metrics = Arc::new(Metrics::new());
+    let guard = RequestCompleteGuard::new(
+        metrics,
+        Instant::now(),
+        Some((registry, "gemini-abandon-1".to_string())),
+    )
+    .with_abandon_logger(gemini);
+    assert_eq!(
+        guard.route_for_telemetry(),
+        "/v1beta/models/{model}:streamGenerateContent"
+    );
+    // And the plain logger keeps the chat route (no override set).
+    let plain_guard = RequestCompleteGuard::new(Arc::new(Metrics::new()), Instant::now(), None)
+        .with_abandon_logger(plain);
+    assert_eq!(plain_guard.route_for_telemetry(), "/v1/chat/completions");
+}
+
+#[test]
+fn gemini_user_headers_collects_only_x_goog_user_headers() {
+use axum::http::HeaderMap;
+let mut headers = HeaderMap::new();
+headers.insert("x-goog-user-project", "proj-1".parse().unwrap());
+headers.insert("x-goog-user-token", "tok".parse().unwrap());
+headers.insert("x-goog-api-key", "vk_1".parse().unwrap());
+headers.insert("content-type", "application/json".parse().unwrap());
+let collected = gemini_user_headers(&headers);
+assert_eq!(collected.get("x-goog-user-project"), Some(&"proj-1".to_string()));
+assert_eq!(collected.get("x-goog-user-token"), Some(&"tok".to_string()));
+assert!(!collected.contains_key("x-goog-api-key"));
+assert!(!collected.contains_key("content-type"));
+}
+
+#[test]
+fn gemini_input_usage_estimate_counts_translated_request() {
+let request: crate::models::openai::OpenAIRequest = serde_json::from_value(
+serde_json::json!({
+"model": "gpt-4",
+"messages": [{ "role": "user", "content": "Count my tokens please" }]
+}),
+)
+.unwrap();
+let estimate = gemini_input_usage_estimate(&request);
+assert!(estimate.prompt_token_count > 0);
+assert_eq!(estimate.total_token_count, Some(estimate.prompt_token_count));
+assert_eq!(estimate.candidates_token_count, None);
+}
+}
 

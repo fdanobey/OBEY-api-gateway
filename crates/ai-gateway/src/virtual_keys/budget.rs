@@ -72,6 +72,103 @@ pub fn window_expired(
     }
 }
 
+/// Multiplier on the base USD budget limit that bounds a carryover key's
+/// effective budget: `limit + credit` never exceeds
+/// `CARRYOVER_CAP_MULTIPLIER × limit`, i.e. the stored credit never exceeds
+/// `CARRYOVER_CAP_MULTIPLIER × limit — limit`. Fixed at 2.0 by design D1 —
+/// one boolean flag per key, no per-key cap configuration.
+///
+/// _Requirements: 2.1, 2.3_
+pub const CARRYOVER_CAP_MULTIPLIER: f64 = 2.0;
+
+/// A usable budget limit: finite and non-negative. Anything else (NaN,
+/// ±infinity, negative) is treated defensively as a zero limit so the
+/// carryover arithmetic never panics and never invents allowance.
+fn valid_limit(limit: f64) -> bool {
+    limit.is_finite() && limit >= 0.0
+}
+
+/// Maximum stored carryover credit for the given limit:
+/// `CARRYOVER_CAP_MULTIPLIER × limit — limit` — the credit that lifts the
+/// effective budget to exactly the cap. Invalid limits yield a zero cap.
+fn carryover_cap(limit: f64) -> f64 {
+    if valid_limit(limit) {
+        (CARRYOVER_CAP_MULTIPLIER - 1.0) * limit
+    } else {
+        0.0
+    }
+}
+
+/// Accrue carryover credit at a budget-window expiry — design D3, the
+/// single normative formula:
+///
+/// `new_credit = clamp(prior_credit + limit — prior_spend, 0, cap)`
+///
+/// where `cap = CARRYOVER_CAP_MULTIPLIER × limit — limit`, `prior_spend` is
+/// the expired window's stored spend and `prior_credit` the stored credit.
+/// Spend above the base limit consumes prior credit; overspend floors at
+/// zero, so credit is never negative and no debt persists into the next
+/// window. Defensive input handling: a non-finite or negative limit is
+/// treated as a zero limit (result 0.0), NaN credit/spend are treated as
+/// zero, and ±infinity saturates at the nearest bound — the result is
+/// always finite and within `[0, cap]`.
+///
+/// _Requirements: 2.1, 2.5_
+pub fn accrue_credit(prior_credit: f64, limit: f64, prior_spend: f64) -> f64 {
+    if !valid_limit(limit) {
+        return 0.0;
+    }
+    // NaN operands would poison the sum; treat them as zero.
+    let prior_credit = if prior_credit.is_nan() { 0.0 } else { prior_credit };
+    let prior_spend = if prior_spend.is_nan() { 0.0 } else { prior_spend };
+    let unclamped = prior_credit + limit - prior_spend;
+    let cap = carryover_cap(limit);
+    // `unclamped` is NaN only for inf — inf (e.g. infinite credit and
+    // spend); treat that as no credit rather than propagating NaN.
+    if unclamped.is_nan() || unclamped <= 0.0 {
+        0.0
+    } else if unclamped >= cap {
+        cap
+    } else {
+        unclamped
+    }
+}
+
+/// Clamp a stored carryover credit into the valid range for the given
+/// limit: `[0, CARRYOVER_CAP_MULTIPLIER × limit — limit]`. Applied whenever
+/// a credit value is consumed and when a key's limit changes (a lowered
+/// limit shrinks existing credit in the same transaction; a raised limit
+/// never grows it). NaN credit is treated as zero; an invalid (non-finite
+/// or negative) limit yields a zero cap and thus zero credit.
+///
+/// _Requirements: 2.3, 1.6_
+pub fn clamp_credit(credit: f64, limit: f64) -> f64 {
+    let cap = carryover_cap(limit);
+    if credit.is_nan() || credit <= 0.0 {
+        0.0
+    } else if credit >= cap {
+        cap
+    } else {
+        credit
+    }
+}
+
+/// Effective USD budget for enforcement: the base limit plus the stored
+/// carryover credit, clamped to the current cap first, so the result never
+/// exceeds `CARRYOVER_CAP_MULTIPLIER × limit`. Enforcement (wired into
+/// [`VirtualKeyManager::check_budget_at`] by a later task in this spec)
+/// rejects with [`BudgetError::BudgetExhausted`] once spend meets or exceeds
+/// this value. An invalid (non-finite or negative) limit is treated as a
+/// zero limit.
+///
+/// _Requirements: 2.2, 2.3_
+pub fn effective_limit(limit: f64, credit: f64) -> f64 {
+    if !valid_limit(limit) {
+        return 0.0;
+    }
+    limit + clamp_credit(credit, limit)
+}
+
 impl VirtualKeyManager {
     /// Enforce the key's USD and token budgets against the wall clock.
     ///
@@ -87,69 +184,150 @@ impl VirtualKeyManager {
     ///
     /// Algorithm (design "Budget Enforcement Algorithm"):
     /// 1. If the key has a budget window and a window start, and that window has
-    ///    expired, reset the persisted counters and treat the effective spend /
-    ///    token usage as zero for this decision.
+    /// expired, reset the persisted counters and treat the effective spend /
+    /// token usage as zero for this decision.
     /// 2. Reject with [`BudgetError::BudgetExhausted`] when a USD limit is
-    ///    configured and effective spend meets or exceeds it.
+    /// configured and effective spend meets or exceeds it.
     /// 3. Reject with [`BudgetError::TokenBudgetExhausted`] when a token limit
-    ///    is configured and effective token usage meets or exceeds it.
+    /// is configured and effective token usage meets or exceeds it.
+    ///
+    /// Carryover keys (budget-carryover, design D5) reject when spend meets or
+    /// exceeds the *effective* limit — base limit plus durable credit — and
+    /// their expired-window reset runs through
+    /// [`KeyStore::reset_window_counters_with_carryover`], which zeroes the
+    /// counters and accrues the new credit in one transaction. Flag-off keys
+    /// compare against the plain limit and keep the pre-feature reset
+    /// behavior (the carryover-aware reset already has flag-off parity, so
+    /// it is called unconditionally).
+    ///
+/// Non-fatal lazy-reset contract (Req 3.4): a store failure or a lost
+/// CAS (`Ok(None)`) decides with locally-reset spend (zero) — no
+/// accrual, and the expired anchor stays durable for retry on a later
+/// call. After a lost CAS the decision re-reads the durable row's
+/// `carryover_credit` (the winner's committed post-accrual state)
+/// rather than the cached snapshot's credit; on a store failure the
+/// snapshot credit is defensively clamped to the carryover cap.
+/// `Ok(Some(outcome))` decides with locally-reset spend plus the
+/// outcome's new credit.
     ///
     /// USD and token budgets are independent limits (Req 3.3 / 4.3): either can
     /// trigger rejection regardless of the other's state. Keys without a budget
-    /// window are lifetime budgets that never reset (Req 3.4 / 4.7).
+    /// window are lifetime budgets that never reset (Req 3.4 / 4.7). Token
+    /// budgets never carry over (Req 2.6).
     ///
-    /// Note on cache invalidation: [`AuthenticatedKey`] carries the key `id` but
-    /// not its hash, and the authentication cache is keyed by hash. This method
-    /// therefore does not touch the cache. After a window reset the persisted
-    /// counters are zeroed in the store, and the cached entry refreshes on its
-    /// next lookup miss; for the current decision we use locally-zeroed
-    /// effective values so a reset is honored immediately.
+/// Note on cache invalidation: [`AuthenticatedKey`] carries the key `id` but
+/// not its hash, and the authentication cache is keyed by hash. This method
+/// therefore does not touch the cache. After a window reset the persisted
+/// counters are zeroed in the store while the cached entry may still hold
+/// stale counters; for the current decision we use locally-zeroed effective
+/// values, and after a lost CAS the durable credit is re-read, so a reset is
+/// honored immediately.
+    ///
+    /// _Requirements: 2.2, 2.6, 3.1, 3.4, 3.5, 3.6_
     pub fn check_budget_at(
         &self,
         key: &AuthenticatedKey,
         now: DateTime<Utc>,
     ) -> Result<(), BudgetError> {
-        // Step 1: windowed keys may need a reset before evaluating limits.
-        let reset = match (&key.budget_window, key.window_start) {
-            (Some(window), Some(window_start)) if window_expired(window, window_start, now) => {
-                // Persist the reset (zero counters, advance window start). A
-                // store error here is non-fatal to the budget decision: the
-                // effective values below are still treated as zero, so the
-                // request is allowed and the reset is retried on a later call.
-                let _ = self.store.reset_window_counters(&key.id);
-                true
-            }
-            _ => false,
-        };
+ // Step 1: windowed keys may need a reset before evaluating limits.
+ let mut reset = false;
+ // Durable credit used for this decision: the outcome's new credit
+ // after a successful carryover reset; the re-read durable credit
+ // after a lost CAS; the prior (clamped) credit when the reset
+ // failed or the window had not expired.
+ let mut credit = key.carryover_credit;
+ if let (Some(window), Some(window_start)) = (&key.budget_window, key.window_start) {
+ if window_expired(window, window_start, now) {
+ // Persist the carryover-aware reset (zero counters, accrue
+ // credit for flag-on rows, advance window start) in one
+ // transaction. Store failure and a lost CAS are non-fatal
+ // (Req 3.4): the decision below uses locally-reset spend —
+ // no accrual — and the expired anchor stays durable so a
+ // later call retries the reset.
+ match self.store.reset_window_counters_with_carryover(&key.id) {
+ Ok(Some(outcome)) => {
+ reset = true;
+ credit = outcome.carryover_credit;
+ }
+ Ok(None) => {
+ // CAS lost or unknown key: the committed row holds
+ // the winner's post-reset state. The cached snapshot
+ // can be staler than the winner's committed credit
+ // (e.g. prior-window overspend floored the durable
+ // credit), so re-read the durable credit for this
+ // decision instead of trusting the snapshot.
+ credit = self.read_durable_credit(&key.id, credit);
+ reset = true;
+ }
+ Err(e) => {
+ // Store failure: same non-fatal treatment — locally
+ // reset, no accrual, anchor stays. The snapshot credit
+ // is defensively clamped to the cap so a stale value
+ // can never over-allow past CARRYOVER_CAP_MULTIPLIER ×
+ // limit — limit.
+ tracing::warn!(
+ key_id = %key.id,
+ error = %e,
+ "failed to reset virtual key budget window"
+ );
+ if let Some(limit) = key.budget_limit_usd {
+ credit = clamp_credit(credit, limit);
+ }
+ reset = true;
+ }
+ }
+ }
+ }
 
         // Step 2: effective counters — zero immediately after a reset.
         let effective_spend = if reset { 0.0 } else { key.current_spend_usd };
         let effective_tokens = if reset { 0 } else { key.current_tokens_used };
 
-        // Step 3: USD budget (independent of token budget).
+        // Step 3: USD budget (independent of token budget). Carryover keys
+        // enforce against the effective limit (base + clamped credit, design
+        // D5); flag-off keys compare against the plain limit unchanged.
         if let Some(limit) = key.budget_limit_usd {
-            if effective_spend >= limit {
+            let threshold = if key.budget_carryover {
+                effective_limit(limit, credit)
+            } else {
+                limit
+            };
+            if effective_spend >= threshold {
                 return Err(BudgetError::BudgetExhausted);
             }
         }
 
-        // Step 4: token budget (independent of USD budget).
-        if let Some(limit) = key.token_budget {
-            if effective_tokens >= limit {
-                return Err(BudgetError::TokenBudgetExhausted);
-            }
-        }
+        // Step 4: token budget (independent of USD budget; tokens never
+        // carry over, Req 2.6).
+ if let Some(limit) = key.token_budget {
+ if effective_tokens >= limit {
+ return Err(BudgetError::TokenBudgetExhausted);
+ }
+ }
 
-        Ok(())
-    }
+ Ok(())
+ }
+
+ /// Re-read the durable `carryover_credit` after a lost CAS, falling
+ /// back to the snapshot credit when the row is unreadable. A read
+ /// failure must not fail the request (Req 3.4 non-fatal contract), so
+ /// the fallback keeps the snapshot value.
+ fn read_durable_credit(&self, key_id: &str, fallback: f64) -> f64 {
+ match self.store.get_key_by_id(key_id) {
+ Ok(Some(stored)) => stored.carryover_credit,
+ _ => fallback,
+ }
+ }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::virtual_keys::models::KeyStatus;
-    use chrono::TimeZone;
-    use tempfile::NamedTempFile;
+use super::*;
+use crate::virtual_keys::models::KeyStatus;
+use crate::virtual_keys::store::KeyUpdates;
+use crate::virtual_keys::CreateKeyParams;
+use chrono::TimeZone;
+use tempfile::NamedTempFile;
 
     fn temp_manager() -> (VirtualKeyManager, NamedTempFile) {
         let temp = NamedTempFile::new().unwrap();
@@ -161,34 +339,58 @@ mod tests {
         Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
     }
 
-    /// Build an authenticated key with the given budget fields; other fields
-    /// are inert defaults for budget checks.
-    fn key_with(
-        budget_limit_usd: Option<f64>,
-        token_budget: Option<u64>,
-        budget_window: Option<BudgetWindow>,
-        current_spend_usd: f64,
-        current_tokens_used: u64,
-        window_start: Option<DateTime<Utc>>,
-    ) -> AuthenticatedKey {
-        AuthenticatedKey {
-            id: "test-key".to_string(),
-            name: None,
-            status: KeyStatus::Active,
-            budget_limit_usd,
-            token_budget,
-            budget_window,
-            current_spend_usd,
-            current_tokens_used,
-            window_start,
- requests_per_minute: None,
- tokens_per_minute: None,
- max_output_tokens: None,
- model_access: None,
+/// Build an authenticated key with the given budget fields; other fields
+/// are inert defaults for budget checks.
+fn key_with(
+    budget_limit_usd: Option<f64>,
+    token_budget: Option<u64>,
+    budget_window: Option<BudgetWindow>,
+    current_spend_usd: f64,
+    current_tokens_used: u64,
+    window_start: Option<DateTime<Utc>>,
+) -> AuthenticatedKey {
+    AuthenticatedKey {
+        id: "test-key".to_string(),
+        name: None,
+        status: KeyStatus::Active,
+        budget_limit_usd,
+        token_budget,
+        budget_window,
+        current_spend_usd,
+        current_tokens_used,
+        window_start,
+        requests_per_minute: None,
+        tokens_per_minute: None,
+        max_output_tokens: None,
+        model_access: None,
         expires_at: None,
         loop_detection: None,
         priority: 0,
+        budget_carryover: false,
+        carryover_credit: 0.0,
     }
+}
+
+/// Carryover variant of [`key_with`]: sets the flag and durable credit on
+/// the otherwise-default key.
+fn carryover_key_with(
+    budget_limit_usd: Option<f64>,
+    carryover_credit: f64,
+    budget_window: Option<BudgetWindow>,
+    current_spend_usd: f64,
+    window_start: Option<DateTime<Utc>>,
+) -> AuthenticatedKey {
+    let mut key = key_with(
+        budget_limit_usd,
+        None,
+        budget_window,
+        current_spend_usd,
+        0,
+        window_start,
+    );
+    key.budget_carryover = true;
+    key.carryover_credit = carryover_credit;
+    key
 }
 
     // --- window_expired: daily -------------------------------------------------
@@ -392,11 +594,555 @@ mod tests {
         );
     }
 
+#[test]
+fn no_limits_configured_always_ok() {
+    let (mgr, _tmp) = temp_manager();
+    let key = key_with(None, None, None, 1_000_000.0, 1_000_000, None);
+    assert!(mgr.check_budget_at(&key, Utc::now()).is_ok());
+}
+
+// --- check_budget_at: carryover enforcement (budget-carryover task 3) -------
+
+#[test]
+fn carryover_spend_at_effective_limit_exhausted() {
+    let (mgr, _tmp) = temp_manager();
+    // Limit $100, credit $40 — effective $140. Spend $140 == effective
+    // — BudgetExhausted (>= comparison, Req 2.2).
+    let key = carryover_key_with(Some(100.0), 40.0, Some(BudgetWindow::Daily), 140.0, None);
+    assert_eq!(
+        mgr.check_budget_at(&key, Utc::now()),
+        Err(BudgetError::BudgetExhausted)
+    );
+}
+
+#[test]
+fn carryover_spend_just_below_effective_limit_allowed() {
+    let (mgr, _tmp) = temp_manager();
+    let key = carryover_key_with(Some(100.0), 40.0, Some(BudgetWindow::Daily), 139.99, None);
+    assert!(mgr.check_budget_at(&key, Utc::now()).is_ok());
+}
+
+#[test]
+fn carryover_spend_between_base_and_effective_limit_allowed() {
+    let (mgr, _tmp) = temp_manager();
+    // Flag-off behavior would reject at $110 (>= base limit); the
+    // carryover credit lifts the threshold to $140 (Req 2.2).
+    let key = carryover_key_with(Some(100.0), 40.0, Some(BudgetWindow::Daily), 110.0, None);
+    assert!(mgr.check_budget_at(&key, Utc::now()).is_ok());
+}
+
+#[test]
+fn carryover_flag_off_ignores_credit_enforces_plain_limit() {
+    let (mgr, _tmp) = temp_manager();
+    // Flag off with a (stale/defensive) nonzero credit: enforcement uses
+    // the plain limit — flag-off keys behave exactly as pre-feature.
+    let key = key_with(Some(100.0), None, Some(BudgetWindow::Daily), 110.0, 0, None);
+    assert_eq!(
+        mgr.check_budget_at(&key, Utc::now()),
+        Err(BudgetError::BudgetExhausted)
+    );
+}
+
+#[test]
+fn carryover_flag_off_unexpired_window_credit_irrelevant() {
+    let (mgr, _tmp) = temp_manager();
+    // Same day: no reset; the flag-off comparison against the plain limit
+    // is unchanged even with a nonzero credit field.
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 10, 12, 0);
+    let mut key = key_with(Some(10.0), None, Some(BudgetWindow::Daily), 10.0, 0, Some(start));
+    key.carryover_credit = 5.0;
+    assert_eq!(
+        mgr.check_budget_at(&key, now),
+        Err(BudgetError::BudgetExhausted)
+    );
+}
+
+/// Create a carryover-enabled key and durably backdoor its budget facts
+/// (spend, credit, anchor) via the store, then return the matching
+/// [`AuthenticatedKey`] for `check_budget_at` plus its id. Uses the same
+/// injected-`now` pattern as the decision under test.
+async fn persisted_carryover_key(
+    mgr: &VirtualKeyManager,
+    limit: f64,
+    credit: f64,
+    spend: f64,
+    start: DateTime<Utc>,
+) -> AuthenticatedKey {
+    let created = mgr
+        .create_key(CreateKeyParams {
+            name: None,
+            budget_limit_usd: Some(limit),
+            token_budget: None,
+            budget_window: Some(BudgetWindow::Daily),
+            requests_per_minute: None,
+            tokens_per_minute: None,
+            max_output_tokens: None,
+            model_access: None,
+            expires_in: None,
+            loop_detection: None,
+            priority: None,
+            budget_carryover: Some(true),
+        })
+        .await
+        .unwrap();
+    mgr.store
+        .update_key(
+            &created.id,
+            &KeyUpdates {
+                current_spend_usd: Some(spend),
+                carryover_credit: Some(credit),
+                window_start: Some(Some(start)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Build the decision input from the durable row (single read, same as
+    // the auth path).
+    let stored = mgr.store.get_key_by_id(&created.id).unwrap().unwrap();
+    AuthenticatedKey {
+        id: stored.id,
+        name: None,
+        status: crate::virtual_keys::models::KeyStatus::Active,
+        budget_limit_usd: stored.budget_limit_usd,
+        token_budget: None,
+        budget_window: stored.budget_window.clone(),
+        current_spend_usd: stored.current_spend_usd,
+        current_tokens_used: 0,
+        window_start: stored.window_start,
+        requests_per_minute: None,
+        tokens_per_minute: None,
+        max_output_tokens: None,
+        model_access: None,
+        expires_at: None,
+        loop_detection: None,
+        priority: 0,
+        budget_carryover: stored.budget_carryover,
+        carryover_credit: stored.carryover_credit,
+    }
+}
+
+#[tokio::test]
+async fn carryover_expired_window_accrues_credit_and_allows() {
+    let (mgr, _tmp) = temp_manager();
+    // Lazy reset at expiry: spend $60 under limit $100 with prior credit $0
+    // accrues $40 (design D3) and the decision uses the outcome's new
+    // credit with locally-reset spend — allowed (Req 3.1/2.1).
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 11, 0, 1);
+    let key = persisted_carryover_key(&mgr, 100.0, 0.0, 60.0, start).await;
+    assert!(mgr.check_budget_at(&key, now).is_ok());
+    // The accrual is durable: the stored credit now reflects $40.
+    let stored = mgr.store.get_key_by_id(&key.id).unwrap().unwrap();
+    assert_eq!(stored.carryover_credit, 40.0);
+    assert_eq!(stored.current_spend_usd, 0.0);
+    // The anchor advanced off the expired window (the store stamps real
+    // wall-clock now, so assert progression rather than the injected time).
+    assert!(stored.window_start.unwrap() > start);
+}
+
+#[tokio::test]
+async fn carryover_expired_window_multi_window_gap_accrues_once() {
+    let (mgr, _tmp) = temp_manager();
+    // A multi-window idle gap accrues ONCE from the anchor window's facts
+    // (Req 3.6): 3 days later, credit is still limit — spend = $40, not
+    // 3× anything.
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 13, 8, 0);
+    let key = persisted_carryover_key(&mgr, 100.0, 0.0, 60.0, start).await;
+    assert!(mgr.check_budget_at(&key, now).is_ok());
+    let stored = mgr.store.get_key_by_id(&key.id).unwrap().unwrap();
+    assert_eq!(stored.carryover_credit, 40.0);
+}
+
+#[test]
+fn carryover_expired_window_rejects_when_spend_above_effective() {
+    let (mgr, _tmp) = temp_manager();
+    // Overspend above the effective limit accrues zero credit and the
+    // locally-reset decision uses the outcome's $0 credit — allowed for
+    // the new window (spend was zeroed). The rejection case here pins the
+    // pre-reset state: same-window spend $150 vs effective $140 must
+    // reject BEFORE expiry.
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 10, 12, 0);
+    let key = carryover_key_with(Some(100.0), 40.0, Some(BudgetWindow::Daily), 150.0, Some(start));
+    assert_eq!(
+        mgr.check_budget_at(&key, now),
+        Err(BudgetError::BudgetExhausted)
+    );
+}
+
+#[tokio::test]
+async fn carryover_expired_window_zero_spend_prior_credit_survives_reset() {
+    let (mgr, _tmp) = temp_manager();
+    // Spend $110 (above the base $100, consuming $10 of the prior $40
+    // credit): new credit = 40 + 100 — 110 = $30 (Req 2.5 — the exact
+    // remaining credit floored at zero).
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 11, 0, 1);
+    let key = persisted_carryover_key(&mgr, 100.0, 40.0, 110.0, start).await;
+    assert!(mgr.check_budget_at(&key, now).is_ok());
+    let stored = mgr.store.get_key_by_id(&key.id).unwrap().unwrap();
+    assert_eq!(stored.carryover_credit, 30.0);
+}
+
+#[tokio::test]
+async fn carryover_flag_off_expired_window_zeroes_credit() {
+    let (mgr, _tmp) = temp_manager();
+    // Flag-off parity of the carryover-aware reset: a legacy nonzero credit
+    // is zeroed at expiry; spend resets; the decision allows.
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 11, 0, 1);
+    // Persist a flag-off key (created without the flag) with a legacy
+    // nonzero credit and above-limit spend.
+    let created = mgr
+        .create_key(CreateKeyParams {
+            name: None,
+            budget_limit_usd: Some(10.0),
+            token_budget: None,
+            budget_window: Some(BudgetWindow::Daily),
+            requests_per_minute: None,
+            tokens_per_minute: None,
+            max_output_tokens: None,
+            model_access: None,
+            expires_in: None,
+            loop_detection: None,
+            priority: None,
+            budget_carryover: None,
+        })
+        .await
+        .unwrap();
+    mgr.store
+        .update_key(
+            &created.id,
+            &KeyUpdates {
+                current_spend_usd: Some(50.0),
+                carryover_credit: Some(25.0),
+                window_start: Some(Some(start)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let stored = mgr.store.get_key_by_id(&created.id).unwrap().unwrap();
+    let key = AuthenticatedKey {
+        id: stored.id,
+        name: None,
+        status: crate::virtual_keys::models::KeyStatus::Active,
+        budget_limit_usd: stored.budget_limit_usd,
+        token_budget: None,
+        budget_window: stored.budget_window.clone(),
+        current_spend_usd: stored.current_spend_usd,
+        current_tokens_used: 0,
+        window_start: stored.window_start,
+        requests_per_minute: None,
+        tokens_per_minute: None,
+        max_output_tokens: None,
+        model_access: None,
+        expires_at: None,
+        loop_detection: None,
+        priority: 0,
+        budget_carryover: stored.budget_carryover,
+        carryover_credit: stored.carryover_credit,
+    };
+    assert!(mgr.check_budget_at(&key, now).is_ok());
+    let stored = mgr.store.get_key_by_id(&key.id).unwrap().unwrap();
+    assert_eq!(stored.carryover_credit, 0.0);
+    assert_eq!(stored.current_spend_usd, 0.0);
+}
+
+#[test]
+fn carryover_lifetime_window_never_resets_credit() {
+    let (mgr, _tmp) = temp_manager();
+    // No budget window: the expired branch never runs; lifetime spend is
+    // enforced against the effective limit (Req 3.4).
+    let mut key = key_with(Some(100.0), None, None, 140.0, 0, Some(dt(2000, 1, 1, 0, 0)));
+    key.budget_carryover = true;
+    key.carryover_credit = 40.0;
+    assert_eq!(
+        mgr.check_budget_at(&key, dt(2024, 6, 1, 0, 0)),
+        Err(BudgetError::BudgetExhausted)
+    );
+}
+
+#[test]
+fn carryover_token_budget_unaffected() {
+    let (mgr, _tmp) = temp_manager();
+    // Token budgets never carry over (Req 2.6): the token comparison uses
+    // the plain limit, and an expired window resets tokens to zero.
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 11, 0, 1);
+    let mut key = key_with(Some(100.0), Some(1_000), Some(BudgetWindow::Daily), 0.0, 1_000, Some(start));
+    key.budget_carryover = true;
+    key.carryover_credit = 40.0;
+    // Expired window: tokens reset to zero locally — allowed despite the
+    // exhausted stored token count.
+    assert!(mgr.check_budget_at(&key, now).is_ok());
+}
+
+#[test]
+fn carryover_token_budget_uncharged_by_credit() {
+    let (mgr, _tmp) = temp_manager();
+    // Token budget exhausted inside the current window rejects regardless
+    // of carryover credit (tokens never carry, Req 2.6).
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 10, 12, 0);
+    let mut key = key_with(Some(100.0), Some(1_000), Some(BudgetWindow::Daily), 0.0, 1_000, Some(start));
+    key.budget_carryover = true;
+    key.carryover_credit = 40.0;
+    assert_eq!(
+        mgr.check_budget_at(&key, now),
+        Err(BudgetError::TokenBudgetExhausted)
+    );
+}
+
+#[test]
+fn carryover_store_failure_is_non_fatal() {
+    // Store failure decides with locally-reset spend (zero) + durable prior
+    // credit, no accrual (Req 3.4). Simulated with an unknown key id: the
+    // reset returns Ok(None) (unknown id / CAS lost), the same non-fatal
+    // branch.
+    let (mgr, _tmp) = temp_manager();
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 11, 0, 1);
+    let mut key = carryover_key_with(
+        Some(100.0),
+        40.0,
+        Some(BudgetWindow::Daily),
+        150.0,
+        Some(start),
+    );
+ // Unknown id: the reset's CAS/no-row path returns Ok(None); the
+ // decision honors the reset locally with the prior credit.
+ key.id = "no-such-key".to_string();
+ // Spend $150 was above the effective $140 pre-expiry, but the local
+ // reset zeroes it — allowed.
+ assert!(mgr.check_budget_at(&key, now).is_ok());
+}
+
+#[tokio::test]
+async fn carryover_cas_lost_decision_uses_durable_credit() {
+    let (mgr, _tmp) = temp_manager();
+    // Lost CAS: the durable row holds the winner's post-accrual state
+    // while the cached snapshot still carries the older (higher) credit.
+    // Durable: limit $100, credit $0 (winner's overspend floored it);
+    // snapshot: credit $40. The re-read must win: durable credit $0 ->
+    // effective $100, spend $0 (locally reset) is allowed.
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 11, 0, 1);
+    let key = persisted_carryover_key(&mgr, 100.0, 0.0, 150.0, start).await;
+    let mut stale = key.clone();
+    stale.carryover_credit = 40.0;
+    // Pre-seed the winner's committed post-reset state: anchor advanced
+    // to the store's wall-clock now (so the CAS on the re-read finds the
+    // window NOT expired -> Ok(None), lost), spend zeroed, credit floored
+    // to 0 by the prior window's overspend (150 >= effective $140).
+    mgr.store
+        .update_key(
+            &key.id,
+            &KeyUpdates {
+                current_spend_usd: Some(0.0),
+                carryover_credit: Some(0.0),
+                window_start: Some(Some(Utc::now())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // The wiring: the durable credit ($0) wins over the snapshot's $40.
+    assert_eq!(mgr.read_durable_credit(&key.id, 40.0), 0.0);
+    // End-to-end: expired snapshot -> reset runs -> CAS lost (durable
+    // anchor is current) -> decision re-reads durable credit $0.
+    assert!(mgr.check_budget_at(&stale, now).is_ok());
+    // The lost CAS must not re-accrue or mutate the winner's row.
+    let stored = mgr.store.get_key_by_id(&key.id).unwrap().unwrap();
+    assert_eq!(stored.carryover_credit, 0.0);
+    assert_eq!(stored.current_spend_usd, 0.0);
+}
+
+#[tokio::test]
+async fn carryover_cas_lost_unknown_key_falls_back_to_snapshot_credit() {
+    let (mgr, _tmp) = temp_manager();
+    // Unknown id: the read finds no row, so the snapshot credit is kept
+    // (the pre-existing non-fatal behavior of the Ok(None) path).
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 11, 0, 1);
+    let mut key = carryover_key_with(
+        Some(100.0),
+        40.0,
+        Some(BudgetWindow::Daily),
+        150.0,
+        Some(start),
+    );
+    key.id = "no-such-key".to_string();
+    assert_eq!(mgr.read_durable_credit(&key.id, 40.0), 40.0);
+    assert!(mgr.check_budget_at(&key, now).is_ok());
+}
+
+#[tokio::test]
+async fn carryover_store_err_clamps_snapshot_credit_and_stays_non_fatal() {
+    let (mgr, temp) = temp_manager();
+    // Force a REAL store error on the reset (not the Ok(None) path):
+    // corrupt the durable `budget_window` through a second SQLite
+    // connection (WAL allows concurrent writers). The store's
+    // window-string conversion then fails with InvalidData -> the reset
+    // returns Err -- the store-failure branch of the non-fatal contract.
+    let start = dt(2024, 3, 10, 1, 0);
+    let now = dt(2024, 3, 11, 0, 1);
+    let key = persisted_carryover_key(&mgr, 100.0, 250.0, 60.0, start).await;
+    let conn = rusqlite::Connection::open(temp.path()).unwrap();
+    conn.execute(
+        "UPDATE virtual_keys SET budget_window = 'bogus' WHERE id = ?1",
+        rusqlite::params![key.id],
+    )
+    .unwrap();
+    // Snapshot credit $250 exceeds the cap ($100 for limit $100); the
+    // Err path clamps it before deciding, so the decision is still
+    // allowed (locally-reset spend $0 < effective $200 cap) and --
+    // most importantly -- never over-allows past the cap. The
+    // un-clamped snapshot ($250) would have lifted the threshold to $350.
+    assert!(mgr.check_budget_at(&key, now).is_ok());
+    let conn = rusqlite::Connection::open(temp.path()).unwrap();
+    // Restore the window string so the durable-row read below works.
+    conn.execute(
+        "UPDATE virtual_keys SET budget_window = 'daily' WHERE id = ?1",
+        rusqlite::params![key.id],
+    )
+    .unwrap();
+    // Non-fatal contract: the durable row is untouched (spend and anchor
+    // stay; the reset never committed).
+    let stored = mgr.store.get_key_by_id(&key.id).unwrap().unwrap();
+    assert_eq!(stored.current_spend_usd, 60.0);
+    assert_eq!(stored.window_start, Some(start));
+}
+
+#[test]
+fn carryover_err_path_clamps_snapshot_credit_to_cap() {
+    // The Err path's defensive bound pinned on the decision inputs: the
+    // snapshot credit is clamped into
+    // [0, CARRYOVER_CAP_MULTIPLIER x limit - limit] before the threshold
+    // arithmetic, so a stale snapshot credit can never over-allow past
+    // the cap. (Directly exercised end-to-end in
+    // `carryover_store_err_clamps_snapshot_credit_and_stays_non_fatal`.)
+    assert_eq!(clamp_credit(250.0, 100.0), 100.0);
+    assert_eq!(clamp_credit(150.0, 100.0), 100.0);
+    assert_eq!(effective_limit(100.0, 250.0), 200.0);
+    assert_eq!(effective_limit(100.0, 150.0), 200.0);
+}
+// --- carryover arithmetic (budget-carryover task 1) ------------------------
+
+#[test]
+fn accrue_d3_example_base_case() {
+// Limit $100, spend $60, prior credit $0 — new credit $40.
+assert_eq!(accrue_credit(0.0, 100.0, 60.0), 40.0);
+}
+
     #[test]
-    fn no_limits_configured_always_ok() {
-        let (mgr, _tmp) = temp_manager();
-        let key = key_with(None, None, None, 1_000_000.0, 1_000_000, None);
-        assert!(mgr.check_budget_at(&key, Utc::now()).is_ok());
+    fn accrue_d3_example_credit_consumed_by_spend_above_limit() {
+        // Limit $100, prior credit $50, spend $130 — new credit $20:
+        // the $30 of spend above the base limit consumes credit.
+        assert_eq!(accrue_credit(50.0, 100.0, 130.0), 20.0);
+    }
+
+    #[test]
+    fn accrue_d3_example_overspend_floors_at_zero() {
+        // Limit $100, prior credit $50, spend $150 — new credit $0.
+        assert_eq!(accrue_credit(50.0, 100.0, 150.0), 0.0);
+    }
+
+    #[test]
+    fn accrue_d3_example_overspend_saturates_at_cap() {
+        // Frugal windows converge to the cap: prior credit + limit —
+        // spend above the cap clamps down to cap = 2×limit — limit.
+        assert_eq!(accrue_credit(0.0, 100.0, 0.0), 100.0);
+        assert_eq!(accrue_credit(90.0, 100.0, 0.0), 100.0);
+    }
+
+    #[test]
+    fn accrue_cap_convergence_over_repeated_frugal_windows() {
+        // Limit $100, spend $0 each window: credit grows 0 — 100 — 100—
+        // and never exceeds cap = $100 (effective $200).
+        let mut credit = 0.0;
+        for _ in 0..50 {
+            credit = accrue_credit(credit, 100.0, 0.0);
+            assert!(credit <= 100.0);
+        }
+        assert_eq!(credit, 100.0);
+    }
+
+    #[test]
+    fn accrue_no_negative_credit_or_debt_persists() {
+        // Spend at/above limit + credit floors at zero.
+        assert_eq!(accrue_credit(20.0, 100.0, 100.0), 20.0);
+        assert_eq!(accrue_credit(20.0, 100.0, 120.0), 0.0);
+        assert_eq!(accrue_credit(0.0, 100.0, 200.0), 0.0);
+    }
+
+    #[test]
+    fn clamp_credit_bounds() {
+        // Mid-range passes through; negative and NaN normalize to 0;
+        // values above the cap clamp down to cap; invalid limit — 0.
+        assert_eq!(clamp_credit(40.0, 100.0), 40.0);
+        assert_eq!(clamp_credit(-5.0, 100.0), 0.0);
+        assert_eq!(clamp_credit(f64::NAN, 100.0), 0.0);
+        assert_eq!(clamp_credit(150.0, 100.0), 100.0);
+        assert_eq!(clamp_credit(f64::INFINITY, 100.0), 100.0);
+        assert_eq!(clamp_credit(150.0, -100.0), 0.0);
+        assert_eq!(clamp_credit(150.0, f64::NAN), 0.0);
+        // Zero-limit key: cap is zero, so any credit clamps to zero.
+        assert_eq!(clamp_credit(0.0, 0.0), 0.0);
+        assert_eq!(clamp_credit(40.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn clamp_credit_limit_change_lowers_credit() {
+        // Credit $80, limit lowered $100 — $50: credit clamps to the new
+        // cap of $50 in the same update transaction.
+        assert_eq!(clamp_credit(80.0, 50.0), 50.0);
+        // Raising the limit never grows credit.
+        assert_eq!(clamp_credit(80.0, 200.0), 80.0);
+    }
+
+    #[test]
+    fn effective_limit_adds_clamped_credit() {
+        assert_eq!(effective_limit(100.0, 40.0), 140.0);
+        // Credit above cap (stale after a limit drop) is clamped first.
+        assert_eq!(effective_limit(50.0, 80.0), 100.0);
+        assert_eq!(effective_limit(100.0, 150.0), 200.0);
+        // Zero credit — base limit; negative/NaN credit — base limit.
+        assert_eq!(effective_limit(100.0, 0.0), 100.0);
+        assert_eq!(effective_limit(100.0, -5.0), 100.0);
+        assert_eq!(effective_limit(100.0, f64::NAN), 100.0);
+    }
+
+    #[test]
+    fn accrue_and_clamp_defensive_inputs() {
+        // Non-finite / negative limit — zero-limit behavior: return 0.0.
+        assert_eq!(accrue_credit(40.0, f64::NAN, 10.0), 0.0);
+        assert_eq!(accrue_credit(40.0, f64::INFINITY, 10.0), 0.0);
+        assert_eq!(accrue_credit(40.0, f64::NEG_INFINITY, 10.0), 0.0);
+        assert_eq!(accrue_credit(40.0, -100.0, 10.0), 0.0);
+        // NaN credit / spend are treated as zero.
+        assert_eq!(accrue_credit(f64::NAN, 100.0, 60.0), 40.0);
+        assert_eq!(accrue_credit(0.0, 100.0, f64::NAN), 100.0);
+        // Infinite credit saturates at the cap; infinite spend floors at 0.
+        assert_eq!(accrue_credit(f64::INFINITY, 100.0, 0.0), 100.0);
+        assert_eq!(accrue_credit(40.0, 100.0, f64::INFINITY), 0.0);
+        // Zero limit: cap 0, credit 0.
+        assert_eq!(accrue_credit(40.0, 0.0, 0.0), 0.0);
+        assert_eq!(effective_limit(f64::NAN, 40.0), 0.0);
+        assert_eq!(effective_limit(-100.0, 40.0), 0.0);
+        // All outputs are finite — no NaN ever escapes.
+        assert!(accrue_credit(f64::NAN, f64::NAN, f64::NAN).is_finite());
+        assert!(accrue_credit(f64::INFINITY, 100.0, f64::INFINITY).is_finite());
+    }
+
+    #[test]
+    fn accrue_d3_partial_example_carrying_credit_forward() {
+        // Req 2.1 continuation: credit $40 carries into the next window;
+        // spending only the base $100 leaves credit intact.
+        let credit = accrue_credit(40.0, 100.0, 100.0);
+        assert_eq!(credit, 40.0);
+        // Effective budget after that accrual: limit + credit.
+        assert_eq!(effective_limit(100.0, credit), 140.0);
     }
 
     // === Property-based tests (task 5.2) =====================================
@@ -554,6 +1300,41 @@ mod tests {
                 mgr.check_budget_at(&key, now),
                 Err(BudgetError::BudgetExhausted)
             );
+        }
+
+        // Feature: budget-carryover, Property 10: Accrual Monotonicity & Bounds
+        // For valid inputs (limit, prior_spend, prior_credit all finite and
+        // non-negative), accrue_credit is monotone non-decreasing in limit
+        // and in prior_credit, and always bounded within
+        // [0, 2*limit - limit]. IEEE round-to-nearest preserves both
+        // monotonicities: the unclamped sum moves monotonically with each
+        // operand and the cap moves monotonically with the limit.
+        // Validates: Requirements 2.1, 2.3
+        #[test]
+        fn prop10_carryover_accrual_monotone_and_bounded(
+            prior_credit in 0.0f64..=1000.0,
+            limit in 0.0f64..=1000.0,
+            prior_spend in 0.0f64..=2000.0,
+            limit_bump in 0.0f64..=500.0,
+            credit_bump in 0.0f64..=500.0,
+        ) {
+            let base = accrue_credit(prior_credit, limit, prior_spend);
+            let cap = CARRYOVER_CAP_MULTIPLIER * limit - limit;
+
+            // Bounds for valid inputs: credit in [0, cap] (Req 2.1/2.3);
+            // a zero limit means a zero cap and therefore zero credit.
+            prop_assert!(base >= 0.0);
+            prop_assert!(base <= cap);
+
+            // Monotone non-decreasing in limit, still within the raised cap.
+            let raised_limit = accrue_credit(prior_credit, limit + limit_bump, prior_spend);
+            prop_assert!(raised_limit >= base);
+            prop_assert!(raised_limit <= CARRYOVER_CAP_MULTIPLIER * (limit + limit_bump) - (limit + limit_bump));
+
+            // Monotone non-decreasing in prior_credit, within the same cap.
+            let raised_credit = accrue_credit(prior_credit + credit_bump, limit, prior_spend);
+            prop_assert!(raised_credit >= base);
+            prop_assert!(raised_credit <= cap);
         }
     }
 }

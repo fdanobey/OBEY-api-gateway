@@ -103,11 +103,13 @@ mod tests {
  requests_per_minute: None,
  tokens_per_minute: None,
  max_output_tokens: None,
- model_access,
-        expires_at: None,
-        loop_detection: None,
-        priority: 0,
-    }
+    model_access,
+    expires_at: None,
+    loop_detection: None,
+    priority: 0,
+    budget_carryover: false,
+    carryover_credit: 0.0,
+}
 }
 
     fn manager() -> (VirtualKeyManager, tempfile::NamedTempFile) {

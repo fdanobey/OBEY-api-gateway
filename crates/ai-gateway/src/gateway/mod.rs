@@ -34,6 +34,22 @@ use crate::prompt_library::{build_prompt_library, PromptLibrary};
 use crate::responses::ResponsesStore;
 use crate::router::router::Router as RequestRouter;
 use crate::structured_output::StructuredOutputEngine;
+use crate::stream_journal::{ResumeBounds, StreamJournal};
+
+/// Map `StreamingConfig::resume` (defaulting when the `streaming` section is
+/// absent) into the journal's hot-reloadable bounds.
+fn resume_bounds_from_config(streaming: Option<&crate::config::StreamingConfig>) -> ResumeBounds {
+    let resume = streaming
+        .map(|s| &s.resume)
+        .cloned()
+        .unwrap_or_default();
+    ResumeBounds {
+        enabled: resume.enabled,
+        ttl: std::time::Duration::from_secs(resume.resume_ttl_seconds),
+        max_bytes_per_stream: resume.resume_max_bytes_per_stream,
+    }
+}
+
 use crate::virtual_keys::VirtualKeyManager;
 use crate::webhooks::alerts::ScopeRef;
 use crate::webhooks::ledger::WebhookLedgerStore;
@@ -175,9 +191,32 @@ pub deprecation_scanner: Arc<crate::model_deprecations::scanner::ModelMetadataSc
     /// span emission runs at the request-completion seams in
     /// `handlers.rs` via `telemetry_seam`.
     pub telemetry_exporter: TelemetryExporter,
-    /// Cheap lock-free telemetry snapshot (enabled flag + sampler
-    /// + content-capture settings) read per request completion.
-    pub telemetry_snapshot: Arc<telemetry_seam::TelemetrySnapshot>,
+/// Cheap lock-free telemetry snapshot (enabled flag + sampler
+/// + content-capture settings) read per request completion.
+pub telemetry_snapshot: Arc<telemetry_seam::TelemetrySnapshot>,
+/// Stream-journal registry (streaming-resume spec, Task 1): bounded
+/// write-before-send event log backing stream resume. Constructed with
+/// default [`ResumeBounds`] until Task 3's `streaming.resume` config lands;
+/// a later task wires the real config and hot-reload (`update_bounds`).
+    /// The TTL reaper interval task is spawned in
+    /// [`GatewayServer::start_with_shutdown`], never in `new`, so construction
+    /// stays test-safe.
+    pub stream_journal: Arc<StreamJournal>,
+ /// Config-change safety net store handle
+/// (config-change-safety-net, Task 3): opened at startup via the
+/// sibling placement rule; an open failure degrades to an in-memory
+/// sentinel (warn logged) instead of blocking the boot. Startup
+/// reconcile runs in `new` — captures a startup snapshot when the
+/// on-disk hash differs from the last applied one.
+pub config_history: Arc<crate::config_history::HistoryStore>,
+/// True when the config-history store could NOT be opened on disk and
+/// the gateway is running on the in-memory fallback
+/// (config-change-safety-net remediation). Immutable after
+/// construction — a plain bool read needs no lock. When true the
+/// capture seams no-op (no writes to a store that vanishes on
+/// restart) and the history admin endpoints report `enabled: false`
+/// instead of phantom in-memory rows.
+pub config_history_degraded: bool,
 }
 
 /// Core HTTP server wrapping Axum with middleware and integrated components.
@@ -196,11 +235,17 @@ const COPILOT_HTTP_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// HTTP client for Copilot OAuth legs (device flow, token exchange,
 /// catalog fetch) with explicit connect + total timeouts.
 fn copilot_oauth_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(COPILOT_HTTP_CONNECT_TIMEOUT)
-        .timeout(COPILOT_HTTP_TOTAL_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+ reqwest::Client::builder()
+ .connect_timeout(COPILOT_HTTP_CONNECT_TIMEOUT)
+ .timeout(COPILOT_HTTP_TOTAL_TIMEOUT)
+ .build()
+ .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Stream-journal reaper cadence (streaming-resume Task 1): half the TTL,
+/// clamped to at least 1 s so a tiny TTL cannot spin the loop.
+fn reaper_interval(ttl: std::time::Duration) -> std::time::Duration {
+ std::time::Duration::max(ttl / 2, std::time::Duration::from_secs(1))
 }
 
 impl GatewayServer {
@@ -280,12 +325,38 @@ impl GatewayServer {
                         error = %error,
                         "Failed to open webhooks ledger; budget-alert delivery starts degraded"
                     );
-                    // Degraded sentinel: an in-memory ledger that never lands on
-                    // disk. Evaluation still runs (Req 1.1) but event history
-                    // degrades to the warn log only.
-                    degraded_webhooks(config_arc.clone()).await
-                }
-            };
+            // Degraded sentinel: an in-memory ledger that never lands on
+            // disk. Evaluation still runs (Req 1.1) but event history
+            // degrades to the warn log only.
+            degraded_webhooks(config_arc.clone()).await
+        }
+    };
+// --- Config history store (config-change-safety-net, Task 3) ---
+// `config_history.db` follows the sibling placement rule of
+// `budgets.db`. An open failure is non-fatal — the safety net is
+// observability, not a safety control — so the gateway starts with
+// history degraded (in-memory sentinel, warn logged) instead of
+// refusing to boot. Unlike the old silent `open_or_in_memory` swap,
+// the degradation is now VISIBLE: `config_history_degraded` is latched
+// onto the AppState so the capture seams skip the phantom store and
+// the admin endpoints answer with the disabled shapes (no
+// captures-then-vanish-on-restart availability lie, no phantom reads).
+let config_history_path = config_history_db_path(&config.logging.database_path);
+let (config_history, config_history_degraded) =
+match crate::config_history::HistoryStore::new(&config_history_path) {
+Ok(store) => (Arc::new(store), false),
+Err(error) => {
+tracing::warn!(
+path = %config_history_path.display(),
+error = %error,
+"config history degraded: store open failed, continuing with an in-memory store"
+);
+(
+Arc::new(crate::config_history::HistoryStore::new_in_memory()),
+true,
+)
+}
+};
         let compression_events = Arc::new(crate::dashboard::CompressionEventHub::new());
         let memory_events = Arc::new(crate::dashboard::MemoryEventHub::new());
         // Filled right after AppState exists: the routed consolidation
@@ -722,12 +793,25 @@ let usage_anomaly_alert_state = Arc::new(
             let manager_for_seed = virtual_key_manager.clone();
 let logs_db_path = config.logging.database_path.clone();
             tokio::spawn(async move {
-                match manager_for_seed.all_key_budget_states().await {
-                    Ok(states) => {
-                    for state in states {
-                            let Some(limit) = state.budget_limit_usd else {
-                                continue;
-                            };
+match manager_for_seed.all_key_budget_states().await {
+Ok(states) => {
+for state in states {
+let Some(limit) = state.budget_limit_usd else {
+continue;
+};
+// budget-carryover (Req 4.3): seed fired state against the
+// effective limit (base + credit) for carryover keys so a
+// restart never re-announces a threshold that already fired
+// against the effective budget; flag-off keys keep the base
+// limit (pre-feature seeding).
+let limit = if state.budget_carryover {
+crate::virtual_keys::budget::effective_limit(
+limit,
+state.carryover_credit,
+)
+} else {
+limit
+};
 let anchor = state.window_start.map(|ws| ws.timestamp()).unwrap_or(0);
 // Spend-pace-forecasting Component 4: same
 // conservatively-derived window-pace seed as the
@@ -899,10 +983,23 @@ anchor,
             performance_alert_state,
             usage_anomaly_alert_state,
             webhook_notifier,
-            telemetry_exporter: telemetry_exporter.clone(),
-            telemetry_snapshot: telemetry_snapshot.clone(),
-        };
-        let _ = memory_dispatch_cell.set(memory_dispatch::InternalDispatchContext::from_state(&state));
+        telemetry_exporter: telemetry_exporter.clone(),
+        telemetry_snapshot: telemetry_snapshot.clone(),
+        // streaming-resume Task 6 (design Component 5): build the journal
+        // from `streaming.resume` so startup honors the configured bounds
+        // (enabled flag, TTL, per-stream byte cap). An absent `streaming`
+        // section falls back to `ResumeBounds::default()`.
+        stream_journal: Arc::new(StreamJournal::new(resume_bounds_from_config(
+            config.streaming.as_ref(),
+        ))),
+ config_history: config_history.clone(),
+config_history_degraded,
+};
+// streaming-resume Task 11 (Req 9): attach the metrics hook so journal
+// open/record/replay/evict/reap advance the stream_resume_* counters
+// and the live-entries gauge (default no-op until wired here).
+state.stream_journal.set_metrics(state.metrics.clone());
+let _ = memory_dispatch_cell.set(memory_dispatch::InternalDispatchContext::from_state(&state));
 
         // Initial telemetry apply (Req 9 startup state): the config
         // values are cloned out (no lock is held across the await) and
@@ -930,19 +1027,99 @@ anchor,
         // resumed, never silently dropped. Runs only when the
         // subsystem is active; non-fatal on error (a warn is logged
         // and the rows stay as they are until the next restart).
-        if !state.config.read().await.webhooks.endpoints.is_empty() {
-            let ledger = state.webhook_ledger.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = ledger.park_unfinished_chains() {
-                    tracing::warn!(error = %error, "webhooks ledger: startup park failed");
+    if !state.config.read().await.webhooks.endpoints.is_empty() {
+        let ledger = state.webhook_ledger.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = ledger.park_unfinished_chains() {
+                tracing::warn!(error = %error, "webhooks ledger: startup park failed");
+            }
+        })
+        .await
+        .ok();
+    }
+
+ // Startup config-history reconcile (config-change-safety-net,
+// Task 3): compare the on-disk config file's sha256 with the last
+// applied hash; when they differ (or no snapshot exists yet)
+// capture a startup snapshot of the on-disk bytes, then record
+// the applied hash — `GatewayServer::new` IS the startup apply
+// point. Skipped when history is disabled (max_snapshots = 0), when
+// the store is DEGRADED (in-memory fallback — capturing into a
+// store that vanishes on restart would be an availability lie), or
+// the on-disk file cannot be read; every store error is
+// log-and-continue (the safety net never blocks the boot).
+{
+ let max_snapshots = state.config.read().await.config_history.max_snapshots;
+ if max_snapshots > 0 && !state.config_history_degraded {
+ let config_history = state.config_history.clone();
+ let config_file_path = state.config_path.as_ref().clone();
+ let config_file_path_str = config_file_path.display().to_string();
+ let live_config = state.config.read().await.clone();
+            let reconcile = tokio::task::spawn_blocking(move || {
+                let pre_bytes = match std::fs::read(&config_file_path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %config_file_path.display(),
+                            error = %error,
+                            "config history: startup reconcile skipped (config file unreadable)"
+                        );
+                        return;
+                    }
+                };
+                let hash = {
+                    use sha2::Digest;
+                    let mut hasher = sha2::Sha256::new();
+                    hasher.update(&pre_bytes);
+                    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+                };
+                match config_history.latest_applied_hash() {
+                    Ok(Some(applied)) if applied == hash => {}
+                    Ok(_) => {
+                        if let Ok(parsed) = serde_yaml::from_slice::<crate::config::Config>(&pre_bytes)
+                        {
+                            let summary = crate::config_history::diff::diff_configs(
+                                &crate::config_history::diff::redact_form(&parsed),
+                                &crate::config_history::diff::redact_form(&live_config),
+                            );
+ if let Err(error) = config_history.capture(
+ &pre_bytes,
+ crate::config_history::SnapshotSource::Startup,
+ summary,
+ None,
+ max_snapshots,
+ &config_file_path_str,
+ ) {
+                                tracing::warn!(
+                                    error = %error,
+                                    "config history: startup snapshot capture failed"
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "config history: startup reconcile failed (applied hash unreadable)"
+                        );
+                    }
+                }
+                if let Err(error) = config_history.record_applied_hash(&hash) {
+                    tracing::warn!(
+                        error = %error,
+                        "config history: recording applied hash failed"
+                    );
                 }
             })
-            .await
-            .ok();
+            .await;
+            if let Err(error) = reconcile {
+                tracing::warn!(error = %error, "config history: startup reconcile task failed");
+            }
         }
-
-        Ok(Self { state })
     }
+
+    Ok(Self { state })
+}
 
     /// Build the Axum router with all middleware layers.
     pub fn build_router(&self) -> Router {
@@ -959,9 +1136,16 @@ anchor,
         // --- OpenAI API routes (Req 2.1-2.12) ---
         use handlers::*;
 
-        let api_routes = Router::new()
-            // Chat completions — streaming & non-streaming (Req 2.1)
-            .route("/v1/chat/completions", post(chat_completions))
+ let api_routes = Router::new()
+ // Chat completions — streaming & non-streaming (Req 2.1)
+ .route("/v1/chat/completions", post(chat_completions))
+ // Chat stream resume — reconnect replay (streaming-resume Task 7,
+ // design Component 4, Req 5): mounted inside the same virtual-key
+ // auth layer as POST /v1/chat/completions (owner scoping, Req 9.4).
+ .route(
+ "/v1/chat/completions/{id}/events",
+ get(resume_chat_events),
+ )
             // Legacy completions (Req 2.2)
             .route("/v1/completions", post(completions))
             // Embeddings (Req 2.3)
@@ -1042,23 +1226,43 @@ anchor,
                 "/v1/fine_tuning/jobs/{fine_tuning_id}/events",
                 get(list_fine_tuning_events),
             )
-            // Responses API (Req: responses-api-front-door)
-            .route("/v1/responses", post(responses_create).get(responses_list))
-            .route(
-                "/v1/responses/{response_id}",
-                get(responses_get).delete(responses_delete),
-            )
-            .route(
-                "/v1/responses/{response_id}/input_items",
-                get(responses_input_items),
-            )
-            // Anthropic Messages front door (Req: anthropic-messages-front-door).
-            // Path-only matching: query strings like `?beta=true` still hit
-            // the route (axum default); `anthropic-version` handling lives in
-            // the handler. `/v1/messages/count_tokens` must be registered
-            // BEFORE `/v1/messages` so it is not shadowed.
-            .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
-            .route("/v1/messages", post(anthropic_create));
+// Responses API (Req: responses-api-front-door)
+.route("/v1/responses", post(responses_create).get(responses_list))
+.route(
+"/v1/responses/{response_id}",
+get(responses_get).delete(responses_delete),
+)
+.route(
+"/v1/responses/{response_id}/input_items",
+get(responses_input_items),
+)
+// Anthropic Messages front door (Req: anthropic-messages-front-door).
+// Path-only matching: query strings like `?beta=true` still hit
+// the route (axum default); `anthropic-version` handling lives in
+// the handler. `/v1/messages/count_tokens` must be registered
+// BEFORE `/v1/messages` so it is not shadowed.
+.route("/v1/messages/count_tokens", post(anthropic_count_tokens))
+.route("/v1/messages", post(anthropic_create))
+// Anthropic message stream resume — reconnect replay (streaming-resume
+// Task 10, design Component 4, Req 6): mounted inside the same
+// virtual-key auth layer as POST /v1/messages (owner scoping, Req 9.4).
+.route(
+"/v1/messages/{msg_id}/events",
+get(resume_anthropic_events),
+)
+// Gemini front door (Req: gemini-native-front-door). One param route:
+// matchit normalizes `{model}` and `{model_action}` to the same segment,
+// so GET (single model get) and POST (action: `model:generateContent`,
+// split on the LAST ':' in the 9b handler) share one registration and
+// neither can shadow the other. Path-only matching: `?alt=sse` and
+// `?key=...` still hit the route; `alt` is parsed by the handler, `key`
+// is structurally never a credential (Req 9.3). The listing route
+// (`GET /v1beta/models`) is a distinct static path and unaffected.
+.route(
+"/v1beta/models/{model_action}",
+get(gemini_get_model).post(gemini_generate_content),
+)
+.route("/v1beta/models", get(gemini_list_models));
 
         let api_routes =
             api_routes.layer(crate::loop_detection::middleware::LoopDetectorLayer::new(
@@ -1324,16 +1528,31 @@ anchor,
         let logger = self.state.logger.clone();
         let metrics = self.state.metrics.clone();
 
- // Sweep expired prompt-cache sticky entries every 60s (lazy
- // eviction already covers lookups; this bounds memory growth).
- let sticky_router = self.state.router.clone();
- tokio::spawn(async move {
- let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
- loop {
- interval.tick().await;
- sticky_router.evict_expired_sticky_entries();
- }
- });
+        // Sweep expired prompt-cache sticky entries every 60s (lazy
+        // eviction already covers lookups; this bounds memory growth).
+        let sticky_router = self.state.router.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                sticky_router.evict_expired_sticky_entries();
+            }
+        });
+
+        // Stream-journal TTL reaper (streaming-resume Task 1): interval
+        // of ttl/2 clamped to >= 1 s, re-read per tick so hot-reloaded
+        // bounds change the cadence without a restart. Follows the same
+        // background-task idiom as the sticky sweeper above.
+        let stream_journal = self.state.stream_journal.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(reaper_interval(stream_journal.ttl()));
+            loop {
+                interval.tick().await;
+                interval = tokio::time::interval(reaper_interval(stream_journal.ttl()));
+                stream_journal.sweep();
+            }
+        });
 
  // Shared shutdown fan-out (model-deprecation-alerts, Task 7): one
  // bridge task owns the user shutdown future and signals every
@@ -1643,6 +1862,18 @@ fn webhooks_db_path(logging_database_path: &str) -> std::path::PathBuf {
         .join("webhooks.db")
 }
 
+/// Resolve the `config_history.db` path as a sibling of the logs
+/// database — the same placement rule as `budgets.db` /
+/// `webhooks.db` (config-change-safety-net, Task 3).
+fn config_history_db_path(logging_database_path: &str) -> std::path::PathBuf {
+    let logging_path = std::path::Path::new(logging_database_path);
+    logging_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("config_history.db")
+}
+
 /// Degraded webhooks sentinel (budget-alerts-unified-webhooks,
 /// design Error Handling 3): an in-memory ledger plus a notifier
 /// built over it. Used when the on-disk ledger or the delivery
@@ -1788,11 +2019,16 @@ async fn warn_prompt_library_reload_failure(
 }
 
 pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
-    let loop_detection = new_config.loop_detection.clone();
-    let compression = new_config.compression.clone();
-    let smart_routing = new_config.smart_routing.clone();
-    let requested_memory = new_config.memory.clone();
-    let requested_prompt_library = new_config.prompt_library.clone();
+ let loop_detection = new_config.loop_detection.clone();
+ let compression = new_config.compression.clone();
+ let smart_routing = new_config.smart_routing.clone();
+ let requested_memory = new_config.memory.clone();
+ let requested_prompt_library = new_config.prompt_library.clone();
+ // Config-history safety net (config-change-safety-net, Task 4): read
+ // the old retention limit BEFORE the publish swap so a shrink can be
+ // pruned after the new config goes live. Cloned out under the read
+ // lock — never held across an await.
+ let previous_max_snapshots = state.config.read().await.config_history.max_snapshots;
     let current_memory_snapshot = state.memory_system.read().await.clone();
     let current_memory_config = match &current_memory_snapshot {
         Some(system) => Some(system.config.read().await.clone()),
@@ -1824,10 +2060,30 @@ pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
         return;
     }
 
-    {
-        let mut cfg = state.config.write().await;
-        *cfg = new_config;
-    }
+// Config-history safety net (config-change-safety-net, Task 4):
+// post-apply prune-on-shrink — when the NEW max_snapshots is smaller
+// (but non-zero) than the old one, trim the store to the new limit
+// right away instead of waiting for the next capture to evict. Runs
+// on the blocking pool (the store is sync-only) AFTER the write guard
+// is dropped — no config lock is ever held across the await; failures
+// log and never fail the reload. `0` keeps rows: disabling stops new
+// captures but preserves existing rollback points.
+let new_max_snapshots = {
+ let mut cfg = state.config.write().await;
+ *cfg = new_config;
+ cfg.config_history.max_snapshots
+};
+if new_max_snapshots > 0 && new_max_snapshots < previous_max_snapshots {
+ let store = state.config_history.clone();
+ let prune = tokio::task::spawn_blocking(move || {
+ if let Err(error) = store.prune_to(new_max_snapshots) {
+ tracing::warn!(error = %error, "config history: prune-on-shrink failed");
+ }
+ });
+ if prune.await.is_err() {
+ tracing::warn!("config history: prune task failed");
+ }
+}
     // Republish the lock-free per-request limits so the body ceiling and the
     // global deadline track the new config without any request needing to take
     // the config lock.
@@ -1877,6 +2133,16 @@ pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
             max_request_size_bytes = state.runtime_limits.max_request_size_bytes(),
             "Per-request limits republished after config reload"
         );
+        // streaming-resume Task 6 (design Component 5, hot-reload rule):
+        // re-apply the resume bounds WITHOUT clearing live entries —
+        // journal entries are in-flight request output (request-scoped
+        // runtime state), not config-derived provider health state, so
+        // clearing them would break resume mid-reconnect. `update_bounds`
+        // only affects future `open`s; live entries finish under the
+        // bounds they were opened with.
+        state
+            .stream_journal
+            .update_bounds(resume_bounds_from_config(cfg.streaming.as_ref()));
     }
     // OTLP trace export (opentelemetry-trace-export spec, Req 9.1):
     // re-apply the exporter and refresh the hot-path snapshot. Config
@@ -2409,6 +2675,7 @@ mod tests {
             model_deprecations: Default::default(),
             performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
         }
     }
 
@@ -2422,32 +2689,105 @@ mod tests {
         assert!(Arc::strong_count(&server.state.compression_events) >= 2);
     }
 
-    #[tokio::test]
-    async fn anthropic_routes_reject_missing_version_header() {
-        // Route registration + Req 4.1 enforcement: POST /v1/messages (with a
-        // query string — path-only matching) and /v1/messages/count_tokens
-        // must exist and return a 400 invalid_request_error Anthropic body
-        // when anthropic-version is missing.
-        let server = GatewayServer::new(minimal_config(), None).await.unwrap();
-        let app = server.build_router();
+#[tokio::test]
+async fn anthropic_routes_reject_missing_version_header() {
+// Route registration + Req 4.1 enforcement: POST /v1/messages (with a
+// query string — path-only matching) and /v1/messages/count_tokens
+// must exist and return a 400 invalid_request_error Anthropic body
+// when anthropic-version is missing.
+let server = GatewayServer::new(minimal_config(), None).await.unwrap();
+let app = server.build_router();
 
-        for uri in ["/v1/messages?beta=true", "/v1/messages/count_tokens"] {
-            let request = Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header("content-type", "application/json")
-                .body(Body::from("{}"))
-                .unwrap();
-            let response = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
-            let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
-                .await
-                .unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(json["type"], "error", "{uri}");
-            assert_eq!(json["error"]["type"], "invalid_request_error", "{uri}");
-        }
-    }
+for uri in ["/v1/messages?beta=true", "/v1/messages/count_tokens"] {
+let request = Request::builder()
+.method("POST")
+.uri(uri)
+.header("content-type", "application/json")
+.body(Body::from("{}"))
+.unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+.await
+.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert_eq!(json["type"], "error", "{uri}");
+assert_eq!(json["error"]["type"], "invalid_request_error", "{uri}");
+}
+}
+
+/// Gemini front door route registration (gemini-native-front-door 9a):
+/// the listing and single-model GET routes must not be shadowed by the
+/// action route, and the action route must capture
+/// `model:generateContent` (with query strings still hitting the route —
+/// path-only matching). POST actions run the real 9b handler family:
+/// an unknown model returns the 404 Gemini envelope (NOT_FOUND).
+#[tokio::test]
+async fn gemini_front_door_routes_are_registered_and_not_shadowed() {
+let server = GatewayServer::new(minimal_config(), None).await.unwrap();
+let app = server.build_router();
+
+// Listing: distinct static route, must resolve (not 404/405) — and now
+// serves the Gemini listing (task 10).
+let request = Request::get("/v1beta/models").body(Body::empty()).unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+ .await
+ .unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert!(
+ json["models"].as_array().is_some_and(|a| !a.is_empty()),
+ "listing must carry model entries"
+);
+
+// Single-model GET: must resolve on the param route, not 404 (unknown
+// model now yields the Gemini 404 envelope, not a routing 404).
+let request = Request::get("/v1beta/models/gemini-2.5-pro")
+ .body(Body::empty())
+ .unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+// POST action route: `model:generateContent` captured (query string
+// variants still hit the same route — path-only matching); the 9b
+// handler answers with the Gemini 404 envelope for the unknown model.
+for uri in [
+"/v1beta/models/gemini-2.5-pro:generateContent",
+"/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+"/v1beta/models/gemini-2.5-pro:countTokens",
+// A model containing ':' splits on the LAST ':' in the 9b handler;
+// routing must still capture the whole segment.
+"/v1beta/models/custom:model:generateContent",
+] {
+let request = Request::builder()
+.method("POST")
+.uri(uri)
+.body(Body::from("{}"))
+.unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+.await
+.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert_eq!(json["error"]["code"], 404, "{uri}");
+assert_eq!(json["error"]["status"], "NOT_FOUND", "{uri}");
+}
+
+// Cross-method discipline: GET on the action path goes to the model-get
+// handler (same param segment — the model segment before the last ':'
+// resolves/404s as a model id), POST on the listing path is a 405 —
+// neither 404s, proving both registrations are live.
+let request = Request::get("/v1beta/models/gemini-2.5-pro:generateContent")
+ .body(Body::empty())
+ .unwrap();
+let response = app.clone().oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::NOT_FOUND);
+let request = Request::post("/v1beta/models").body(Body::from("{}")).unwrap();
+let response = app.oneshot(request).await.unwrap();
+assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
 
     #[tokio::test]
     async fn api_hello_head_returns_200_empty() {
@@ -3465,6 +3805,7 @@ mod tests {
         model_deprecations: Default::default(),
         performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
     };
 
     let server = GatewayServer::new(cfg, None).await.unwrap();
@@ -4079,6 +4420,7 @@ mod tests {
         model_deprecations: Default::default(),
         performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
     };
 
     // Write new config to disk

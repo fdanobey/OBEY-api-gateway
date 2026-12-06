@@ -248,6 +248,7 @@ fn key_params_defaults() -> CreateKeyParams {
         expires_in: None,
         loop_detection: None,
         priority: None,
+        budget_carryover: None,
     }
 }
 
@@ -957,9 +958,7 @@ async fn catch_up_boundary_evaluates_minus7_and_drops_minus8() {
     // `newest_due - 7` (the window's oldest day: evaluated), KEY_SPEND
     // spikes on `newest_due - 8` (outside: never evaluated). Each
     // day's own 7-day baseline is quiet 2/day, so ONLY the boundary
-    // decides which fires. The minus8 rows reach 15 days back, beyond
-    // the 9-day `usage_since` window `wait_for_commit` polls, so the
-    // writer is trusted via one bounded wait on the newer rows only.
+    // decides which fires.
     for (day, key, tag) in [
         (minus7, KEY_CATCHUP, "boundary-in"),
         (minus8, KEY_SPEND, "boundary-out"),
@@ -982,12 +981,18 @@ async fn catch_up_boundary_evaluates_minus7_and_drops_minus8() {
         }
         log_key_day(&server, key, day, 20, 12, 0, 5.02, 0, 200, Some(MODEL), tag);
     }
-    // The minus8 block reaches 15 days back, beyond the 9-day
-    // `usage_since` window `wait_for_commit` polls, so the writer
-    // is drained deterministically instead (flush checkpoints the
-    // WAL after every queued entry lands).
     server.state.logger.flush();
-    wait_for_commit(&server, 34).await;
+    let earliest_fixture_day = minus8 - Duration::days(7);
+    let committed = server.state.logger.usage_since(
+        PROVIDER,
+        MODEL,
+        earliest_fixture_day.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+    );
+    assert_eq!(
+        committed.map(|(count, _)| count),
+        Some(68),
+        "both boundary fixture blocks committed"
+    );
 
     // One cycle with NO prior state: the whole 8-day window
     // `[newest_due - 7, newest_due]` is evaluated oldest-first.

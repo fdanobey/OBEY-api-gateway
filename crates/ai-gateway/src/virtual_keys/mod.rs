@@ -48,7 +48,7 @@ pub use rate_limiter::RetryAfterSeconds;
 pub use rate_limiter::{PerKeyRateLimiter, RateLimitError};
 #[allow(unused_imports)]
 pub use store::KeyUpdates;
-pub use store::{KeyStore, KeyStoreError, StoredVirtualKey};
+pub use store::{CarryoverResetOutcome, KeyStore, KeyStoreError, StoredVirtualKey};
 pub use usage::{compute_cost, UsageTracker};
 
 // --- Key generation / validation constants -----------------------------------
@@ -176,6 +176,8 @@ impl VirtualKeyManager {
             last_used_at: None,
             request_count: 0,
             priority: params.priority.unwrap_or(0),
+            budget_carryover: params.budget_carryover.unwrap_or(false),
+            carryover_credit: 0.0,
         };
 
         // Persist. On failure, no partial record exists (single INSERT).
@@ -426,13 +428,27 @@ fn validate_create_params(params: &CreateKeyParams) -> Result<(), KeyError> {
  }
  }
 
-    if let Some(loop_detection) = &params.loop_detection {
+        if let Some(loop_detection) = &params.loop_detection {
         if let Err(loop_errors) =
             loop_detection.merge(&crate::loop_detection::LoopDetectionConfig::default())
         {
             for error in loop_errors {
                 errors.push("loop_detection", error.to_string());
             }
+        }
+    }
+
+    // Budget-carryover prerequisites (design D6, Req 1.2/1.5): the flag
+    // requires a USD limit AND a non-lifetime window on the created key.
+    if params.budget_carryover == Some(true) {
+        if params.budget_limit_usd.is_none() {
+            errors.push("budget_limit_usd", "budget_carryover requires budget_limit_usd");
+        }
+        if params.budget_window.is_none() {
+            errors.push(
+                "budget_window",
+                "budget_carryover requires budget_window (daily/weekly/monthly); lifetime budgets cannot carry over",
+            );
         }
     }
 
@@ -461,11 +477,12 @@ mod tests {
  tokens_per_minute: None,
  max_output_tokens: None,
  model_access: None,
- expires_in: None,
- loop_detection: None,
- priority: None,
- }
- }
+        expires_in: None,
+        loop_detection: None,
+        priority: None,
+        budget_carryover: None,
+    }
+}
 
     /// Req 1.6: omitting all optional fields yields an active key with no
     /// limits, no expiration, and all-model access, persisted and retrievable.

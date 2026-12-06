@@ -187,6 +187,7 @@ fn test_config(
         model_deprecations: Default::default(),
         performance_alerts: Default::default(),
         usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
     }
 }
 
@@ -299,6 +300,7 @@ fn key_params(cap: Option<u32>) -> CreateKeyParams {
         expires_in: None,
         loop_detection: None,
         priority: None,
+        budget_carryover: None,
     }
 }
 

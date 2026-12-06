@@ -95,19 +95,28 @@ impl ScopeRef {
 /// the event payload (window end for windowed scopes, 30-day pace horizon end for manual scopes).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvalInput {
-    pub scope: ScopeRef,
-    pub limit_usd: f64,
-    pub spent_usd: f64,
-    pub warn_percent: u8,
-    pub window_anchor: i64,
-    /// Window label for the envelope `data.window` field
-    /// (`"daily" | "weekly" | "monthly" | "manual" | "lifetime"`).
-    pub window: Option<String>,
-    /// Projection from durable state; `None` = skip forecast evaluation.
-    pub forecast: Option<Forecast>,
-    /// Window end (windowed scopes) or 30-day pace-horizon end (manual
-    /// scopes) as UTC epoch seconds, for the forecast event payload.
-    pub forecast_boundary: Option<i64>,
+pub scope: ScopeRef,
+pub limit_usd: f64,
+pub spent_usd: f64,
+pub warn_percent: u8,
+pub window_anchor: i64,
+/// Window label for the envelope `data.window` field
+/// (`"daily" | "weekly" | "monthly" | "manual" | "lifetime"`).
+pub window: Option<String>,
+/// Projection from durable state; `None` = skip forecast evaluation.
+pub forecast: Option<Forecast>,
+/// Window end (windowed scopes) or 30-day pace-horizon end (manual
+/// scopes) as UTC epoch seconds, for the forecast event payload.
+pub forecast_boundary: Option<i64>,
+/// Carryover facts for virtual-key scopes with budget carryover on
+/// (budget-carryover, design D5 / Req 4.3): `limit_usd` is already
+/// the EFFECTIVE limit (base + credit, resolved by the caller from
+/// `KeyBudgetState`), and these two fields carry the raw credit and
+/// effective limit into the event payloads (Req 4.4). `None` for
+/// flag-off keys and provider-budget scopes — their evaluation and
+/// payloads are byte-identical to the pre-feature shape.
+pub carryover_credit_usd: Option<f64>,
+pub carryover_effective_limit_usd: Option<f64>,
 }
 
 /// Which thresholds have already fired for one (scope, window) entry.
@@ -237,22 +246,24 @@ let key = (scope_id, input.window_anchor);
         warn_threshold: f64,
         events: &mut Vec<BudgetAlertEvent>,
     ) {
-        let (data_scope, name, key_id) = input.scope.data_identity();
-        if !state.warned && input.spent_usd >= warn_threshold {
-            state.warned = true;
-            events.push(BudgetAlertEvent::warning(BudgetEventData {
-                scope: data_scope,
-                name: name.clone(),
-                key_id: key_id.clone(),
-                limit_usd: Some(input.limit_usd),
-                spent_usd: Some(input.spent_usd),
-                percent: Some(input.warn_percent),
-                window: input.window.clone(),
-                window_start: Some(input.window_anchor),
-                reset_source: None,
-                forecast: None,
-            }));
-        }
+let (data_scope, name, key_id) = input.scope.data_identity();
+if !state.warned && input.spent_usd >= warn_threshold {
+state.warned = true;
+events.push(BudgetAlertEvent::warning(BudgetEventData {
+scope: data_scope,
+name: name.clone(),
+key_id: key_id.clone(),
+limit_usd: Some(input.limit_usd),
+spent_usd: Some(input.spent_usd),
+percent: Some(input.warn_percent),
+window: input.window.clone(),
+window_start: Some(input.window_anchor),
+reset_source: None,
+forecast: None,
+carryover_credit_usd: input.carryover_credit_usd,
+carryover_effective_limit_usd: input.carryover_effective_limit_usd,
+}));
+}
         if !state.forecast
             && input.forecast.as_ref().is_some_and(|forecast| {
                 forecast.status == ForecastStatus::ExhaustsWithinWindow
@@ -276,19 +287,21 @@ checked above
                 ForecastMethod::WindowPace => (input.forecast_boundary, None),
                 ForecastMethod::TrailingRunRate => (None, input.forecast_boundary),
             };
-            events.push(BudgetAlertEvent::forecast_warning(
-                BudgetEventData {
-                    scope: data_scope,
-                    name: name.clone(),
-                    key_id: key_id.clone(),
-                    limit_usd: Some(input.limit_usd),
-                    spent_usd: Some(input.spent_usd),
-                    percent: None,
-                    window: input.window.clone(),
-                    window_start: Some(input.window_anchor),
-                    reset_source: None,
-                    forecast: None,
-                },
+events.push(BudgetAlertEvent::forecast_warning(
+BudgetEventData {
+scope: data_scope,
+name: name.clone(),
+key_id: key_id.clone(),
+limit_usd: Some(input.limit_usd),
+spent_usd: Some(input.spent_usd),
+percent: None,
+window: input.window.clone(),
+window_start: Some(input.window_anchor),
+reset_source: None,
+forecast: None,
+carryover_credit_usd: input.carryover_credit_usd,
+carryover_effective_limit_usd: input.carryover_effective_limit_usd,
+},
                 BudgetForecastEventData {
                     scope: data_scope,
                     name: name.clone(),
@@ -304,21 +317,23 @@ checked above
                 },
             ));
         }
-        if !state.exhausted && input.spent_usd >= input.limit_usd {
-            state.exhausted = true;
-            events.push(BudgetAlertEvent::exhausted(BudgetEventData {
-                scope: data_scope,
-                name,
-                key_id,
-                limit_usd: Some(input.limit_usd),
-                spent_usd: Some(input.spent_usd),
-                percent: None,
-                window: input.window.clone(),
-                window_start: Some(input.window_anchor),
-                reset_source: None,
-                forecast: None,
-            }));
-        }
+if !state.exhausted && input.spent_usd >= input.limit_usd {
+state.exhausted = true;
+events.push(BudgetAlertEvent::exhausted(BudgetEventData {
+scope: data_scope,
+name,
+key_id,
+limit_usd: Some(input.limit_usd),
+spent_usd: Some(input.spent_usd),
+percent: None,
+window: input.window.clone(),
+window_start: Some(input.window_anchor),
+reset_source: None,
+forecast: None,
+carryover_credit_usd: input.carryover_credit_usd,
+carryover_effective_limit_usd: input.carryover_effective_limit_usd,
+}));
+}
     }
 
     /// Shared threshold transitions under an occupied entry (state visible
@@ -360,20 +375,24 @@ let scope_id = scope.registry_id();
 self.fired
 .retain(|(id, anchor), _| !(id == &scope_id && *anchor < window_start));
 
-        let (data_scope, name, key_id) = scope.data_identity();
-        BudgetAlertEvent::reset(BudgetEventData {
-            scope: data_scope,
-            name,
-            key_id,
-            limit_usd: None,
-            spent_usd: None,
-            percent: None,
-            window: None,
-            window_start: Some(window_start),
-            reset_source: Some(source),
-            forecast: None,
-        })
-    }
+let (data_scope, name, key_id) = scope.data_identity();
+BudgetAlertEvent::reset(BudgetEventData {
+scope: data_scope,
+name,
+key_id,
+limit_usd: None,
+spent_usd: None,
+percent: None,
+window: None,
+window_start: Some(window_start),
+reset_source: Some(source),
+forecast: None,
+// Reset payloads identify scope, source, and new anchor only
+// (Req 2.3); carryover fields stay omitted.
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+})
+}
 
 /// Restart re-derivation (design "Component 1", D11): after budget
 /// restore, seed fired state so an already-exhausted budget never
@@ -447,18 +466,40 @@ mod tests {
         }
     }
 
-    fn input(scope: &ScopeRef, limit: f64, spent: f64, warn: u8, anchor: i64) -> EvalInput {
-        EvalInput {
-            scope: scope.clone(),
-            limit_usd: limit,
-            spent_usd: spent,
-            warn_percent: warn,
-            window_anchor: anchor,
-            window: Some("daily".to_string()),
-            forecast: None,
-            forecast_boundary: None,
-        }
-    }
+fn input(scope: &ScopeRef, limit: f64, spent: f64, warn: u8, anchor: i64) -> EvalInput {
+EvalInput {
+scope: scope.clone(),
+limit_usd: limit,
+spent_usd: spent,
+warn_percent: warn,
+window_anchor: anchor,
+window: Some("daily".to_string()),
+forecast: None,
+forecast_boundary: None,
+carryover_credit_usd: None,
+carryover_effective_limit_usd: None,
+}
+}
+
+/// Carryover-on virtual-key input (budget-carryover, Req 4.3): the
+/// caller resolved `limit_usd` to the effective limit (base + credit)
+/// and passes the raw credit / effective limit for the payloads.
+fn carryover_input(
+scope: &ScopeRef,
+base_limit: f64,
+credit: f64,
+spent: f64,
+warn: u8,
+anchor: i64,
+) -> EvalInput {
+let effective = base_limit + credit;
+EvalInput {
+limit_usd: effective,
+carryover_credit_usd: Some(credit),
+carryover_effective_limit_usd: Some(effective),
+..input(scope, base_limit, spent, warn, anchor)
+}
+}
 
     /// `ExhaustsWithinWindow` windowed projection fixture (10/day pace
     /// against a 100 limit, 10-day window at anchor 0: exhausts day 5).
@@ -764,17 +805,81 @@ fn seed_from_recovered_allows_at_most_one_duplicate_warning() {
         assert!(none.is_empty());
     }
 
-    // Validates: Requirement 1.9
-    #[test]
-    fn no_limit_fires_nothing_even_when_called() {
-        let state = AlertState::default();
-        assert!(state
-            .evaluate(&input(&provider_scope(), 0.0, 100.0, 80, 0))
-            .is_empty());
-        assert!(state
-            .evaluate(&input(&provider_scope(), -1.0, 100.0, 80, 0))
-            .is_empty());
-    }
+// Validates: Requirement 1.9
+#[test]
+fn no_limit_fires_nothing_even_when_called() {
+let state = AlertState::default();
+assert!(state
+.evaluate(&input(&provider_scope(), 0.0, 100.0, 80, 0))
+.is_empty());
+assert!(state
+.evaluate(&input(&provider_scope(), -1.0, 100.0, 80, 0))
+.is_empty());
+}
+
+// === Carryover effective-limit evaluation (budget-carryover) ==========
+
+// Validates: budget-carryover Requirement 4.3
+#[test]
+fn carryover_evaluation_uses_effective_limit() {
+let state = AlertState::default();
+let scope = key_scope();
+// Base 100 + credit 40 → effective 140; warn line = 112. Spend 95
+// is 95% of the BASE limit but below both thresholds: no events.
+let below = state.evaluate(&carryover_input(&scope, 100.0, 40.0, 95.0, 80, 100));
+assert!(below.is_empty(), "spend 95 under effective 140 must not warn");
+// Same-window escalation to exactly the effective limit: warn +
+// exhausted fire (spend 140 == effective 140, boundary inclusive).
+let at_limit = state.evaluate(&carryover_input(&scope, 100.0, 40.0, 140.0, 80, 100));
+assert_eq!(at_limit.len(), 2);
+assert!(is_warn(&at_limit[0]) && is_exhausted(&at_limit[1]));
+// The payloads report the effective limit and the credit (Req 4.4).
+assert_eq!(at_limit[0].data.limit_usd, Some(140.0));
+assert_eq!(at_limit[0].data.carryover_credit_usd, Some(40.0));
+assert_eq!(at_limit[0].data.carryover_effective_limit_usd, Some(140.0));
+assert_eq!(at_limit[1].data.carryover_credit_usd, Some(40.0));
+assert_eq!(at_limit[1].data.carryover_effective_limit_usd, Some(140.0));
+}
+
+// Validates: budget-carryover Requirement 4.4
+#[test]
+fn carryover_events_for_flag_off_scopes_omit_carryover_fields() {
+let state = AlertState::default();
+// Flag-off VK scope: evaluation identical to the pre-feature shape
+// and serialized payloads contain no carryover key at all.
+let events = state.evaluate(&input(&key_scope(), 10.0, 10.0, 80, 100));
+assert_eq!(events.len(), 2);
+for event in &events {
+assert_eq!(event.data.carryover_credit_usd, None);
+assert_eq!(event.data.carryover_effective_limit_usd, None);
+let json = serde_json::to_string(event).expect("serializes");
+assert!(
+!json.contains("carryover"),
+"flag-off payload must omit every carryover field: {json}"
+);
+}
+// Provider scopes stay on the base limit with no carryover fields.
+let provider_events = state.evaluate(&input(&provider_scope(), 10.0, 10.0, 80, 200));
+assert_eq!(provider_events.len(), 2);
+for event in &provider_events {
+assert_eq!(event.data.carryover_credit_usd, None);
+assert_eq!(event.data.carryover_effective_limit_usd, None);
+}
+}
+
+// Validates: budget-carryover Requirement 4.3 (flag-off = base limit)
+#[test]
+fn carryover_flag_off_key_at_base_limit_still_exhausts_at_base() {
+let state = AlertState::default();
+let scope = key_scope();
+// A flag-off key whose spend passes its base limit behaves exactly
+// as pre-feature: exhausted at the base limit, no carryover fields.
+let events = state.evaluate(&input(&scope, 100.0, 100.0, 80, 100));
+assert_eq!(events.len(), 2);
+assert!(is_warn(&events[0]) && is_exhausted(&events[1]));
+assert_eq!(events[1].data.limit_usd, Some(100.0));
+assert_eq!(events[1].data.carryover_credit_usd, None);
+}
 
      // === Forecast events (spend-pace-forecasting, Reqs 3.1-3.5) ============
 

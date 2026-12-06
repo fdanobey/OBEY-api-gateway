@@ -15,6 +15,7 @@
 
 use chrono::Utc;
 
+use super::budget::effective_limit;
 use super::models::{
     validate_name, validate_priority, ExpiresIn, KeyStatus, ListKeysParams, PaginatedKeys,
     UpdateKeyParams, VirtualKeyInfo,
@@ -72,8 +73,11 @@ impl VirtualKeyManager {
             return Err(KeyError::KeyRevoked);
         }
 
-        // 3. Validate every provided field (Req 7.9, HTTP 400).
+        // 3. Validate every provided field (Req 7.9, HTTP 400), then the
+        // merged carryover state (budget-carryover design D6: the flag
+        // requires a limit and a window on the key the update produces).
         validate_update_params(&params)?;
+        validate_merged_carryover_state(&stored, &params)?;
 
         // 4. Translate into a store-layer `KeyUpdates`.
         //
@@ -106,6 +110,8 @@ impl VirtualKeyManager {
             last_used_at: None,
             request_count: None,
             priority: params.priority,
+            budget_carryover: params.budget_carryover,
+            carryover_credit: None,
         };
 
         // 5. Persist.
@@ -253,6 +259,19 @@ pub(crate) fn stored_to_info(stored: &StoredVirtualKey) -> VirtualKeyInfo {
         created_at: stored.created_at,
         expires_at: stored.expires_at,
         last_used_at: stored.last_used_at,
+        // Carryover fields ride the same stored row read (Req 4.1): present
+        // only when the flag is on; every field omitted for flag-off keys.
+        // Populated here (not admin.rs) because this is the single
+        // construction site shared by list/info/update/revoke views.
+        budget_carryover: stored.budget_carryover.then_some(true),
+        carryover_credit_usd: stored
+            .budget_carryover
+            .then_some(stored.carryover_credit),
+        carryover_effective_limit_usd: stored
+            .budget_carryover
+            .then(|| stored.budget_limit_usd)
+            .flatten()
+            .map(|limit| effective_limit(limit, stored.carryover_credit)),
     }
 }
 
@@ -336,13 +355,56 @@ fn validate_update_params(params: &UpdateKeyParams) -> Result<(), KeyError> {
         }
     }
 
+        errors.into_result().map_err(KeyError::Validation)
+}
+
+/// Validate the merged (stored + patch) carryover state (budget-carryover
+/// design D6, Req 1.2/1.5): enabling the flag — or leaving it enabled while
+/// removing a prerequisite — must produce a key with a `budget_limit_usd`
+/// AND a non-lifetime `budget_window`. Errors name exactly the missing
+/// prerequisite(s), matching the existing validation-error shape.
+///
+/// Mid-window enablement touches no credit (Req 1.7): validation only.
+///
+/// _Requirements: 1.2, 1.5, 1.7_
+fn validate_merged_carryover_state(
+    stored: &StoredVirtualKey,
+    params: &UpdateKeyParams,
+) -> Result<(), KeyError> {
+    // Merged state: stored values overlaid with the patch.
+    let carryover = params
+        .budget_carryover
+        .unwrap_or(stored.budget_carryover);
+    if !carryover {
+        return Ok(());
+    }
+
+    let merged_limit = match &params.budget_limit_usd {
+        Some(patch) => *patch,
+        None => stored.budget_limit_usd,
+    };
+    let merged_window = match &params.budget_window {
+        Some(patch) => patch.clone(),
+        None => stored.budget_window.clone(),
+    };
+
+    let mut errors = ValidationErrors::new();
+    if merged_limit.is_none() {
+        errors.push("budget_limit_usd", "budget_carryover requires budget_limit_usd");
+    }
+    if merged_window.is_none() {
+        errors.push(
+            "budget_window",
+            "budget_carryover requires budget_window (daily/weekly/monthly); lifetime budgets cannot carry over",
+        );
+    }
     errors.into_result().map_err(KeyError::Validation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::virtual_keys::models::{CreateKeyParams, ExpiresIn};
+    use crate::virtual_keys::models::{BudgetWindow, CreateKeyParams, ExpiresIn};
     use tempfile::NamedTempFile;
 
     fn manager() -> (VirtualKeyManager, NamedTempFile) {
@@ -351,21 +413,22 @@ mod tests {
         (mgr, tmp)
     }
 
- fn create_defaults() -> CreateKeyParams {
- CreateKeyParams {
- name: None,
- budget_limit_usd: None,
- token_budget: None,
- budget_window: None,
- requests_per_minute: None,
- tokens_per_minute: None,
- max_output_tokens: None,
- model_access: None,
- expires_in: None,
- loop_detection: None,
- priority: None,
- }
- }
+fn create_defaults() -> CreateKeyParams {
+    CreateKeyParams {
+        name: None,
+        budget_limit_usd: None,
+        token_budget: None,
+        budget_window: None,
+        requests_per_minute: None,
+        tokens_per_minute: None,
+        max_output_tokens: None,
+        model_access: None,
+        expires_in: None,
+        loop_detection: None,
+        priority: None,
+        budget_carryover: None,
+    }
+}
 
     /// Req 7.1: a partial update changes only the named field; omitted fields
     /// keep their previous values.
@@ -500,11 +563,272 @@ mod tests {
         };
         let err = mgr.update_key(&created.id, params).await.unwrap_err();
 
-    let KeyError::Validation(errors) = err else {
+        let KeyError::Validation(errors) = err else {
         panic!("expected validation error");
     };
     assert!(errors.errors.iter().any(|e| e.field == "budget_limit_usd"));
-    }
+}
+
+// --- budget-carryover merged-state validation (design D6) -------------------
+
+/// Helper: assert an update fails validation naming exactly `expected_fields`.
+async fn assert_carryover_validation_fields(
+    mgr: &VirtualKeyManager,
+    id: &str,
+    params: UpdateKeyParams,
+    expected_fields: &[&str],
+) {
+    let err = mgr.update_key(id, params).await.unwrap_err();
+    let KeyError::Validation(errors) = err else {
+        panic!("expected validation error");
+    };
+    let fields: Vec<String> = errors.errors.iter().map(|e| e.field.clone()).collect();
+    // Exactly the missing prerequisites are named — no extra, no missing.
+    assert_eq!(fields, expected_fields, "fields: {fields:?}");
+}
+
+/// Carryover flag true at create with no limit and no window: rejected
+/// naming exactly both missing prerequisites (Req 1.2).
+#[tokio::test]
+async fn carryover_create_missing_limit_and_window_names_both() {
+    let (mgr, _tmp) = manager();
+    let err = mgr
+        .create_key(CreateKeyParams {
+            budget_carryover: Some(true),
+            ..create_defaults()
+        })
+        .await
+        .unwrap_err();
+    let KeyError::Validation(errors) = err else {
+        panic!("expected validation error");
+    };
+    let fields: Vec<String> = errors.errors.iter().map(|e| e.field.clone()).collect();
+    assert_eq!(fields, ["budget_limit_usd", "budget_window"], "fields: {fields:?}");
+}
+
+/// Flag true at create with a limit but no window (lifetime budget):
+/// rejected naming exactly `budget_window` (Req 1.2 / 1.5).
+#[tokio::test]
+async fn carryover_create_lifetime_window_rejected() {
+    let (mgr, _tmp) = manager();
+    let err = mgr
+        .create_key(CreateKeyParams {
+            budget_limit_usd: Some(100.0),
+            budget_carryover: Some(true),
+            ..create_defaults()
+        })
+        .await
+        .unwrap_err();
+    let KeyError::Validation(errors) = err else {
+        panic!("expected validation error");
+    };
+    let fields: Vec<String> = errors.errors.iter().map(|e| e.field.clone()).collect();
+    assert_eq!(fields, ["budget_window"], "fields: {fields:?}");
+}
+
+/// Flag true at create with a window but no limit: rejected naming exactly
+/// `budget_limit_usd` (Req 1.2).
+#[tokio::test]
+async fn carryover_create_missing_limit_rejected() {
+    let (mgr, _tmp) = manager();
+    let err = mgr
+        .create_key(CreateKeyParams {
+            budget_window: Some(BudgetWindow::Daily),
+            budget_carryover: Some(true),
+            ..create_defaults()
+        })
+        .await
+        .unwrap_err();
+    let KeyError::Validation(errors) = err else {
+        panic!("expected validation error");
+    };
+    let fields: Vec<String> = errors.errors.iter().map(|e| e.field.clone()).collect();
+    assert_eq!(fields, ["budget_limit_usd"], "fields: {fields:?}");
+}
+
+/// Flag true with both prerequisites at create succeeds and starts with
+/// zero credit (mid-window enablement accrues nothing, Req 1.7).
+#[tokio::test]
+async fn carryover_create_with_prerequisites_starts_zero_credit() {
+    let (mgr, _tmp) = manager();
+    let created = mgr
+        .create_key(CreateKeyParams {
+            budget_limit_usd: Some(100.0),
+            budget_window: Some(BudgetWindow::Daily),
+            budget_carryover: Some(true),
+            ..create_defaults()
+        })
+        .await
+        .unwrap();
+    let stored = mgr.store.get_key_by_id(&created.id).unwrap().unwrap();
+    assert!(stored.budget_carryover);
+    assert_eq!(stored.carryover_credit, 0.0);
+}
+
+/// Flag enabled mid-window on a key with limit+window: accepted, credit
+/// untouched (stays zero — no accrual at enablement, Req 1.7).
+#[tokio::test]
+async fn carryover_mid_window_enablement_accrues_nothing() {
+    let (mgr, _tmp) = manager();
+    let created = mgr
+        .create_key(CreateKeyParams {
+            budget_limit_usd: Some(100.0),
+            budget_window: Some(BudgetWindow::Daily),
+            ..create_defaults()
+        })
+        .await
+        .unwrap();
+
+    let info = mgr
+        .update_key(
+            &created.id,
+            UpdateKeyParams {
+                budget_carryover: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.id, created.id);
+
+    let stored = mgr.store.get_key_by_id(&created.id).unwrap().unwrap();
+    assert!(stored.budget_carryover);
+    assert_eq!(stored.carryover_credit, 0.0);
+}
+
+/// Enabling the flag while clearing the window (merged state loses a
+/// prerequisite): rejected naming exactly `budget_window` (Req 1.2/1.5).
+#[tokio::test]
+async fn carryover_enable_with_cleared_window_rejected() {
+    let (mgr, _tmp) = manager();
+    let created = mgr
+        .create_key(CreateKeyParams {
+            budget_limit_usd: Some(100.0),
+            budget_window: Some(BudgetWindow::Daily),
+            budget_carryover: Some(true),
+            ..create_defaults()
+        })
+        .await
+        .unwrap();
+
+    // Patch clears the window while the flag stays on.
+    assert_carryover_validation_fields(
+        &mgr,
+        &created.id,
+        UpdateKeyParams {
+            budget_window: Some(None),
+            ..Default::default()
+        },
+        &["budget_window"],
+    )
+    .await;
+}
+
+/// Flag-on key patched to remove the limit: rejected naming exactly
+/// `budget_limit_usd` on the merged state (Req 1.2).
+#[tokio::test]
+async fn carryover_enable_with_cleared_limit_rejected() {
+    let (mgr, _tmp) = manager();
+    let created = mgr
+        .create_key(CreateKeyParams {
+            budget_limit_usd: Some(100.0),
+            budget_window: Some(BudgetWindow::Daily),
+            ..create_defaults()
+        })
+        .await
+        .unwrap();
+
+    // Enable the flag and clear the limit in one patch.
+    assert_carryover_validation_fields(
+        &mgr,
+        &created.id,
+        UpdateKeyParams {
+            budget_carryover: Some(true),
+            budget_limit_usd: Some(None),
+            ..Default::default()
+        },
+        &["budget_limit_usd"],
+    )
+    .await;
+}
+
+/// Flag stays enabled while both prerequisites are cleared: rejected naming
+/// exactly both fields (Req 1.2).
+#[tokio::test]
+async fn carryover_both_prerequisites_cleared_names_both() {
+    let (mgr, _tmp) = manager();
+    let created = mgr
+        .create_key(CreateKeyParams {
+            budget_limit_usd: Some(100.0),
+            budget_window: Some(BudgetWindow::Daily),
+            budget_carryover: Some(true),
+            ..create_defaults()
+        })
+        .await
+        .unwrap();
+
+    assert_carryover_validation_fields(
+        &mgr,
+        &created.id,
+        UpdateKeyParams {
+            budget_limit_usd: Some(None),
+            budget_window: Some(None),
+            ..Default::default()
+        },
+        &["budget_limit_usd", "budget_window"],
+    )
+    .await;
+}
+
+/// Disabling the flag (`Some(false)`) on a key without prerequisites is
+/// fine: merged state with the flag off never validates prerequisites.
+#[tokio::test]
+async fn carryover_disable_never_validates_prerequisites() {
+    let (mgr, _tmp) = manager();
+    let created = mgr.create_key(create_defaults()).await.unwrap();
+
+    let _ = mgr
+        .update_key(
+            &created.id,
+            UpdateKeyParams {
+                budget_carryover: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let stored = mgr.store.get_key_by_id(&created.id).unwrap().unwrap();
+    assert!(!stored.budget_carryover);
+    assert_eq!(stored.carryover_credit, 0.0);
+}
+
+/// Omitted (`None`) update leaves the stored flag untouched (Req 1.1).
+#[tokio::test]
+async fn carryover_omitted_update_leaves_flag_unchanged() {
+    let (mgr, _tmp) = manager();
+    let created = mgr
+        .create_key(CreateKeyParams {
+            budget_limit_usd: Some(100.0),
+            budget_window: Some(BudgetWindow::Daily),
+            budget_carryover: Some(true),
+            ..create_defaults()
+        })
+        .await
+        .unwrap();
+
+    let _ = mgr
+        .update_key(
+            &created.id,
+            UpdateKeyParams {
+                name: Some(Some("touched".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let stored = mgr.store.get_key_by_id(&created.id).unwrap().unwrap();
+    assert!(stored.budget_carryover);
+}
 
     /// Priority-classes Req 1.1/1.5: PATCH with a priority reports it in the
     /// update response and persists the value; list/get views include it too.

@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::types::Type as SqlType;
 use rusqlite::{params, Connection, Row};
 
+use super::budget::{accrue_credit, clamp_credit, window_expired};
 use super::models::{BudgetWindow, KeyStatus, UsageAggregate, UsageRecord};
 
 /// Errors produced by the [`KeyStore`].
@@ -64,9 +65,17 @@ pub struct StoredVirtualKey {
     pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
-    pub request_count: u64,
-    /// Admission priority class (0-1000); 0 is the default class.
-    pub priority: u16,
+pub request_count: u64,
+/// Admission priority class (0-1000); 0 is the default class.
+pub priority: u16,
+/// Budget carryover flag (budget-carryover, design D2): when true, a
+/// window expiry accrues the window's remaining allowance as durable
+/// credit. `false` (the migration default) keeps pre-feature behavior.
+pub budget_carryover: bool,
+/// Durable accrued carryover credit, USD (design D2). Always `0.0`
+/// while the flag is off; capped at `(CARRYOVER_CAP_MULTIPLIER − 1) ×
+/// budget_limit_usd` by the accrual and update paths.
+pub carryover_credit: f64,
 }
 
 /// Durable budget facts for one key, read without mutation for
@@ -75,12 +84,42 @@ pub struct StoredVirtualKey {
 /// (Req 1.2: events and logs must never contain the `vk_` secret).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyBudgetState {
-    pub key_id: String,
-    pub name: Option<String>,
-    pub budget_limit_usd: Option<f64>,
-    pub budget_window: Option<BudgetWindow>,
-    pub current_spend_usd: f64,
-    pub window_start: Option<DateTime<Utc>>,
+pub key_id: String,
+pub name: Option<String>,
+pub budget_limit_usd: Option<f64>,
+pub budget_window: Option<BudgetWindow>,
+pub current_spend_usd: f64,
+pub window_start: Option<DateTime<Utc>>,
+/// Budget carryover flag (budget-carryover, Task 5 / design D5): when
+/// true, alert evaluation and forecasts consume the effective limit
+/// (base + credit) instead of the base limit alone (Req 4.3). `false`
+/// (the migration default) keeps every payload and evaluation on the
+/// pre-feature base-limit path.
+pub budget_carryover: bool,
+/// Durable accrued carryover credit, USD (Req 4.4): surfaced so event
+/// payloads for carryover-on scopes can expose the credit. Always
+/// `0.0` while the flag is off.
+pub carryover_credit: f64,
+}
+
+/// Durable post-reset state plus the cleared prior values, returned by
+/// [`KeyStore::reset_window_counters_with_carryover`]. Mirrors what
+/// [`KeyStore::hard_reset_window_counters`] reports (spend and
+/// tokens) plus the carryover facts the budget-check and admin-reset
+/// callers need (the new anchor and the pre/post credit).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarryoverResetOutcome {
+/// The new window anchor this reset stamped (`window_start`).
+pub window_start: DateTime<Utc>,
+/// Post-reset durable carryover credit: the accrued credit when the flag
+/// is on, `0.0` otherwise.
+pub carryover_credit: f64,
+/// The expired window's spend before this reset zeroed it.
+pub prior_spend_usd: f64,
+/// The expired window's token usage before this reset zeroed it.
+pub prior_tokens_used: u64,
+/// The stored credit before this reset applied accrual or zeroing.
+pub prior_credit_usd: f64,
 }
 
 /// Partial update descriptor for [`KeyStore::update_key`].
@@ -107,9 +146,19 @@ pub struct KeyUpdates {
     pub current_tokens_used: Option<u64>,
     pub last_used_at: Option<Option<DateTime<Utc>>>,
     pub request_count: Option<u64>,
-    /// Priority class; `None` leaves it unchanged, `Some(None)` resets to 0,
-    /// `Some(Some(v))` sets it to `v`.
-    pub priority: Option<Option<u16>>,
+/// Priority class; `None` leaves it unchanged, `Some(None)` resets to 0,
+/// `Some(Some(v))` sets it to `v`.
+pub priority: Option<Option<u16>>,
+/// Carryover flag; `None` leaves it unchanged, `Some(false)` disables
+/// carryover AND zeroes the stored credit in the same transaction
+/// (Req 1.4). Single-`Option` like `current_spend_usd`: the column is
+/// NOT NULL, so there is no NULL target to distinguish.
+pub budget_carryover: Option<bool>,
+/// Carryover credit; `None` leaves it unchanged, `Some(v)` sets it.
+/// Ordinarily written by the accrual reset; an explicit set is combined
+/// with the flag-clear zeroing and limit-change clamp (Req 1.6) inside
+/// one transaction by [`KeyStore::update_key`].
+pub carryover_credit: Option<f64>,
 }
 
 impl KeyUpdates {
@@ -130,9 +179,11 @@ impl KeyUpdates {
             && self.current_spend_usd.is_none()
             && self.current_tokens_used.is_none()
             && self.last_used_at.is_none()
-            && self.request_count.is_none()
-            && self.priority.is_none()
-    }
+&& self.request_count.is_none()
+&& self.priority.is_none()
+&& self.budget_carryover.is_none()
+&& self.carryover_credit.is_none()
+}
 }
 
 /// SQLite-backed key store. Cheaply cloneable via the shared connection handle.
@@ -195,10 +246,12 @@ impl KeyStore {
  loop_detection_json TEXT,
                 expires_at INTEGER,
                 created_at INTEGER NOT NULL,
-                last_used_at INTEGER,
-                request_count INTEGER NOT NULL DEFAULT 0,
-                priority INTEGER NOT NULL DEFAULT 0
-            );
+last_used_at INTEGER,
+request_count INTEGER NOT NULL DEFAULT 0,
+priority INTEGER NOT NULL DEFAULT 0,
+budget_carryover INTEGER NOT NULL DEFAULT 0,
+carryover_credit REAL NOT NULL DEFAULT 0.0
+);
 
             CREATE INDEX IF NOT EXISTS idx_virtual_keys_key_hash ON virtual_keys(key_hash);
             CREATE INDEX IF NOT EXISTS idx_virtual_keys_status ON virtual_keys(status);
@@ -241,13 +294,25 @@ impl KeyStore {
  [],
  )?;
  }
- if !columns.iter().any(|column| column == "max_output_tokens") {
- conn.execute(
- "ALTER TABLE virtual_keys ADD COLUMN max_output_tokens INTEGER",
- [],
- )?;
- }
- Ok(())
+if !columns.iter().any(|column| column == "max_output_tokens") {
+conn.execute(
+"ALTER TABLE virtual_keys ADD COLUMN max_output_tokens INTEGER",
+[],
+)?;
+}
+if !columns.iter().any(|column| column == "budget_carryover") {
+conn.execute(
+"ALTER TABLE virtual_keys ADD COLUMN budget_carryover INTEGER NOT NULL DEFAULT 0",
+[],
+)?;
+}
+if !columns.iter().any(|column| column == "carryover_credit") {
+conn.execute(
+"ALTER TABLE virtual_keys ADD COLUMN carryover_credit REAL NOT NULL DEFAULT 0.0",
+[],
+)?;
+}
+Ok(())
     }
 
     /// Insert a new key row.
@@ -257,21 +322,21 @@ impl KeyStore {
         let conn = self.conn.lock().expect("keys.db mutex poisoned");
 
         conn.execute(
- "INSERT INTO virtual_keys (
- id, key_hash, key_prefix, encrypted_key, name, status,
- budget_limit_usd, token_budget, budget_window,
- current_spend_usd, current_tokens_used, window_start_timestamp,
- requests_per_minute, tokens_per_minute, model_access_list,
- loop_detection_json, expires_at, created_at, last_used_at, request_count,
- priority, max_output_tokens
- ) VALUES (
- ?1, ?2, ?3, ?4, ?5, ?6,
- ?7, ?8, ?9,
- ?10, ?11, ?12,
- ?13, ?14, ?15,
- ?16, ?17, ?18, ?19, ?20,
- ?21, ?22
- )",
+"INSERT INTO virtual_keys (
+id, key_hash, key_prefix, encrypted_key, name, status,
+budget_limit_usd, token_budget, budget_window,
+current_spend_usd, current_tokens_used, window_start_timestamp,
+requests_per_minute, tokens_per_minute, model_access_list,
+loop_detection_json, expires_at, created_at, last_used_at, request_count,
+priority, max_output_tokens, budget_carryover, carryover_credit
+) VALUES (
+?1, ?2, ?3, ?4, ?5, ?6,
+?7, ?8, ?9,
+?10, ?11, ?12,
+?13, ?14, ?15,
+?16, ?17, ?18, ?19, ?20,
+?21, ?22, ?23, ?24
+)",
  params![
  key.id,
  key.key_hash,
@@ -293,10 +358,12 @@ impl KeyStore {
  key.created_at.timestamp(),
  key.last_used_at.map(|t| t.timestamp()),
  key.request_count as i64,
- key.priority as i64,
- key.max_output_tokens.map(|v| v as i64),
- ],
-        )?;
+key.priority as i64,
+key.max_output_tokens.map(|v| v as i64),
+key.budget_carryover as i64,
+key.carryover_credit,
+],
+)?;
 
         Ok(())
     }
@@ -404,25 +471,100 @@ impl KeyStore {
             assignments.push(format!("request_count = ?{}", values.len() + 1));
             values.push(Box::new(*count as i64));
         }
-        if let Some(priority) = &updates.priority {
-            assignments.push(format!("priority = ?{}", values.len() + 1));
-            // Some(None) clears the priority back to the default class 0.
-            values.push(Box::new(priority.unwrap_or(0) as i64));
-        }
+if let Some(priority) = &updates.priority {
+assignments.push(format!("priority = ?{}", values.len() + 1));
+// Some(None) clears the priority back to the default class 0.
+values.push(Box::new(priority.unwrap_or(0) as i64));
+}
+if let Some(carryover) = &updates.budget_carryover {
+assignments.push(format!("budget_carryover = ?{}", values.len() + 1));
+values.push(Box::new(*carryover as i64));
+}
 
-        let sql = format!(
-            "UPDATE virtual_keys SET {} WHERE id = ?{}",
-            assignments.join(", "),
-            values.len() + 1
-        );
-        values.push(Box::new(id.to_string()));
+// Carryover-sensitive updates (flag, explicit credit, or a limit change)
+// resolve the final credit against the stored row inside ONE transaction,
+// so the flag-clear zeroing (Req 1.4) and the limit-change clamp (Req 1.6)
+// commit atomically with the rest of the update. All other updates keep
+// the existing single-statement path.
+let carryover_sensitive = updates.budget_carryover.is_some()
+|| updates.carryover_credit.is_some()
+|| updates.budget_limit_usd.is_some();
 
-        let conn = self.conn.lock().expect("keys.db mutex poisoned");
-        let param_refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v.as_ref()).collect();
-        conn.execute(&sql, param_refs.as_slice())?;
+if carryover_sensitive {
+let mut conn = self.conn.lock().expect("keys.db mutex poisoned");
+let tx = conn.transaction()?;
+// Read the stored flag and credit the new value is resolved against.
+// An unknown id keeps update_key's silent no-op contract (the UPDATE
+// below would match zero rows).
+let current = tx.query_row(
+"SELECT budget_carryover, carryover_credit FROM virtual_keys WHERE id = ?1",
+params![id],
+|row| {
+Ok((
+row.get::<_, i64>(0)? != 0,
+row.get::<_, f64>(1)?,
+))
+},
+);
+let (stored_carryover, stored_credit) = match current {
+Ok(values) => values,
+Err(rusqlite::Error::QueryReturnedNoRows) => {
+tx.commit()?;
+return Ok(());
+}
+Err(e) => return Err(e.into()),
+};
 
-        Ok(())
-    }
+	// The resolved durable credit. Precedence: flag-off zeroing (a
+	// flag-off row must never hold credit — a legacy nonzero credit
+	// would silently re-activate when the flag is re-enabled), then the
+	// limit-change clamp with carryover on, then the explicit value.
+	// The stored value is the source when no explicit credit is supplied.
+	let source = updates.carryover_credit.unwrap_or(stored_credit);
+	let carry_after = updates.budget_carryover.unwrap_or(stored_carryover);
+	let final_credit = if !carry_after {
+		// Req 1.4: a flag-off row must never hold credit, whether the
+		// flag was just cleared or was already off with legacy credit.
+		0.0
+	} else {
+		match updates.budget_limit_usd {
+			// Req 1.6: a new limit with carryover on clamps the credit to
+			// the new cap. A cleared limit (flag on with no limit) is
+			// invalid upstream; defensively carry no credit.
+			Some(Some(new_limit)) => clamp_credit(source, new_limit),
+			Some(_) => 0.0,
+			None => source,
+		}
+	};
+
+assignments.push(format!("carryover_credit = ?{}", values.len() + 1));
+values.push(Box::new(final_credit));
+
+let sql = format!(
+"UPDATE virtual_keys SET {} WHERE id = ?{}",
+assignments.join(", "),
+values.len() + 1
+);
+values.push(Box::new(id.to_string()));
+let param_refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v.as_ref()).collect();
+tx.execute(&sql, param_refs.as_slice())?;
+tx.commit()?;
+return Ok(());
+}
+
+let sql = format!(
+"UPDATE virtual_keys SET {} WHERE id = ?{}",
+assignments.join(", "),
+values.len() + 1
+);
+values.push(Box::new(id.to_string()));
+
+let conn = self.conn.lock().expect("keys.db mutex poisoned");
+let param_refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v.as_ref()).collect();
+conn.execute(&sql, param_refs.as_slice())?;
+
+Ok(())
+}
 
     /// Delete a key. Associated usage rows are removed via `ON DELETE CASCADE`.
     pub fn delete_key(&self, id: &str) -> Result<(), KeyStoreError> {
@@ -475,47 +617,163 @@ impl KeyStore {
         Ok(())
     }
 
-    /// Reset the budget-window counters to zero and set the window start to now.
-    pub fn reset_window_counters(&self, id: &str) -> Result<(), KeyStoreError> {
-        self.reset_window_counters_with_previous(id).map(|_| ())
-    }
+/// Transactional hard reset of the budget-window counters (Req 3.2).
+///
+/// ONE transaction: re-read the durable row, unconditionally zero
+/// `current_spend_usd`, `current_tokens_used`, and `carryover_credit`
+/// (a hard reset can never mint allowance), and stamp
+/// `window_start = now`. Returns the previous
+/// `{spend_usd, tokens_used, credit_usd}` from the same transaction so
+/// the admin reset endpoint echoes exactly what was cleared; `Ok(None)`
+/// when the id is unknown. Usage rows, `request_count`, and
+/// `last_used_at` are never touched.
+pub fn hard_reset_window_counters(
+	&self,
+	id: &str,
+) -> Result<Option<(f64, u64, f64)>, KeyStoreError> {
+	let mut conn = self.conn.lock().expect("keys.db mutex poisoned");
+	let tx = conn.transaction()?;
+	let previous = tx.query_row(
+		"SELECT current_spend_usd, current_tokens_used, carryover_credit \
+		FROM virtual_keys WHERE id = ?1",
+		params![id],
+		|row| {
+			let spend: f64 = row.get(0)?;
+			let tokens: i64 = row.get(1)?;
+			let credit: f64 = row.get(2)?;
+			Ok((spend, tokens as u64, credit))
+		},
+	);
+	let previous = match previous {
+		Ok(values) => Some(values),
+		Err(rusqlite::Error::QueryReturnedNoRows) => None,
+		Err(e) => return Err(e.into()),
+	};
+	if previous.is_none() {
+		tx.commit()?;
+		return Ok(None);
+	}
+	tx.execute(
+		"UPDATE virtual_keys SET
+			current_spend_usd = 0.0,
+			current_tokens_used = 0,
+			carryover_credit = 0.0,
+			window_start_timestamp = ?1
+		WHERE id = ?2",
+		params![Utc::now().timestamp(), id],
+	)?;
+	tx.commit()?;
+	Ok(previous)
+}
 
-    /// Transactional variant of [`Self::reset_window_counters`] that returns
-    /// the previous `{spend_usd, tokens_used}` so admin reset endpoints can
-    /// echo what was cleared. The read and the zeroing UPDATE run inside one
-    /// transaction (transactional in this store, Req admin-reset). Usage
-    /// rows, `request_count`, and `last_used_at` are never touched.
-    pub fn reset_window_counters_with_previous(
-        &self,
-        id: &str,
-    ) -> Result<(f64, u64), KeyStoreError> {
-        let mut conn = self.conn.lock().expect("keys.db mutex poisoned");
-        let tx = conn.transaction()?;
-        let previous = tx.query_row(
-            "SELECT current_spend_usd, current_tokens_used FROM virtual_keys WHERE id = ?1",
-            params![id],
-            |row| {
-                let spend: f64 = row.get(0)?;
-                let tokens: i64 = row.get(1)?;
-                Ok((spend, tokens as u64))
-            },
-        );
-        let previous = match previous {
-            Ok(values) => Some(values),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(e) => return Err(e.into()),
-        };
-        tx.execute(
-            "UPDATE virtual_keys SET
-            current_spend_usd = 0.0,
-            current_tokens_used = 0,
-            window_start_timestamp = ?1
-            WHERE id = ?2",
-            params![Utc::now().timestamp(), id],
-        )?;
-        tx.commit()?;
-        Ok(previous.unwrap_or((0.0, 0)))
-    }
+/// Transactional, carryover-aware window reset (budget-carryover, design
+/// D4). ONE transaction: re-read the durable row (spend, tokens, credit,
+/// flag, limit, window, anchor), zero the spend and token counters exactly
+/// like [`KeyStore::hard_reset_window_counters`], write the
+/// accrued credit when the carryover flag is on, and stamp
+/// `window_start = now`.
+///
+/// CAS discipline (Req 3.5): the reset applies only when the durable
+/// anchor still shows the expired window the caller observed — i.e. the
+/// transaction's re-read finds the window expired at `now`. A concurrent
+/// reset (or an externally advanced anchor) already moved the anchor into
+/// the current window, so this call lost the compare-and-set: commit the
+/// no-op and return `Ok(None)`; the loser re-reads the committed state on
+/// its next check and never double-accrues. Unknown ids also return
+/// `Ok(None)`.
+///
+/// Accrual (Req 2.1, D3): `accrue_credit(prior_credit, limit, prior_spend)`
+/// computed ONCE from the durable anchor window's facts — a multi-window
+/// idle gap accrues once, not per elapsed window (Req 3.6). Flag-off rows
+/// behave exactly like `hard_reset_window_counters` in spend/tokens
+/// legacy flag-off row with nonzero credit is zeroed: flag-off must mean
+/// zero credit.
+///
+/// _Requirements: 1.3, 1.4, 2.4, 3.1, 3.3, 3.5, 3.6_
+pub fn reset_window_counters_with_carryover(
+&self,
+id: &str,
+) -> Result<Option<CarryoverResetOutcome>, KeyStoreError> {
+let mut conn = self.conn.lock().expect("keys.db mutex poisoned");
+let tx = conn.transaction()?;
+let row = tx.query_row(
+"SELECT budget_window, window_start_timestamp, current_spend_usd, \
+current_tokens_used, budget_carryover, carryover_credit, budget_limit_usd \
+FROM virtual_keys WHERE id = ?1",
+params![id],
+|row| {
+let window_str: Option<String> = row.get(0)?;
+let budget_window = window_str
+.as_deref()
+.map(budget_window_from_str)
+.transpose()
+.map_err(|e| {
+rusqlite::Error::FromSqlConversionFailure(0, SqlType::Text, Box::new(e))
+})?;
+Ok((
+budget_window,
+row.get::<_, Option<i64>>(1)?,
+row.get::<_, f64>(2)?,
+row.get::<_, i64>(3)?,
+row.get::<_, i64>(4)? != 0,
+row.get::<_, f64>(5)?,
+row.get::<_, Option<f64>>(6)?,
+))
+},
+);
+let (budget_window, window_start_ts, prior_spend, prior_tokens, carryover, prior_credit, limit) =
+match row {
+Ok(values) => values,
+Err(rusqlite::Error::QueryReturnedNoRows) => {
+tx.commit()?;
+return Ok(None);
+}
+Err(e) => return Err(e.into()),
+};
+
+// CAS on the durable anchor: apply only when the re-read anchor still
+// shows the expired window the caller observed. The flag on a row
+// without a window or anchor never resets here (lifetime budgets never
+// reset, Req 1.5).
+let now = Utc::now();
+let anchor = window_start_ts.and_then(|ts| DateTime::from_timestamp(ts, 0));
+let still_expired = match (budget_window.as_ref(), anchor) {
+(Some(window), Some(anchor)) => window_expired(window, anchor, now),
+_ => false,
+};
+if !still_expired {
+tx.commit()?;
+return Ok(None);
+}
+
+// Flag on: accrue once from the anchor window's facts. A flag-on row
+// without a limit cannot exist (validated upstream); defensively a
+// missing limit behaves as zero (accrue_credit returns 0.0). Flag off:
+// zero the credit — flag-off must mean zero credit (Req 1.3/1.4).
+let new_credit = if carryover {
+accrue_credit(prior_credit, limit.unwrap_or(0.0), prior_spend)
+} else {
+0.0
+};
+
+tx.execute(
+"UPDATE virtual_keys SET
+current_spend_usd = 0.0,
+current_tokens_used = 0,
+carryover_credit = ?1,
+window_start_timestamp = ?2
+WHERE id = ?3",
+params![new_credit, now.timestamp(), id],
+)?;
+tx.commit()?;
+Ok(Some(CarryoverResetOutcome {
+window_start: now,
+carryover_credit: new_credit,
+prior_spend_usd: prior_spend,
+prior_tokens_used: prior_tokens as u64,
+prior_credit_usd: prior_credit,
+}))
+}
 
 /// Pure getter: the durable budget facts for one key, without mutation
 /// (budget-alerts-unified-webhooks, Task 6 / Req 1.2). Returns `None`
@@ -525,30 +783,34 @@ pub fn get_key_budget_state(
     &self,
     id: &str,
 ) -> Result<Option<KeyBudgetState>, KeyStoreError> {
-    let conn = self.conn.lock().expect("keys.db mutex poisoned");
-    let row = conn.query_row(
-        "SELECT id, name, budget_limit_usd, budget_window, current_spend_usd, \
-         window_start_timestamp FROM virtual_keys WHERE id = ?1",
-        params![id],
-        |row| {
-            let budget_window_str: Option<String> = row.get(3)?;
-            let budget_window = match budget_window_str {
-                Some(s) => Some(budget_window_from_str(&s).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(3, SqlType::Text, Box::new(e))
-                })?),
-                None => None,
-            };
-            let window_start_ts: Option<i64> = row.get(5)?;
-            Ok(KeyBudgetState {
-                key_id: row.get(0)?,
-                name: row.get(1)?,
-                budget_limit_usd: row.get(2)?,
-                budget_window,
-                current_spend_usd: row.get(4)?,
-                window_start: window_start_ts.and_then(|ts| DateTime::from_timestamp(ts, 0)),
-            })
-        },
-    );
+let conn = self.conn.lock().expect("keys.db mutex poisoned");
+let row = conn.query_row(
+"SELECT id, name, budget_limit_usd, budget_window, current_spend_usd, \
+window_start_timestamp, budget_carryover, carryover_credit \
+FROM virtual_keys WHERE id = ?1",
+params![id],
+|row| {
+let budget_window_str: Option<String> = row.get(3)?;
+let budget_window = match budget_window_str {
+Some(s) => Some(budget_window_from_str(&s).map_err(|e| {
+rusqlite::Error::FromSqlConversionFailure(3, SqlType::Text, Box::new(e))
+})?),
+None => None,
+};
+let window_start_ts: Option<i64> = row.get(5)?;
+let budget_carryover: i64 = row.get(6)?;
+Ok(KeyBudgetState {
+key_id: row.get(0)?,
+name: row.get(1)?,
+budget_limit_usd: row.get(2)?,
+budget_window,
+current_spend_usd: row.get(4)?,
+window_start: window_start_ts.and_then(|ts| DateTime::from_timestamp(ts, 0)),
+budget_carryover: budget_carryover != 0,
+carryover_credit: row.get(7)?,
+})
+},
+);
     match row {
         Ok(state) => Ok(Some(state)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -560,30 +822,34 @@ pub fn get_key_budget_state(
 /// (startup VK alert seeding, Task 6 / Reqs 1.2, 4.6). Reads only
 /// alert-safe columns — never the hashed or encrypted key value.
 pub fn list_key_budget_states(&self) -> Result<Vec<KeyBudgetState>, KeyStoreError> {
-    let conn = self.conn.lock().expect("keys.db mutex poisoned");
-    let mut stmt = conn.prepare(
-        "SELECT id, name, budget_limit_usd, budget_window, current_spend_usd, \
-         window_start_timestamp FROM virtual_keys ORDER BY id",
-    )?;
-    let states = stmt
-        .query_map([], |row| {
-            let budget_window_str: Option<String> = row.get(3)?;
-            let budget_window = match budget_window_str {
-                Some(s) => Some(budget_window_from_str(&s).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(3, SqlType::Text, Box::new(e))
-                })?),
-                None => None,
-            };
-            let window_start_ts: Option<i64> = row.get(5)?;
-            Ok(KeyBudgetState {
-                key_id: row.get(0)?,
-                name: row.get(1)?,
-                budget_limit_usd: row.get(2)?,
-                budget_window,
-                current_spend_usd: row.get(4)?,
-                window_start: window_start_ts.and_then(|ts| DateTime::from_timestamp(ts, 0)),
-            })
-        })?
+let conn = self.conn.lock().expect("keys.db mutex poisoned");
+let mut stmt = conn.prepare(
+"SELECT id, name, budget_limit_usd, budget_window, current_spend_usd, \
+window_start_timestamp, budget_carryover, carryover_credit \
+FROM virtual_keys ORDER BY id",
+)?;
+let states = stmt
+.query_map([], |row| {
+let budget_window_str: Option<String> = row.get(3)?;
+let budget_window = match budget_window_str {
+Some(s) => Some(budget_window_from_str(&s).map_err(|e| {
+rusqlite::Error::FromSqlConversionFailure(3, SqlType::Text, Box::new(e))
+})?),
+None => None,
+};
+let window_start_ts: Option<i64> = row.get(5)?;
+let budget_carryover: i64 = row.get(6)?;
+Ok(KeyBudgetState {
+key_id: row.get(0)?,
+name: row.get(1)?,
+budget_limit_usd: row.get(2)?,
+budget_window,
+current_spend_usd: row.get(4)?,
+window_start: window_start_ts.and_then(|ts| DateTime::from_timestamp(ts, 0)),
+budget_carryover: budget_carryover != 0,
+carryover_credit: row.get(7)?,
+})
+})?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(states)
 }
@@ -664,7 +930,7 @@ const SELECT_COLUMNS: &str = "id, key_hash, key_prefix, encrypted_key, name, sta
 budget_limit_usd, token_budget, budget_window, current_spend_usd, \
 current_tokens_used, window_start_timestamp, requests_per_minute, \
 tokens_per_minute, max_output_tokens, model_access_list, loop_detection_json, expires_at, created_at, \
-last_used_at, request_count, priority";
+last_used_at, request_count, priority, budget_carryover, carryover_credit";
 
 /// Map a row (selected via [`SELECT_COLUMNS`]) into a [`StoredVirtualKey`].
 fn row_to_stored_key(row: &Row) -> rusqlite::Result<StoredVirtualKey> {
@@ -705,11 +971,13 @@ fn row_to_stored_key(row: &Row) -> rusqlite::Result<StoredVirtualKey> {
  let last_used_at_ts: Option<i64> = row.get(19)?;
  let current_tokens_used: i64 = row.get(10)?;
  let request_count: i64 = row.get(20)?;
- let priority: i64 = row.get(21)?;
-    // The column is NOT NULL DEFAULT 0; clamp defensively so a corrupted
-    // row still maps into the validated 0-1000 domain instead of failing
-    // the read.
-    let priority = priority.clamp(0, 1000) as u16;
+let priority: i64 = row.get(21)?;
+// The column is NOT NULL DEFAULT 0; clamp defensively so a corrupted
+// row still maps into the validated 0-1000 domain instead of failing
+// the read.
+let priority = priority.clamp(0, 1000) as u16;
+let budget_carryover: i64 = row.get(22)?;
+let carryover_credit: f64 = row.get(23)?;
 
     Ok(StoredVirtualKey {
         id: row.get(0)?,
@@ -732,10 +1000,12 @@ fn row_to_stored_key(row: &Row) -> rusqlite::Result<StoredVirtualKey> {
  expires_at: epoch_to_datetime_opt(expires_at_ts, 17)?,
  created_at: epoch_to_datetime(created_at_ts, 18)?,
  last_used_at: epoch_to_datetime_opt(last_used_at_ts, 19)?,
- request_count: request_count as u64,
- priority,
- })
-    }
+request_count: request_count as u64,
+priority,
+budget_carryover: budget_carryover != 0,
+carryover_credit,
+})
+}
 
 fn epoch_to_datetime(secs: i64, col: usize) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::from_timestamp(secs, 0).ok_or_else(|| {
@@ -847,11 +1117,13 @@ mod tests {
             loop_detection: None,
             expires_at: Some(ts(created_at + 86_400)),
             created_at: ts(created_at),
-            last_used_at: None,
-            request_count: 0,
-            priority: 0,
-        }
-    }
+last_used_at: None,
+request_count: 0,
+priority: 0,
+budget_carryover: false,
+carryover_credit: 0.0,
+}
+}
 
     #[test]
     fn migrates_existing_virtual_keys_table_with_loop_detection_column() {
@@ -963,15 +1235,106 @@ mod tests {
             .unwrap();
         assert!(columns.iter().any(|column| column == "max_output_tokens"));
         // The pre-existing row reads as unset (NULL).
-        let backfilled: Option<i64> = conn
-            .query_row(
-                "SELECT max_output_tokens FROM virtual_keys WHERE id = 'legacy'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(backfilled.is_none());
-    }
+let backfilled: Option<i64> = conn
+.query_row(
+"SELECT max_output_tokens FROM virtual_keys WHERE id = 'legacy'",
+[],
+|row| row.get(0),
+)
+.unwrap();
+assert!(backfilled.is_none());
+}
+
+/// Budget-carryover (design D2): a database created before the two
+/// carryover columns existed migrates additively; existing values are
+/// untouched and the backfilled defaults read as feature-off/zero.
+#[test]
+fn migrates_existing_virtual_keys_table_with_carryover_columns() {
+let temp = NamedTempFile::new().unwrap();
+{
+let conn = Connection::open(temp.path()).unwrap();
+conn.execute_batch(
+"CREATE TABLE virtual_keys (
+id TEXT PRIMARY KEY,
+key_hash TEXT NOT NULL UNIQUE,
+key_prefix TEXT NOT NULL,
+encrypted_key TEXT NOT NULL,
+name TEXT,
+status TEXT NOT NULL DEFAULT 'active',
+budget_limit_usd REAL,
+token_budget INTEGER,
+budget_window TEXT,
+current_spend_usd REAL NOT NULL DEFAULT 0.0,
+current_tokens_used INTEGER NOT NULL DEFAULT 0,
+window_start_timestamp INTEGER,
+requests_per_minute INTEGER,
+tokens_per_minute INTEGER,
+max_output_tokens INTEGER,
+model_access_list TEXT,
+loop_detection_json TEXT,
+expires_at INTEGER,
+created_at INTEGER NOT NULL,
+last_used_at INTEGER,
+request_count INTEGER NOT NULL DEFAULT 0,
+priority INTEGER NOT NULL DEFAULT 0
+);",
+)
+.unwrap();
+conn.execute(
+"INSERT INTO virtual_keys (
+id, key_hash, key_prefix, encrypted_key, name, status,
+budget_limit_usd, budget_window, current_spend_usd, current_tokens_used,
+window_start_timestamp, created_at
+) VALUES (
+'legacy', 'hash-legacy3', 'vk_legacy', 'enc-legacy', 'legacy key', 'active',
+75.0, 'daily', 12.5, 300,
+1700000000, 1700000000
+)",
+[],
+)
+.unwrap();
+}
+
+let store = KeyStore::new(temp.path()).unwrap();
+let conn = store.conn.lock().unwrap();
+let columns = conn
+.prepare("PRAGMA table_info(virtual_keys)")
+.unwrap()
+.query_map([], |row| row.get::<_, String>(1))
+.unwrap()
+.collect::<Result<Vec<_>, _>>()
+.unwrap();
+assert!(columns.iter().any(|column| column == "budget_carryover"));
+assert!(columns.iter().any(|column| column == "carryover_credit"));
+// Additive migration: existing values untouched, defaults backfilled.
+let (spend, limit, flag, credit): (f64, Option<f64>, i64, f64) = conn
+.query_row(
+"SELECT current_spend_usd, budget_limit_usd, budget_carryover, \
+carryover_credit FROM virtual_keys WHERE id = 'legacy'",
+[],
+|row| {
+Ok((
+row.get(0)?,
+row.get(1)?,
+row.get(2)?,
+row.get(3)?,
+))
+},
+)
+.unwrap();
+assert_eq!(spend, 12.5);
+assert_eq!(limit, Some(75.0));
+assert_eq!(flag, 0);
+assert_eq!(credit, 0.0);
+drop(conn);
+
+// The full read model maps the backfilled row as feature-off/zero.
+let loaded = store.get_key_by_id("legacy").unwrap().unwrap();
+assert!(!loaded.budget_carryover);
+assert_eq!(loaded.carryover_credit, 0.0);
+assert_eq!(loaded.current_spend_usd, 12.5);
+assert_eq!(loaded.budget_limit_usd, Some(75.0));
+}
 
     /// Req 1.2 / Task 1: a key created without an explicit priority persists
     /// as 0, and an explicit priority round-trips through the store.
@@ -1223,23 +1586,324 @@ mod tests {
         assert!(loaded.last_used_at.is_some());
     }
 
-    #[test]
-    fn reset_window_counters_zeroes_spend_and_tokens() {
-        let (store, _tmp) = temp_store();
-        store
-            .create_key(&sample_key("id-reset", 1_700_000_500))
-            .unwrap();
-        store.update_usage_counters("id-reset", 10.0, 500).unwrap();
+#[test]
+fn hard_reset_window_counters_zeroes_spend_tokens_and_credit() {
+	let (store, _tmp) = temp_store();
+	store
+		.create_key(&sample_key("id-reset", 1_700_000_500))
+		.unwrap();
+	store.update_usage_counters("id-reset", 10.0, 500).unwrap();
 
-        store.reset_window_counters("id-reset").unwrap();
+	let previous = store
+		.hard_reset_window_counters("id-reset")
+		.unwrap()
+		.expect("known id resets");
+	assert_eq!(previous, (10.0, 500, 0.0));
 
-        let loaded = store.get_key_by_id("id-reset").unwrap().unwrap();
-        assert_eq!(loaded.current_spend_usd, 0.0);
-        assert_eq!(loaded.current_tokens_used, 0);
-        assert!(loaded.window_start.is_some());
-        // request_count is unaffected by a window reset.
-        assert_eq!(loaded.request_count, 1);
-    }
+	let loaded = store.get_key_by_id("id-reset").unwrap().unwrap();
+	assert_eq!(loaded.current_spend_usd, 0.0);
+	assert_eq!(loaded.current_tokens_used, 0);
+	assert_eq!(loaded.carryover_credit, 0.0);
+	assert!(loaded.window_start.is_some());
+	// request_count is unaffected by a window reset.
+	assert_eq!(loaded.request_count, 1);
+}
+
+/// Req 3.2 (store parity): the hard reset's echoed previous values come
+/// from the same transaction that zeroes the row, unknown ids return
+/// `Ok(None)`, and a repeated reset is idempotent — it clears zeros and
+/// can never mint allowance.
+#[test]
+fn hard_reset_window_counters_idempotent_and_unknown_none() {
+	let (store, _tmp) = temp_store();
+	let mut key = sample_key("id-hard", 1_700_000_500);
+	key.current_spend_usd = 7.5;
+	key.current_tokens_used = 120;
+	store.create_key(&key).unwrap();
+
+	assert!(store.hard_reset_window_counters("missing").unwrap().is_none());
+	assert!(store
+		.hard_reset_window_counters("missing")
+		.unwrap()
+		.is_none());
+
+	let previous = store
+		.hard_reset_window_counters("id-hard")
+		.unwrap()
+		.expect("known id resets");
+	assert_eq!(previous, (7.5, 120, 0.0));
+
+	let repeated = store
+		.hard_reset_window_counters("id-hard")
+		.unwrap()
+		.expect("known id resets");
+	assert_eq!(repeated, (0.0, 0, 0.0));
+
+	let loaded = store.get_key_by_id("id-hard").unwrap().unwrap();
+	assert_eq!(loaded.current_spend_usd, 0.0);
+	assert_eq!(loaded.current_tokens_used, 0);
+	assert_eq!(loaded.carryover_credit, 0.0);
+}
+
+/// Req 2.1 / design D3: an expired carryover window accrues its remaining
+/// allowance (limit 100, spend 60, credit 0 → credit 40), zeroes the spend
+/// and token counters, and advances the anchor. The anchor is several
+/// windows old, so this also covers Req 3.6: the accrual is computed ONCE
+/// from the durable anchor window's facts, never per elapsed window.
+#[test]
+fn carryover_reset_accrues_remaining_allowance() {
+let (store, _tmp) = temp_store();
+let mut key = sample_key("id-carry-accrue", 1_700_000_000);
+key.budget_carryover = true;
+key.carryover_credit = 0.0;
+key.current_spend_usd = 60.0;
+key.current_tokens_used = 1_234;
+store.create_key(&key).unwrap();
+
+// Round-trip of the new columns through create/get first.
+let stored = store.get_key_by_id("id-carry-accrue").unwrap().unwrap();
+assert!(stored.budget_carryover);
+assert_eq!(stored.carryover_credit, 0.0);
+
+let prior_anchor = key.window_start.unwrap();
+let outcome = store
+.reset_window_counters_with_carryover("id-carry-accrue")
+.unwrap()
+.expect("expired window must reset");
+assert!((outcome.carryover_credit - 40.0).abs() < 1e-9);
+assert_eq!(outcome.prior_spend_usd, 60.0);
+assert_eq!(outcome.prior_credit_usd, 0.0);
+assert!(outcome.window_start > prior_anchor);
+
+let loaded = store.get_key_by_id("id-carry-accrue").unwrap().unwrap();
+assert_eq!(loaded.current_spend_usd, 0.0);
+assert_eq!(loaded.current_tokens_used, 0);
+assert!((loaded.carryover_credit - 40.0).abs() < 1e-9);
+assert!(loaded.window_start.unwrap() > prior_anchor);
+// request_count and last_used_at are untouched, like the existing reset.
+assert_eq!(loaded.request_count, 0);
+assert!(loaded.last_used_at.is_none());
+}
+
+/// Req 2.3: the accrued credit is capped so the effective budget never
+/// exceeds 2× the limit (limit 100, spend 0, credit 90 → credit 100).
+#[test]
+fn carryover_reset_caps_credit_at_multiplier_limit() {
+let (store, _tmp) = temp_store();
+let mut key = sample_key("id-carry-cap", 1_700_000_000);
+key.budget_carryover = true;
+key.carryover_credit = 90.0;
+key.current_spend_usd = 0.0;
+store.create_key(&key).unwrap();
+
+let outcome = store
+.reset_window_counters_with_carryover("id-carry-cap")
+.unwrap()
+.expect("expired window must reset");
+assert!((outcome.carryover_credit - 100.0).abs() < 1e-9);
+assert!((outcome.prior_credit_usd - 90.0).abs() < 1e-9);
+
+let loaded = store.get_key_by_id("id-carry-cap").unwrap().unwrap();
+assert!((loaded.carryover_credit - 100.0).abs() < 1e-9);
+}
+
+/// Req 3.5 / design D4: the reset CASes on the durable anchor. A call
+/// whose row already carries the current (unexpired) window lost the
+/// compare-and-set — it returns `None`, mutates nothing, and never
+/// double-accrues. Simulated both by pre-advancing the anchor and by a
+/// second call racing after the winning reset plus external usage.
+#[test]
+fn carryover_reset_cas_loser_returns_none_without_accrual() {
+let (store, _tmp) = temp_store();
+
+// Pre-advanced anchor: the window is current, so there is nothing to
+// reset — the caller's expired observation is stale.
+let mut current = sample_key("id-carry-current", 1_700_000_000);
+current.budget_carryover = true;
+current.window_start = Some(Utc::now());
+current.current_spend_usd = 60.0;
+store.create_key(&current).unwrap();
+assert!(store
+.reset_window_counters_with_carryover("id-carry-current")
+.unwrap()
+.is_none());
+let untouched = store.get_key_by_id("id-carry-current").unwrap().unwrap();
+assert_eq!(untouched.current_spend_usd, 60.0);
+assert_eq!(untouched.carryover_credit, 0.0);
+
+// Racing second call: the winner accrues (limit 100, spend 60 → 40);
+// usage then lands in the fresh window; the loser's CAS fails against
+// the advanced anchor and must neither zero the new spend nor accrue.
+let mut raced = sample_key("id-carry-race", 1_700_000_000);
+raced.budget_carryover = true;
+raced.current_spend_usd = 60.0;
+store.create_key(&raced).unwrap();
+let winner = store
+.reset_window_counters_with_carryover("id-carry-race")
+.unwrap()
+.expect("expired window must reset");
+assert!((winner.carryover_credit - 40.0).abs() < 1e-9);
+store
+.update_usage_counters("id-carry-race", 5.0, 10)
+.unwrap();
+assert!(store
+.reset_window_counters_with_carryover("id-carry-race")
+.unwrap()
+.is_none());
+let loaded = store.get_key_by_id("id-carry-race").unwrap().unwrap();
+assert_eq!(loaded.current_spend_usd, 5.0);
+assert!((loaded.carryover_credit - 40.0).abs() < 1e-9);
+
+// Unknown keys return None like the other Option-returning lookups.
+assert!(store
+.reset_window_counters_with_carryover("missing")
+.unwrap()
+.is_none());
+}
+
+/// Req 1.3 / Task 2: flag-off rows behave exactly like the hard reset
+/// (`hard_reset_window_counters`) — spend and tokens zeroed, anchor
+/// advanced, request_count untouched — and a legacy flag-off row with
+/// nonzero credit is zeroed: flag-off must mean zero credit.
+#[test]
+fn carryover_reset_flag_off_zeroes_counters_and_legacy_credit() {
+let (store, _tmp) = temp_store();
+let mut key = sample_key("id-carry-off", 1_700_000_000);
+key.budget_carryover = false;
+key.current_spend_usd = 25.0;
+key.current_tokens_used = 400;
+key.request_count = 3;
+store.create_key(&key).unwrap();
+// Legacy state: flag off with nonzero accrued credit.
+{
+let conn = store.conn.lock().unwrap();
+conn.execute(
+"UPDATE virtual_keys SET carryover_credit = 30.0 WHERE id = 'id-carry-off'",
+[],
+)
+.unwrap();
+}
+
+let outcome = store
+.reset_window_counters_with_carryover("id-carry-off")
+.unwrap()
+.expect("expired window must reset");
+assert_eq!(outcome.carryover_credit, 0.0);
+assert_eq!(outcome.prior_spend_usd, 25.0);
+assert_eq!(outcome.prior_tokens_used, 400);
+assert_eq!(outcome.prior_credit_usd, 30.0);
+
+let loaded = store.get_key_by_id("id-carry-off").unwrap().unwrap();
+assert_eq!(loaded.current_spend_usd, 0.0);
+assert_eq!(loaded.current_tokens_used, 0);
+assert_eq!(loaded.carryover_credit, 0.0);
+assert!(!loaded.budget_carryover);
+assert!(loaded.window_start.unwrap() > key.window_start.unwrap());
+assert_eq!(loaded.request_count, 3);
+}
+
+/// Req 1.4: updating `budget_carryover` to `false` zeroes the stored
+/// credit in the same transaction.
+#[test]
+fn update_key_clearing_carryover_flag_zeroes_credit() {
+let (store, _tmp) = temp_store();
+let mut key = sample_key("id-carry-clear", 1_700_000_000);
+key.budget_carryover = true;
+key.carryover_credit = 40.0;
+store.create_key(&key).unwrap();
+assert!((store
+.get_key_by_id("id-carry-clear")
+.unwrap()
+.unwrap()
+.carryover_credit
+- 40.0)
+.abs()
+< 1e-9);
+
+store
+.update_key(
+"id-carry-clear",
+&KeyUpdates {
+budget_carryover: Some(false),
+..Default::default()
+},
+)
+.unwrap();
+let loaded = store.get_key_by_id("id-carry-clear").unwrap().unwrap();
+assert!(!loaded.budget_carryover);
+assert_eq!(loaded.carryover_credit, 0.0);
+// Other fields keep their values in the same transaction.
+assert_eq!(loaded.current_spend_usd, 0.0);
+assert_eq!(loaded.budget_limit_usd, Some(100.0));
+}
+
+/// Req 1.6: a limit change with carryover on clamps the stored credit to
+/// the new cap in the same transaction (credit 80, limit 100→50 → credit
+/// 50); raising the limit never grows it; a flag-off row's limit change
+/// zeroes its legacy credit — a flag-off row must never hold credit that
+/// would silently re-activate if the flag is re-enabled (Req 1.4).
+#[test]
+fn update_key_limit_change_clamps_credit() {
+let (store, _tmp) = temp_store();
+let mut key = sample_key("id-carry-clamp", 1_700_000_000);
+key.budget_carryover = true;
+key.carryover_credit = 80.0;
+store.create_key(&key).unwrap();
+
+store
+.update_key(
+"id-carry-clamp",
+&KeyUpdates {
+budget_limit_usd: Some(Some(50.0)),
+..Default::default()
+},
+)
+.unwrap();
+let loaded = store.get_key_by_id("id-carry-clamp").unwrap().unwrap();
+assert_eq!(loaded.budget_limit_usd, Some(50.0));
+assert!((loaded.carryover_credit - 50.0).abs() < 1e-9);
+
+// Raising the limit never grows the stored credit.
+store
+.update_key(
+"id-carry-clamp",
+&KeyUpdates {
+budget_limit_usd: Some(Some(200.0)),
+..Default::default()
+},
+)
+.unwrap();
+let raised = store.get_key_by_id("id-carry-clamp").unwrap().unwrap();
+assert_eq!(raised.budget_limit_usd, Some(200.0));
+assert!((raised.carryover_credit - 50.0).abs() < 1e-9);
+
+// Flag-off zeroing: a limit change on a flag-off row zeroes its
+// legacy credit — flag-off must mean zero credit (Req 1.4).
+let mut off = sample_key("id-carry-clamp-off", 1_700_000_100);
+off.budget_carryover = false;
+store.create_key(&off).unwrap();
+{
+	let conn = store.conn.lock().unwrap();
+	conn.execute(
+		"UPDATE virtual_keys SET carryover_credit = 30.0 \
+		WHERE id = 'id-carry-clamp-off'",
+		[],
+	)
+	.unwrap();
+}
+store
+	.update_key(
+		"id-carry-clamp-off",
+		&KeyUpdates {
+			budget_limit_usd: Some(Some(120.0)),
+			..Default::default()
+		},
+	)
+	.unwrap();
+let off_loaded = store.get_key_by_id("id-carry-clamp-off").unwrap().unwrap();
+assert_eq!(off_loaded.budget_limit_usd, Some(120.0));
+assert_eq!(off_loaded.carryover_credit, 0.0);
+}
 
     #[test]
     fn delete_cascades_usage_rows() {
@@ -1270,13 +1934,58 @@ mod tests {
         assert_eq!(remaining, 0);
     }
 
-    #[test]
-    fn duplicate_hash_rejected() {
-        let (store, _tmp) = temp_store();
-        let key = sample_key("id-dup1", 1_700_000_700);
-        store.create_key(&key).unwrap();
-        let mut dup = sample_key("id-dup2", 1_700_000_701);
-        dup.key_hash = key.key_hash.clone();
-        assert!(store.create_key(&dup).is_err());
-    }
+#[test]
+fn duplicate_hash_rejected() {
+let (store, _tmp) = temp_store();
+let key = sample_key("id-dup1", 1_700_000_700);
+store.create_key(&key).unwrap();
+let mut dup = sample_key("id-dup2", 1_700_000_701);
+dup.key_hash = key.key_hash.clone();
+assert!(store.create_key(&dup).is_err());
+}
+
+/// budget-carryover Task 5 (Req 4.3/4.4): the alert-safe budget-state
+/// reads surface the flag and credit so evaluation and payloads can use
+/// the effective limit. Flag-off keys read the migration defaults.
+#[test]
+fn budget_state_reads_carryover_flag_and_credit() {
+let (store, _tmp) = temp_store();
+let mut on = sample_key("id-state-on", 1_700_000_800);
+on.budget_carryover = true;
+on.carryover_credit = 40.0;
+store.create_key(&on).unwrap();
+store.create_key(&sample_key("id-state-off", 1_700_000_801)).unwrap();
+
+let state = store
+.get_key_budget_state("id-state-on")
+.unwrap()
+.expect("state present");
+assert!(state.budget_carryover);
+assert!((state.carryover_credit - 40.0).abs() < 1e-9);
+assert_eq!(state.budget_limit_usd, Some(100.0));
+
+let off = store
+.get_key_budget_state("id-state-off")
+.unwrap()
+.expect("state present");
+assert!(!off.budget_carryover);
+assert_eq!(off.carryover_credit, 0.0);
+
+// The list read (startup seeding / dashboard path) carries the same
+// facts, and never the hashed or encrypted key value.
+let states = store.list_key_budget_states().unwrap();
+assert_eq!(states.len(), 2);
+let listed_on = states
+.iter()
+.find(|state| state.key_id == "id-state-on")
+.expect("carryover key listed");
+assert!(listed_on.budget_carryover);
+assert!((listed_on.carryover_credit - 40.0).abs() < 1e-9);
+let listed_off = states
+.iter()
+.find(|state| state.key_id == "id-state-off")
+.expect("flag-off key listed");
+assert!(!listed_off.budget_carryover);
+assert_eq!(listed_off.carryover_credit, 0.0);
+}
 }

@@ -1001,6 +1001,16 @@ fn is_disclosure_progress(frame: &[u8]) -> bool {
         if line.starts_with(':') {
             continue;
         }
+        // SSE metadata lines (`id:`, `event:`, `retry:`) are transport
+        // framing, not payload: the streaming-resume journal tags data
+        // events with an `id:` seq line, and that alone must not flip a
+        // frame from live progress to semantic (retained) output.
+        if line.starts_with("id:")
+            || line.starts_with("event:")
+            || line.starts_with("retry:")
+        {
+            continue;
+        }
         let Some(value) = line.strip_prefix("data:") else {
             return false;
         };

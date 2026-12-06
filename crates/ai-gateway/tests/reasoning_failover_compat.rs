@@ -95,6 +95,7 @@ fn compat_config(compat: ReasoningCompatConfig, max_retries: u32) -> Config {
     model_deprecations: Default::default(),
     performance_alerts: Default::default(),
     usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
     }
 }
 

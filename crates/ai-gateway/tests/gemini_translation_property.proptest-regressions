@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c00cdc656db60b6f750f558a05b9a951fedfe05ea1166b24b6af7fcbb47be18b # shrinks to req = GeminiRequest { contents: [Content { role: Some("user"), parts: [Part { text: Some("siga"), inline_data: None, function_call: None, function_response: None, thought: None, thought_signature: Some("siga"), extra: {} }], extra: {} }], system_instruction: None, tools: [], tool_config: None, generation_config: None, extra: {} }

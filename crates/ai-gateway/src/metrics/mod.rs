@@ -133,6 +133,17 @@ pub struct Metrics {
     /// Req 6.4): a failed-over request succeeded on a different provider
     /// than its sticky pin. Plain global counter — no ledger rows.
     sticky_repins_total: AtomicU64,
+    /// Stream-resume journal observability (streaming-resume, Req 9.1):
+    /// entries opened, events journaled, replays served, replays that
+    /// hit the expired-window (410) path, aggregate-ceiling rejections,
+    /// and the current live-entry gauge. Updated by `StreamJournal`
+    /// through the `set_metrics` seam.
+    stream_resume_entries_created_total: AtomicU64,
+    stream_resume_events_journaled_total: AtomicU64,
+    stream_resume_replays_served_total: AtomicU64,
+    stream_resume_replays_expired_total: AtomicU64,
+    stream_resume_live_entries: AtomicU64,
+    stream_resume_ceiling_reached_total: AtomicU64,
     /// Guardrail stage execution counter, keyed by
     /// (pipeline, stage, provider_type, action). `action` is one of
     /// `pass`, `block`, `redact`, `mask`, `replace_with_policy_message`, `error`
@@ -637,6 +648,21 @@ pub struct MetricsSnapshot {
     /// that succeeded on a different provider than their sticky pin.
     #[serde(default)]
     pub sticky_repins_total: u64,
+    /// Streaming-resume journal observability (streaming-resume, Req 9.1):
+    /// entries created, events journaled, replays served, expired-window
+    /// replays, aggregate-ceiling rejections, and current live entries.
+    #[serde(default)]
+    pub stream_resume_entries_created_total: u64,
+    #[serde(default)]
+    pub stream_resume_events_journaled_total: u64,
+    #[serde(default)]
+    pub stream_resume_replays_served_total: u64,
+    #[serde(default)]
+    pub stream_resume_replays_expired_total: u64,
+    #[serde(default)]
+    pub stream_resume_live_entries: u64,
+    #[serde(default)]
+    pub stream_resume_ceiling_reached_total: u64,
     /// Per-model circuit breaker states: Vec of (key, state) where key is "provider:model"
     /// and state is "closed", "open", or "half_open".
     #[serde(default)]
@@ -1094,6 +1120,12 @@ impl Metrics {
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             sticky_repins_total: AtomicU64::new(0),
+            stream_resume_entries_created_total: AtomicU64::new(0),
+            stream_resume_events_journaled_total: AtomicU64::new(0),
+            stream_resume_replays_served_total: AtomicU64::new(0),
+            stream_resume_replays_expired_total: AtomicU64::new(0),
+            stream_resume_live_entries: AtomicU64::new(0),
+            stream_resume_ceiling_reached_total: AtomicU64::new(0),
             guardrail_stage_executions: Arc::new(DashMap::new()),
             guardrail_stage_latency: Arc::new(DashMap::new()),
             guardrail_refusal_detected: Arc::new(DashMap::new()),
@@ -2929,6 +2961,93 @@ pub fn record_output_cap_applied(&self, trace_id: &str) {
         self.sticky_repins_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Stream-resume journal hooks (streaming-resume, Req 9.1). Called by
+    /// `StreamJournal` through the `set_metrics` seam; every method is a
+    /// plain atomic op so the journal never blocks or fails on metrics.
+    #[inline]
+    pub fn record_stream_resume_entry_created(&self) {
+        self.stream_resume_entries_created_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_stream_resume_event_journaled(&self) {
+        self.stream_resume_events_journaled_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_stream_resume_replay_served(&self) {
+        self.stream_resume_replays_served_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_stream_resume_replay_expired(&self) {
+        self.stream_resume_replays_expired_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_stream_resume_ceiling_reached(&self) {
+        self.stream_resume_ceiling_reached_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Live-entry gauge: +1 on journal open success, -1 on removal
+    /// (TTL reap or any other removal path).
+    #[inline]
+    pub fn inc_stream_resume_live_entries(&self) {
+        self.stream_resume_live_entries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn dec_stream_resume_live_entries(&self) {
+        self.stream_resume_live_entries.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Append the `stream_resume_*` family in Prometheus text format
+    /// (streaming-resume, Req 9.1). Always rendered — the counters and
+    /// gauge exist for the process lifetime.
+    pub fn write_stream_resume_prometheus(&self, out: &mut String) {
+        out.push_str("# HELP obey_api_stream_resume_entries_created_total Journal entries created for streaming resume\n");
+        out.push_str("# TYPE obey_api_stream_resume_entries_created_total counter\n");
+        out.push_str(&format!(
+            "obey_api_stream_resume_entries_created_total {}\n",
+            self.stream_resume_entries_created_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP obey_api_stream_resume_events_journaled_total Data events written to the stream journal\n");
+        out.push_str("# TYPE obey_api_stream_resume_events_journaled_total counter\n");
+        out.push_str(&format!(
+            "obey_api_stream_resume_events_journaled_total {}\n",
+            self.stream_resume_events_journaled_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP obey_api_stream_resume_replays_served_total Replay requests served from the journal\n");
+        out.push_str("# TYPE obey_api_stream_resume_replays_served_total counter\n");
+        out.push_str(&format!(
+            "obey_api_stream_resume_replays_served_total {}\n",
+            self.stream_resume_replays_served_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP obey_api_stream_resume_replays_expired_total Replays that hit the expired-window (410) path\n");
+        out.push_str("# TYPE obey_api_stream_resume_replays_expired_total counter\n");
+        out.push_str(&format!(
+            "obey_api_stream_resume_replays_expired_total {}\n",
+            self.stream_resume_replays_expired_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP obey_api_stream_resume_live_entries Journal entries currently live\n");
+        out.push_str("# TYPE obey_api_stream_resume_live_entries gauge\n");
+        out.push_str(&format!(
+            "obey_api_stream_resume_live_entries {}\n",
+            self.stream_resume_live_entries.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP obey_api_stream_resume_ceiling_reached_total Journal opens rejected by the aggregate byte ceiling\n");
+        out.push_str("# TYPE obey_api_stream_resume_ceiling_reached_total counter\n");
+        out.push_str(&format!(
+            "obey_api_stream_resume_ceiling_reached_total {}\n",
+            self.stream_resume_ceiling_reached_total.load(Ordering::Relaxed)
+        ));
+    }
+
     /// Get current metrics snapshot
     pub fn snapshot(&self) -> MetricsSnapshot {
         let completed = self.completed_requests.load(Ordering::Relaxed);
@@ -3115,6 +3234,22 @@ pub fn record_output_cap_applied(&self, trace_id: &str) {
             rate_limit_exhaustions_by_provider,
             cache_hit_rate,
             sticky_repins_total: self.sticky_repins_total.load(Ordering::Relaxed),
+            stream_resume_entries_created_total: self
+                .stream_resume_entries_created_total
+                .load(Ordering::Relaxed),
+            stream_resume_events_journaled_total: self
+                .stream_resume_events_journaled_total
+                .load(Ordering::Relaxed),
+            stream_resume_replays_served_total: self
+                .stream_resume_replays_served_total
+                .load(Ordering::Relaxed),
+            stream_resume_replays_expired_total: self
+                .stream_resume_replays_expired_total
+                .load(Ordering::Relaxed),
+            stream_resume_live_entries: self.stream_resume_live_entries.load(Ordering::Relaxed),
+            stream_resume_ceiling_reached_total: self
+                .stream_resume_ceiling_reached_total
+                .load(Ordering::Relaxed),
             circuit_breaker_states: Vec::new(),
             active_requests_list: Vec::new(),
             budget_status_by_provider: self.budget_status_by_provider(),
@@ -4553,16 +4688,70 @@ mod tests {
         )));
     }
 
-    #[test]
-    fn test_tool_compression_disabled_counters_empty_when_unused() {
-        let metrics = Metrics::new();
+#[test]
+fn test_tool_compression_disabled_counters_empty_when_unused() {
+    let metrics = Metrics::new();
 
-        assert!(metrics.tool_compression_skipped_disabled_total.is_empty());
-        assert!(metrics.tool_compression_tools_restored_total.is_empty());
+    assert!(metrics.tool_compression_skipped_disabled_total.is_empty());
+    assert!(metrics.tool_compression_tools_restored_total.is_empty());
 
-        let mut out = String::new();
-        metrics.write_tool_compression_prometheus(&mut out);
-        assert!(!out.contains("skipped_disabled"));
-        assert!(!out.contains("tools_restored"));
+    let mut out = String::new();
+    metrics.write_tool_compression_prometheus(&mut out);
+    assert!(!out.contains("skipped_disabled"));
+    assert!(!out.contains("tools_restored"));
+}
+
+#[test]
+fn stream_resume_metrics_advance_and_render() {
+    let metrics = Metrics::new();
+
+    metrics.record_stream_resume_entry_created();
+    metrics.inc_stream_resume_live_entries();
+    for _ in 0..3 {
+        metrics.record_stream_resume_event_journaled();
     }
+    metrics.record_stream_resume_replay_served();
+    metrics.record_stream_resume_replay_expired();
+    metrics.record_stream_resume_ceiling_reached();
+    metrics.dec_stream_resume_live_entries();
+
+    let mut out = String::new();
+    metrics.write_stream_resume_prometheus(&mut out);
+
+    assert!(out.contains(
+        "obey_api_stream_resume_entries_created_total 1\n"
+    ));
+    assert!(out.contains(
+        "obey_api_stream_resume_events_journaled_total 3\n"
+    ));
+    assert!(out.contains("obey_api_stream_resume_replays_served_total 1\n"));
+    assert!(out.contains("obey_api_stream_resume_replays_expired_total 1\n"));
+    assert!(out.contains(
+        "obey_api_stream_resume_ceiling_reached_total 1\n"
+    ));
+    assert!(out.contains("obey_api_stream_resume_live_entries 0\n"));
+}
+
+#[test]
+fn stream_resume_prometheus_renders_zeroed_when_unused() {
+    let metrics = Metrics::new();
+
+    let mut out = String::new();
+    metrics.write_stream_resume_prometheus(&mut out);
+
+    for name in [
+        "obey_api_stream_resume_entries_created_total",
+        "obey_api_stream_resume_events_journaled_total",
+        "obey_api_stream_resume_replays_served_total",
+        "obey_api_stream_resume_replays_expired_total",
+        "obey_api_stream_resume_ceiling_reached_total",
+        "obey_api_stream_resume_live_entries",
+    ] {
+        assert!(
+            out.contains(&format!("# TYPE {name}")),
+            "missing TYPE line for {name}"
+        );
+        assert!(out.contains(&format!("{name} 0\n")));
+    }
+}
 }

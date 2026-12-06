@@ -886,15 +886,34 @@ impl Config {
                 });
             }
 
-            // chunk_timeout_seconds must be at least 5 seconds.
-            if streaming.chunk_timeout_seconds < 5 {
-                errors.push(ValidationError::InvalidValue {
-                    field: "streaming.chunk_timeout_seconds".to_string(),
-                    value: streaming.chunk_timeout_seconds.to_string(),
-                    expected: "at least 5 seconds".to_string(),
-                });
-            }
+        // chunk_timeout_seconds must be at least 5 seconds.
+        if streaming.chunk_timeout_seconds < 5 {
+            errors.push(ValidationError::InvalidValue {
+                field: "streaming.chunk_timeout_seconds".to_string(),
+                value: streaming.chunk_timeout_seconds.to_string(),
+                expected: "at least 5 seconds".to_string(),
+            });
         }
+
+        // Stream resume (streaming-resume spec, Req 8.1): the journal TTL
+        // must be within 60–86_400 seconds and the per-stream byte bound
+        // must be at least 64 KiB.
+        if !(60..=86_400).contains(&streaming.resume.resume_ttl_seconds) {
+            errors.push(ValidationError::InvalidValue {
+                field: "streaming.resume.resume_ttl_seconds".to_string(),
+                value: streaming.resume.resume_ttl_seconds.to_string(),
+                expected: "a value between 60 and 86400 seconds".to_string(),
+            });
+        }
+
+        if streaming.resume.resume_max_bytes_per_stream < 65_536 {
+            errors.push(ValidationError::InvalidValue {
+                field: "streaming.resume.resume_max_bytes_per_stream".to_string(),
+                value: streaming.resume.resume_max_bytes_per_stream.to_string(),
+                expected: "at least 65536 bytes".to_string(),
+            });
+        }
+    }
 
         // Validate cache-aware routing (prompt-cache-routing spec, Req 3 & 4).
         // An absent section deserializes to disabled defaults and is valid.
@@ -1109,17 +1128,29 @@ errors.push(ValidationError::Raw(msg));
         }
     }
 
-    // Validate model deprecations section (model-deprecation-alerts,
-    // Req 2.2): warning window must cover at least one day and at most
-    // a year; validated even when the section is absent so a broken
-    // dormant value is reported.
-    if !(1..=365).contains(&self.model_deprecations.warn_days_before) {
-        errors.push(ValidationError::InvalidValue {
-            field: "model_deprecations.warn_days_before".to_string(),
-            value: self.model_deprecations.warn_days_before.to_string(),
-            expected: "a value between 1 and 365".to_string(),
-        });
-    }
+        // Validate model deprecations section (model-deprecation-alerts,
+        // Req 2.2): warning window must cover at least one day and at most
+        // a year; validated even when the section is absent so a broken
+        // dormant value is reported.
+        if !(1..=365).contains(&self.model_deprecations.warn_days_before) {
+            errors.push(ValidationError::InvalidValue {
+                field: "model_deprecations.warn_days_before".to_string(),
+                value: self.model_deprecations.warn_days_before.to_string(),
+                expected: "a value between 1 and 365".to_string(),
+            });
+        }
+
+        // Validate config history section (config-change-safety-net,
+        // Req 7.2): retention cap within 0..=10_000 (0 = disabled);
+        // validated even when the section is absent so a broken
+        // dormant value is reported.
+        if self.config_history.max_snapshots > 10_000 {
+            errors.push(ValidationError::InvalidValue {
+                field: "config_history.max_snapshots".to_string(),
+                value: self.config_history.max_snapshots.to_string(),
+                expected: "a value between 0 and 10000".to_string(),
+            });
+        }
 
         // Validate guardrail pipelines (Req 1.1, 1.2, 1.9, 1.10, 6.3, 6.6, 7.6, 8.7).
         // Runs only when the opt-in `guardrails` section is present; an absent
@@ -1799,6 +1830,7 @@ mod property_tests {
             model_deprecations: Default::default(),
             performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
+config_history: Default::default(),
         }
 }
 
@@ -3189,18 +3221,142 @@ fn known_tool_compression_disabled_providers_do_not_warn() {
         );
     }
 
-    #[test]
-    fn test_streaming_default_config_accepted() {
-        let mut config = minimal_valid_config();
-        config.streaming = Some(StreamingConfig::default());
+#[test]
+fn test_streaming_default_config_accepted() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig::default());
 
-        let result = config.validate();
-        assert!(
-            result.is_ok(),
-            "Default StreamingConfig should be accepted: {:?}",
-            result
-        );
-    }
+    let result = config.validate();
+    assert!(
+        result.is_ok(),
+        "Default StreamingConfig should be accepted: {:?}",
+        result
+    );
+}
+
+// Stream resume, Task 3: streaming.resume bounds validation.
+// **Validates: Requirements 8.1**
+
+#[test]
+fn test_streaming_resume_ttl_below_min_rejected() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_ttl_seconds: 59,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_err(),
+        "resume_ttl_seconds < 60 should be rejected"
+    );
+    let errors = result.unwrap_err();
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InvalidValue { field, .. }
+            if field == "streaming.resume.resume_ttl_seconds"
+        )),
+        "Should contain InvalidValue error for resume_ttl_seconds"
+    );
+}
+
+#[test]
+fn test_streaming_resume_ttl_above_max_rejected() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_ttl_seconds: 86_401,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_err(),
+        "resume_ttl_seconds > 86400 should be rejected"
+    );
+    let errors = result.unwrap_err();
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InvalidValue { field, .. }
+            if field == "streaming.resume.resume_ttl_seconds"
+        )),
+        "Should contain InvalidValue error for resume_ttl_seconds"
+    );
+}
+
+#[test]
+fn test_streaming_resume_max_bytes_below_min_rejected() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_max_bytes_per_stream: 65_535,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_err(),
+        "resume_max_bytes_per_stream < 65536 should be rejected"
+    );
+    let errors = result.unwrap_err();
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InvalidValue { field, .. }
+            if field == "streaming.resume.resume_max_bytes_per_stream"
+        )),
+        "Should contain InvalidValue error for resume_max_bytes_per_stream"
+    );
+}
+
+#[test]
+fn test_streaming_resume_bounds_at_minima_accepted() {
+    // 60 seconds and exactly 64 KiB are the inclusive lower bounds.
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_ttl_seconds: 60,
+            resume_max_bytes_per_stream: 65_536,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_ok(),
+        "Resume bounds at minima should be accepted: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_streaming_resume_ttl_at_max_accepted() {
+    let mut config = minimal_valid_config();
+    config.streaming = Some(StreamingConfig {
+        resume: crate::config::ResumeConfig {
+            resume_ttl_seconds: 86_400,
+            ..crate::config::ResumeConfig::default()
+        },
+        ..StreamingConfig::default()
+    });
+
+    let result = config.validate();
+    assert!(
+        result.is_ok(),
+        "resume_ttl_seconds = 86400 should be accepted: {:?}",
+        result
+    );
+}
 
     #[test]
     fn test_oauth_auth_method_accepted_for_openai_provider() {
@@ -3249,22 +3405,42 @@ fn known_tool_compression_disabled_providers_do_not_warn() {
         config
     }
 
-    #[test]
-    fn test_valid_jev_laya_systemone_providers_accepted() {
-        for (provider_type, manual_models) in [
-            ("jev", vec!["jev-1.13.0"]),
-            ("laya", vec!["laya-2.0.0"]),
-            ("systemone", vec!["drex-2.1"]),
-        ] {
-            let config = decision_config(provider_type, &manual_models);
-            let result = config.validate();
-            assert!(
-                result.is_ok(),
-                "{provider_type} decision provider should be accepted: {:?}",
-                result
-            );
-        }
-    }
+#[test]
+fn test_valid_jev_laya_systemone_providers_accepted() {
+for (provider_type, manual_models) in [
+("jev", vec!["jev-1.13.0"]),
+("laya", vec!["laya-2.0.0"]),
+("systemone", vec!["drex-2.1"]),
+] {
+let config = decision_config(provider_type, &manual_models);
+let result = config.validate();
+assert!(
+result.is_ok(),
+"{provider_type} decision provider should be accepted: {:?}",
+result
+);
+}
+}
+
+// Feature: gemini-native-front-door, task 8b: the "gemini" provider type
+// is a valid provider_type value (dispatch seam lives in the router; this
+// guards the config surface so a gemini provider block validates cleanly).
+#[test]
+fn test_gemini_provider_type_accepted() {
+let mut config = minimal_valid_config();
+config.providers[0].provider_type = "gemini".to_string();
+config.providers[0].base_url = Some("https://generativelanguage.googleapis.com".to_string());
+config.providers[0].api_key_env = Some("AIza-test-key-0123456789".to_string());
+config.providers[0].resolved_api_key = Some("AIza-test-key-0123456789".to_string());
+config.providers[0].manual_models = vec!["gemini-2.5-flash".to_string()];
+
+let result = config.validate();
+assert!(
+result.is_ok(),
+"gemini provider type should be accepted: {:?}",
+result
+);
+}
 
     #[test]
     fn test_decision_provider_missing_base_url_rejected() {
@@ -3921,9 +4097,9 @@ model_groups:
         #[test]
         fn prop_provider_without_auth_method_deserializes_with_none(
             name in "[a-z][a-z0-9_-]{0,20}",
-            provider_type in proptest::sample::select(vec![
-                "openai", "anthropic", "bedrock", "google", "azure", "custom",
-            ]),
+provider_type in proptest::sample::select(vec![
+"openai", "anthropic", "bedrock", "google", "azure", "custom", "gemini",
+]),
             base_url in proptest::option::of("https://api\\.example\\.com/v1"),
             api_key_env in proptest::option::of("[A-Z_][A-Z0-9_]{2,20}"),
             timeout in 1u64..=600u64,
@@ -5335,16 +5511,43 @@ fn model_deprecations_warn_days_before_bounds_validated() {
             "warn_days_before {warn_days_before} should be rejected"
         );
     }
-    // 1 and 365 accepted (boundary values).
-    for warn_days_before in [1u32, 365] {
+        // 1 and 365 accepted (boundary values).
+        for warn_days_before in [1u32, 365] {
+            let mut config = minimal_valid_config();
+            config.model_deprecations.warn_days_before = warn_days_before;
+            assert!(
+                config.validate().is_ok(),
+                "warn_days_before {warn_days_before} should be valid"
+            );
+        }
+    }
+
+    // --- Config history config validation (config-change-safety-net,
+    // Req 7.2) ---
+
+    #[test]
+    fn config_history_max_snapshots_bounds_validated() {
+        // 0 (disabled) and 10_000 accepted; 10_001 rejected.
+        for max_snapshots in [0u32, 10_000] {
+            let mut config = minimal_valid_config();
+            config.config_history.max_snapshots = max_snapshots;
+            assert!(
+                config.validate().is_ok(),
+                "max_snapshots {max_snapshots} should be valid"
+            );
+        }
         let mut config = minimal_valid_config();
-        config.model_deprecations.warn_days_before = warn_days_before;
+        config.config_history.max_snapshots = 10_001;
+        let errors = config.validate().unwrap_err();
         assert!(
-            config.validate().is_ok(),
-            "warn_days_before {warn_days_before} should be valid"
+            errors.iter().any(|error| matches!(
+                error,
+                ValidationError::InvalidValue { field, value, .. }
+                if field == "config_history.max_snapshots" && value == "10001"
+            )),
+            "max_snapshots 10001 should be rejected"
         );
     }
-}
 
  // --- Performance alerts config validation (performance-alerts,
  // Req 4.1) ---

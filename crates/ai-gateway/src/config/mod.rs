@@ -179,11 +179,16 @@ pub model_deprecations: ModelDeprecationsConfig,
 /// `performance-alerts` spec.
 #[serde(default)]
 pub performance_alerts: PerformanceAlertsConfig,
-/// Usage-anomaly detection. Absent section applies
-/// [`UsageAnomalyAlertsConfig::default`] (enabled). See the
-/// `usage-anomaly-alerts` spec.
-#[serde(default)]
-pub usage_anomaly_alerts: UsageAnomalyAlertsConfig,
+    /// Usage-anomaly detection. Absent section applies
+    /// [`UsageAnomalyAlertsConfig::default`] (enabled). See the
+    /// `usage-anomaly-alerts` spec.
+    #[serde(default)]
+    pub usage_anomaly_alerts: UsageAnomalyAlertsConfig,
+    /// Config-change safety net. Absent section applies
+    /// [`ConfigHistoryConfig::default`] (50 snapshots). See the
+    /// `config-change-safety-net` spec.
+    #[serde(default)]
+    pub config_history: ConfigHistoryConfig,
 }
 
 /// `model_deprecations:` configuration section root
@@ -238,11 +243,33 @@ pub enabled: bool,
 }
 
 impl Default for UsageAnomalyAlertsConfig {
- fn default() -> Self {
-  Self {
-   enabled: true,
-  }
- }
+    fn default() -> Self {
+        Self {
+            enabled: true,
+        }
+    }
+}
+
+/// `config_history:` configuration section root
+/// (config-change-safety-net, Req 7.1). Exactly one knob: the snapshot
+/// retention cap (0 disables history). The store path is always derived
+/// from the logs-db placement rule, never configured. Unknown keys are
+/// rejected (`deny_unknown_fields`) so typos fail at write time instead
+/// of silently no-opping.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfigHistoryConfig {
+    /// Maximum retained config snapshots (0 disables the safety net).
+    /// Valid range 0..=10_000.
+    pub max_snapshots: u32,
+}
+
+impl Default for ConfigHistoryConfig {
+    fn default() -> Self {
+        Self {
+            max_snapshots: 50,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1682,8 +1709,50 @@ pub struct StreamingConfig {
     /// placeholder stops permanently at the first real reasoning/content
     /// delta and the final replay is unchanged. Requires
     /// `heartbeat_interval_seconds > 0`.
-    #[serde(default = "default_false")]
-    pub placeholder_reasoning: bool,
+#[serde(default = "default_false")]
+pub placeholder_reasoning: bool,
+
+/// Stream resume (reconnect replay) settings: journaled SSE frames are
+/// retained per stream so a reconnecting client can replay the window
+/// it missed. See the `streaming-resume` spec.
+#[serde(default)]
+pub resume: ResumeConfig,
+}
+
+/// Stream resume (reconnect replay) configuration.
+///
+/// Controls whether streaming responses are journaled for replay and how
+/// long a per-stream journal is retained. All fields have defaults so an
+/// absent `streaming.resume` section keeps resume on with safe bounds;
+/// `streaming.resume.enabled: false` restores the legacy behavior (no
+/// journaling, no replay).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumeConfig {
+/// Enable stream resume: journal SSE frames per stream so reconnecting
+/// clients can replay missed events via the resume endpoints.
+#[serde(default = "default_true")]
+pub enabled: bool,
+
+/// How long a completed or in-flight stream's journal is retained for
+/// replay, in seconds (60–86_400 inclusive).
+#[serde(default = "default_resume_ttl_seconds")]
+pub resume_ttl_seconds: u64,
+
+/// Per-stream journal byte ceiling (minimum 65_536 = 64 KiB). The oldest
+/// journaled frames are evicted once a stream's retained bytes exceed
+/// this bound.
+#[serde(default = "default_resume_max_bytes_per_stream")]
+pub resume_max_bytes_per_stream: usize,
+}
+
+impl Default for ResumeConfig {
+fn default() -> Self {
+Self {
+enabled: true,
+resume_ttl_seconds: default_resume_ttl_seconds(),
+resume_max_bytes_per_stream: default_resume_max_bytes_per_stream(),
+}
+}
 }
 
 impl Default for StreamingConfig {
@@ -1698,6 +1767,7 @@ impl Default for StreamingConfig {
             relay_reasoning_progress: true,
             heartbeat_interval_seconds: default_heartbeat_interval(),
             placeholder_reasoning: false,
+            resume: ResumeConfig::default(),
         }
     }
 }
@@ -1724,6 +1794,14 @@ fn default_false() -> bool {
 
 fn default_chunk_timeout() -> u64 {
     60
+}
+
+fn default_resume_ttl_seconds() -> u64 {
+    900
+}
+
+fn default_resume_max_bytes_per_stream() -> usize {
+    16_777_216
 }
 
 /// Virtual key management configuration.
@@ -1799,9 +1877,9 @@ mod streaming_config_tests {
     // Streaming Reliability, Task 1.3: StreamingConfig deserialization
     // **Validates: Requirements 7.3**
 
-    #[test]
-    fn test_streaming_config_deserialize_all_fields_present() {
-        let yaml = r#"
+#[test]
+fn test_streaming_config_deserialize_all_fields_present() {
+    let yaml = r#"
 emit_early_event: false
 keepalive_interval_seconds: 10
 passthrough_enabled: false
@@ -1811,6 +1889,10 @@ retry_on_stream_truncation: false
 relay_reasoning_progress: false
 heartbeat_interval_seconds: 0
 placeholder_reasoning: true
+resume:
+  enabled: false
+  resume_ttl_seconds: 3600
+  resume_max_bytes_per_stream: 1048576
 "#;
     let cfg: StreamingConfig = serde_yaml::from_str(yaml).unwrap();
     assert_eq!(
@@ -1825,6 +1907,11 @@ placeholder_reasoning: true
             relay_reasoning_progress: false,
             heartbeat_interval_seconds: 0,
             placeholder_reasoning: true,
+            resume: ResumeConfig {
+                enabled: false,
+                resume_ttl_seconds: 3600,
+                resume_max_bytes_per_stream: 1_048_576,
+            },
         }
     );
 }
@@ -1963,6 +2050,91 @@ fn test_streaming_config_placeholder_reasoning_true_round_trips() {
     assert!(cfg.placeholder_reasoning);
     let serialized = serde_yaml::to_string(&cfg).unwrap();
     assert!(serialized.contains("placeholder_reasoning: true"));
+}
+
+// Stream resume, Task 3: ResumeConfig defaults and serde round-trip.
+// **Validates: Requirements 8.1**
+
+#[test]
+fn test_streaming_config_resume_defaults_when_section_absent() {
+    // An empty `streaming:` section and a partially populated one both fill
+    // `resume` from ResumeConfig::default().
+    let empty: StreamingConfig = serde_yaml::from_str("{}").unwrap();
+    assert_eq!(empty.resume, ResumeConfig::default());
+    let partial: StreamingConfig = serde_yaml::from_str("keepalive_interval_seconds: 15").unwrap();
+    assert_eq!(partial.resume, ResumeConfig::default());
+}
+
+#[test]
+fn test_resume_config_defaults() {
+    let default = ResumeConfig::default();
+    assert!(default.enabled);
+    assert_eq!(default.resume_ttl_seconds, 900);
+    assert_eq!(default.resume_max_bytes_per_stream, 16_777_216);
+}
+
+#[test]
+fn test_resume_config_absent_section_defaults() {
+    // A config document with no top-level `streaming` key deserializes to
+    // `None`; callers fall back to `StreamingConfig::default()` at use
+    // time, which must carry the resume defaults.
+    let yaml = r#"
+server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+- name: "openai"
+  type: "openai"
+  base_url: "https://api.openai.com/v1"
+  timeout_seconds: 30
+model_groups:
+- name: "default"
+  version_fallback_enabled: false
+  models:
+  - provider: "openai"
+    model: "gpt-4"
+    priority: 100
+"#;
+    let cfg: crate::config::Config = serde_yaml::from_str(yaml).unwrap();
+    assert!(cfg.streaming.is_none());
+    assert_eq!(
+        cfg.streaming.unwrap_or_default().resume,
+        ResumeConfig::default()
+    );
+}
+
+#[test]
+fn test_resume_config_partial_fields_default_the_rest() {
+    let yaml = r#"
+resume:
+  resume_ttl_seconds: 120
+"#;
+    let cfg: StreamingConfig = serde_yaml::from_str(yaml).unwrap();
+    assert!(cfg.resume.enabled);
+    assert_eq!(cfg.resume.resume_ttl_seconds, 120);
+    assert_eq!(cfg.resume.resume_max_bytes_per_stream, 16_777_216);
+}
+
+#[test]
+fn test_resume_config_round_trips() {
+    let yaml = r#"
+resume:
+  enabled: false
+  resume_ttl_seconds: 3600
+  resume_max_bytes_per_stream: 65536
+"#;
+    let cfg: StreamingConfig = serde_yaml::from_str(yaml).unwrap();
+    assert!(!cfg.resume.enabled);
+    assert_eq!(cfg.resume.resume_ttl_seconds, 3600);
+    assert_eq!(cfg.resume.resume_max_bytes_per_stream, 65_536);
+    let serialized = serde_yaml::to_string(&cfg).unwrap();
+    assert!(serialized.contains("resume_ttl_seconds: 3600"));
+    assert!(serialized.contains("resume_max_bytes_per_stream: 65536"));
+    // Round-trip: the serialized form parses back to the same config.
+    let reparsed: StreamingConfig = serde_yaml::from_str(&serialized).unwrap();
+    assert_eq!(reparsed, cfg);
 }
 
 // Context Overflow Management, Task 1.3: ContextConfig deserialization
@@ -3034,25 +3206,76 @@ model_groups: []
         );
     }
 
-    #[test]
-    fn usage_anomaly_event_type_serializes_to_wire_name() {
-        // The wire name receivers match on, round-tripped through the
-        // serde rename (Req 3.2); default-on rides the unset filter.
-        assert_eq!(
-            serde_json::to_string(&BudgetEventType::UsageAnomaly).unwrap(),
-            "\"usage.anomaly\""
-        );
-        let yaml = r#"
+#[test]
+fn usage_anomaly_event_type_serializes_to_wire_name() {
+    // The wire name receivers match on, round-tripped through the
+    // serde rename (Req 3.2); default-on rides the unset filter.
+    assert_eq!(
+        serde_json::to_string(&BudgetEventType::UsageAnomaly).unwrap(),
+        "\"usage.anomaly\""
+    );
+    let yaml = r#"
 endpoints:
 - url: "https://hooks.example.com/alerts"
   events: ["usage.anomaly"]
 - url: "https://hooks.example.com/all"
 "#;
-        let webhooks: WebhooksConfig = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(
-            webhooks.endpoints[0].events,
-            Some(vec![BudgetEventType::UsageAnomaly])
+    let webhooks: WebhooksConfig = serde_yaml::from_str(yaml).unwrap();
+    assert_eq!(
+        webhooks.endpoints[0].events,
+        Some(vec![BudgetEventType::UsageAnomaly])
+    );
+    assert_eq!(webhooks.endpoints[1].events, None);
+}
+}
+
+#[cfg(test)]
+mod config_history_config_tests {
+    use super::*;
+
+    // config-change-safety-net, Task 3: ConfigHistoryConfig section.
+    // **Validates: Requirements 7.1, 7.2, 2.6**
+
+    #[test]
+    fn config_history_defaults_to_50_and_enabled() {
+        let default = ConfigHistoryConfig::default();
+        assert_eq!(default.max_snapshots, 50);
+        let empty: ConfigHistoryConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(empty.max_snapshots, 50);
+    }
+
+    #[test]
+    fn config_history_absent_section_defaults_through_real_load() {
+        let yaml = r#"
+server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers: []
+model_groups: []
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.config_history.max_snapshots, 50);
+    }
+
+    #[test]
+    fn config_history_section_round_trips() {
+        let section = ConfigHistoryConfig { max_snapshots: 7 };
+        let serialized = serde_yaml::to_string(&section).unwrap();
+        assert_eq!(serialized, "max_snapshots: 7\n");
+        let reparsed: ConfigHistoryConfig = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, section);
+    }
+
+    #[test]
+    fn config_history_unknown_key_rejected_naming_the_field() {
+        let yaml = "max_snapshots: 10\nmx_snapshots: 20\n";
+        let error = serde_yaml::from_str::<ConfigHistoryConfig>(yaml)
+            .expect_err("unknown key must be rejected");
+        assert!(
+            error.to_string().contains("mx_snapshots"),
+            "error should name the unknown field: {error}"
         );
-        assert_eq!(webhooks.endpoints[1].events, None);
     }
 }

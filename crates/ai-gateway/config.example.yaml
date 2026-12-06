@@ -25,7 +25,7 @@ server:
 #   key_path: "./key.pem"
 
 # Providers — at least one required
-# Types: openai | ollama | bedrock | groq | together | vllm | lmstudio | nvidia_nim | github-copilot | jev | laya | systemone
+# Types: openai | ollama | bedrock | groq | together | vllm | lmstudio | nvidia_nim | github-copilot | gemini | jev | laya | systemone
 providers:
   - name: "openai"
     type: "openai"
@@ -111,6 +111,14 @@ providers:
 # base_url: "https://integrate.api.nvidia.com/v1"
 # api_key_env: "NVIDIA_API_KEY"
 # timeout_seconds: 60
+
+  # Gemini CLI connects to the gateway with GOOGLE_GEMINI_BASE_URL set to
+  # http://localhost:8080/v1beta and GEMINI_API_KEY set to a gateway virtual key.
+  # - name: "gemini"
+  #   type: "gemini"
+  #   base_url: "https://generativelanguage.googleapis.com" # Default
+  #   api_key_env: "GEMINI_API_KEY" # Upstream key in the gateway process environment
+  #   timeout_seconds: 60
 
 # Decision providers (System One wire protocol) — served via POST /v1/decisions
 # (see the Decisions API wiki page). Two kinds:
@@ -358,7 +366,11 @@ tray:
 #   passthrough_enabled: true         # true token-by-token streaming for compatible providers
 #   chunk_timeout_seconds: 60         # max gap between provider SSE chunks
 #   retry_on_truncation: true         # fail over when a response is truncated (finish_reason=length)
-#   relay_reasoning_progress: true    # relay reasoning deltas during buffering (false = legacy, nothing relayed)
+# relay_reasoning_progress: true # relay reasoning deltas during buffering (false = legacy, nothing relayed)
+# resume: # stream resume: journal frames so reconnecting clients can replay missed events
+#   enabled: true # false disables journaling and the replay endpoints
+#   resume_ttl_seconds: 900 # how long a stream's journal is retained (60..86400)
+#   resume_max_bytes_per_stream: 16777216 # per-stream journal bound, bytes (min 65536 = 64 KiB)
 
 # Smart model routing (optional). Jev and Laya are calibrated System One
 # classifiers optimized for fast typed decisions. Jev defaults to TypeSafe;
@@ -454,4 +466,11 @@ tray:
 # are delivered as performance.anomaly webhook events. Thresholds,
 # baseline window, grace, and cadence are fixed constants.
 # performance_alerts:
-#   enabled: true # default; hot-reloadable
+# enabled: true # default; hot-reloadable
+
+# --- Config history safety net ---
+# Automatic snapshots of config.yaml before every overwrite (admin saves,
+# reloads, restores, startup persists). Snapshots are encrypted at rest and
+# pruned to max_snapshots. Set 0 to disable.
+config_history:
+  max_snapshots: 50

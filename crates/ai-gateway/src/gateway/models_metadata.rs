@@ -433,11 +433,13 @@ model_groups:
  requests_per_minute: None,
  tokens_per_minute: None,
  max_output_tokens: None,
- model_access: Some(model_access.into_iter().map(String::from).collect()),
-        expires_at: None,
-        loop_detection: None,
-        priority: 0,
-    }
+    model_access: Some(model_access.into_iter().map(String::from).collect()),
+    expires_at: None,
+    loop_detection: None,
+    priority: 0,
+    budget_carryover: false,
+    carryover_credit: 0.0,
+}
 }
 
     // Virtual-key model_access restriction: an allowed group name expands
