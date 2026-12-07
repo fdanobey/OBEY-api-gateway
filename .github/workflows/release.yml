@@ -12,6 +12,11 @@ on:
           - minor
           - major
         default: patch
+      resume_tag:
+       description: "Resume an interrupted release: existing tag to re-cut (e.g. v0.8.1) instead of bumping"
+       required: false
+       type: string
+       default: ""
 
 permissions:
   contents: write
@@ -48,6 +53,24 @@ jobs:
           $manifest = "crates/ai-gateway/Cargo.toml"
           $current = (Select-String -Path $manifest -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1).Matches[0].Groups[1].Value
+            $resume = "${{ inputs.resume_tag }}".Trim()
+            if ($resume) {
+             # Resume path: the version was already bumped by the interrupted
+             # run; reuse it verbatim instead of bumping again.
+             if ($resume -notmatch '^v\d+\.\d+\.\d+$') {
+              Write-Host "::error::resume_tag must look like v0.8.1 (got '$resume')"
+              exit 1
+             }
+             $next = $resume.Substring(1)
+             if ($next -ne $current) {
+              Write-Host "::error::resume_tag $resume does not match manifest version $current; refusing to resume"
+              exit 1
+             }
+             "current=$current" >> $env:GITHUB_OUTPUT
+             "next=$next" >> $env:GITHUB_OUTPUT
+             "tag=$resume" >> $env:GITHUB_OUTPUT
+             exit 0
+            }
           $parts = $current -split '\.'
           switch ("${{ inputs.release_type }}") {
             "major" { $parts[0] = [int]$parts[0] + 1; $parts[1] = "0"; $parts[2] = "0" }
@@ -63,6 +86,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Bump version, commit, push release branch
+        if: inputs.resume_tag == ''
         shell: pwsh
         run: |
           git config user.name "github-actions[bot]"
@@ -91,6 +115,7 @@ jobs:
           git push origin "HEAD:refs/heads/release/v$next"
 
       - name: Merge release branch into development
+        if: inputs.resume_tag == ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -353,6 +378,10 @@ jobs:
         with:
           tag_name: ${{ needs.cut-release.outputs.tag }}
           body_path: release-notes.md
+          # Re-runs and resumed releases must replace a partially-created
+          # release and its stale assets instead of failing on a 422.
+          make_latest: true
+          append_files: false
           files: |
             ai-gateway-windows-x86_64.zip
             release/OBEY-API-Gateway-Setup-*.exe
