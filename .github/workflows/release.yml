@@ -154,6 +154,10 @@ jobs:
       - name: Tag the release commit
         shell: pwsh
         run: |
+          # Annotated tags need an identity; the bump step normally sets one,
+          # but resume mode skips that step, so configure it here too.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           $tag = "${{ steps.version.outputs.tag }}"
           # Stale local tags from a previous attempt must never win: delete
           # locally AND remotely, then create fresh on the verified tip.
