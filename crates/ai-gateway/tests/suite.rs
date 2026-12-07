@@ -102,6 +102,8 @@ mod token_compression_short_circuit_property;
 mod trailing_spend_query;
 mod tray_integration;
 mod usage_anomaly_alerts_emission;
+mod update_apply;
+mod update_manifest;
 mod virtual_key_priority;
 mod virtual_key_budget_carryover;
 mod virtual_keys_integration;

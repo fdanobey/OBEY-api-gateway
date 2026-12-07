@@ -242,6 +242,7 @@ fn base_config(provider_uri: &str) -> Config {
         performance_alerts: Default::default(),
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
     }
 }
 

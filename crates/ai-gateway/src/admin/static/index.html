@@ -303,6 +303,8 @@ svg.vk-chart .vk-chart-xlabel{fill:var(--text-muted);font-size:10px}
 .otel-header-row{display:grid;grid-template-columns:1fr 1.4fr auto;gap:.75rem;align-items:end;margin-bottom:.5rem;padding:.6rem;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius)}
 .otel-header-row .form-group{margin:0}
 #otel-status-table td:first-child{white-space:nowrap;font-weight:600;width:35%}
+/* Updates (update-system, Req 6.3) */
+#upd-status-table td:first-child{white-space:nowrap;font-weight:600;width:35%}
 table.wh-table{width:100%;border-collapse:collapse;font-size:.8rem}
 table.wh-table th,table.wh-table td{padding:.5rem .6rem;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
 table.wh-table th{white-space:nowrap;background:var(--bg);font-weight:600}
@@ -458,7 +460,8 @@ body.sec-banner-active{padding-top:3.2rem}
       <ul class="nav-group-children" id="nav-group-observability" role="group" aria-label="Observability" hidden>
         <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="logging" id="tab-logging" aria-controls="page-logging">Logging</button></li>
         <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="tracing" id="tab-tracing" aria-controls="page-tracing">Tracing</button></li>
-        <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="cost-reports" id="tab-cost-reports" aria-controls="page-cost-reports">Cost Reports</button></li>
+        <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="updates" id="tab-updates" aria-controls="page-updates">Updates</button></li>
+<li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="cost-reports" id="tab-cost-reports" aria-controls="page-cost-reports">Cost Reports</button></li>
       </ul>
     </li>
     <li class="nav-group" data-group="integrations">
@@ -3219,6 +3222,41 @@ body.sec-banner-active{padding-top:3.2rem}
 </fieldset>
 </section>
 
+<!-- Updates (update-system, Req 6.3) -->
+<section class="page" id="page-updates" role="tabpanel" aria-labelledby="tab-updates">
+<h2>Updates</h2>
+<p class="hint" style="margin-bottom:1.5rem">Manifest-driven in-place updater. The gateway checks GitHub Releases every 24 hours when enabled; Check Now fetches fresh on demand; Apply downloads, verifies, and swaps the running binary (or hands off to the installer).</p>
+
+<fieldset><legend>Update Settings</legend>
+<div class="form-check">
+<input type="checkbox" id="upd-enabled" checked>
+<label for="upd-enabled">Enable automatic update checks</label>
+<div class="hint" style="margin-top:-.5rem;margin-left:1.5rem">When disabled, no scheduled checks run; Check Now still works. Saved with the main config Save button.</div>
+</div>
+</fieldset>
+
+<fieldset><legend>Update Status</legend>
+<div class="md-controls">
+<button type="button" class="btn btn-primary btn-sm" id="upd-check-btn">Check Now</button>
+<button type="button" class="btn btn-primary btn-sm" id="upd-apply-btn">Apply Update</button>
+<span class="md-scan-status" id="upd-action-status" role="status"></span>
+</div>
+<div class="wh-table-wrap">
+<table class="wh-table" id="upd-status-table">
+<caption class="sr-only">Update check status</caption>
+<tbody id="upd-status-tbody">
+<tr id="upd-status-placeholder"><td colspan="2" class="wh-empty">Loading status…</td></tr>
+</tbody>
+</table>
+</div>
+</fieldset>
+
+<fieldset><legend>Rollback</legend>
+<div class="wh-empty" id="upd-rollback-empty" hidden>No rollback backup found.</div>
+<div class="hint" id="upd-rollback-procedure" hidden style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+</fieldset>
+</section>
+
 <!-- Prompts (prompt-library-versioning, Req 1, 2, 3, 6.3) -->
 <section class="page" id="page-prompts" role="tabpanel" aria-labelledby="tab-prompts">
 <h2>Prompts</h2>
@@ -3479,7 +3517,7 @@ body.sec-banner-active{padding-top:3.2rem}
     { id: 'routing', label: 'Routing & Reliability', tabs: ['routing', 'smart-routing', 'circuit-breaker', 'loop-detection'] },
     { id: 'pipeline', label: 'Request Pipeline', tabs: ['context', 'streaming', 'compression', 'caching'] },
     { id: 'safety', label: 'Safety & Validation', tabs: ['guardrails', 'structured-output'] },
-    { id: 'observability', label: 'Observability', tabs: ['logging', 'tracing', 'cost-reports'] },
+    { id: 'observability', label: 'Observability', tabs: ['logging', 'tracing', 'cost-reports', 'updates'] },
     { id: 'integrations', label: 'Integrations', tabs: ['memory', 'webhooks', 'prompts'] }
   ];
 
@@ -3506,6 +3544,7 @@ if (pageId === 'virtual-keys') { vkOnOpen(); }
 if (pageId === 'model-deprecations') { mdLoad(); }
 if (pageId === 'tracing') { otelStatusLoad(); }
 if (pageId === 'cost-reports') { crOnOpen(); }
+if (pageId === 'updates') { updLoad(); }
 if (pageId === 'prompts') { plOnOpen(); }
  if (pageId === 'circuit-breaker') { loadCircuitBreakerStates(); }
  if (pageId === 'providers') { refreshProvBudgetsBulk(); refreshCopilotStatuses(); }
@@ -5601,6 +5640,7 @@ var mdCfg=cfg.model_deprecations||{};
 populateNonNegativeInt('md-warn-days',mdCfg.warn_days_before,30);
 document.getElementById('pa-enabled').checked=(cfg.performance_alerts||{}).enabled!==false;
 document.getElementById('uaa-enabled').checked=(cfg.usage_anomaly_alerts||{}).enabled!==false;
+document.getElementById('upd-enabled').checked=(cfg.updates||{}).enabled!==false;
 }
 
   function populateSmartRouting(value){
@@ -5792,6 +5832,7 @@ var mdWarnDays=parseInt(document.getElementById('md-warn-days').value,10);
 cfg.model_deprecations={warn_days_before:(Number.isFinite(mdWarnDays)&&mdWarnDays>=1&&mdWarnDays<=365)?mdWarnDays:30};
 cfg.performance_alerts={enabled:document.getElementById('pa-enabled').checked};
 cfg.usage_anomaly_alerts={enabled:document.getElementById('uaa-enabled').checked};
+cfg.updates={enabled:document.getElementById('upd-enabled').checked};
 return cfg;
   }
 
@@ -11303,8 +11344,186 @@ if (chState.offset + chState.limit < chState.total) { chState.offset = chState.o
 })();
 
 
+// --- Updates UI Logic (update-system, Req 6.3) ---
+/* Fetch wrapper following the whReq convention; the base prefix targets the
+ * /admin/updates endpoints (GET status, POST check, POST apply). All rendered
+ * values are textContent only (no innerHTML with server data). */
+function updReq(path, options) {
+return whReq(path, options, 'updates');
+}
+
+/* RFC 3339 or other timestamp -> local string; mdFmtTime convention. */
+function updFmtTime(value) {
+if (value == null || value === '') return '—';
+var d = new Date(value);
+if (isNaN(d.getTime())) return String(value);
+return d.toLocaleString();
+}
+
+function updStatusRow(tr, label, value) {
+var labelTd = document.createElement('td');
+labelTd.textContent = label;
+var valueTd = document.createElement('td');
+valueTd.textContent = value;
+tr.appendChild(labelTd);
+tr.appendChild(valueTd);
+}
+
+function updApplyReason(snapshot) {
+if (snapshot.apply_in_progress) return 'an update apply is already in progress';
+if (snapshot.mode === 'docker') return 'docker deployments update by pulling a new image — the gateway never updates itself in place';
+if (snapshot.last_error) return 'the last check failed: ' + snapshot.last_error;
+if (!snapshot.update_available) return snapshot.latest_version == null ? 'no update manifest on record — run a check first' : 'no update available';
+return null;
+}
+
+function updApplyResultMessage(body) {
+body = body || {};
+switch (body.result) {
+case 'applied': return 'Update applied to ' + body.to_version + ' — restarting.';
+case 'in_progress': return 'an update apply is already in progress';
+case 'handed_off': return 'Installer hand-off started for ' + body.to_version + ' — the gateway exits after this report.';
+case 'docker_refused': return body.message || 'docker deployments update by pulling a new image';
+case 'failed': return 'Apply failed: ' + (body.message || 'unknown error');
+default: return body.message || JSON.stringify(body);
+}
+}
+
+function updRender(snapshot) {
+snapshot = snapshot || {};
+var tbody = document.getElementById('upd-status-tbody');
+tbody.innerHTML = ''; /* xss-audit: static */
+
+var tr = document.createElement('tr');
+var currentTd = document.createElement('td');
+currentTd.textContent = snapshot.current_version != null ? String(snapshot.current_version) : '—';
+var currentLabelTd = document.createElement('td');
+currentLabelTd.textContent = 'Current Version';
+tr.appendChild(currentLabelTd);
+tr.appendChild(currentTd);
+tbody.appendChild(tr);
+tr = document.createElement('tr');
+updStatusRow(tr, 'Latest Version', snapshot.latest_version != null ? String(snapshot.latest_version) : '—');
+tbody.appendChild(tr);
+tr = document.createElement('tr');
+updStatusRow(tr, 'Release Timestamp', snapshot.released_at ? updFmtTime(snapshot.released_at) : '—');
+tbody.appendChild(tr);
+tr = document.createElement('tr');
+var statusTd = document.createElement('td');
+if (snapshot.last_error) {
+statusTd.textContent = 'check failed — ' + snapshot.last_error;
+} else if (snapshot.last_check_at) {
+statusTd.textContent = 'checked ' + updFmtTime(snapshot.last_check_at);
+} else {
+statusTd.textContent = 'never checked';
+}
+var statusLabelTd = document.createElement('td');
+statusLabelTd.textContent = 'Check Status';
+tr.appendChild(statusLabelTd);
+tr.appendChild(statusTd);
+tbody.appendChild(tr);
+tr = document.createElement('tr');
+updStatusRow(tr, 'Last Check', snapshot.last_check_at ? updFmtTime(snapshot.last_check_at) : '—');
+tbody.appendChild(tr);
+tr = document.createElement('tr');
+updStatusRow(tr, 'Deployment Mode', snapshot.mode != null ? String(snapshot.mode) : '—');
+tbody.appendChild(tr);
+tr = document.createElement('tr');
+var availTd = document.createElement('td');
+availTd.textContent = snapshot.update_available ? 'update available' : 'up to date';
+var availLabelTd = document.createElement('td');
+availLabelTd.textContent = 'Update Available';
+tr.appendChild(availLabelTd);
+tr.appendChild(availTd);
+tbody.appendChild(tr);
+
+var rollback = document.getElementById('upd-rollback-procedure');
+var rollbackEmpty = document.getElementById('upd-rollback-empty');
+if (snapshot.rollback_procedure) {
+rollback.textContent = snapshot.rollback_procedure;
+rollback.hidden = false;
+rollbackEmpty.hidden = true;
+} else {
+rollback.textContent = '';
+rollback.hidden = true;
+rollbackEmpty.hidden = false;
+}
+
+var applyBtn = document.getElementById('upd-apply-btn');
+var reason = updApplyReason(snapshot);
+if (reason) {
+applyBtn.disabled = true;
+applyBtn.title = reason;
+} else {
+applyBtn.disabled = false;
+applyBtn.title = 'Download, verify, and install ' + (snapshot.latest_version != null ? snapshot.latest_version : 'the update');
+}
+}
+
+function updLoad() {
+setStatus('Loading update status…');
+updReq('/status')
+.then(function(snapshot) {
+updRender(snapshot);
+setStatus('Update status loaded');
+})
+.catch(function(err) {
+updRender(null);
+setStatus('Failed to load update status: ' + err.message);
+});
+}
+
+function updCheck() {
+var btn = document.getElementById('upd-check-btn');
+var statusEl = document.getElementById('upd-action-status');
+btn.disabled = true;
+statusEl.textContent = 'Checking…';
+setStatus('Checking for updates…');
+updReq('/check', { method: 'POST' })
+.then(function(snapshot) {
+statusEl.textContent = snapshot && snapshot.last_error ? 'Check failed: ' + snapshot.last_error : 'Check complete.';
+setStatus(snapshot && snapshot.last_error ? 'Update check failed' : 'Update check complete');
+updRender(snapshot);
+})
+.catch(function(err) {
+statusEl.textContent = 'Check failed: ' + err.message;
+setStatus('Update check failed: ' + err.message);
+})
+.finally(function() { btn.disabled = false; });
+}
+
+function updApply() {
+var btn = document.getElementById('upd-apply-btn');
+var statusEl = document.getElementById('upd-action-status');
+if (btn.disabled) return;
+btn.disabled = true;
+statusEl.textContent = 'Applying…';
+setStatus('Applying update…');
+updReq('/apply', { method: 'POST' })
+.then(function(body) {
+var message = updApplyResultMessage(body);
+statusEl.textContent = message;
+setStatus(message);
+showToast(message, !(body && (body.result === 'applied' || body.result === 'handed_off')));
+updLoad();
+})
+.catch(function(err) {
+statusEl.textContent = 'Apply failed: ' + err.message;
+setStatus('Apply failed: ' + err.message);
+showToast('Apply failed: ' + err.message, true);
+updLoad();
+})
+.finally(function() { btn.disabled = false; });
+}
+
+(function updWire() {
+document.getElementById('upd-check-btn').addEventListener('click', updCheck);
+document.getElementById('upd-apply-btn').addEventListener('click', updApply);
+})();
+
+
 // --- Security exposure banner (Req 1.8) ---
-  var SEC_BANNER_KEY = 'sec-banner-dismissed';
+var SEC_BANNER_KEY = 'sec-banner-dismissed';
   function renderSecurityBanner(mode) {
     var banner = document.createElement('div');
     banner.className = 'sec-banner';
@@ -11346,6 +11565,8 @@ loadConfig();
 // The Server page (home of the Config History card) is default-active
 // without a switchPage call, so prime it once at boot too.
 chLoad();
+// Prime the Updates card once at boot as well; opening the tab re-fetches.
+updLoad();
 })();
 </script>
 </body>

@@ -76,6 +76,8 @@ futures = { workspace = true }
 ort = { workspace = true }
 tokenizers = { workspace = true }
 sha2 = { workspace = true }
+semver = { version = "1.0.28", features = ["serde"] }
+self-replace = "1.5.1"
 zip = { workspace = true }
 tar = { workspace = true }
 flate2 = { workspace = true }

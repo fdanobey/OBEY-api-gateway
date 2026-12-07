@@ -47,9 +47,11 @@ Name: "startupentry"; Description: "Start {#MyAppName} on Windows login"; GroupD
 ; Main executable (icon already embedded via winres)
 Source: "..\release\ai-gateway.exe";       DestDir: "{app}"; Flags: ignoreversion
 
-; Configuration files
-Source: "..\release\config.yaml";          DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist uninsneveruninstall
-Source: "..\release\config.example.yaml";  DestDir: "{app}"; Flags: ignoreversion
+; Configuration files (update-system req 2.2: the packaged config is
+; the example; a user's real config.yaml is never overwritten —
+; onlyifdoesntexist keeps an existing one intact)
+Source: "..\release\config.example.yaml"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist uninsneveruninstall
+Source: "..\release\config.example.yaml"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Assets (icon + logo for tray/splash)
 Source: "..\release\Assets\icon.ico";      DestDir: "{app}\Assets"; Flags: ignoreversion

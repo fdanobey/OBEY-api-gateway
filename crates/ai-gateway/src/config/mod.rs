@@ -189,6 +189,27 @@ pub performance_alerts: PerformanceAlertsConfig,
     /// `config-change-safety-net` spec.
     #[serde(default)]
     pub config_history: ConfigHistoryConfig,
+    /// In-app update checks. Absent section applies
+    /// [`UpdatesConfig::default`] (enabled). See the `update-system`
+    /// spec.
+    #[serde(default)]
+    pub updates: UpdatesConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+/// `updates:` section (update-system spec): the single `enabled`
+/// knob behind the daily update check and the admin Updates card.
+pub struct UpdatesConfig {
+    pub enabled: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+        }
+    }
 }
 
 /// `model_deprecations:` configuration section root
@@ -3277,5 +3298,40 @@ model_groups: []
             error.to_string().contains("mx_snapshots"),
             "error should name the unknown field: {error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod updates_config_tests {
+    use super::*;
+
+    const BASE_YAML: &str = "\
+server: { host: '127.0.0.1', port: 8080 }
+providers: []
+model_groups: []
+";
+
+    #[test]
+    fn updates_config_defaults_to_enabled_and_round_trips_disabled() {
+        let config: Config = serde_yaml::from_str(BASE_YAML).unwrap();
+        assert!(config.updates.enabled);
+
+        let config: Config = serde_yaml::from_str(&format!("{BASE_YAML}updates: {{}}\n")).unwrap();
+        assert!(config.updates.enabled);
+
+        let yaml = format!("{BASE_YAML}updates: {{ enabled: false }}\n");
+        let config: Config = serde_yaml::from_str(&yaml).unwrap();
+        assert!(!config.updates.enabled);
+
+        let serialized = serde_yaml::to_string(&config).unwrap();
+        let reparsed: Config = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.updates, config.updates);
+    }
+
+    #[test]
+    fn updates_config_rejects_unknown_settings() {
+        let yaml = format!("{BASE_YAML}updates: {{ check_interval: 60 }}\n");
+        let error = serde_yaml::from_str::<Config>(&yaml).unwrap_err();
+        assert!(error.to_string().contains("unknown field `check_interval`"));
     }
 }

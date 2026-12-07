@@ -37,6 +37,7 @@
 - [OAuth & Codex](OAuth-and-Codex)
 - [GitHub Copilot Provider](GitHub-Copilot-Provider)
 ### Operations
+- [Update System](Update-System)
 - [OpenTelemetry Trace Export](OpenTelemetry-Trace-Export)
 - [Admin Panel & Dashboard](Admin-Panel-and-Dashboard)
 - [Security](Security)

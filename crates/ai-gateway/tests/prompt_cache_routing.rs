@@ -70,6 +70,7 @@ fn cache_config(cache: CacheAwareRouting) -> Config {
         performance_alerts: Default::default(),
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
     }
 }
 

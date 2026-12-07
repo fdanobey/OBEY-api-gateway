@@ -347,6 +347,10 @@ curl -X POST http://localhost:8080/admin/config/history/{id}/restore # validated
 
 Behavioral guarantees: no-op saves dedup by content hash; external disk edits surface as a drift indicator until the next applied write; restore captures the pre-restore state first (so undoing a restore is itself one action) and reuses the standard validate → save → apply pipeline — the response discloses that applying resets runtime state (circuit breakers, rate limiters, retry budgets, sticky cache, HTTP clients) like any reload; snapshots never expose secret material through any read path (structural redaction, presence-only diffs); history failures never block a save, reload, or startup.
 
+## Update System
+
+Manifest-driven, GitHub-Releases-backed, variant-aware in-place updater. The gateway fetches the published `latest.json`, shows available updates in the admin panel, and applies them with sha256 verification, graceful request draining, an automatic restart, and a one-file rollback — using the right mechanism per deployment (portable binary swap, silent installer hand-off, or Docker check-only). One config knob: `updates.enabled` (default `true`). See the [Update System](https://github.com/fdanobey/OBEY-api-gateway.wiki/blob/main/Update-System.md) wiki page.
+
 ## Web Search
 
 Optional server-side web search for chat requests. The gateway injects a single `web_search` tool (the client never sees it), the model may call it iteratively within `max_iterations`, and results are normalized to title/url/snippet and appended to the assistant content (`output_to_chat`, default on) so they survive context compression. Everything happens inside one client request.

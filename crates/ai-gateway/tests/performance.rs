@@ -304,6 +304,7 @@ fn build_router_from_fixture(fixture: &ProviderSelectionFixture) -> Router {
         performance_alerts: Default::default(),
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
     };
     common::isolate_databases(&mut config);
     Router::new(Arc::new(RwLock::new(config)), test_metrics())
@@ -791,6 +792,7 @@ fn test_config() -> Config {
         performance_alerts: Default::default(),
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
     }
 }
 
@@ -1605,6 +1607,7 @@ fn build_cardinality_scenario(scenario: &CardinalityScenario) -> (Arc<RwLock<Con
         performance_alerts: Default::default(),
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
     };
     common::isolate_databases(&mut config);
     let shared = Arc::new(RwLock::new(config));

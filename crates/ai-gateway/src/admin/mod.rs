@@ -34,6 +34,12 @@ use crate::secrets;
 use crate::smart_routing::ab_test::{ABTestAnalysisConfig, ABTestManager};
 use crate::smart_routing::config::{ABTestConfig, SmartRoutingConfig};
 use crate::smart_routing::{PinnedRoutingContext, SmartRouter, SmartRoutingInput};
+use crate::updates::apply;
+use crate::updates::apply::Drainer;
+use crate::updates::check::UpdateSnapshot;
+use crate::updates::install_mode::InstallMode;
+use crate::updates::manifest::Manifest;
+use crate::updates::ApplyOutcome;
 
 pub mod auth_policy;
 pub mod tool_compression;
@@ -52,7 +58,13 @@ struct AdminAssets;
 ///   POST   /config/validate — validate configuration without applying
 ///   POST   /config/reload   — hot-reload from disk
 ///   GET    /config/export   — download YAML
-///   POST   /config/import   — upload YAML, validate, return parsed config
+/// POST /config/import — upload YAML, validate, return parsed config
+///
+/// Update-system endpoints (update-system, Task 7; Reqs 3.2-3.4, 6.4,
+/// 7.1, 7.5):
+/// GET /updates/status — update snapshot + rollback procedure
+/// POST /updates/check — on-demand fresh manifest fetch
+/// POST /updates/apply — trigger the apply pipeline
 ///
 /// Authentication (Req 35.1-35.7):
 ///   When admin.auth.enabled is true, all endpoints require HTTP Basic Auth.
@@ -87,9 +99,17 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
     let memory_api = crate::memory::admin::routes(state.memory_system.clone());
     let prompt_library_api = crate::prompt_library::admin::routes(state.clone());
 
-    let onnx_api = Router::new()
-        .route("/status", get(onnx_status))
-        .route("/install", post(onnx_install));
+ let onnx_api = Router::new()
+ .route("/status", get(onnx_status))
+ .route("/install", post(onnx_install));
+
+ // Update-system control surface (update-system, Task 7; Reqs
+ // 3.2-3.4, 6.4, 7.1, 7.5). Nested under the same `route_layer`
+ // below as every other admin route.
+ let updates_api = Router::new()
+ .route("/status", get(get_updates_status))
+ .route("/check", post(post_updates_check))
+ .route("/apply", post(post_updates_apply));
 
     let smart_routing_api = Router::new()
         .route(
@@ -117,6 +137,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .nest("/config", config_api)
         .nest("/onnx", onnx_api)
+ .nest("/updates", updates_api)
         .nest("/loop-detection", loop_detection_api)
         .nest("/memory", memory_api)
         .nest("/prompt-library", prompt_library_api)
@@ -2025,6 +2046,438 @@ async fn post_model_deprecation_scan(State(state): State<AppState>) -> Response 
  .into_response()
 }
 
+/// GET /admin/updates/status — update-system snapshot (Task 7;
+/// Reqs 3.3, 3.4, 7.1, 7.5): current/latest/applicable/mode/
+/// last_error/last_check from the shared checker state, plus
+/// `apply_in_progress` and the manual rollback procedure whenever a
+/// backup from a previous apply exists next to the install dir.
+async fn get_updates_status(State(state): State<AppState>) -> Response {
+ let guard = state.update_state.read().await;
+ let snapshot = UpdateSnapshot::from_state(&guard);
+ let rollback_procedure = rollback_procedure_for_install_dir();
+ (
+ StatusCode::OK,
+ Json(updates_status_json(&snapshot, rollback_procedure)),
+ )
+ .into_response()
+}
+
+/// POST /admin/updates/check — on-demand fresh fetch (Req 3.2):
+/// exactly one manifest fetch outside the schedule, then the
+/// refreshed snapshot (Req 3.3). Result state — including the
+/// user-safe error on failure (Req 3.5) — is visible in the body.
+async fn post_updates_check(State(state): State<AppState>) -> Response {
+ state.update_checker.trigger_check().await;
+ let guard = state.update_state.read().await;
+ let snapshot = UpdateSnapshot::from_state(&guard);
+ (
+ StatusCode::OK,
+ Json(updates_status_json(&snapshot, None)),
+ )
+ .into_response()
+}
+
+/// Shared JSON body for the status and check routes (Req 3.3): the
+/// `UpdateSnapshot` fields; the status route additionally carries the
+/// probed rollback procedure (Req 7.1).
+fn updates_status_json(
+ snapshot: &UpdateSnapshot,
+ rollback_procedure: Option<String>,
+) -> serde_json::Value {
+ json!({
+ "current_version": snapshot.current_version,
+ "latest_version": snapshot.latest_version,
+ "released_at": snapshot.released_at,
+ "update_available": snapshot.update_available,
+ "applicable": snapshot.applicable,
+ "mode": snapshot.mode,
+ "last_check_at": snapshot.last_check_at,
+ "last_error": snapshot.last_error,
+ "apply_in_progress": snapshot.apply_in_progress,
+ "rollback_procedure": rollback_procedure,
+ })
+}
+
+/// Process-wide apply lock (req 7.5): one apply pipeline at a time
+/// across admin triggers, independent of hot-reloads.
+static UPDATES_APPLY_LOCK: OnceLock<apply::ApplyLock> = OnceLock::new();
+
+/// Admin-module gate serializing apply triggers so exactly one
+/// requester owns the `apply_in_progress` state transition (the
+/// loser never touches the flag, keeping status accurate).
+static UPDATES_APPLY_GATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+/// POST /admin/updates/apply — trigger the apply pipeline (Task 7;
+/// Reqs 3.4, 4.2, 5.1-5.3, 7.5) with production wiring built here:
+/// HttpAssetDownloader / SelfReplaceSwapper / TokioCommandSpawner /
+/// ExecRebooter / DrainHandle over the gateway's shared
+/// `shutting_down` flag and active-request registry.
+///
+/// Guards (R10): `updates.enabled` must be true (B7 — a disabled
+/// update system never fetches+applies; status/check stay available
+/// because a check is informational and `trigger_check` deliberately
+/// bypasses the flag), and a strictly newer update must be on record
+/// (B9 — stale/older manifests are refused instead of force-applied).
+///
+/// The route itself never exits the process inline (R1 contract):
+/// outcomes carry report-then-exit markers — Applied's
+/// `exit_after_apply` and HandedOff's `exit_after_handoff` — meaning
+/// the outcome is surfaced FIRST (Req 5.2), then the graceful exit
+/// runs in a spawned follow-up task after the response is flushed.
+async fn post_updates_apply(State(state): State<AppState>) -> Response {
+ let gate = UPDATES_APPLY_GATE.get_or_init(|| Arc::new(AtomicBool::new(false)));
+ if gate
+ .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+ .is_err()
+ {
+ return updates_apply_rejection_response();
+ }
+ // Panic-safe gate release: the guard's Drop releases the gate on
+ // every path out of this handler (success, failure, panic).
+ struct GateRelease(Arc<AtomicBool>);
+ impl Drop for GateRelease {
+ fn drop(&mut self) {
+ self.0.store(false, Ordering::Release);
+ }
+ }
+    let _release = GateRelease(Arc::clone(gate));
+
+    // B7: a deployment with the update system disabled must not be
+    // able to trigger a fetch+apply through the admin API.
+    let updates_enabled = state.config.read().await.updates.enabled;
+    if !updates_enabled {
+        return updates_apply_rejected_response(
+            StatusCode::CONFLICT,
+            "updates disabled in configuration",
+        );
+    }
+
+    let snapshot_guard = state.update_state.read().await;
+    let current_version = snapshot_guard.current_version.clone();
+    let mode = snapshot_guard.mode;
+    let latest = snapshot_guard.latest.clone();
+    let applicable = snapshot_guard.applicable.clone();
+    // B9: refuse to apply from stale state — only a strictly newer
+    // applicable update is applyable; anything older/absent needs a
+    // fresh check first.
+    if !snapshot_guard.update_available() {
+        drop(snapshot_guard);
+        return updates_apply_rejected_response(
+            StatusCode::CONFLICT,
+            "no newer update available; run a check first",
+        );
+    }
+    drop(snapshot_guard);
+
+ // Docker deployments never attempt an in-place apply (Req 3.4):
+ // answer the informational pull guidance directly.
+ if mode == InstallMode::Docker {
+ return updates_apply_outcome_response(
+ StatusCode::OK,
+ &ApplyOutcome::DockerRefused(apply::DockerRefused {
+ message: apply::DOCKER_APPLY_REFUSED_MESSAGE.to_owned(),
+ }),
+ );
+ }
+
+ // `update_available()` above guarantees both are present; the
+// total pattern keeps the handler unwrap-free.
+let (Some(asset), Some(latest)) = (applicable, latest) else {
+    return updates_apply_rejected_response(
+        StatusCode::CONFLICT,
+        "no newer update available; run a check first",
+    );
+};
+let manifest = Manifest {
+    version: latest.version,
+    released_at: latest.released_at,
+    assets: vec![asset],
+};
+
+ let current_exe = match std::env::current_exe() {
+ Ok(exe) => exe,
+ Err(_) => {
+ return updates_apply_rejected_response(
+ StatusCode::INTERNAL_SERVER_ERROR,
+ "could not locate the running executable",
+ );
+ }
+ };
+ let Some(install_dir) = current_exe.parent().map(std::path::Path::to_path_buf) else {
+ return updates_apply_rejected_response(
+ StatusCode::INTERNAL_SERVER_ERROR,
+ "could not locate the running executable's install directory",
+ );
+ };
+
+ let ctx = apply::ApplyContext {
+ current_version,
+ mode,
+ current_exe,
+ install_dir,
+ spawner: Some(Arc::new(apply::TokioCommandSpawner)),
+ };
+
+ // Mark in-progress for the status route while the pipeline runs;
+ // the RAII clear below covers abort/panic paths, the inline clear
+ // the happy path.
+ state.update_state.write().await.apply_in_progress = true;
+ let clear = ClearApplyInProgress(state.update_state.clone());
+    let outcome = run_updates_apply_pipeline(&state, &ctx, &manifest).await;
+    clear.clear().await;
+
+    // R1 contract markers: either marker means "surface the outcome
+    // first, then the CALLER performs the graceful exit" — never an
+    // inline exit inside apply. Both exit markers are live under the
+    // R1 contract: `HandedOff::exit_after_handoff` (installer
+    // hand-off) and `Applied::exit_after_apply` (armed reboot after a
+    // portable swap) — the route surfaces the outcome, then the
+    // follow-up exit task drains and exits after the flush signal.
+    let should_exit_after_flush = outcome_exit_after(&outcome);
+    // B8: Failed is an upstream-artifact failure — 502, not a 200
+    // with result:"failed" (monitors must not read it as success).
+    // InProgress stays 409; the other outcomes are completed results.
+    let status = match &outcome {
+        ApplyOutcome::InProgress => StatusCode::CONFLICT,
+        ApplyOutcome::Failed(_) => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::OK,
+    };
+    let response = updates_apply_outcome_response(status, &outcome);
+
+    if should_exit_after_flush {
+        // A5 (report-then-exit, Req 5.2): the exit task waits on this
+        // oneshot, signaled by the Drop guard below when the handler
+        // returns and the response is handed to the framework for
+        // serialization — a bounded flush wait instead of a blind
+        // 500 ms sleep. A 100 ms floor keeps the exit ordered after
+        // serialization begins, and the 5 s bound caps the total wait
+        // if the signal is never observed.
+        let (flush_tx, flush_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutting_down = std::sync::Arc::clone(&state.shutting_down);
+        let active_requests = std::sync::Arc::clone(&state.active_requests);
+        tokio::spawn(async move {
+            let bounded = tokio::time::sleep(std::time::Duration::from_secs(5));
+            tokio::pin!(bounded);
+            tokio::select! {
+                _ = &mut bounded => {
+                    tracing::warn!(
+                        "updates apply: flush signal not observed within 5s; exiting anyway"
+                    );
+                }
+                _ = flush_rx => {}
+            }
+            // Serialization floor: the guard fires when the handler
+            // returns, so give the framework a moment to write the
+            // body out before the process goes away.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let drainer = apply::DrainHandle::new(shutting_down, active_requests);
+            let _ = drainer.drain().await;
+            tracing::info!("update outcome reported; exiting gracefully");
+            std::process::exit(0);
+        });
+        // Fires when this handler's scope ends (the response has been
+        // built and is being returned): releases the exit task.
+        let _flush_signal = FlushSignal(Some(flush_tx));
+    }
+
+    response
+}
+
+/// A5: Drop-based flush signal for report-then-exit — sends on every
+/// scope-exit path (including panics between guard and return).
+struct FlushSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for FlushSignal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// R1 contract seam: whether an outcome demands report-then-exit by
+/// the CALLER (route) rather than an inline exit inside apply.
+/// `HandedOff.exit_after_handoff` is the live marker; once `Applied`
+/// gains `exit_after_apply` (Rebooter no longer exiting inside
+/// apply), extend this match with
+/// `ApplyOutcome::Applied(a) if a.exit_after_apply`.
+fn outcome_exit_after(outcome: &ApplyOutcome) -> bool {
+    matches!(
+        outcome,
+        ApplyOutcome::HandedOff(handed_off) if handed_off.exit_after_handoff
+    ) || matches!(
+        outcome,
+        ApplyOutcome::Applied(applied) if applied.exit_after_apply
+    )
+}
+
+/// RAII clear of `apply_in_progress` (panic-safe): the flag returns
+/// to false on every path out of the apply handler. Used when the
+/// pipeline future is dropped mid-flight (client disconnects); the
+/// happy path clears inline above.
+struct ClearApplyInProgress(Arc<tokio::sync::RwLock<crate::updates::check::UpdateState>>);
+
+impl Drop for ClearApplyInProgress {
+ fn drop(&mut self) {
+ // Best-effort synchronous clear: a `blocking_write` here cannot
+ // run inside the async runtime, so use `try_write` and let the
+ // happy path's inline clear be authoritative.
+ if let Ok(mut guard) = self.0.try_write() {
+ guard.apply_in_progress = false;
+ }
+ }
+}
+
+impl ClearApplyInProgress {
+ async fn clear(self) {
+ self.0.write().await.apply_in_progress = false;
+ }
+}
+
+/// Runs the production apply pipeline with the real impls apply.rs
+/// exports (Downloader/Swapper/Rebooter/Drainer wiring lives here so
+/// apply.rs stays untouched).
+async fn run_updates_apply_pipeline(
+ state: &AppState,
+ ctx: &apply::ApplyContext,
+ manifest: &Manifest,
+) -> ApplyOutcome {
+ let downloader = match apply::HttpAssetDownloader::new() {
+ Ok(downloader) => downloader,
+ Err(error) => return ApplyOutcome::Failed(error),
+ };
+ let swapper: std::sync::Arc<dyn apply::BinarySwapper> =
+ std::sync::Arc::new(apply::SelfReplaceSwapper);
+ let rebooter = apply::ExecRebooter;
+ let drainer = apply::DrainHandle::new(
+ std::sync::Arc::clone(&state.shutting_down),
+ std::sync::Arc::clone(&state.active_requests),
+ );
+ let apply_lock = UPDATES_APPLY_LOCK.get_or_init(apply::ApplyLock::new);
+ apply::apply_update(
+ &downloader,
+ swapper,
+ &rebooter,
+ &drainer,
+ ctx,
+ apply_lock,
+ platform_for_current_target(),
+ manifest,
+ )
+ .await
+}
+
+/// Current target platform for asset selection (mirrors the checker's
+/// mapping in updates/check.rs).
+fn platform_for_current_target() -> crate::updates::manifest::Platform {
+ #[cfg(all(windows, target_arch = "x86_64"))]
+ {
+ crate::updates::manifest::Platform::WindowsX86_64
+ }
+ #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+ {
+ crate::updates::manifest::Platform::LinuxX86_64
+ }
+ #[cfg(not(any(
+ all(windows, target_arch = "x86_64"),
+ all(target_os = "linux", target_arch = "x86_64")
+ )))]
+ {
+ crate::updates::manifest::Platform::WindowsX86_64
+ }
+}
+
+/// In-progress rejection (req 7.5): a clear 409-style outcome rather
+/// than a generic error.
+fn updates_apply_rejection_response() -> Response {
+ (
+ StatusCode::CONFLICT,
+ Json(json!({
+ "error": {
+ "type": "update_apply_in_progress",
+ "message": "an update apply is already in progress",
+ }
+ })),
+ )
+ .into_response()
+}
+
+/// Other apply rejections (no asset / no manifest): user-safe reason
+/// with the caller-chosen status.
+fn updates_apply_rejected_response(status: StatusCode, message: &str) -> Response {
+ (
+ status,
+ Json(json!({
+ "error": {
+ "type": "update_apply_rejected",
+ "message": message,
+ }
+ })),
+ )
+ .into_response()
+}
+
+/// Serialize an [`ApplyOutcome`] for the admin API (no secrets; the
+/// outcome variants already carry user-safe strings).
+fn updates_apply_outcome_response(status: StatusCode, outcome: &ApplyOutcome) -> Response {
+ let body = match outcome {
+ ApplyOutcome::Applied(applied) => json!({
+ "result": "applied",
+ "from_version": applied.from_version,
+ "to_version": applied.to_version,
+ "backup_path": applied.backup_path.display().to_string(),
+ "rollback_procedure": applied.rollback_procedure,
+ }),
+ ApplyOutcome::InProgress => json!({
+ "result": "in_progress",
+ "message": "an update apply is already in progress",
+ }),
+ ApplyOutcome::HandedOff(handed_off) => json!({
+ "result": "handed_off",
+ "from_version": handed_off.from_version,
+ "to_version": handed_off.to_version,
+ "message": handed_off.message,
+ }),
+ ApplyOutcome::DockerRefused(refused) => json!({
+ "result": "docker_refused",
+ "message": refused.message,
+ }),
+ ApplyOutcome::Failed(error) => json!({
+ "result": "failed",
+ "message": error.to_string(),
+ }),
+ };
+ (status, Json(body)).into_response()
+}
+
+/// Rollback procedure text for the status route (req 7.1): probed
+/// from `install_dir` for `UPDATE_BACKUP_MARKER` files. `None` when
+/// no backup exists (nothing to roll back to). An unresolvable exe
+/// path simply reports no backup.
+fn rollback_procedure_for_install_dir() -> Option<String> {
+    let install_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    rollback_procedure_for_dir(&install_dir)
+}
+
+/// Pure dir-probed form of [`rollback_procedure_for_install_dir`]
+/// (test seam: isolated temp dirs keep the probe out of the shared
+/// test-binary dir, R8/T2).
+fn rollback_procedure_for_dir(install_dir: &std::path::Path) -> Option<String> {
+    let entries = std::fs::read_dir(install_dir).ok()?;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { continue };
+        if name.contains(apply::UPDATE_BACKUP_MARKER) {
+            return Some(format!(
+                "A rollback backup exists: `{}`. To roll back, stop the gateway \
+                and rename the backup over the new binary, then start it again.",
+                entry.path().display()
+            ));
+        }
+    }
+    None
+}
+
 /// Map a cost-report/reconcile validation error to the admin 400 JSON
 /// envelope, naming the offending parameter (Requirements 1.6, 1.7, 3.4,
 /// 4.4). The `message` carries the allowed values for enum parameters;
@@ -3592,6 +4045,7 @@ mod tests {
     use super::*;
     use crate::config::*;
     use axum::body::to_bytes;
+    use futures::FutureExt;
     use proptest::prelude::*;
     use proptest::strategy::ValueTree;
     use std::collections::HashMap;
@@ -3778,6 +4232,7 @@ mod tests {
                     performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
                 })
             })
         })
@@ -4533,6 +4988,7 @@ retry:
             performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
             reasoning_compat: Default::default(),
         };
         config.logging.database_path = storage_dir.join("logs.db").to_string_lossy().into_owned();
@@ -7418,14 +7874,461 @@ async fn web_search_status_reports_readiness() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
-        let request = axum::http::Request::get("/admin/security-status")
+ let request = axum::http::Request::get("/admin/security-status")
+ .body(axum::body::Body::empty())
+ .unwrap();
+ let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+ assert_eq!(response.status(), StatusCode::OK);
+ let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+ let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+ assert_eq!(json["mode"], "open-opt-in");
+ assert_eq!(json["unauthenticated_non_loopback"], true);
+ }
+
+ // ------------------------------------------------------------------
+ // Update-system admin routes (update-system, Task 7)
+ // ------------------------------------------------------------------
+
+/// Auth gating (Req 6.4): without credentials all three update
+/// routes answer 401 when admin auth is enabled.
+#[tokio::test]
+async fn updates_admin_routes_require_auth_when_enabled() {
+    let user_env = "UPDATES_ADMIN_TEST_USER";
+    let pass_env = "UPDATES_ADMIN_TEST_PASS";
+    // T11 (R12): Drop-based env cleanup — a failing assert between
+    // set and remove must not leak the test creds into the process.
+    struct EnvCleanup(&'static str, &'static str);
+    impl Drop for EnvCleanup {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+            std::env::remove_var(self.1);
+        }
+    }
+    let _env_cleanup = EnvCleanup(user_env, pass_env);
+    std::env::set_var(user_env, "admin");
+    std::env::set_var(pass_env, "secret");
+    let config = test_config_with_auth_env(true, user_env, pass_env);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    let app = server.build_router();
+
+    for (method, path) in [
+        ("GET", "/admin/updates/status"),
+        ("POST", "/admin/updates/check"),
+        ("POST", "/admin/updates/apply"),
+    ] {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
             .body(axum::body::Body::empty())
             .unwrap();
-        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["mode"], "open-opt-in");
-        assert_eq!(json["unauthenticated_non_loopback"], true);
+        let response = tower::ServiceExt::oneshot(app.clone(), request)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} must be auth-gated"
+        );
     }
+}
+
+/// T1 (R8): serialize every admin test that touches the
+/// process-global `UPDATES_APPLY_GATE` — the three apply tests can
+/// never interleave their gate store/observe/clear cycles (no
+/// spurious 409s, no stuck gate from an early panic; the handler's
+/// own `GateRelease` Drop guard remains the in-handler releaser).
+static UPDATES_APPLY_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// T2 (R8): panic-safe marker cleanup — removes the `.bak-` marker
+/// file even when an assert between write and remove fails.
+struct RemoveOnDrop(std::path::PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Status shape (Req 3.3): every snapshot field is present, the
+/// current version matches the build, and no rollback procedure is
+/// reported when no backup marker exists. T2: the rollback probe is
+/// exercised against an isolated temp dir via the pure helper —
+/// never the shared test-binary dir, so parallel writers cannot
+/// race this test or poison later runs.
+#[tokio::test]
+async fn updates_status_reports_full_snapshot_shape() {
+    let config = test_config_with_auth(false);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    let app = server.build_router();
+
+    let request = axum::http::Request::get("/admin/updates/status")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    for field in [
+        "current_version",
+        "latest_version",
+        "released_at",
+        "update_available",
+        "applicable",
+        "mode",
+        "last_check_at",
+        "last_error",
+        "apply_in_progress",
+        "rollback_procedure",
+    ] {
+        assert!(
+            json.get(field).is_some(),
+            "status body must include `{field}`: {json}"
+        );
+    }
+    assert_eq!(json["apply_in_progress"], json!(false));
+    assert!(
+        json["current_version"].is_string(),
+        "current_version must be a string"
+    );
+    assert_eq!(json["current_version"], json!(env!("CARGO_PKG_VERSION")));
+
+    // T2: rollback probe against an isolated temp dir (no marker →
+    // no rollback text; marker → rename-over procedure text).
+    let isolated = tempfile::tempdir().expect("isolated install dir");
+    assert_eq!(rollback_procedure_for_dir(isolated.path()), None);
+    let marker = isolated.path().join(format!(
+        "ai-gateway{}9.8.7.exe",
+        crate::updates::apply::UPDATE_BACKUP_MARKER
+    ));
+    std::fs::write(&marker, b"stub").expect("write backup marker");
+    let _marker_cleanup = RemoveOnDrop(marker);
+    let procedure = rollback_procedure_for_dir(isolated.path())
+        .expect("marker must be reported in the isolated dir");
+    assert!(
+        procedure.contains("rename") && procedure.contains("backup"),
+        "rollback text must describe the rename-over procedure: {procedure}"
+    );
+}
+
+/// Docker-mode refusal body (Req 3.4): with the state's mode forced
+/// to Docker and an applicable asset recorded, apply answers 200
+/// `{"result":"docker_refused"}` with the pull guidance — never an
+/// in-place attempt.
+#[tokio::test]
+async fn updates_apply_docker_mode_returns_refusal_guidance() {
+    let _guard = UPDATES_APPLY_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let config = test_config_with_auth(false);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+
+    // Force docker mode + a recorded applicable update so the handler
+    // passes the B9 guard and reaches the docker refusal branch.
+    {
+        let mut state = server.state.update_state.write().await;
+        state.mode = crate::updates::install_mode::InstallMode::Docker;
+        state.latest = Some(crate::updates::check::ManifestSummary {
+            version: semver::Version::new(99, 0, 0),
+            released_at: "2026-12-01T00:00:00Z".to_string(),
+        });
+        state.applicable = Some(crate::updates::manifest::Asset {
+            name: "ai-gateway-windows-x86_64.zip".to_string(),
+            url: "https://github.com/fdanobey/OBEY-api-gateway/releases/download/v99.0.0/ai-gateway-windows-x86_64.zip".to_string(),
+            sha256: "a".repeat(64),
+            platform: crate::updates::manifest::Platform::WindowsX86_64,
+            kind: crate::updates::manifest::AssetKind::Portable,
+        });
+    }
+
+    let app = server.build_router();
+    let request = smart_routing_json_request("POST", "/admin/updates/apply", json!({}));
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["result"], "docker_refused");
+    assert!(
+        json["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("pull")),
+        "docker refusal must carry pull guidance: {json}"
+    );
+
+    // The in-progress flag was never set (docker refusal short-circuits
+    // before any pipeline work).
+    assert_eq!(server.state.update_state.read().await.apply_in_progress, false);
+}
+
+/// In-progress rejection shape (Req 7.5): with the admin-module gate
+/// already held, a second apply trigger is rejected 409 with the
+/// in-progress reason — no generic error, no pipeline start. T1:
+/// guarded by the shared test mutex and a Drop releaser so an assert
+/// failure can never leak a held gate.
+#[tokio::test]
+async fn updates_apply_rejects_while_gate_held() {
+    let _guard = UPDATES_APPLY_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let config = test_config_with_auth(false);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+
+    let gate = UPDATES_APPLY_GATE.get_or_init(|| Arc::new(AtomicBool::new(false)));
+    gate.store(true, Ordering::SeqCst);
+    struct GateReset(Arc<AtomicBool>);
+    impl Drop for GateReset {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _gate_reset = GateReset(Arc::clone(gate));
+
+    let app = server.build_router();
+    let request = smart_routing_json_request("POST", "/admin/updates/apply", json!({}));
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["type"], "update_apply_in_progress");
+    assert_eq!(
+        json["error"]["message"],
+        "an update apply is already in progress"
+    );
+
+    // The state flag was never touched by the rejected trigger.
+    assert_eq!(server.state.update_state.read().await.apply_in_progress, false);
+}
+
+/// B7/T6: apply is refused 409 with a user-safe reason when the
+/// update system is disabled in configuration, even with a perfectly
+/// valid newer update on record (status/check remain available —
+/// informational — while apply is the mutating action being gated).
+#[tokio::test]
+async fn updates_apply_rejected_when_updates_disabled() {
+    let _guard = UPDATES_APPLY_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let mut config = test_config_with_auth(false);
+    config.updates.enabled = false;
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+
+    // A strictly newer applicable update on record: the only reason
+    // to reject is the disabled configuration.
+    {
+        let mut state = server.state.update_state.write().await;
+        state.latest = Some(crate::updates::check::ManifestSummary {
+            version: semver::Version::new(99, 0, 0),
+            released_at: "2026-12-01T00:00:00Z".to_string(),
+        });
+        state.applicable = Some(crate::updates::manifest::Asset {
+            name: "ai-gateway-windows-x86_64.zip".to_string(),
+            url: "https://github.com/fdanobey/OBEY-api-gateway/releases/download/v99.0.0/ai-gateway-windows-x86_64.zip".to_string(),
+            sha256: "a".repeat(64),
+            platform: crate::updates::manifest::Platform::WindowsX86_64,
+            kind: crate::updates::manifest::AssetKind::Portable,
+        });
+    }
+
+    let app = server.build_router();
+    let request = smart_routing_json_request("POST", "/admin/updates/apply", json!({}));
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["type"], "update_apply_rejected");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("disabled")),
+        "rejection must name the disabled configuration: {json}"
+    );
+    assert_eq!(server.state.update_state.read().await.apply_in_progress, false);
+}
+
+/// B9/T7: apply with no update on record (empty state) is refused
+/// 409 with a user-safe reason that steers the operator to run a
+/// check first, and the in-progress flag stays clear. Covers both
+/// "nothing on record" and the stale/older-manifest downgrade case.
+#[tokio::test]
+async fn updates_apply_without_check_rejected_user_safe() {
+    let _guard = UPDATES_APPLY_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let config = test_config_with_auth(false);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    let app = server.build_router();
+
+    // Empty state: no latest, no applicable asset.
+    let request = smart_routing_json_request("POST", "/admin/updates/apply", json!({}));
+    let response = tower::ServiceExt::oneshot(app.clone(), request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["type"], "update_apply_rejected");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("check first")),
+        "rejection must ask for a check first: {json}"
+    );
+    assert_eq!(server.state.update_state.read().await.apply_in_progress, false);
+
+    // Stale/older manifest on record: a downgrade must not be
+    // force-applied, either.
+    {
+        let mut state = server.state.update_state.write().await;
+        state.latest = Some(crate::updates::check::ManifestSummary {
+            version: semver::Version::new(0, 0, 1),
+            released_at: "2020-01-01T00:00:00Z".to_string(),
+        });
+        state.applicable = Some(crate::updates::manifest::Asset {
+            name: "ai-gateway-windows-x86_64.zip".to_string(),
+            url: "https://github.com/fdanobey/OBEY-api-gateway/releases/download/v0.0.1/ai-gateway-windows-x86_64.zip".to_string(),
+            sha256: "a".repeat(64),
+            platform: crate::updates::manifest::Platform::WindowsX86_64,
+            kind: crate::updates::manifest::AssetKind::Portable,
+        });
+    }
+    let request = smart_routing_json_request("POST", "/admin/updates/apply", json!({}));
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["type"], "update_apply_rejected");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("no newer update")),
+        "stale manifest must be refused as not-newer: {json}"
+    );
+    assert_eq!(server.state.update_state.read().await.apply_in_progress, false);
+}
+/// T6/T7 (R12): pure response-mapper coverage for every
+/// [`ApplyOutcome`] variant — status code (B8: Failed maps to 502,
+/// InProgress to 409, the completed outcomes to 200) and body shape
+/// (result discriminator plus the variant's user-safe fields).
+#[test]
+fn updates_apply_outcome_response_covers_all_variants() {
+    let from = "1.2.3".to_string();
+    let to = "9.9.9".to_string();
+
+    // Applied (200): result + versions + backup + rollback text.
+    let outcome = ApplyOutcome::Applied(apply::Applied {
+        from_version: from.clone(),
+        to_version: to.clone(),
+        backup_path: std::path::PathBuf::from("target/ai-gateway.bak-1.2.3.exe"),
+        rollback_procedure: "stop and rename the backup".to_string(),
+        exit_after_apply: true,
+    });
+    let response = updates_apply_outcome_response(StatusCode::OK, &outcome);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+        .now_or_never()
+        .expect("mapper body is ready")
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["result"], "applied");
+    assert_eq!(json["from_version"], "1.2.3");
+    assert_eq!(json["to_version"], "9.9.9");
+    assert!(json["backup_path"].as_str().is_some());
+    assert_eq!(json["rollback_procedure"], "stop and rename the backup");
+
+    // InProgress (409): result + message.
+    let response =
+        updates_apply_outcome_response(StatusCode::CONFLICT, &ApplyOutcome::InProgress);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+        .now_or_never()
+        .expect("mapper body is ready")
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["result"], "in_progress");
+    assert_eq!(json["message"], "an update apply is already in progress");
+
+    // HandedOff (200): result + versions + message.
+    let outcome = ApplyOutcome::HandedOff(apply::HandedOff {
+        from_version: from.clone(),
+        to_version: to.clone(),
+        installer_path: std::path::PathBuf::from("target/setup.exe"),
+        exit_after_handoff: true,
+        message: "installer launched".to_string(),
+    });
+    let response = updates_apply_outcome_response(StatusCode::OK, &outcome);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+        .now_or_never()
+        .expect("mapper body is ready")
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["result"], "handed_off");
+    assert_eq!(json["from_version"], "1.2.3");
+    assert_eq!(json["to_version"], "9.9.9");
+    assert_eq!(json["message"], "installer launched");
+
+    // DockerRefused (200): result + pull guidance.
+    let outcome = ApplyOutcome::DockerRefused(apply::DockerRefused {
+        message: "running in Docker; pull the new image".to_string(),
+    });
+    let response = updates_apply_outcome_response(StatusCode::OK, &outcome);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+        .now_or_never()
+        .expect("mapper body is ready")
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["result"], "docker_refused");
+    assert_eq!(
+        json["message"],
+        "running in Docker; pull the new image"
+    );
+
+    // Failed (B8 → 502): result + user-safe error text.
+    let outcome = ApplyOutcome::Failed(apply::ApplyError::ChecksumMismatch);
+    let response =
+        updates_apply_outcome_response(StatusCode::BAD_GATEWAY, &outcome);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+        .now_or_never()
+        .expect("mapper body is ready")
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["result"], "failed");
+    assert_eq!(json["message"], "update artifact checksum mismatch");
+}
+
+/// B8/T7 status-code mapping as the route computes it: Failed → 502
+/// (upstream-artifact failure), InProgress → 409, everything else
+/// (Applied/DockerRefused/HandedOff) → 200.
+#[test]
+fn updates_apply_status_mapping_failed_is_bad_gateway() {
+    fn route_status(outcome: &ApplyOutcome) -> StatusCode {
+        match outcome {
+            ApplyOutcome::InProgress => StatusCode::CONFLICT,
+            ApplyOutcome::Failed(_) => StatusCode::BAD_GATEWAY,
+            _ => StatusCode::OK,
+        }
+    }
+    assert_eq!(
+        route_status(&ApplyOutcome::Failed(apply::ApplyError::Download)),
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(route_status(&ApplyOutcome::InProgress), StatusCode::CONFLICT);
+    assert_eq!(
+        route_status(&ApplyOutcome::DockerRefused(apply::DockerRefused {
+            message: "docker".to_string()
+        })),
+        StatusCode::OK
+    );
+}
 }

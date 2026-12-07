@@ -126,6 +126,12 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("OBEY-API Gateway starting...");
 
+    // Startup hygiene (update-system spec, task 11, req 4.6): remove
+    // stale update staging dirs and old rollback backups (keeping
+    // only the most recent). Best-effort and install-dir-local: any
+    // failure is logged at warn and never aborts startup.
+    run_update_startup_cleanup();
+
     // Each configuration compiles exactly one of the following blocks as the
     // function's tail expression, so there is no unreachable trailing
     // expression under the `tray` feature.
@@ -156,6 +162,36 @@ async fn main() -> anyhow::Result<()> {
         })?;
 
         Ok(())
+    }
+}
+
+/// Startup update hygiene (update-system spec, task 11, req 4.6):
+/// removes stale staging dirs and old rollback backups next to the
+/// running executable, keeping only the newest backup. Runs once,
+/// best-effort — every failure is logged (warn) and never panics or
+/// aborts startup.
+fn run_update_startup_cleanup() {
+    let cleanup = || {
+        let exe = std::env::current_exe()?;
+        let install_dir = exe
+            .parent()
+            .ok_or_else(|| std::io::Error::other("running executable has no parent directory"))?;
+        let report = ai_gateway::updates::cleanup_stale(install_dir);
+        if report.staging_dirs_removed > 0 || report.backups_removed > 0 {
+            tracing::info!(
+                event = "update-cleanup",
+                staging_dirs = report.staging_dirs_removed,
+                backups = report.backups_removed,
+                "update startup cleanup removed stale artifacts"
+            );
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    if let Err(error) = cleanup() {
+        tracing::warn!(
+            error = %error,
+            "update startup cleanup failed; continuing startup"
+        );
     }
 }
 

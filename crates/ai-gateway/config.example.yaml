@@ -474,3 +474,7 @@ tray:
 # pruned to max_snapshots. Set 0 to disable.
 config_history:
   max_snapshots: 50
+
+# --- Update checks ---
+updates:
+  enabled: true # default; set to false to disable update checks

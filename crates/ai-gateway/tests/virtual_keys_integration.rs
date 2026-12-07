@@ -196,6 +196,7 @@ fn test_config(mock_uri: &str, enforcement: EnforcementMode, db_path: String) ->
         performance_alerts: Default::default(),
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
     }
 }
 

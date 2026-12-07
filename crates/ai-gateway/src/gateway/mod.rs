@@ -184,8 +184,18 @@ pub deprecation_scanner: Arc<crate::model_deprecations::scanner::ModelMetadataSc
     /// [`GatewayServer::start_with_shutdown`] — never here — so
     /// `GatewayServer::new` stays test-safe (no timers firing in
     /// oneshot tests).
-    pub usage_anomaly_alert_state:
-        Arc<crate::usage_anomaly_alerts::emission::UsageAnomalyAlertState>,
+pub usage_anomaly_alert_state:
+Arc<crate::usage_anomaly_alerts::emission::UsageAnomalyAlertState>,
+/// Update-system shared state (update-system, task 4): the last
+/// check result behind a tokio RwLock plus the daily checker. The
+/// loop is spawned ONLY in [`GatewayServer::start_with_shutdown`]
+/// (when `updates.enabled`) — never in `new` — so oneshot tests
+/// stay network-free; hot-reload start/stops it in
+/// [`apply_runtime_config_update`].
+pub update_state:
+Arc<tokio::sync::RwLock<crate::updates::check::UpdateState>>,
+/// Daily manifest checker (see `update_state`).
+pub update_checker: Arc<crate::updates::check::UpdateChecker>,
     /// OTLP trace exporter (opentelemetry-trace-export spec, task
     /// 6). Dormant until `apply_config` sees an enabled section;
     /// span emission runs at the request-completion seams in
@@ -763,14 +773,23 @@ let key_name_resolver: crate::usage_anomaly_alerts::emission::KeyNameResolver =
             .and_then(|stored| stored.name)
     });
 let usage_anomaly_alert_state = Arc::new(
-    crate::usage_anomaly_alerts::emission::UsageAnomalyAlertState::new(
-        config_arc.clone(),
-        logger_arc.clone(),
-        key_name_resolver,
-        webhook_ledger.clone(),
-        webhook_notifier.clone(),
-    ),
+crate::usage_anomaly_alerts::emission::UsageAnomalyAlertState::new(
+config_arc.clone(),
+logger_arc.clone(),
+key_name_resolver,
+webhook_ledger.clone(),
+webhook_notifier.clone(),
+),
 );
+// Update-system checker + state (update-system, task 4): built
+// once here; the daily loop is spawned in
+// start_with_shutdown only when `updates.enabled`.
+let update_state = Arc::new(tokio::sync::RwLock::new(
+crate::updates::check::UpdateState::new(),
+));
+let update_checker = Arc::new(crate::updates::check::UpdateChecker::new(
+update_state.clone(),
+));
 
         // --- VK alert restart seeding (budget-alerts-unified-webhooks, Task 6) ---
         // Mirrors the provider seeding above (design "Component 1", D11; Reqs
@@ -982,6 +1001,8 @@ anchor,
             deprecation_scanner,
             performance_alert_state,
             usage_anomaly_alert_state,
+        update_state,
+        update_checker,
             webhook_notifier,
         telemetry_exporter: telemetry_exporter.clone(),
         telemetry_snapshot: telemetry_snapshot.clone(),
@@ -1502,15 +1523,16 @@ get(gemini_get_model).post(gemini_generate_content),
     {
         let router = self.build_router();
 
-        let (host, port, tls, cors) = {
-            let cfg = self.state.config.read().await;
-            (
-                cfg.server.host.clone(),
-                cfg.server.port,
-                cfg.tls.clone(),
-                cfg.cors.clone(),
-            )
-        };
+    let (host, port, tls, cors, updates_enabled) = {
+        let cfg = self.state.config.read().await;
+        (
+            cfg.server.host.clone(),
+            cfg.server.port,
+            cfg.tls.clone(),
+            cfg.cors.clone(),
+            cfg.updates.enabled,
+        )
+    };
 
         // CORS / LAN-exposure warning (black-october-security-hardening,
         // Req 4.3/4.4): non-loopback bind with CORS disabled, empty-default,
@@ -1594,6 +1616,13 @@ self.state
         self.state
             .usage_anomaly_alert_state
             .spawn_background(usage_anomaly_shutdown_rx);
+
+        // Update-system daily checker (update-system, task 4):
+        // spawned only when `updates.enabled`; hot-reload start/stop
+        // lives in apply_runtime_config_update.
+        if updates_enabled {
+            self.state.update_checker.ensure_running().await;
+        }
 
         if let Some(rustls_config) = rustls_config {
             // Req 36.1: HTTPS only when TLS enabled
@@ -2019,16 +2048,18 @@ async fn warn_prompt_library_reload_failure(
 }
 
 pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
- let loop_detection = new_config.loop_detection.clone();
- let compression = new_config.compression.clone();
- let smart_routing = new_config.smart_routing.clone();
- let requested_memory = new_config.memory.clone();
- let requested_prompt_library = new_config.prompt_library.clone();
+    let loop_detection = new_config.loop_detection.clone();
+    let compression = new_config.compression.clone();
+    let smart_routing = new_config.smart_routing.clone();
+    let requested_memory = new_config.memory.clone();
+    let requested_prompt_library = new_config.prompt_library.clone();
+    let updates_enabled_after = new_config.updates.enabled;
  // Config-history safety net (config-change-safety-net, Task 4): read
  // the old retention limit BEFORE the publish swap so a shrink can be
  // pruned after the new config goes live. Cloned out under the read
  // lock — never held across an await.
- let previous_max_snapshots = state.config.read().await.config_history.max_snapshots;
+    let previous_max_snapshots = state.config.read().await.config_history.max_snapshots;
+    let updates_enabled_before = state.config.read().await.updates.enabled;
     let current_memory_snapshot = state.memory_system.read().await.clone();
     let current_memory_config = match &current_memory_snapshot {
         Some(system) => Some(system.config.read().await.clone()),
@@ -2080,10 +2111,19 @@ if new_max_snapshots > 0 && new_max_snapshots < previous_max_snapshots {
  tracing::warn!(error = %error, "config history: prune-on-shrink failed");
  }
  });
- if prune.await.is_err() {
- tracing::warn!("config history: prune task failed");
- }
-}
+    if prune.await.is_err() {
+        tracing::warn!("config history: prune task failed");
+    }
+    }
+    // Update-system task 4: hot-reload start/stop of the daily
+    // update-checker loop when `updates.enabled` flips.
+    if updates_enabled_before != updates_enabled_after {
+        if updates_enabled_after {
+            state.update_checker.ensure_running().await;
+        } else {
+            state.update_checker.stop().await;
+        }
+    }
     // Republish the lock-free per-request limits so the body ceiling and the
     // global deadline track the new config without any request needing to take
     // the config lock.
@@ -2676,6 +2716,7 @@ mod tests {
             performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
         }
     }
 
@@ -3806,6 +3847,7 @@ assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
     };
 
     let server = GatewayServer::new(cfg, None).await.unwrap();
@@ -4421,6 +4463,7 @@ config_history: Default::default(),
         performance_alerts: Default::default(),
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
     };
 
     // Write new config to disk

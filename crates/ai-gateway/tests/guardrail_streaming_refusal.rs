@@ -184,6 +184,7 @@ fn two_provider_config(primary_uri: &str, backup_uri: &str, guardrails: Guardrai
         performance_alerts: Default::default(),
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
+updates: Default::default(),
     }
 }
 

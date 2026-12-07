@@ -39,6 +39,7 @@ pub mod structured_output;
 pub mod stream_journal;
 pub mod telemetry;
 pub mod tool_compression;
+pub mod updates;
 #[cfg(feature = "tray")]
 pub mod tray;
 pub mod usage_anomaly_alerts;

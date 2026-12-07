@@ -140,15 +140,63 @@ jobs:
           git push origin $tag
           if ((git rev-parse "$tag^{}") -ne $sha) { throw "Tag target verification failed" }
 
+  build-linux:
+    name: Build Linux portable artifact
+    needs: cut-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.cut-release.outputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache cargo registry & build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      # Headless portable build: the tray feature is opt-in, so the
+      # default feature set produces the headless Linux binary.
+      - name: Build release binary
+        run: cargo build --release -p ai-gateway --no-default-features --target x86_64-unknown-linux-gnu
+
+      - name: Package release
+        shell: pwsh
+        run: pwsh scripts/package-linux.ps1
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: ai-gateway-linux-x86_64-tar-gz
+          path: ai-gateway-linux-x86_64.tar.gz
+          if-no-files-found: error
+
   build-windows:
     name: Build & publish release artifacts
-    needs: cut-release
+    needs: [cut-release, build-linux]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ needs.cut-release.outputs.tag }}
+
+      # Linux artifact from the build-linux job, for manifest hashing
+      # and release publishing (kept out of the .zip build inputs).
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: ai-gateway-linux-x86_64-tar-gz
+          path: linux
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -179,9 +227,19 @@ jobs:
           Copy-Item $bin                                "$out/$name.exe"
           Copy-Item "crates/$name/README.md"            "$out/README.md"
           Copy-Item "crates/$name/config.example.yaml"  "$out/config.example.yaml"
-          Copy-Item "crates/$name/config.example.yaml"  "$out/config.yaml"
           Copy-Item "Assets/icon.ico" "$out/Assets/icon.ico"
           Copy-Item "Assets/logo.jpg" "$out/Assets/logo.jpg"
+
+          # update-system req 2.2: the portable archive must NOT ship
+          # user-mutable files — config.yaml, logs.db, secrets, data
+          # dirs. Fail the package step if one slipped in.
+          $forbidden = @("config.yaml", "logs.db", "keys.db", "budgets.db", "webhooks.db", "assistants.db")
+          foreach ($file in $forbidden) {
+            if (Test-Path "$out/$file") {
+              Write-Error "portable archive must not contain user-mutable file: $file"
+              exit 1
+            }
+          }
 
           $hash = (Get-FileHash "$out/$name.exe" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.exe" | Set-Content "$out/SHA256SUMS.txt" -NoNewline
@@ -244,6 +302,52 @@ jobs:
           Write-Host $body
           Set-Content -Path "release-notes.md" -Value $body -Encoding utf8NoBOM
 
+      - name: Generate latest.json update manifest
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.cut-release.outputs.tag }}"
+          $version = $tag.TrimStart("v")
+          $repo = "${{ github.repository }}"
+          $releasedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+          # Artifact list: add per-platform portable/installer entries here
+          # (task 10 appends the linux tar.gz entry without restructuring).
+          $artifacts = @(
+            @{ File = "ai-gateway-windows-x86_64.zip";                Platform = "windows-x86_64"; Kind = "portable" },
+            @{ File = "release/OBEY-API-Gateway-Setup-$version.exe";  Platform = "windows-x86_64"; Kind = "installer" },
+            @{ File = "linux/ai-gateway-linux-x86_64.tar.gz";        Platform = "linux-x86_64";   Kind = "portable" }
+          )
+          # Fail closed: a missing artifact or hash failure aborts the job
+          # before anything is uploaded, so no incomplete manifest ships.
+          $assets = @()
+          foreach ($artifact in $artifacts) {
+            if (-not (Test-Path -LiteralPath $artifact.File)) {
+              Write-Host "::error::Release artifact not found: $($artifact.File)"
+              exit 1
+            }
+            $sha256 = (Get-FileHash -LiteralPath $artifact.File -Algorithm SHA256).Hash.ToLower()
+            if (-not $sha256 -or ($sha256 -notmatch '^[0-9a-f]{64}$')) {
+              Write-Host "::error::sha256 hash failed for artifact: $($artifact.File)"
+              exit 1
+            }
+            $name = Split-Path -Leaf $artifact.File
+            $assets += [ordered]@{
+              name     = $name
+              url      = "https://github.com/$repo/releases/download/$tag/$name"
+              sha256   = $sha256
+              platform = $artifact.Platform
+              kind     = $artifact.Kind
+            }
+          }
+
+          $manifest = [ordered]@{
+            version     = $version
+            released_at = $releasedAt
+            assets      = $assets
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "release/latest.json" -Encoding utf8NoBOM
+          Get-Content -Path "release/latest.json"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -252,4 +356,6 @@ jobs:
           files: |
             ai-gateway-windows-x86_64.zip
             release/OBEY-API-Gateway-Setup-*.exe
+            release/latest.json
+            linux/ai-gateway-linux-x86_64.tar.gz
             dist/SHA256SUMS.txt
