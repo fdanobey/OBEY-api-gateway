@@ -121,12 +121,17 @@ fn test_config() -> Config {
         structured_output: None,
         reasoning_compat: Default::default(),
         webhooks: Default::default(),
-        opentelemetry: Default::default(),
-        model_deprecations: Default::default(),
-        loop_detection: Default::default(),
-        cache_aware_routing: Default::default(),
-        security: Default::default(),
-    }
+ opentelemetry: Default::default(),
+ model_deprecations: Default::default(),
+ loop_detection: Default::default(),
+ cache_aware_routing: Default::default(),
+ security: Default::default(),
+ prompt_library: Default::default(),
+ performance_alerts: Default::default(),
+ usage_anomaly_alerts: Default::default(),
+ config_history: Default::default(),
+ updates: Default::default(),
+ }
 }
 
 #[tokio::test]

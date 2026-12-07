@@ -610,14 +610,19 @@ async fn run_tray_mode(config: config::Config, config_path: PathBuf) -> anyhow::
     let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
     let shutdown_for_server = shutdown.clone();
 
-    let server = gateway::GatewayServer::new(config.clone(), Some(config_path.clone()))
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to initialize tray-mode gateway: {}", e);
-            anyhow::anyhow!("{}", e)
-        })?;
+ let server = gateway::GatewayServer::new(config.clone(), Some(config_path.clone()))
+ .await
+ .map_err(|e| {
+ tracing::error!("Failed to initialize tray-mode gateway: {}", e);
+ anyhow::anyhow!("{}", e)
+ })?;
 
-    let server_task = tokio::spawn(async move {
+ // The server moves into its task below; keep a copy of the shared
+ // state for the first-launch config-history snapshots (every field
+ // is an Arc/Handle, so cloning is cheap).
+ let server_state = server.state.clone();
+
+ let server_task = tokio::spawn(async move {
         let result = server
             .start_with_shutdown(async move {
                 shutdown_for_server.notified().await;
@@ -656,13 +661,13 @@ async fn run_tray_mode(config: config::Config, config_path: PathBuf) -> anyhow::
  // then record the applied hash afterwards. Best-effort: capture
  // failures never fail the first-launch persist.
  ai_gateway::config_history::capture_before_overwrite(
- &server.state,
+ &server_state,
  ai_gateway::config_history::SnapshotSource::Startup,
  &persisted,
  )
  .await;
  config::save_config(&config_path, &persisted).map_err(|error| anyhow::anyhow!(error))?;
- ai_gateway::config_history::record_applied_hash_for_current(&server.state).await;
+ ai_gateway::config_history::record_applied_hash_for_current(&server_state).await;
  tray_manager.mark_first_launch_complete().await;
     }
 

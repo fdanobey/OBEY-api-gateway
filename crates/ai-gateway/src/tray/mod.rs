@@ -350,11 +350,15 @@ mod tests {
             reasoning_compat: Default::default(),
             webhooks: Default::default(),
             opentelemetry: Default::default(),
-            model_deprecations: Default::default(),
-            performance_alerts: Default::default(),
-            security: Default::default(),
-        }
-    }
+ model_deprecations: Default::default(),
+ performance_alerts: Default::default(),
+ security: Default::default(),
+ prompt_library: Default::default(),
+ usage_anomaly_alerts: Default::default(),
+ config_history: Default::default(),
+ updates: Default::default(),
+ }
+}
 
     #[test]
     fn test_server_status_uses_loopback_host_for_wildcard_bind_address() {
