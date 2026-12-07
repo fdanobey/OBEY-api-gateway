@@ -853,10 +853,10 @@ async fn redaction_property_list_fetch_diff() {
     // (1) The list endpoint body carries no secret literal.
     let (_, list_body) = send(app.clone(), get_history("/admin/config/history?limit=100")).await;
     let list_text = serde_json::to_string(&list_body).unwrap();
-    for secret in E2E_SECRET_LITERALS {
+    for (secret_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
         assert!(
             !list_text.contains(secret),
-            "list response leaks {secret}: {list_text}"
+            "list response leaks secret literal #{secret_index}"
         );
     }
 
@@ -868,10 +868,10 @@ async fn redaction_property_list_fetch_diff() {
             send(app.clone(), get_history(&format!("/admin/config/history/{id}"))).await;
         assert_eq!(status, StatusCode::OK, "snapshot {id} fetch: {body}");
         let text = serde_json::to_string(&body).unwrap();
-        for secret in E2E_SECRET_LITERALS {
+        for (secret_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
             assert!(
                 !text.contains(secret),
-                "snapshot {id} response leaks {secret}: {text}"
+                "snapshot {id} response leaks secret literal #{secret_index}"
             );
         }
         let yaml = body["yaml"].as_str().unwrap_or_default();
@@ -897,10 +897,10 @@ let (status, body) = send(
 .await;
     assert_eq!(status, StatusCode::OK, "diff returns 200: {body}");
     let diff_text = serde_json::to_string(&body).unwrap();
-    for secret in E2E_SECRET_LITERALS {
+    for (secret_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
         assert!(
             !diff_text.contains(secret),
-            "diff response leaks {secret}: {diff_text}"
+            "diff response leaks secret literal #{secret_index}"
         );
     }
     // The two snapshot variants differ in a non-secret field that the
@@ -918,10 +918,10 @@ let (status, body) = send(
     .await;
     assert_eq!(status, StatusCode::OK, "current diff returns 200: {body}");
     let current_diff_text = serde_json::to_string(&body).unwrap();
-    for secret in E2E_SECRET_LITERALS {
+    for (secret_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
         assert!(
             !current_diff_text.contains(secret),
-            "current diff response leaks {secret}: {current_diff_text}"
+            "current diff response leaks secret literal #{secret_index}"
         );
     }
     let entries = body["entries"].as_array().cloned().unwrap_or_default();
@@ -1421,7 +1421,7 @@ async fn redaction_fallback_read_path_list_fetch_diff() {
     // (1) The list endpoint body carries no secret literal.
     let (_, list_body) = send(app.clone(), get_history("/admin/config/history?limit=100")).await;
     let list_text = serde_json::to_string(&list_body).unwrap();
-    assert!(!list_text.contains(secret), "list leaks {secret}: {list_text}");
+    assert!(!list_text.contains(secret), "fallback list leaks the secret");
 
     // (2) Fetch takes the fallback branch: Config parsing fails, so
     // the Value walk masks the Authorization value with `[redacted]`
@@ -1434,7 +1434,7 @@ async fn redaction_fallback_read_path_list_fetch_diff() {
     assert_eq!(status, StatusCode::OK, "fallback snapshot fetch: {body}");
     let yaml = body["yaml"].as_str().unwrap_or_default();
     assert!(yaml.contains("[redacted]"), "fetch masks the secret: {yaml}");
-    assert!(!yaml.contains(secret), "fetch yaml leaks {secret}: {yaml}");
+    assert!(!yaml.contains(secret), "fallback fetch yaml leaks the secret");
     assert!(yaml.contains("not_a_config"), "non-secret keys survive: {yaml}");
 
     // (3) Diff fallback-vs-current resolves the snapshot side through
@@ -1449,7 +1449,7 @@ async fn redaction_fallback_read_path_list_fetch_diff() {
     .await;
     assert_eq!(status, StatusCode::OK, "fallback diff returns 200: {body}");
     let diff_text = serde_json::to_string(&body).unwrap();
-    assert!(!diff_text.contains(secret), "diff leaks {secret}: {diff_text}");
+    assert!(!diff_text.contains(secret), "fallback diff leaks the secret");
     let entries = body["entries"].as_array().cloned().unwrap_or_default();
     assert!(!entries.is_empty(), "fallback-vs-current diff has entries");
     assert!(
