@@ -41,9 +41,13 @@ tmp-*/
 .roo/
 .spec-workflow/
 .kiro/
+.agents/tasks/
 
 # Internal research notes (kept local, not published)
 /docs/research/
+
+# Local wiki working copies (published wiki lives in the GitHub wiki repo)
+wiki-local/
 
 # OS files
 Thumbs.db
