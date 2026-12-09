@@ -44,6 +44,7 @@ mod guardrail_e2e;
 mod guardrail_indirect_injection;
 mod guardrail_presidio;
 mod guardrail_refusal_failover;
+mod guardrail_remediation;
 mod guardrail_semantic;
 mod guardrail_streaming;
 mod guardrail_streaming_refusal;

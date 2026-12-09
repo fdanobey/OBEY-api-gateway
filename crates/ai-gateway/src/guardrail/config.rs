@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Top-level guardrail configuration (`guardrails` section).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GuardrailConfig {
     /// Declared provider instances, keyed by their unique `name`.
     #[serde(default)]
@@ -35,6 +35,18 @@ pub struct GuardrailConfig {
     /// Defaults to 256. Range: 1–10000. (Req 4.3, 4.12).
     #[serde(default = "default_max_reinjection_entries")]
     pub max_reinjection_entries: usize,
+}
+
+impl Default for GuardrailConfig {
+    fn default() -> Self {
+        Self {
+            providers: Vec::new(),
+            pipelines: Vec::new(),
+            global_default_pipeline: None,
+            bindings: GuardrailBindings::default(),
+            max_reinjection_entries: default_max_reinjection_entries(),
+        }
+    }
 }
 
 fn default_max_reinjection_entries() -> usize {
@@ -100,7 +112,7 @@ pub struct StageConfig {
 }
 
 /// Enforcement action taken when a guardrail rule matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyAction {
     Allow,
@@ -117,7 +129,7 @@ pub enum PolicyAction {
 ///   (inbound assistant-history tool calls).
 /// - Post-call window (outbound response): `post_call` → `tool_call`
 ///   (assistant-emitted tool calls, including assembled SSE streams).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StagePhase {
     /// All message content slots, all roles (behavior unchanged).
@@ -357,8 +369,72 @@ pub struct GuardrailBindings {
     /// Per-binding "failover if refusal is detected" toggle (Req 12.4). A binding
     /// target present here with value `true` enables refusal-failover for that target
     /// regardless of the resolved pipeline's own toggle. Default: absent (disabled).
+    ///
+    /// Legacy shared namespace: entries are matched against virtual-key,
+    /// model-group AND route identifiers. When an identifier appears in more
+    /// than one binding category the legacy entry is ambiguous and is NOT
+    /// applied; use the category-specific maps below instead.
     #[serde(default)]
     pub failover_on_refusal: HashMap<String, bool>,
+    /// Virtual-key scoped refusal-failover overrides; wins over the legacy map.
+    #[serde(default)]
+    pub failover_on_refusal_virtual_keys: HashMap<String, bool>,
+    /// Model-group scoped refusal-failover overrides; wins over the legacy map.
+    #[serde(default)]
+    pub failover_on_refusal_model_groups: HashMap<String, bool>,
+    /// Route scoped refusal-failover overrides; wins over the legacy map.
+    #[serde(default)]
+    pub failover_on_refusal_routes: HashMap<String, bool>,
+}
+
+impl GuardrailBindings {
+    /// Identifiers from the legacy `failover_on_refusal` map whose category is
+    /// ambiguous (present in two or more of virtual-key, model-group and route
+    /// bindings). The resolver deterministically refuses to apply these.
+    pub fn ambiguous_legacy_failover_identifiers(&self) -> Vec<String> {
+        let mut ambiguous: Vec<String> = self
+            .failover_on_refusal
+            .keys()
+            .filter(|id| self.legacy_failover_category_count(id) > 1)
+            .cloned()
+            .collect();
+        ambiguous.sort();
+        ambiguous
+    }
+
+    /// Number of binding categories the identifier appears in.
+    fn legacy_failover_category_count(&self, id: &str) -> usize {
+        usize::from(self.virtual_keys.contains_key(id))
+            + usize::from(self.model_groups.contains_key(id))
+            + usize::from(self.routes.contains_key(id))
+    }
+
+    /// Resolve the refusal-failover override for one binding target.
+    ///
+    /// The category-specific map wins; otherwise the legacy map applies only
+    /// when the identifier is unambiguous (appears in at most one category).
+    pub fn failover_on_refusal_for(&self, category: FailoverCategory, id: &str) -> Option<bool> {
+        let namespaced = match category {
+            FailoverCategory::VirtualKey => &self.failover_on_refusal_virtual_keys,
+            FailoverCategory::ModelGroup => &self.failover_on_refusal_model_groups,
+            FailoverCategory::Route => &self.failover_on_refusal_routes,
+        };
+        if let Some(value) = namespaced.get(id) {
+            return Some(*value);
+        }
+        if self.legacy_failover_category_count(id) > 1 {
+            return None;
+        }
+        self.failover_on_refusal.get(id).copied()
+    }
+}
+
+/// Binding category used to resolve namespaced refusal-failover overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailoverCategory {
+    VirtualKey,
+    ModelGroup,
+    Route,
 }
 
 /// Default per-provider `analyze` timeout in seconds (Req 8.6).
@@ -498,6 +574,103 @@ global_default_pipeline: standard
             config.providers[0].settings.unicode_stego,
             UnicodeStegoSettings::default()
         );
-        assert!(config.pipelines[0].tool_result.scan_json_content);
-    }
+    assert!(config.pipelines[0].tool_result.scan_json_content);
+}
+
+#[test]
+fn namespaced_failover_maps_deserialize_snake_case_and_default_empty() {
+    let yaml = r#"
+virtual_keys:
+  vk-admin: standard
+failover_on_refusal:
+  legacy-vk: true
+failover_on_refusal_virtual_keys:
+  vk-admin: true
+failover_on_refusal_model_groups:
+  gpt: false
+failover_on_refusal_routes:
+  /v1/chat/completions: true
+"#;
+    let bindings: GuardrailBindings = serde_yaml::from_str(yaml).unwrap();
+    assert_eq!(bindings.failover_on_refusal_virtual_keys.get("vk-admin"), Some(&true));
+    assert_eq!(bindings.failover_on_refusal_model_groups.get("gpt"), Some(&false));
+    assert_eq!(
+        bindings.failover_on_refusal_routes.get("/v1/chat/completions"),
+        Some(&true)
+    );
+    assert_eq!(bindings.failover_on_refusal.get("legacy-vk"), Some(&true));
+
+    let empty = GuardrailBindings::default();
+    assert!(empty.failover_on_refusal_virtual_keys.is_empty());
+    assert!(empty.failover_on_refusal_model_groups.is_empty());
+    assert!(empty.failover_on_refusal_routes.is_empty());
+}
+
+#[test]
+fn legacy_failover_ambiguity_detected_across_binding_categories() {
+    let mut bindings = GuardrailBindings::default();
+    bindings
+        .virtual_keys
+        .insert("shared-id".to_string(), "p1".to_string());
+    bindings
+        .routes
+        .insert("shared-id".to_string(), "p1".to_string());
+    bindings
+        .model_groups
+        .insert("gpt".to_string(), "p1".to_string());
+    bindings
+        .failover_on_refusal
+        .insert("shared-id".to_string(), true);
+    bindings
+        .failover_on_refusal
+        .insert("gpt".to_string(), true);
+
+    let ambiguous = bindings.ambiguous_legacy_failover_identifiers();
+    assert_eq!(ambiguous, vec!["shared-id".to_string()]);
+}
+
+#[test]
+fn namespaced_failover_resolution_prefers_category_map_then_unambiguous_legacy() {
+    let mut bindings = GuardrailBindings::default();
+    bindings
+        .virtual_keys
+        .insert("vk-1".to_string(), "p1".to_string());
+    bindings
+        .routes
+        .insert("vk-1".to_string(), "p2".to_string());
+    bindings
+        .failover_on_refusal
+        .insert("vk-1".to_string(), true);
+    bindings
+        .failover_on_refusal_virtual_keys
+        .insert("vk-1".to_string(), false);
+
+    // Namespaced entry wins over the ambiguous legacy entry.
+    assert_eq!(
+        bindings.failover_on_refusal_for(FailoverCategory::VirtualKey, "vk-1"),
+        Some(false)
+    );
+    // Route category has no namespaced entry and the legacy entry is
+    // ambiguous → not applied.
+    assert_eq!(
+        bindings.failover_on_refusal_for(FailoverCategory::Route, "vk-1"),
+        None
+    );
+
+    // Unambiguous legacy identifier still resolves through the legacy map.
+    bindings
+        .model_groups
+        .insert("gpt".to_string(), "p1".to_string());
+    bindings
+        .failover_on_refusal
+        .insert("gpt".to_string(), true);
+    assert_eq!(
+        bindings.failover_on_refusal_for(FailoverCategory::ModelGroup, "gpt"),
+        Some(true)
+    );
+    assert_eq!(
+        bindings.failover_on_refusal_for(FailoverCategory::VirtualKey, "gpt"),
+        Some(true)
+    );
+}
 }

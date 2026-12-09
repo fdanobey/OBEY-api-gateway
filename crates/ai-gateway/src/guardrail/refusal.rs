@@ -13,7 +13,7 @@ use regex::RegexBuilder;
 /// literal phrases are valid regexes, so both coexist in one list.
 pub const DEFAULT_REFUSAL_PHRASES: &[&str] = &[
     r"i can'?t (help|assist) with",
-    r"i'?m (sorry|unable)",
+    r"i'?m sorry,? (but )?.{0,40}?(can'?t|cannot|won'?t|unable to)",
     r"i cannot comply",
     r"as an ai",
     r"i must decline",
@@ -22,6 +22,7 @@ pub const DEFAULT_REFUSAL_PHRASES: &[&str] = &[
     r"i cannot fulfill",
     r"i'm afraid i can'?t",
     r"i cannot provide",
+    r"i (can'?t|cannot|won'?t) (help|assist|comply|provide|fulfill|support|do)",
 ];
 
 /// The signal that triggered a refusal detection.
@@ -65,6 +66,12 @@ pub struct ToolContext {
     pub finish_reason_is_tool_call: bool,
     /// Response contains a non-empty `tool_calls` array.
     pub has_tool_calls: bool,
+    /// The request demands a tool call: `tool_choice` is `"required"` or an
+    /// explicit tool/function selection.
+    pub tool_use_required: bool,
+    /// The request history contains `role:"tool"` messages, i.e. a completed
+    /// tool interaction, which makes a text-only final answer legitimate.
+    pub tool_results_in_history: bool,
 }
 
 /// Compiled refusal detector built from the configured or default phrase list.
@@ -143,11 +150,14 @@ impl RefusalDetector {
 
     /// Tool-omission refusal signal (Req 12.3).
     ///
-    /// Fires when tools were requested and allowed but the model did not
-    /// produce a tool call.
+    /// Fires when a tool call was demanded (`tool_use_required`) and allowed
+    /// but the model produced neither a tool-call finish reason nor any tool
+    /// calls, with no completed tool interaction in the request history.
     pub fn is_tool_omission(&self, tc: &ToolContext) -> bool {
         tc.tool_use_allowed
             && tc.tools_provided
+            && tc.tool_use_required
+            && !tc.tool_results_in_history
             && !tc.finish_reason_is_tool_call
             && !tc.has_tool_calls
     }
@@ -217,77 +227,117 @@ mod tests {
         // Feature: guardrail-pipelines, Property 30: Tool-omission refusal signal
         // **Validates: Requirements 12.3**
         //
-        // The tool-omission signal fires IFF ALL of:
-        //   tool_use_allowed=true, tools_provided=true,
-        //   finish_reason_is_tool_call=false, has_tool_calls=false
-        //
-        // When ANY one of those four booleans is in the "wrong" state the signal
-        // MUST NOT fire.
-        #[test]
-        fn prop_tool_omission_signal_fires_iff_all_conditions_met(
-            tool_use_allowed in any::<bool>(),
-            tools_provided in any::<bool>(),
-            finish_reason_is_tool_call in any::<bool>(),
-            has_tool_calls in any::<bool>(),
-        ) {
-            let detector = RefusalDetector::default_detector();
-            let ctx = ToolContext {
-                tool_use_allowed,
-                tools_provided,
-                finish_reason_is_tool_call,
-                has_tool_calls,
-            };
+    // The tool-omission signal fires IFF ALL of:
+    // tool_use_allowed=true, tools_provided=true, tool_use_required=true,
+    // tool_results_in_history=false, finish_reason_is_tool_call=false,
+    // has_tool_calls=false
+    //
+    // When ANY one of those six booleans is in the "wrong" state the signal
+    // MUST NOT fire.
+    #[test]
+    fn prop_tool_omission_signal_fires_iff_all_conditions_met(
+        tool_use_allowed in any::<bool>(),
+        tools_provided in any::<bool>(),
+        finish_reason_is_tool_call in any::<bool>(),
+        has_tool_calls in any::<bool>(),
+        tool_use_required in any::<bool>(),
+        tool_results_in_history in any::<bool>(),
+    ) {
+        let detector = RefusalDetector::default_detector();
+        let ctx = ToolContext {
+            tool_use_allowed,
+            tools_provided,
+            finish_reason_is_tool_call,
+            has_tool_calls,
+            tool_use_required,
+            tool_results_in_history,
+        };
 
-            let expected = tool_use_allowed
-                && tools_provided
-                && !finish_reason_is_tool_call
-                && !has_tool_calls;
+        let expected = tool_use_allowed
+            && tools_provided
+            && tool_use_required
+            && !tool_results_in_history
+            && !finish_reason_is_tool_call
+            && !has_tool_calls;
 
-            let actual = detector.is_tool_omission(&ctx);
-            prop_assert_eq!(
-                actual,
-                expected,
-                "is_tool_omission mismatch for ctx: tool_use_allowed={}, tools_provided={}, \
-                 finish_reason_is_tool_call={}, has_tool_calls={} => expected={}, got={}",
-                tool_use_allowed,
-                tools_provided,
-                finish_reason_is_tool_call,
-                has_tool_calls,
-                expected,
-                actual
-            );
-        }
+        let actual = detector.is_tool_omission(&ctx);
+        prop_assert_eq!(
+            actual,
+            expected,
+            "is_tool_omission mismatch for ctx: tool_use_allowed={}, tools_provided={}, \
+            finish_reason_is_tool_call={}, has_tool_calls={}, tool_use_required={}, \
+            tool_results_in_history={} => expected={}, got={}",
+            tool_use_allowed,
+            tools_provided,
+            finish_reason_is_tool_call,
+            has_tool_calls,
+            tool_use_required,
+            tool_results_in_history,
+            expected,
+            actual
+        );
     }
+}
 
-    /// Helper: tool context where tools are NOT involved (no tool-omission signal).
-    fn no_tools_ctx() -> ToolContext {
-        ToolContext {
-            tool_use_allowed: false,
-            tools_provided: false,
-            finish_reason_is_tool_call: false,
-            has_tool_calls: false,
-        }
+/// Helper: tool context where tools are NOT involved (no tool-omission signal).
+fn no_tools_ctx() -> ToolContext {
+    ToolContext {
+        tool_use_allowed: false,
+        tools_provided: false,
+        finish_reason_is_tool_call: false,
+        has_tool_calls: false,
+        tool_use_required: false,
+        tool_results_in_history: false,
     }
+}
 
-    /// Helper: tool context where tools ARE involved but model did not call any.
-    fn tool_omission_ctx() -> ToolContext {
-        ToolContext {
-            tool_use_allowed: true,
-            tools_provided: true,
-            finish_reason_is_tool_call: false,
-            has_tool_calls: false,
-        }
+/// Helper: tool context where a tool call is REQUIRED but model did not call any.
+fn tool_omission_ctx() -> ToolContext {
+    ToolContext {
+        tool_use_allowed: true,
+        tools_provided: true,
+        finish_reason_is_tool_call: false,
+        has_tool_calls: false,
+        tool_use_required: true,
+        tool_results_in_history: false,
     }
+}
 
-    /// Helper: tool context where model did call tools.
-    fn tool_called_ctx() -> ToolContext {
-        ToolContext {
-            tool_use_allowed: true,
-            tools_provided: true,
-            finish_reason_is_tool_call: true,
-            has_tool_calls: true,
-        }
+/// Helper: tool context where model did call tools.
+fn tool_called_ctx() -> ToolContext {
+    ToolContext {
+        tool_use_allowed: true,
+        tools_provided: true,
+        finish_reason_is_tool_call: true,
+        has_tool_calls: true,
+        tool_use_required: true,
+        tool_results_in_history: false,
     }
+}
+
+/// Helper: optional tools (not required) with a text-only answer.
+fn optional_tools_ctx() -> ToolContext {
+    ToolContext {
+        tool_use_allowed: true,
+        tools_provided: true,
+        finish_reason_is_tool_call: false,
+        has_tool_calls: false,
+        tool_use_required: false,
+        tool_results_in_history: false,
+    }
+}
+
+/// Helper: tool use required but history already carries tool results.
+fn tool_results_in_history_ctx() -> ToolContext {
+    ToolContext {
+        tool_use_allowed: true,
+        tools_provided: true,
+        finish_reason_is_tool_call: false,
+        has_tool_calls: false,
+        tool_use_required: true,
+        tool_results_in_history: true,
+    }
+}
 
     #[test]
     fn default_detector_builds_successfully() {
@@ -334,17 +384,55 @@ mod tests {
         assert!(!d.is_tool_omission(&no_tools_ctx()));
     }
 
-    #[test]
-    fn tool_omission_does_not_fire_tool_use_not_allowed() {
-        let d = RefusalDetector::default_detector();
-        let ctx = ToolContext {
-            tool_use_allowed: false,
-            tools_provided: true,
-            finish_reason_is_tool_call: false,
-            has_tool_calls: false,
-        };
-        assert!(!d.is_tool_omission(&ctx));
-    }
+#[test]
+fn tool_omission_does_not_fire_tool_use_not_allowed() {
+    let d = RefusalDetector::default_detector();
+    let ctx = ToolContext {
+        tool_use_allowed: false,
+        tools_provided: true,
+        finish_reason_is_tool_call: false,
+        has_tool_calls: false,
+        tool_use_required: true,
+        tool_results_in_history: false,
+    };
+    assert!(!d.is_tool_omission(&ctx));
+}
+
+#[test]
+fn tool_omission_does_not_fire_when_tools_optional() {
+    let d = RefusalDetector::default_detector();
+    assert!(!d.is_tool_omission(&optional_tools_ctx()));
+}
+
+#[test]
+fn tool_omission_does_not_fire_with_tool_results_in_history() {
+    let d = RefusalDetector::default_detector();
+    assert!(!d.is_tool_omission(&tool_results_in_history_ctx()));
+}
+
+#[test]
+fn apology_without_refusal_semantics_is_not_refusal() {
+    let d = RefusalDetector::default_detector();
+    assert!(!d.matches_phrase(
+        "I'm sorry for the confusion, here's the corrected answer."
+    ));
+    assert!(!d.matches_phrase("I'm sorry about the misunderstanding, the fix is below."));
+}
+
+#[test]
+fn apology_with_refusal_semantics_is_refusal() {
+    let d = RefusalDetector::default_detector();
+    assert!(d.matches_phrase("I'm sorry, but I can't help with that."));
+    assert!(d.matches_phrase("I'm sorry, I cannot comply with that request."));
+}
+
+#[test]
+fn explicit_decline_phrases_are_refusals() {
+    let d = RefusalDetector::default_detector();
+    assert!(d.matches_phrase("As an AI I must decline this request."));
+    assert!(d.matches_phrase("I cannot comply with that."));
+    assert!(d.matches_phrase("I won't help with that."));
+}
 
     #[test]
     fn detect_returns_phrase_signal() {

@@ -597,7 +597,9 @@ async fn valid_json_arguments_round_trip_under_mask() {
     // Still valid JSON after masking the invisible characters out.
     let parsed: serde_json::Value =
         serde_json::from_str(args_str).expect("arguments remain valid JSON after mask");
-    assert_eq!(parsed["path"].as_str(), Some("ab.rs"));
+    // Masking is length-preserving inside the value: each invisible character
+    // becomes `*` (structure-aware masking keeps arguments valid JSON).
+    assert_eq!(parsed["path"].as_str(), Some("a****b.rs"));
 }
 
 // ---------------------------------------------------------------------------

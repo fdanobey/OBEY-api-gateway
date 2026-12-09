@@ -173,29 +173,43 @@ impl SemanticCache {
         parts.join("\n")
     }
 
-    /// Retrieve a cached response for the given request if a similar request
-    /// exists above the similarity threshold and has not expired.
-    ///
-    /// Returns None if no similar request is found or if the cached entry has expired.
-    pub async fn get(&self, request: &OpenAIRequest) -> Result<Option<String>, GatewayError> {
-        use qdrant_client::qdrant::SearchPointsBuilder;
+/// Retrieve a cached response for the given request if a similar request
+/// exists above the similarity threshold and has not expired.
+///
+/// Returns None if no similar request is found or if the cached entry has expired.
+pub async fn get(&self, request: &OpenAIRequest) -> Result<Option<String>, GatewayError> {
+self.get_scoped(request, None).await
+}
 
-        // 1. Serialize request to text
-        let request_text = self.serialize_request(request);
+/// [`SemanticCache::get`] with an optional policy-scope string mixed
+/// into the point lookup, so entries never cross a virtual-key/policy
+/// boundary. `None` keeps the legacy derivation.
+pub async fn get_scoped(
+&self,
+request: &OpenAIRequest,
+policy_scope: Option<&str>,
+) -> Result<Option<String>, GatewayError> {
+use qdrant_client::qdrant::SearchPointsBuilder;
 
-        // 2. Generate embedding
-        let embedding = self.generate_embedding(&request_text).await?;
+// 1. Serialize request to text
+let request_text = match policy_scope {
+Some(scope) => format!("policy:{scope}\n{}", self.serialize_request(request)),
+None => self.serialize_request(request),
+};
 
-        // 3. Search Qdrant for similar vectors
-        let search_result = self
-            .qdrant_client
-            .search_points(
-                SearchPointsBuilder::new(&self.collection_name, embedding, 1)
-                    .score_threshold(self.similarity_threshold)
-                    .with_payload(true),
-            )
-            .await
-            .map_err(|e| GatewayError::Cache(format!("Qdrant search failed: {}", e)))?;
+// 2. Generate embedding
+let embedding = self.generate_embedding(&request_text).await?;
+
+// 3. Search Qdrant for similar vectors
+let search_result = self
+.qdrant_client
+.search_points(
+SearchPointsBuilder::new(&self.collection_name, embedding, 1)
+.score_threshold(self.similarity_threshold)
+.with_payload(true),
+)
+.await
+.map_err(|e| GatewayError::Cache(format!("Qdrant search failed: {}", e)))?;
 
         // Check if we got a result
         if let Some(point) = search_result.result.first() {
@@ -238,18 +252,33 @@ impl SemanticCache {
     ///
     /// Generates an embedding for the request, computes a hash to use as the point ID,
     /// and stores the entry in Qdrant using upsert_points.
-    pub async fn set(
-        &self,
-        request: &OpenAIRequest,
-        response: &str,
-        cost: f64,
-    ) -> Result<(), GatewayError> {
-        use qdrant_client::qdrant::{PointStruct, UpsertPointsBuilder};
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
+pub async fn set(
+&self,
+request: &OpenAIRequest,
+response: &str,
+cost: f64,
+) -> Result<(), GatewayError> {
+self.set_scoped(request, None, response, cost).await
+}
 
-        // 1. Serialize request to text
-        let request_text = self.serialize_request(request);
+/// [`SemanticCache::set`] with an optional policy-scope string mixed
+/// into the point id and payload (see [`SemanticCache::get_scoped`]).
+pub async fn set_scoped(
+&self,
+request: &OpenAIRequest,
+policy_scope: Option<&str>,
+response: &str,
+cost: f64,
+) -> Result<(), GatewayError> {
+use qdrant_client::qdrant::{PointStruct, UpsertPointsBuilder};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+// 1. Serialize request to text
+let request_text = match policy_scope {
+Some(scope) => format!("policy:{scope}\n{}", self.serialize_request(request)),
+None => self.serialize_request(request),
+};
 
         // 2. Generate embedding
         let embedding = self.generate_embedding(&request_text).await?;

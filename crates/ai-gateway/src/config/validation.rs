@@ -13,6 +13,19 @@ const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../../config.example.yaml");
 
 const DEFAULT_TEMPLATE_HOST_LINE: &str = "  host: \"0.0.0.0\"";
 
+/// Route identifiers the gateway actually emits in `BindingSelector`s, i.e.
+/// the exact strings `bindings.routes` entries must use to match. Verified
+/// against the handlers' selector constructions (chat, messages, gemini,
+/// responses, completions).
+pub const KNOWN_GUARDRAIL_ROUTES: &[&str] = &[
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/messages",
+    "/v1/responses",
+    "/v1beta/models/{model}:generateContent",
+    "/v1beta/models/{model}:streamGenerateContent",
+];
+
 #[derive(Debug, thiserror::Error)]
 #[allow(dead_code)]
 pub enum ValidationError {
@@ -120,13 +133,59 @@ expected: String,
         max: u32,
     },
 
-    #[error("Guardrail pipeline '{pipeline_name}' refusal_phrase_list entry {index} is invalid: {reason} (pattern: '{pattern}')")]
-    GuardrailInvalidRefusalPhrase {
-        pipeline_name: String,
-        index: usize,
-        pattern: String,
-        reason: String,
-    },
+#[error("Guardrail pipeline '{pipeline_name}' refusal_phrase_list entry {index} is invalid: {reason} (pattern: '{pattern}')")]
+GuardrailInvalidRefusalPhrase {
+pipeline_name: String,
+index: usize,
+pattern: String,
+reason: String,
+},
+
+#[error(
+"Guardrail provider '{provider}' timeout_seconds must be within {min}..={max}, got: {value}"
+)]
+GuardrailTimeoutOutOfRange {
+provider: String,
+value: u64,
+min: u64,
+max: u64,
+},
+
+#[error(
+"Guardrails max_reinjection_entries must be within {min}..={max}, got: {value}"
+)]
+GuardrailReinjectionEntriesOutOfRange { value: usize, min: usize, max: usize },
+
+#[error(
+"Guardrail binding target '{target}' ({kind}) does not match any configured {kind}. \
+The binding will never apply; fix the identifier or remove the binding"
+)]
+GuardrailUnknownBindingTarget { target: String, kind: String },
+
+#[error(
+"Guardrail virtual-key binding '{target}' can only take effect when virtual-key \
+enforcement is 'optional' or 'required' (current mode: 'disabled'); requests without an \
+authenticated virtual key resolve no key-scoped bindings"
+)]
+GuardrailVirtualKeyBindingIneffective { target: String, mode: String },
+
+#[error(
+"Guardrail provider '{provider}' sets unicode_stego thresholds at the provider top \
+level; they must be nested under a 'unicode_stego:' block, otherwise they are silently \\
+ignored"
+)]
+GuardrailStegoSettingsNotNested { provider: String },
+
+#[error(
+"Guardrail failover_on_refusal binding '{identifier}' is ambiguous: the same identifier \
+appears in multiple binding categories ({categories}), so the legacy shared map cannot \
+resolve it deterministically. Move the binding into the category-specific map \
+(failover_on_refusal_virtual_keys / failover_on_refusal_model_groups / failover_on_refusal_routes)"
+)]
+GuardrailAmbiguousFailoverBinding {
+identifier: String,
+categories: String,
+},
 
     // --- CORS validation (black-october-security-hardening, Req 4.2) ---
     #[error(
@@ -1379,14 +1438,30 @@ errors.push(ValidationError::Raw(msg));
                 ));
             }
 
-            // Presidio: entity list must be non-empty (Req 6.3).
-            if provider.provider_type == GuardrailProviderType::Presidio
-                && provider.settings.entities.is_empty()
-            {
-                errors.push(ValidationError::GuardrailPresidioNoEntities {
+        // Presidio: entity list must be non-empty (Req 6.3).
+        if provider.provider_type == GuardrailProviderType::Presidio
+            && provider.settings.entities.is_empty()
+        {
+            errors.push(ValidationError::GuardrailPresidioNoEntities {
+                provider: provider.name.clone(),
+            });
+        }
+
+        // Provider timeout bounds: 0 is never valid (a zero-duration scan
+        // timeout fails every fail_close request), and values above 30s
+        // exceed what the engine/provider pair supports coherently.
+        {
+            use crate::guardrail::providers::presidio::{MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS};
+            let value = provider.timeout_seconds;
+            if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&value) {
+                errors.push(ValidationError::GuardrailTimeoutOutOfRange {
                     provider: provider.name.clone(),
+                    value,
+                    min: MIN_TIMEOUT_SECS,
+                    max: MAX_TIMEOUT_SECS,
                 });
             }
+        }
 
             // Threshold ranges must be within 0.0..=1.0:
             //   - presidio confidence_threshold (Req 6.6)
@@ -1426,8 +1501,27 @@ errors.push(ValidationError::Raw(msg));
 
             // unicode_stego provider: suppression thresholds must be within
             // 0..=1000 (indirect-injection defense, task 1.3).
-            if provider.provider_type == GuardrailProviderType::UnicodeStego {
-                let stego = &provider.settings.unicode_stego;
+ if provider.provider_type == GuardrailProviderType::UnicodeStego {
+ // Misplaced-key feedback: stego thresholds belong under the nested
+ // `unicode_stego:` block. When they were written at the provider top
+ // level, the flattened settings struct silently swallowed them and
+ // the provider ran with defaults — surface that as an error.
+ if serde_json::to_value(provider).map(|v| {
+ v.get("zero_width_threshold").is_some()
+ || v.get("tag_chars_threshold").is_some()
+ || v.get("bidi_threshold").is_some()
+ || v.get("detect_zero_width").is_some()
+ || v.get("detect_tag_chars").is_some()
+ || v.get("detect_bidi").is_some()
+ || v.get("detect_mixed_script").is_some()
+ })
+ .unwrap_or(false)
+ {
+ errors.push(ValidationError::GuardrailStegoSettingsNotNested {
+ provider: provider.name.clone(),
+ });
+ }
+ let stego = &provider.settings.unicode_stego;
                 let thresholds = [
                     ("zero_width_threshold", stego.zero_width_threshold),
                     ("tag_chars_threshold", stego.tag_chars_threshold),
@@ -1547,6 +1641,100 @@ errors.push(ValidationError::Raw(msg));
                     errors.push(ValidationError::GuardrailUndefinedBindingPipeline {
                         target: format!("{kind}.{target}"),
                         pipeline: pipeline_name.clone(),
+                    });
+                }
+            }
+        }
+
+        // Binding TARGET validation: a binding whose target identifier does
+        // not match any configured virtual key, model group, or known route
+        // silently never applies — surface it as an actionable error.
+        // Dynamic targets (virtual keys created at runtime via the admin API)
+        // are validated structurally (non-empty) rather than existentially.
+        for target in guardrails.bindings.virtual_keys.keys() {
+            if target.trim().is_empty() {
+                errors.push(ValidationError::GuardrailUnknownBindingTarget {
+                    target: target.clone(),
+                    kind: "virtual key".to_string(),
+                });
+            }
+        }
+        for target in guardrails.bindings.model_groups.keys() {
+            let known = self.model_groups.iter().any(|g| g.name == *target);
+            if target.trim().is_empty() || !known {
+                errors.push(ValidationError::GuardrailUnknownBindingTarget {
+                    target: target.clone(),
+                    kind: "model group".to_string(),
+                });
+            }
+        }
+        for target in guardrails.bindings.routes.keys() {
+            if target.trim().is_empty() || !KNOWN_GUARDRAIL_ROUTES.contains(&target.as_str()) {
+                errors.push(ValidationError::GuardrailUnknownBindingTarget {
+                    target: target.clone(),
+                    kind: "route".to_string(),
+                });
+            }
+        }
+
+        // Virtual-key binding prerequisite: key-scoped bindings only resolve
+        // for requests authenticated with a virtual key, which requires the
+        // virtual-key enforcement mode to be 'optional' or 'required'.
+        if !guardrails.bindings.virtual_keys.is_empty() {
+            let disabled = matches!(
+                self.virtual_keys.enforcement,
+                crate::config::EnforcementMode::Disabled
+            );
+            if disabled {
+                for target in guardrails.bindings.virtual_keys.keys() {
+                    errors.push(ValidationError::GuardrailVirtualKeyBindingIneffective {
+                        target: target.clone(),
+                        mode: "disabled".to_string(),
+                    });
+                }
+            }
+        }
+
+        // Re-injection entry cap: enforce the documented 1..=10,000 range so
+        // an out-of-range operator value is rejected instead of silently
+        // clamped at runtime.
+        {
+            const MIN_REINJECTION_ENTRIES: usize = 1;
+            const MAX_CONFIGURABLE_REINJECTION_ENTRIES: usize = 10_000;
+            let value = guardrails.max_reinjection_entries;
+            if !(MIN_REINJECTION_ENTRIES..=MAX_CONFIGURABLE_REINJECTION_ENTRIES).contains(&value)
+            {
+                errors.push(
+                    ValidationError::GuardrailReinjectionEntriesOutOfRange {
+                        value,
+                        min: MIN_REINJECTION_ENTRIES,
+                        max: MAX_CONFIGURABLE_REINJECTION_ENTRIES,
+                    },
+                );
+            }
+        }
+
+        // Legacy failover_on_refusal binding ambiguity: one shared map across
+        // three identifier categories collides when the same identifier is
+        // bound in more than one category.
+        if !guardrails.bindings.failover_on_refusal.is_empty() {
+            for identifier in guardrails.bindings.failover_on_refusal.keys() {
+                let categories: Vec<&str> = [
+                    ("virtual_keys", guardrails.bindings.virtual_keys.contains_key(identifier)),
+                    (
+                        "model_groups",
+                        guardrails.bindings.model_groups.contains_key(identifier),
+                    ),
+                    ("routes", guardrails.bindings.routes.contains_key(identifier)),
+                ]
+                .into_iter()
+                .filter(|(_, present)| *present)
+                .map(|(name, _)| name)
+                .collect();
+                if categories.len() > 1 {
+                    errors.push(ValidationError::GuardrailAmbiguousFailoverBinding {
+                        identifier: identifier.clone(),
+                        categories: categories.join(", "),
                     });
                 }
             }

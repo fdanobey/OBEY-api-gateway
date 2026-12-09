@@ -121,22 +121,21 @@ pub fn mask(content: &str, findings: &[Finding]) -> String {
         }
     }
 
-    // Rebuild the output byte-for-byte, substituting `*` for masked positions.
-    // Masking a byte with `*` (ASCII) preserves total byte length and position.
-    let mut out = Vec::with_capacity(bytes.len());
-    for (i, &b) in bytes.iter().enumerate() {
-        if masked[i] {
-            out.push(b'*');
+    // Rebuild the output char-for-char: every char whose bytes intersect a
+    // masked span is replaced by `*` (one per char, not per byte — replacing
+    // bytes 1:1 would split multibyte UTF-8 sequences). Unmasked chars are
+    // copied verbatim, so the result is always valid UTF-8.
+    let mut out = String::with_capacity(content.len());
+    for (idx, ch) in content.char_indices() {
+        let char_end = idx + ch.len_utf8();
+        let char_masked = masked[idx..char_end].iter().any(|flag| *flag);
+        if char_masked {
+            out.push('*');
         } else {
-            out.push(b);
+            out.push(ch);
         }
     }
-    // Safe: `content` is valid UTF-8 and we only ever swapped whole bytes that
-    // were flagged; masking replaces bytes indiscriminately within a span, so a
-    // multi-byte char inside a span becomes one `*` per byte. Any masked byte is
-    // ASCII `*`; unmasked bytes are copied verbatim, preserving the original
-    // UTF-8 sequences. The result is therefore valid UTF-8.
-    String::from_utf8(out).expect("masking preserves UTF-8 validity")
+    out
 }
 
 /// Inject the redaction-notice instruction into the request messages when the
@@ -231,6 +230,10 @@ pub struct GuardrailContext {
     max_entries: usize,
     /// Count of overflow placeholders (redacted but not tracked for reinjection).
     overflow_count: usize,
+    /// Per-request scan cache: (pipeline, stage, text) → findings, so
+    /// identical text is analyzed once per request per stage. Lives only for
+    /// the request scope; never shared across requests.
+    scan_cache: HashMap<(String, String, String), Vec<crate::guardrail::provider::Finding>>,
 }
 
 impl Default for GuardrailContext {
@@ -299,7 +302,35 @@ impl GuardrailContext {
                 MAX_CONFIGURABLE_REINJECTION_ENTRIES,
             ),
             overflow_count: 0,
+            scan_cache: HashMap::new(),
         }
+    }
+
+    /// Look up previously computed findings for `(pipeline, stage, text)` in
+    /// the per-request scan cache.
+    pub fn cached_findings(
+        &self,
+        pipeline: &str,
+        stage: &str,
+        text: &str,
+    ) -> Option<&[crate::guardrail::provider::Finding]> {
+        self.scan_cache
+            .get(&(pipeline.to_string(), stage.to_string(), text.to_string()))
+            .map(Vec::as_slice)
+    }
+
+    /// Store findings for `(pipeline, stage, text)` in the per-request scan
+    /// cache (first writer wins; identical keys map to identical results).
+    pub fn cache_findings(
+        &mut self,
+        pipeline: &str,
+        stage: &str,
+        text: &str,
+        findings: Vec<crate::guardrail::provider::Finding>,
+    ) {
+        self.scan_cache
+            .entry((pipeline.to_string(), stage.to_string(), text.to_string()))
+            .or_insert(findings);
     }
 
     /// Number of Re_Injection_Map entries recorded so far.

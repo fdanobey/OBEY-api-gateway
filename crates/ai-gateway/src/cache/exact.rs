@@ -89,10 +89,17 @@ impl ExactCache {
     /// Returns `None` if the request is ineligible, no entry exists, or
     /// the entry has expired (expired entries are removed lazily).
     pub fn get(&self, request: &OpenAIRequest) -> Option<String> {
+        self.get_scoped(request, None)
+    }
+
+    /// [`ExactCache::get`] with an optional policy-scope string mixed into
+    /// the key material. Requests guarded by different virtual-key/policy
+    /// scopes never share an entry; `None` keeps the legacy key derivation.
+    pub fn get_scoped(&self, request: &OpenAIRequest, policy_scope: Option<&str>) -> Option<String> {
         if !self.is_eligible(request) {
             return None;
         }
-        let key = self.compute_key(request);
+        let key = self.compute_key(request, policy_scope);
 
         let expired = match self.entries.get(&key) {
             Some(entry) => {
@@ -111,12 +118,23 @@ impl ExactCache {
         None
     }
 
-    /// Store a response.  No-op if the request is ineligible.
+    /// Store a response. No-op if the request is ineligible.
     pub fn set(&self, request: &OpenAIRequest, response_json: String) {
+        self.set_scoped(request, None, response_json)
+    }
+
+    /// [`ExactCache::set`] with an optional policy-scope string mixed into
+    /// the key material (see [`ExactCache::get_scoped`]).
+    pub fn set_scoped(
+        &self,
+        request: &OpenAIRequest,
+        policy_scope: Option<&str>,
+        response_json: String,
+    ) {
         if !self.is_eligible(request) {
             return;
         }
-        let key = self.compute_key(request);
+        let key = self.compute_key(request, policy_scope);
         self.entries.insert(
             key,
             ExactCacheEntry {
@@ -132,9 +150,15 @@ impl ExactCache {
         self.entries.len()
     }
 
-    fn compute_key(&self, request: &OpenAIRequest) -> [u8; 32] {
+    fn compute_key(&self, request: &OpenAIRequest, policy_scope: Option<&str>) -> [u8; 32] {
         let canonical = canonicalize_request(request, self.temperature_threshold);
-        let d = digest::digest(&digest::SHA256, canonical.as_bytes());
+        let d = match policy_scope {
+            Some(scope) => digest::digest(
+                &digest::SHA256,
+                format!("policy:{scope}\n{canonical}").as_bytes(),
+            ),
+            None => digest::digest(&digest::SHA256, canonical.as_bytes()),
+        };
         let mut out = [0u8; 32];
         out.copy_from_slice(d.as_ref());
         out

@@ -264,7 +264,11 @@ impl SemanticProvider {
     ///
     /// Cosine similarity is returned directly by Qdrant's scoring
     /// (`Distance::Cosine`). Returns an empty [`CollectionMatch`] when the
-    /// collection is empty or does not exist.
+    /// collection is empty or does not exist (a missing collection is not an
+    /// error: both collections start out missing until populated, and the
+    /// documented contract treats an absent collection like an empty one).
+    /// Authorization failures, connectivity problems, and timeouts remain
+    /// errors and surface through the configured failure policy.
     async fn query_collection(
         &self,
         collection: &str,
@@ -273,13 +277,33 @@ impl SemanticProvider {
         let search = self
             .qdrant_client
             .search_points(SearchPointsBuilder::new(collection, embedding, 1).with_payload(true))
-            .await
-            .map_err(|e| {
-                GuardrailProviderError::Unreachable(format!(
+            .await;
+
+        let search = match search {
+            Ok(search) => search,
+            Err(e) => {
+                // Distinguish a missing collection (Not Found) from real
+                // provider failures: a fresh deployment has no collections
+                // until they are populated, and the documented contract treats
+                // an absent collection like an empty one. Authorization,
+                // connectivity, and timeout failures remain errors.
+                let message = e.to_string();
+                if message.contains("Not found")
+                    || message.contains("not found")
+                    || message.contains("404")
+                {
+                    tracing::debug!(
+                        collection = %collection,
+                        "semantic guardrail collection does not exist; treating as empty"
+                    );
+                    return Ok(CollectionMatch::default());
+                }
+                return Err(GuardrailProviderError::Unreachable(format!(
                     "Qdrant search on collection '{}' failed: {}",
                     collection, e
-                ))
-            })?;
+                )));
+            }
+        };
 
         let Some(point) = search.result.into_iter().next() else {
             return Ok(CollectionMatch::default());

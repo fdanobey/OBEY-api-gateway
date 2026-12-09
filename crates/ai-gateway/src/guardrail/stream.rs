@@ -24,6 +24,8 @@
 //! re-chunked events within 500 ms of analysis completion, Req 10.6); this
 //! module owns the logic that is testable without a live provider connection.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use crate::models::openai::OpenAIResponse;
@@ -65,12 +67,96 @@ pub struct Assembled {
     pub complete: bool,
 }
 
+/// Incremental UTF-8 decoder for arbitrarily split network chunks.
+///
+/// Network chunks do not respect UTF-8 character boundaries: a multibyte
+/// character may be split across two chunks. Decoding each chunk independently
+/// with `String::from_utf8_lossy` bakes U+FFFD replacement characters into the
+/// text at every split point. This decoder carries the incomplete trailing
+/// byte sequence between calls and only decodes complete characters:
+///
+/// - valid complete sequences decode to their exact characters;
+/// - a trailing incomplete sequence is held until the next feed (or flushed
+///   deterministically as a single U+FFFD by [`Self::flush`]);
+/// - definitively invalid bytes (`error_len() == Some(_)`) are replaced with
+///   one U+FFFD each and decoding continues at the next byte.
+#[derive(Debug, Default)]
+pub struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    /// Create an empty decoder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed raw bytes, returning everything that is now decodable. The
+    /// returned string never contains U+FFFD for a valid-but-split character.
+    pub fn feed(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let (text, consumed) = decode_complete_prefix(&self.pending);
+        self.pending.drain(..consumed);
+        text
+    }
+
+    /// Decode any dangling incomplete tail as a single U+FFFD (the input
+    /// ended mid-character) and reset the decoder.
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        self.pending.clear();
+        "\u{FFFD}".to_string()
+    }
+
+    /// Whether an incomplete multibyte sequence is being carried.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
+/// Decode the longest valid prefix of `bytes`, replacing definitively invalid
+/// bytes with U+FFFD and stopping before a trailing incomplete sequence.
+/// Returns `(text, bytes_consumed)`.
+fn decode_complete_prefix(bytes: &[u8]) -> (String, usize) {
+    let mut text = String::with_capacity(bytes.len());
+    let mut consumed = 0usize;
+    while consumed < bytes.len() {
+        match std::str::from_utf8(&bytes[consumed..]) {
+            Ok(valid) => {
+                text.push_str(valid);
+                consumed = bytes.len();
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                // `valid_up_to` marks a valid UTF-8 boundary, so this cannot fail.
+                if let Ok(prefix) = std::str::from_utf8(&bytes[consumed..consumed + valid]) {
+                    text.push_str(prefix);
+                }
+                consumed += valid;
+                match error.error_len() {
+                    // Definitively invalid byte(s): one U+FFFD, then continue.
+                    Some(invalid) => {
+                        text.push('\u{FFFD}');
+                        consumed += invalid;
+                    }
+                    // Trailing incomplete sequence: hold it for the next feed.
+                    None => break,
+                }
+            }
+        }
+    }
+    (text, consumed)
+}
+
 /// Accumulates the upstream SSE body under the 10 MB cap and assembles it into
 /// a complete [`OpenAIResponse`] for post-call guardrail evaluation (Req 10.1).
 #[derive(Debug)]
 pub struct SseBuffer {
     body: String,
     cap: usize,
+    decoder: Utf8Decoder,
 }
 
 impl SseBuffer {
@@ -79,6 +165,7 @@ impl SseBuffer {
         Self {
             body: String::new(),
             cap,
+            decoder: Utf8Decoder::new(),
         }
     }
 
@@ -87,11 +174,12 @@ impl SseBuffer {
         Self::new(MAX_STREAM_BUFFER_BYTES)
     }
 
-    /// Append a raw upstream byte chunk, decoding as UTF-8 (lossy — SSE bodies
-    /// are UTF-8; any invalid bytes are replaced rather than aborting the
-    /// stream). Enforces the cap (Req 10.1).
+    /// Append a raw upstream byte chunk, decoding incrementally as UTF-8 so a
+    /// multibyte character split across chunk boundaries never gains U+FFFD;
+    /// definitively invalid bytes are replaced rather than aborting the
+    /// stream. Enforces the cap (Req 10.1) on decoded text.
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), BufferError> {
-        let text = String::from_utf8_lossy(bytes);
+        let text = self.decoder.feed(bytes);
         append_within_cap(&mut self.body, &text, self.cap)
     }
 
@@ -113,17 +201,30 @@ impl SseBuffer {
         self.body.is_empty()
     }
 
-    /// Borrow the accumulated raw SSE body.
+    /// Borrow the accumulated raw SSE body (decoded text so far; any
+    /// incomplete multibyte tail is still held by the decoder).
     #[allow(dead_code)] // public accessor / test-only; unused in the binary build
     pub fn body(&self) -> &str {
         &self.body
+    }
+
+    /// The accumulated body with any dangling incomplete multibyte tail
+    /// deterministically interpreted as U+FFFD.
+    fn body_with_flushed_tail(&self) -> Cow<'_, str> {
+        if self.decoder.has_pending() {
+            let mut owned = self.body.clone();
+            owned.push('\u{FFFD}');
+            Cow::Owned(owned)
+        } else {
+            Cow::Borrowed(&self.body)
+        }
     }
 
     /// Assemble the accumulated SSE body into a response, reporting whether it
     /// terminated with a `finish_reason` (Req 10.5). Returns `Err` when the body
     /// contained no usable chunks or a mid-stream error frame.
     pub fn assemble(&self) -> Result<Assembled, String> {
-        assemble(&self.body)
+        assemble(&self.body_with_flushed_tail())
     }
 }
 
@@ -265,12 +366,142 @@ mod tests {
         assert_eq!(MAX_STREAM_BUFFER_BYTES, 10 * 1024 * 1024);
     }
 
-    #[test]
-    fn sse_buffer_push_bytes_counts_toward_cap() {
-        let mut buf = SseBuffer::new(4);
-        assert!(buf.push_bytes(b"ab").is_ok());
-        assert_eq!(buf.push_bytes(b"cde"), Err(BufferError::TooLarge));
+#[test]
+fn sse_buffer_push_bytes_counts_toward_cap() {
+    let mut buf = SseBuffer::new(4);
+    assert!(buf.push_bytes(b"ab").is_ok());
+    assert_eq!(buf.push_bytes(b"cde"), Err(BufferError::TooLarge));
+}
+
+// -------------------------------------------------------------------
+// Incremental UTF-8 decoding across chunk boundaries (Req 10.1)
+// -------------------------------------------------------------------
+
+#[test]
+fn utf8_decoder_reassembles_multibyte_chars_split_at_every_boundary() {
+    for text in ["こんにちは", "emoji 🚀🎉 end", "αβγδε", "mixed 日本語 text"] {
+        let bytes = text.as_bytes();
+        for split in 0..bytes.len() {
+            let mut decoder = Utf8Decoder::new();
+            let mut out = decoder.feed(&bytes[..split]);
+            out.push_str(&decoder.feed(&bytes[split..]));
+            assert_eq!(out, text, "split at byte {split} of {text:?}");
+            assert!(!decoder.has_pending());
+        }
+        // Byte-at-a-time feed.
+        let mut decoder = Utf8Decoder::new();
+        let mut out = String::new();
+        for byte in bytes {
+            out.push_str(&decoder.feed(&[*byte]));
+        }
+        assert_eq!(out, text, "byte-at-a-time feed of {text:?}");
     }
+}
+
+#[test]
+fn utf8_decoder_never_adds_replacement_for_valid_input() {
+    let mut decoder = Utf8Decoder::new();
+    let mut out = String::new();
+    for chunk in [" HELLO ".as_bytes(), " wörld ".as_bytes(), " 日本 ".as_bytes()] {
+        out.push_str(&decoder.feed(chunk));
+    }
+    out.push_str(&decoder.flush());
+    assert_eq!(out, " HELLO  wörld  日本 ");
+}
+
+#[test]
+fn utf8_decoder_replaces_definitively_invalid_bytes() {
+    let mut decoder = Utf8Decoder::new();
+    // 0xFF is never valid in UTF-8.
+    let out = decoder.feed(&[0x41, 0xFF, 0x42]);
+    assert_eq!(out, "A\u{FFFD}B");
+}
+
+#[test]
+fn utf8_decoder_flush_emits_single_replacement_for_truncated_tail() {
+    let mut decoder = Utf8Decoder::new();
+    // First two bytes of the 3-byte character 日.
+    assert_eq!(decoder.feed(&[0xE6, 0x97]), "");
+    assert!(decoder.has_pending());
+    assert_eq!(decoder.flush(), "\u{FFFD}");
+    assert!(!decoder.has_pending());
+    assert_eq!(decoder.flush(), "");
+}
+
+#[test]
+fn sse_buffer_reassembles_split_multibyte_sse_events() {
+    let body = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"日本語\"},\"finish_reason\":null}]}\n\n\
+data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"🎉\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n";
+    let bytes = body.as_bytes();
+    for split in 1..bytes.len() {
+        let mut buf = SseBuffer::with_default_cap();
+        assert!(buf.push_bytes(&bytes[..split]).is_ok());
+        assert!(buf.push_bytes(&bytes[split..]).is_ok());
+        let assembled = buf.assemble().expect("assembly must succeed");
+        let text = assembled
+            .response
+            .choices
+            .first()
+            .and_then(|c| c.message.content.as_str())
+            .unwrap_or_default();
+        assert_eq!(text, "日本語🎉", "split at byte {split}");
+        assert!(assembled.complete);
+        assert!(!text.contains('\u{FFFD}'));
+    }
+}
+
+#[test]
+fn sse_buffer_truncated_multibyte_tail_assembles_with_replacement() {
+    // A complete event followed by a truncated tail: the incomplete trailing
+    // event never completes, so assembly yields the completed content only —
+    // deterministic, no panic, no spurious replacement characters.
+    let prefix = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n\
+data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"日本";
+    let mut buf = SseBuffer::with_default_cap();
+    assert!(buf.push_bytes(prefix.as_bytes()).is_ok());
+    assert!(buf.push_bytes(&[0xE6, 0x97]).is_ok());
+    let body = buf.body();
+    assert!(!body.contains('\u{FFFD}'));
+    let assembled = buf.assemble().expect("assembly must succeed");
+    let text = assembled
+        .response
+        .choices
+        .first()
+        .and_then(|c| c.message.content.as_str())
+        .unwrap_or_default();
+    assert_eq!(text, "ok");
+
+    // When the truncated multibyte tail sits INSIDE a completable event the
+    // flushed U+FFFD is part of the JSON string content.
+    let mut buf2 = SseBuffer::with_default_cap();
+    let complete = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"日本";
+    assert!(buf2.push_bytes(complete.as_bytes()).is_ok());
+    assert!(buf2.push_bytes(&[0xE6, 0x97]).is_ok());
+    assert!(buf2
+        .push_bytes(b"\"}}]}\n\ndata: [DONE]\n\n")
+        .is_ok());
+    let assembled2 = buf2.assemble().expect("assembly must succeed");
+    let text2 = assembled2
+        .response
+        .choices
+        .first()
+        .and_then(|c| c.message.content.as_str())
+        .unwrap_or_default();
+    assert!(text2.contains('\u{FFFD}'));
+    assert_eq!(text2.matches('\u{FFFD}').count(), 1);
+}
+
+#[test]
+fn sse_buffer_cap_accounts_decoded_text() {
+    // 3-byte char decodes to 1 char (3 bytes in the String). Cap in bytes of
+    // decoded text: pushing one 3-byte char into a 4-byte cap is fine; a
+    // second one overflows.
+    let mut buf = SseBuffer::new(4);
+    assert!(buf.push_bytes("日".as_bytes()).is_ok());
+    assert_eq!(buf.len(), 3);
+    assert_eq!(buf.push_bytes("本".as_bytes()), Err(BufferError::TooLarge));
+}
 
     // -------------------------------------------------------------------
     // Assembly + completeness (Req 10.5)

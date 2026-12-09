@@ -142,6 +142,7 @@ fn log_entry(trace_id: &str, compression: Option<CompressionLogMetadata>) -> Log
         prompt_label: None,
         output_cap_metadata: None,
         client_tool: None,
+    guardrail_summary: None,
     }
 }
 

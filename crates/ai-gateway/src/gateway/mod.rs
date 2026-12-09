@@ -103,6 +103,12 @@ pub struct AppState {
     /// `state.guardrail_engine.read().await.clone()` and run the whole request
     /// against that clone.
     pub guardrail_engine: Arc<RwLock<Option<Arc<GuardrailEngine>>>>,
+/// Last guardrail engine rebuild failure message, if any (Req: reload
+/// visibility). `Some` when the most recent hot-reload's guardrail build
+/// failed and the previous engine was kept; cleared on the next
+/// successful build. Exposed through the admin API so operators can tell
+/// the active policy from the attempted-but-rejected one.
+pub guardrail_reload_error: Arc<RwLock<Option<String>>>,
     /// Structured-output engine snapshot.
     ///
     /// `None` (inner) when no top-level `structured_output` section is configured.
@@ -973,6 +979,7 @@ anchor,
             virtual_key_manager,
             active_runs: Arc::new(DashMap::new()),
             guardrail_engine: Arc::new(RwLock::new(guardrail_engine)),
+            guardrail_reload_error: Arc::new(RwLock::new(None)),
             structured_output_engine: Arc::new(RwLock::new(structured_output_engine)),
             memory_system,
             prompt_library,
@@ -2333,7 +2340,10 @@ state.router.clear_deprecations_for_reload(&provider_names);
     // while requests starting after the swap see the new one. The outer
     // `Option` distinguishes "swap to this value" from "keep the previous
     // engine": on a build failure we log and retain the existing engine rather
-    // than tearing down enforcement.
+    // than tearing down enforcement. The failure message is also surfaced via
+    // `guardrail_reload_error` so the admin API can distinguish the active
+    // policy from the attempted-but-rejected one.
+    let mut rebuild_error: Option<String> = None;
     let rebuilt: Option<Option<Arc<GuardrailEngine>>> = {
         let cfg = state.config.read().await;
         match &cfg.guardrails {
@@ -2352,6 +2362,7 @@ state.router.clear_deprecations_for_reload(&provider_names);
                             error = %e,
                             "Failed to rebuild guardrail engine on hot-reload; keeping previous engine"
                         );
+                        rebuild_error = Some(e.to_string());
                         None
                     }
                 }
@@ -2363,6 +2374,9 @@ state.router.clear_deprecations_for_reload(&provider_names);
 
     if let Some(new_engine) = rebuilt {
         *state.guardrail_engine.write().await = new_engine;
+        *state.guardrail_reload_error.write().await = None;
+    } else if let Some(error) = rebuild_error {
+        *state.guardrail_reload_error.write().await = Some(error);
     }
 }
 

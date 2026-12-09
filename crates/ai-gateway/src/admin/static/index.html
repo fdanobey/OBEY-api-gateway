@@ -2515,6 +2515,11 @@ body.sec-banner-active{padding-top:3.2rem}
           <select id="gr-global-pipeline"><option value="">— None —</option></select>
           <div class="hint">Runs on every request. Additional targeted rules below also run when they match.</div>
         </div>
+        <div class="form-group">
+          <label for="gr-max-reinjection">Max restored values per request</label>
+          <input id="gr-max-reinjection" type="number" min="1" max="10000" step="1" value="500">
+          <div class="hint">How many redacted values (1–10,000) can be restored into a single response. Values beyond the limit stay redacted. Default: 500.</div>
+        </div>
       </fieldset>
 
       <fieldset><legend>Apply Rules To</legend>
@@ -8133,6 +8138,8 @@ var pipeSel = row.querySelector('.gr-binding-pipeline');
     if (guardrails.pipelines) { guardrails.pipelines.forEach(function(p) { addGuardrailPipelineCard(p); }); }
     refreshGuardrailPipelineSelects();
     if (guardrails.global_default_pipeline) document.getElementById('gr-global-pipeline').value = guardrails.global_default_pipeline;
+    var maxReinjectionInput = document.getElementById('gr-max-reinjection');
+    if (maxReinjectionInput) maxReinjectionInput.value = (guardrails.max_reinjection_entries != null ? guardrails.max_reinjection_entries : 500);
     var bindings = guardrails.bindings || {};
     var failoverMap = bindings.failover_on_refusal || {};
     if (bindings.virtual_keys) { Object.keys(bindings.virtual_keys).forEach(function(k) { addBindingRow(document.getElementById('gr-bindings-vk'), k, bindings.virtual_keys[k], !!failoverMap[k]); }); }
@@ -8193,6 +8200,8 @@ var pipeSel = row.querySelector('.gr-binding-pipeline');
       pipelines.push(pipe);
     });
     var globalPipeline = document.getElementById('gr-global-pipeline').value || null;
+    var maxReinjection = parseInt(document.getElementById('gr-max-reinjection').value, 10);
+    if (isNaN(maxReinjection)) maxReinjection = 500;
     var bindings = { virtual_keys: {}, model_groups: {}, routes: {}, failover_on_refusal: {} };
     document.getElementById('gr-bindings-vk').querySelectorAll('.guardrail-binding-row').forEach(function(row) {
       var k = row.querySelector('.gr-binding-key').value.trim();
@@ -8210,12 +8219,20 @@ var pipeSel = row.querySelector('.gr-binding-pipeline');
       if (k && v) { bindings.routes[k] = v; if (row.querySelector('.gr-binding-failover').checked) bindings.failover_on_refusal[k] = true; }
     });
     if (!providers.length && !pipelines.length && !globalPipeline) return null;
-    return { providers: providers, pipelines: pipelines, global_default_pipeline: globalPipeline, bindings: bindings };
-  }
+    return { providers: providers, pipelines: pipelines, global_default_pipeline: globalPipeline, bindings: bindings, max_reinjection_entries: maxReinjection };
+ }
 
   function validateGuardrailsPage() {
     var valid = true;
     clearAllErrors(document.getElementById('page-guardrails'));
+    var maxReinjectionInput = document.getElementById('gr-max-reinjection');
+    if (maxReinjectionInput) {
+      var maxReinjection = parseInt(maxReinjectionInput.value, 10);
+      if (isNaN(maxReinjection) || maxReinjection < 1 || maxReinjection > 10000) {
+        showError(maxReinjectionInput, 'Max restored values must be a whole number between 1 and 10,000');
+        valid = false;
+      }
+    }
     var providerNames = {};
     grProvList.querySelectorAll('.item-card').forEach(function(card) {
       var nameInput = card.querySelector('.gr-prov-name');

@@ -962,6 +962,35 @@ When multiple pipelines apply (global default + virtual-key + model-group + rout
 
 Halting actions (`block`, `replace_with_policy_message`) short-circuit immediately; non-halting actions continue to the next stage.
 
+### Bindings
+
+Bindings attach a pipeline to a virtual key, model group, or route. Resolution order when several match: global default pipeline → virtual-key binding → model-group binding → route binding; all matching pipelines' stages run in that order.
+
+- **Virtual keys** (`bindings.virtual_keys`): the key is the virtual key's **UUID** (the `id` returned by the admin API), not its secret or display name. Key-scoped bindings only resolve for requests authenticated with a virtual key, so they require `virtual_keys.enforcement` to be `optional` or `required` — with enforcement `disabled` (the default) the gateway rejects the configuration with an actionable error instead of silently ignoring the binding.
+- **Model groups** (`bindings.model_groups`): the key is the model-group name. Requests that target a group member directly (e.g. `gpt-4o` inside `gpt-4-group`) resolve the group's binding, so a group policy cannot be bypassed by naming a member. If a model belongs to several bound groups, all of their pipelines apply in configuration order; if that is not intended, bind at the route or virtual-key level instead.
+- **Routes** (`bindings.routes`): exact string match on the route identifier the gateway emits — `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/v1beta/models/{model}:generateContent`, `/v1beta/models/{model}:streamGenerateContent`. Unknown or misspelled targets are rejected at configuration validation.
+- **Refusal failover** (`bindings.failover_on_refusal`): per-binding toggle for refusal-triggered failover. The legacy map shares one identifier namespace across the three categories; when the same identifier is bound in more than one category the legacy entry is ambiguous and is rejected at validation — use the category-specific maps (`failover_on_refusal_virtual_keys`, `failover_on_refusal_model_groups`, `failover_on_refusal_routes`) instead.
+
+Invalid or unresolved binding targets produce configuration errors naming the target and category, so a misspelled binding cannot silently disable a policy.
+### Endpoint Coverage
+
+Guardrails run on every request path that dispatches to a model provider:
+
+| Endpoint | Route binding identifier | Enforcement |
+|----------|--------------------------|-------------|
+| Chat Completions (`/v1/chat/completions`) | `/v1/chat/completions` | Pre-call, post-call, tool-result, tool-call; streaming and non-streaming |
+| Responses API (`/v1/responses`) | `/v1/responses` | Pre-call, post-call; buffered and streaming executions |
+| Anthropic Messages (`/v1/messages`) | `/v1/messages` | Pre-call, post-call; native and Bedrock passthrough |
+| Gemini (`/v1beta/models/{model}:generateContent`, `...:streamGenerateContent`) | the same action-specific paths | Pre-call, post-call; generate and streaming arms |
+| Legacy completions (`/v1/completions`) | `/v1/completions` | Pre-call over all `prompt` shapes |
+
+Caching: exact and semantic cache lookups run **after** pre-call enforcement, cache keys are scoped to the virtual key and the resolved guardrail policy, and cache hits still pass through post-call enforcement and request-local PII reinjection before being served.
+
+Reasoning output: textual reasoning fields in responses receive post-call inspection, and while a post-call pipeline is bound the reasoning progress relay forwards keep-alive comments only — reasoning content is never streamed to the client before post-call approval.
+
+Recalled memory: injected memory is scanned by a second pre-call pass after assembly, so memory content cannot bypass pre-call enforcement.
+
+Refusal failover operates on Chat Completions (streaming and non-streaming). Responses and native Anthropic/Gemini paths do not perform refusal failover; a refusal there is returned as-is.
 ### Streaming Support
 
 For SSE responses with a post-call pipeline, the gateway buffers the streamed response (up to 10 MB), sends keep-alive comments during buffering, applies guardrail analysis on the assembled content, and re-chunks the result into SSE events matching the original chunk boundaries.
@@ -985,46 +1014,110 @@ guardrails:
       entities: [EMAIL_ADDRESS, US_SSN, CREDIT_CARD]
       confidence_threshold: 0.6
 
-- name: prompt-guard
-type: semantic
-failure_policy: fail_open
-allow_collection: "guardrail_allow"
-deny_collection: "guardrail_deny"
-allow_threshold: 0.90
-deny_threshold: 0.85
+    - name: prompt-guard
+      type: semantic
+      failure_policy: fail_open
+      allow_collection: "guardrail_allow"
+      deny_collection: "guardrail_deny"
+      allow_threshold: 0.90
+      deny_threshold: 0.85
 
-- name: stego-scanner
-type: unicode_stego
-failure_policy: fail_close
-zero_width_threshold: 4
-tag_chars_threshold: 0
-bidi_threshold: 0
+    - name: stego-scanner
+      type: unicode_stego
+      failure_policy: fail_close
+      unicode_stego:
+        zero_width_threshold: 4
+        tag_chars_threshold: 0
+        bidi_threshold: 0
 
-pipelines:
-- name: standard
-failover_on_refusal: true
-stages:
-- { name: pii-redact, provider: pii-detector, phase: pre_call, action: redact }
-- { name: secret-block, provider: secret-scanner, phase: pre_call, action: block }
-- { name: injection-guard, provider: prompt-guard, phase: pre_call, action: block }
-- { name: out-redact, provider: secret-scanner, phase: post_call, action: redact }
+  pipelines:
+    - name: standard
+      failover_on_refusal: true
+      stages:
+        - { name: pii-redact, provider: pii-detector, phase: pre_call, action: redact }
+        - { name: secret-block, provider: secret-scanner, phase: pre_call, action: block }
+        - { name: injection-guard, provider: prompt-guard, phase: pre_call, action: block }
+        - { name: out-redact, provider: secret-scanner, phase: post_call, action: redact }
 
-- name: injection-defense
-stages:
-- { name: tool-result-guard, provider: stego-scanner, phase: tool_result, action: block }
-- { name: outbound-tool-calls, provider: stego-scanner, phase: tool_call, action: redact }
+    - name: injection-defense
+      stages:
+        - { name: tool-result-guard, provider: stego-scanner, phase: tool_result, action: block }
+        - { name: outbound-tool-calls, provider: stego-scanner, phase: tool_call, action: redact }
 
   global_default_pipeline: standard
 
   bindings:
     virtual_keys:
-      vk_team_a: standard
+      5f1f8c1e-0b7a-4c3e-9d55-2a9b1c7d8e0f: standard   # virtual key UUID, not its name
     model_groups:
       gpt-4-group: standard
     routes:
       "/v1/chat/completions": standard
 ```
 
+### Provider Contracts
+
+#### `custom_http`
+
+POSTs `{"content": "<text>"}` to the configured `url` and expects a JSON body:
+
+```json
+{
+  "findings": [
+    { "entity_label": "API_KEY", "start": 0, "end": 5, "score": 0.97 }
+  ]
+}
+```
+
+- `entity_label` — category label for the finding (≤128 chars).
+- `start`/`end` — **byte** offsets (exclusive end) within the submitted content.
+- `score` — optional 0.0–1.0 confidence.
+
+Authentication: set `headers` on the provider (e.g. `Authorization: Bearer ${CUSTOM_HTTP_TOKEN}`; `${ENV_VAR}` substitution is supported). Timeout: `timeout_seconds` (default 5, must be 1–30). Non-2xx statuses, malformed bodies, and timeouts surface as provider errors and follow the provider's `failure_policy` (`fail_open` skips the stage, `fail_close` returns 503).
+
+Example:
+
+```yaml
+guardrails:
+  providers:
+    - name: corp-scanner
+      type: custom_http
+      url: "https://scanner.internal/analyze"
+      failure_policy: fail_close
+      timeout_seconds: 10
+      headers:
+        Authorization: "Bearer ${CORP_SCANNER_TOKEN}"
+  pipelines:
+    - name: corp
+      stages:
+        - { name: corp-scan, provider: corp-scanner, phase: pre_call, action: block }
+```
+
+A positive detection is any returned finding; an empty `findings` array is a clean scan.
+
+#### `semantic` (Qdrant)
+
+The semantic provider embeds the text (via the gateway's configured embedding model) and queries two Qdrant collections: entries in `allow_collection` bypass the stage when similarity ≥ `allow_threshold`; entries in `deny_collection` produce a finding when similarity ≥ `deny_threshold`.
+
+Qdrant prerequisites and collection setup:
+
+1. A reachable Qdrant instance (`qdrant_url`).
+2. Two collections — named by `allow_collection` / `deny_collection` — whose vector size **must match the embedding model's output dimension** (e.g. 1536 for `text-embedding-3-small`, 768 for `nomic-embed-text`), using **Cosine** distance.
+3. Each record: `{ "id": "<uuid>", "vector": [...], "payload": { "text": "<example text>", "label": "<optional label>" } }`.
+
+Create and populate a collection (Qdrant REST):
+
+```bash
+curl -X PUT "http://localhost:6333/collections/guardrail_allow" \
+  -H "Content-Type: application/json" \
+  -d '{ "vectors": { "size": 1536, "distance": "Cosine" } }'
+
+curl -X PUT "http://localhost:6333/collections/guardrail_allow/points" \
+  -H "Content-Type: application/json" \
+  -d '{ "points": [ { "id": "3f6e1c2a-1111-4a2b-9c3d-000000000001", "vector": [0.01, 0.02], "payload": { "text": "benign example" } } ] }'
+```
+
+Behavior: an **empty** collection never matches. A **missing** collection is treated like an empty one (the provider logs a debug line and returns no findings) so a fresh deployment does not fail closed before the collections are populated. Connectivity, authorization, and timeout failures remain errors and follow the provider's `failure_policy`.
 ### Failure Policies
 
 Each provider must declare a `failure_policy`:

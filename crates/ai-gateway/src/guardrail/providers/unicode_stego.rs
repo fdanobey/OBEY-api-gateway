@@ -149,17 +149,19 @@ impl UnicodeStegoProvider {
             return Vec::new();
         }
 
-        let density_per_kb = density_per_kb(content.len());
+        let content_len = content.len();
         let mut findings: Vec<Finding> = Vec::new();
 
         // --- Pass 1: invisible-character runs (coalesced clusters). ---
         // Cluster state: (class, byte start, byte end, flagged char count).
         let mut cluster: Option<(CharClass, usize, usize, u32)> = None;
+        let mut total_flagged: usize = 0;
         for (idx, c) in content.char_indices() {
             let class = classify(c);
             if class == CharClass::Plain {
                 if let Some(cl) = cluster.take() {
-                    self.push_cluster(cl, &mut findings, density_per_kb);
+                    total_flagged += cl.3 as usize;
+                    self.push_cluster(cl, &mut findings, content_len);
                 }
                 continue;
             }
@@ -173,17 +175,20 @@ impl UnicodeStegoProvider {
             };
             if !matched {
                 if let Some(cl) = cluster.take() {
-                    self.push_cluster(cl, &mut findings, density_per_kb);
+                    total_flagged += cl.3 as usize;
+                    self.push_cluster(cl, &mut findings, content_len);
                 }
                 cluster = Some((class, idx, idx + c.len_utf8(), 1));
             }
         }
         if let Some(cl) = cluster.take() {
-            self.push_cluster(cl, &mut findings, density_per_kb);
+            total_flagged += cl.3 as usize;
+            self.push_cluster(cl, &mut findings, content_len);
         }
 
         // --- Pass 2: mixed-script homoglyph confusables (moderate profile). ---
         if self.settings.detect_mixed_script {
+            let mut confusable_count = 0usize;
             for (token, start) in tokenize_alphanumeric(content) {
                 if let Some(skeleton) = deconfuse(token) {
                     if SENSITIVE_SKELETONS.contains(&skeleton.as_str()) {
@@ -192,17 +197,26 @@ impl UnicodeStegoProvider {
                         // a pure-Latin "password" is ordinary text, a
                         // Cyrillic-а "pаssword" is a homoglyph (task 2.2).
                         if skeleton != token.to_lowercase() {
+                            confusable_count += 1;
                             findings.push(Finding {
                                 entity_label: LABEL_MIXED_SCRIPT.to_string(),
                                 start,
                                 end,
                                 matched_text: None,
-                                score: Some(density_per_kb),
+                                score: None,
                             });
                         }
                     }
                 }
             }
+            total_flagged += confusable_count;
+        }
+
+        // Density score reflects the total flagged-character count relative
+        // to content length (flagged chars per 1 KiB), applied uniformly.
+        let density = density_per_kb(total_flagged, content_len);
+        for finding in &mut findings {
+            finding.score = Some(density);
         }
 
         findings.sort_by_key(|f| (f.start, f.end));
@@ -215,7 +229,7 @@ impl UnicodeStegoProvider {
         &self,
         (class, start, end, count): (CharClass, usize, usize, u32),
         findings: &mut Vec<Finding>,
-        density_per_kb: f32,
+        _content_len: usize,
     ) {
         let (enabled, label) = match class {
             CharClass::Tag => (self.settings.detect_tag_chars, LABEL_UNICODE_TAG),
@@ -231,24 +245,27 @@ impl UnicodeStegoProvider {
             start,
             end,
             matched_text: None,
-            score: Some(density_per_kb),
+            score: None,
         });
     }
 }
 
-/// Compute the 0–99 density score: flagged relevance per 1 KiB is not yet
-/// known at finding-creation time, so this is a simple length-based
-/// normalizer used as the finding score field (Cloudflare-style 1–99 band,
-/// clamped so it is never 0 when a finding exists and never exceeds 99).
-fn density_per_kb(content_len: usize) -> f32 {
-    if content_len == 0 {
+/// Compute the 0–99 density score: flagged characters per 1 KiB of content.
+///
+/// The score scales the flagged-character count by content length so a fixed
+/// number of flagged characters scores lower in a longer document (dilution)
+/// while more flagged characters always score higher at the same length.
+/// `score = min(99, ceil(flagged * 1024 / max(1, content_bytes) * scale))`
+/// with a floor of 1 whenever anything was flagged; empty content scores 1.
+fn density_per_kb(flagged_chars: usize, content_len: usize) -> f32 {
+    if flagged_chars == 0 {
         return 1.0;
     }
-    let per_kb = (content_len / 1024).max(1) as f32;
-    // One finding per kb maps to a low score; scale by content size so long
-    // documents with few findings score lowest (least risky).
-    let score = (100.0 / per_kb).clamp(1.0, 99.0);
-    score.floor()
+    let per_kb = flagged_chars as f64 * 1024.0 / (content_len.max(1) as f64);
+    // Scale so one flagged character per KiB lands in the low band and a
+    // fully-flagged document saturates near 99.
+    let score = (per_kb * 12.0).clamp(1.0, 99.0);
+    score.floor() as f32
 }
 
 /// Split content into maximal alphanumeric runs, yielding `(token, byte_start)`.
@@ -358,10 +375,9 @@ const CONFUSABLES: &[(char, char)] = &[
     ('ｘ', 'x'),
     ('ｙ', 'y'),
     ('ｚ', 'z'),
-    // Common symbol/digit lookalikes.
-    ('Ɩ', 'l'),
-    ('ｌ', 'l'),
-    ('0', 'o'),
+ // Common symbol/digit lookalikes.
+ ('Ɩ', 'l'),
+ ('0', 'o'),
     ('１', '1'),
     ('５', '5'),
 ];
@@ -470,6 +486,57 @@ mod tests {
 
     fn labels(findings: &[Finding]) -> Vec<&str> {
         findings.iter().map(|f| f.entity_label.as_str()).collect()
+    }
+
+    // --- Density scoring (flagged chars per 1 KiB) ----------------------
+
+    #[test]
+    fn density_score_scales_with_flagged_count() {
+        // Same content length: 10 flagged chars must outscore 2 flagged chars.
+        let low = density_per_kb(2, 4096);
+        let high = density_per_kb(10, 4096);
+        assert!(
+            high > low,
+            "more flagged characters must score higher: {high} vs {low}"
+        );
+    }
+
+    #[test]
+    fn density_score_dilutes_with_content_length() {
+        // Same flagged count: a longer document scores lower.
+        let short = density_per_kb(8, 1024);
+        let long = density_per_kb(8, 16 * 1024);
+        assert!(
+            short > long,
+            "longer content must dilute the score: {short} vs {long}"
+        );
+    }
+
+    #[test]
+    fn density_score_boundaries_are_safe() {
+        // Zero flagged chars / empty content never panic and stay in band.
+        assert_eq!(density_per_kb(0, 0), 1.0);
+        assert_eq!(density_per_kb(0, 4096), 1.0);
+        assert!((1.0..=99.0).contains(&density_per_kb(1, 0)));
+        // Fully saturated content clamps to 99.
+        assert_eq!(density_per_kb(100_000, 1024), 99.0);
+    }
+
+    #[test]
+    fn findings_carry_flagged_density_score() {
+        // Two clusters of 4 zero-width chars in ~36 bytes of content: the
+        // score must reflect 8 flagged chars, not just content length.
+        let content = format!(
+            "ab{}cd{}ef",
+            "\u{200B}".repeat(4),
+            "\u{200C}".repeat(4)
+        );
+        let findings = provider().scan(&content);
+        assert_eq!(findings.len(), 2);
+        let expected = density_per_kb(8, content.len());
+        for f in &findings {
+            assert_eq!(f.score, Some(expected));
+        }
     }
 
     // --- Tag characters (ASCII smuggling) -------------------------------

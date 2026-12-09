@@ -318,11 +318,16 @@ pub prompt_label: Option<String>,
     /// `cursor`, `gemini-cli`, `qwen-code`, `roo-code`, `opencode`,
     /// `unattributed`) computed once from the original client request's
     /// headers (per-seat-coding-tool-spend-views spec, Req 1.1/1.8).
-    /// Never the raw User-Agent string. Rows written before the column
-    /// existed read back as NULL; report readers normalize NULL to
-    /// `unattributed`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_tool: Option<String>,
+ /// Never the raw User-Agent string. Rows written before the column
+ /// existed read back as NULL; report readers normalize NULL to
+ /// `unattributed`.
+ #[serde(default, skip_serializing_if = "Option::is_none")]
+ pub client_tool: Option<String>,
+ /// Content-free guardrail summary for the request (stages executed and
+ /// non-pass action labels per phase; pipeline/stage names only, never
+ /// matched content).
+ #[serde(default, skip_serializing_if = "Option::is_none")]
+ pub guardrail_summary: Option<String>,
 }
 
 impl LogEntry {
@@ -620,12 +625,13 @@ impl RequestLogger {
     input_tokens INTEGER,
     output_tokens INTEGER,
     key_id TEXT,
-            prompt_id TEXT,
-            prompt_version INTEGER,
-            prompt_label TEXT,
-            output_cap_metadata TEXT,
-            client_tool TEXT
-        )",
+ prompt_id TEXT,
+ prompt_version INTEGER,
+ prompt_label TEXT,
+ output_cap_metadata TEXT,
+ client_tool TEXT,
+ guardrail_summary TEXT
+ )",
             [],
         )?;
 
@@ -652,8 +658,9 @@ impl RequestLogger {
         Self::ensure_column(conn, "prompt_id", "TEXT")?;
         Self::ensure_column(conn, "prompt_version", "INTEGER")?;
         Self::ensure_column(conn, "prompt_label", "TEXT")?;
-        Self::ensure_column(conn, "output_cap_metadata", "TEXT")?;
-        Self::ensure_column(conn, "client_tool", "TEXT")?;
+ Self::ensure_column(conn, "output_cap_metadata", "TEXT")?;
+ Self::ensure_column(conn, "client_tool", "TEXT")?;
+ Self::ensure_column(conn, "guardrail_summary", "TEXT")?;
 
         // Create indexes for common query patterns
         conn.execute(
@@ -1105,13 +1112,14 @@ cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash,
 reasoning_tokens, reasoning_compat_actions, error_class, reasoning_relayed_frames,
 context_reduction, client_protocol, claude_session_id,
             input_tokens, output_tokens, key_id,
-            prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool
-        ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-            ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-            ?29, ?30, ?31, ?32, ?33,
-            ?34, ?35, ?36, ?37, ?38
-        )",
+ prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool,
+ guardrail_summary
+ ) VALUES (
+ ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+ ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
+ ?29, ?30, ?31, ?32, ?33,
+ ?34, ?35, ?36, ?37, ?38, ?39
+ )",
         params![
             entry.trace_id,
             entry.timestamp.timestamp(),
@@ -1149,9 +1157,10 @@ entry.input_tokens,
             entry.prompt_id,
             entry.prompt_version,
             entry.prompt_label,
-            entry.output_cap_metadata.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
-            entry.client_tool.clone(),
-        ],
+ entry.output_cap_metadata.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
+ entry.client_tool.clone(),
+ entry.guardrail_summary.clone(),
+ ],
     )?;
 
     Ok(())
@@ -1159,7 +1168,7 @@ entry.input_tokens,
 
 /// Query log entries with optional filtering. Runs on the writer thread.
 fn run_query(conn: &Connection, filter: &LogFilter) -> Result<Vec<LogEntry>> {
-    let mut query = String::from("SELECT trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool FROM requests WHERE 1=1");
+    let mut query = String::from("SELECT trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary FROM requests WHERE 1=1");
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
     if let Some(ref trace_id) = filter.trace_id {
@@ -1290,10 +1299,11 @@ fn run_query(conn: &Connection, filter: &LogFilter) -> Result<Vec<LogEntry>> {
             prompt_id: row.get(31)?,
             prompt_version: row.get(32)?,
             prompt_label: row.get(33)?,
-            output_cap_metadata: row.get::<_, Option<String>>(34)?
-                .and_then(|s| serde_json::from_str(&s).ok()),
-            client_tool: row.get(35)?,
-        })
+ output_cap_metadata: row.get::<_, Option<String>>(34)?
+ .and_then(|s| serde_json::from_str(&s).ok()),
+ client_tool: row.get(35)?,
+ guardrail_summary: row.get(36)?,
+ })
     })?
     .collect::<std::result::Result<Vec<_>, _>>()?;
 
@@ -1408,6 +1418,7 @@ input_tokens: None,
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
+        guardrail_summary: None,
         }
     }
 
@@ -2840,6 +2851,7 @@ fn logs_query_filters_by_prompt_attribution() {
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
+        guardrail_summary: None,
         };
 
         logger.log(entry.clone()).unwrap();
@@ -3026,6 +3038,7 @@ fn logs_query_filters_by_prompt_attribution() {
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
+        guardrail_summary: None,
         };
 
         logger.log(old_entry).unwrap();
@@ -3068,6 +3081,7 @@ fn logs_query_filters_by_prompt_attribution() {
         prompt_label: None,
         output_cap_metadata: None,
         client_tool: None,
+    guardrail_summary: None,
     };
 
 logger.log(recent_entry).unwrap();
@@ -3160,6 +3174,7 @@ mod property_tests {
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
+        guardrail_summary: None,
         }
         },
     )
@@ -3272,6 +3287,7 @@ mod property_tests {
  prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
+ guardrail_summary: None,
  };
 
 logger.log(entry.clone()).unwrap();
@@ -3359,6 +3375,7 @@ logger.log(entry.clone()).unwrap();
         prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
+ guardrail_summary: None,
  };
 
 logger.log(entry).unwrap();
@@ -3443,6 +3460,7 @@ trace_id: Some("test-size".to_string()),
         prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
+ guardrail_summary: None,
  };
 
 logger.log(entry).unwrap();
@@ -3525,6 +3543,7 @@ trace_id: Some("test-exclusion".to_string()),
         prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
+ guardrail_summary: None,
  };
 
 logger.log(entry).unwrap();
@@ -3616,6 +3635,7 @@ trace_id: Some("test-redaction".to_string()),
  prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
+ guardrail_summary: None,
  };
 
 logger.log(entry).unwrap();

@@ -112,7 +112,7 @@ async fn successful_response_maps_entities_to_findings() {
     // below-threshold hit (both dropped by the provider's filter).
     let response = json!([
         { "entity_type": "EMAIL_ADDRESS", "start": 14, "end": 30, "score": 0.99 },
-        { "entity_type": "US_SSN",        "start": 40, "end": 51, "score": 0.5  },
+        { "entity_type": "US_SSN",        "start": 30, "end": 39, "score": 0.5  },
         { "entity_type": "PERSON",        "start": 0,  "end": 4,  "score": 0.97 },
         { "entity_type": "EMAIL_ADDRESS", "start": 60, "end": 70, "score": 0.10 }
     ]);

@@ -137,13 +137,18 @@ impl RegexProvider {
     }
 
     /// Core scan logic, shared by the async trait method and unit tests.
-    fn scan(&self, content: &str) -> Vec<Finding> {
+    /// Returns the findings plus the names of patterns skipped because they
+    /// exceeded the evaluation budget, so the caller can surface incomplete
+    /// inspection instead of silently treating the scan as clean.
+    fn scan_with_skipped(&self, content: &str) -> (Vec<Finding>, Vec<String>) {
         let mut allow_ranges: Vec<(usize, usize)> = Vec::new();
         // Candidate deny matches, tagged with their entity label.
         let mut deny_candidates: Vec<(usize, usize, &str)> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
 
         for pattern in &self.patterns {
             let Some(ranges) = Self::scan_pattern(pattern, content) else {
+                skipped.push(pattern.name.clone());
                 continue; // budget exceeded — pattern skipped for this scan
             };
             match pattern.mode {
@@ -157,7 +162,7 @@ impl RegexProvider {
         }
 
         if deny_candidates.is_empty() {
-            return Vec::new();
+            return (Vec::new(), skipped);
         }
 
         // Allow-list precedence: drop any deny candidate whose range overlaps an
@@ -187,18 +192,35 @@ impl RegexProvider {
                 matched_text: Some(content[start..end].to_string()),
                 score: None,
             });
-            last_end = end;
-            has_selection = true;
+        last_end = end;
+        has_selection = true;
         }
 
-        findings
+        (findings, skipped)
+    }
+
+    /// Findings-only view used by unit tests; ignores budget-skipped patterns.
+    #[cfg(test)]
+    fn scan(&self, content: &str) -> Vec<Finding> {
+        self.scan_with_skipped(content).0
     }
 }
 
 #[async_trait]
 impl GuardrailProvider for RegexProvider {
     async fn analyze(&self, content: &str) -> Result<Vec<Finding>, GuardrailProviderError> {
-        Ok(self.scan(content))
+        let (findings, skipped) = self.scan_with_skipped(content);
+        if !skipped.is_empty() {
+            // A pattern that blew its budget means this scan is incomplete;
+            // surface it as a provider error so the stage's failure policy
+            // decides (fail_open skips, fail_close halts) instead of the
+            // unscanned pattern being silently reported clean.
+            return Err(GuardrailProviderError::Analysis(format!(
+                "regex pattern(s) exceeded their evaluation budget and were not fully scanned: {}",
+                skipped.join(", ")
+            )));
+        }
+        Ok(findings)
     }
 
     fn provider_type(&self) -> &'static str {
@@ -402,6 +424,25 @@ mod tests {
         assert!(
             findings.is_empty(),
             "a pattern exceeding the per-pattern budget must be skipped for this scan"
+        );
+    }
+
+    /// Req 5.6 + 9.6/9.7: a budget-exceeded pattern is surfaced as a provider
+    /// error through `analyze`, so the stage's failure policy decides instead
+    /// of the unscanned pattern being silently reported clean.
+    #[tokio::test]
+    async fn slow_pattern_surfaces_incomplete_inspection_error() {
+        let provider =
+            RegexProvider::new(&[pattern("all_bytes", r"a", "A", RegexRuleMode::Deny)]).unwrap();
+        let big = "a".repeat(20_000_000);
+        let err = provider
+            .analyze(&big)
+            .await
+            .expect_err("budget-exceeded scan must surface as an error");
+        let message = err.to_string();
+        assert!(
+            message.contains("all_bytes"),
+            "error identifies the skipped pattern: {message}"
         );
     }
 

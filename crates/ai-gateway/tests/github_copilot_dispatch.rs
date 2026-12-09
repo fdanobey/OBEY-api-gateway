@@ -295,11 +295,12 @@ fn ledger_handle() -> ai_gateway::active_requests::ActiveRequestHandle {
         smart_routing_logged: false,
         failed_attempts: Vec::new(),
         attempt_rows_total: 0,
-        rate_limit_wait_done: false,
-        outcome_logged: false,
-        breaker_skips_recorded: false,
-        reasoning_relay: None,
-    })
+ rate_limit_wait_done: false,
+ outcome_logged: false,
+ breaker_skips_recorded: false,
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ })
 }
 
 /// Seed an Authenticated Copilot session whose dispatch `api_base`

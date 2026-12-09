@@ -56,9 +56,10 @@ pub fn clamp_timeout(configured_secs: Option<u64>) -> Duration {
 pub struct PresidioEntity {
     /// Detected entity type (e.g. `EMAIL_ADDRESS`, `US_SSN`).
     pub entity_type: String,
-    /// Byte-offset start within the analyzed text.
+    /// Character-offset start within the analyzed text (Python string index,
+    /// converted to a UTF-8 byte offset during filtering).
     pub start: usize,
-    /// Byte-offset end (exclusive) within the analyzed text.
+    /// Character-offset end (exclusive) within the analyzed text.
     pub end: usize,
     /// Confidence score reported by the Presidio service (0.0–1.0).
     pub score: f32,
@@ -75,27 +76,70 @@ struct PresidioRequest<'a> {
     language: &'a str,
 }
 
+/// Convert a Presidio character offset (Python string index) into a UTF-8
+/// byte offset within `content`, or `None` when the offset is out of range.
+/// Presidio analyzes Python strings, so its `start`/`end` are code-point
+/// indices, not byte offsets; using them directly shifts the transformed
+/// span on any content containing multibyte characters.
+pub fn char_offset_to_byte_offset(content: &str, char_offset: usize) -> Option<usize> {
+    if char_offset == 0 {
+        return Some(0);
+    }
+    content
+        .char_indices()
+        .nth(char_offset)
+        .map(|(byte_idx, _)| byte_idx)
+        .or_else(|| {
+            // An offset exactly at the end of the content is valid.
+            (char_offset == content.chars().count()).then_some(content.len())
+        })
+}
+
+/// Convert a detected Presidio entity's code-point spans into validated
+/// UTF-8 byte spans within `content`. Entities whose offsets cannot be
+/// mapped onto char boundaries, or whose span is inverted, are dropped
+/// (invalid provider spans have deterministic safe handling: they never
+/// trigger a transformation).
+fn to_byte_span(content: &str, entity: &PresidioEntity) -> Option<(usize, usize)> {
+    let start = char_offset_to_byte_offset(content, entity.start)?;
+    let end = char_offset_to_byte_offset(content, entity.end)?;
+    if start >= end || !content.is_char_boundary(start) || !content.is_char_boundary(end) {
+        return None;
+    }
+    Some((start, end))
+}
+
 /// Filter a set of detected Presidio entities into [`Finding`]s (Req 6.2, 6.6).
 ///
 /// A detected entity becomes a finding **iff** its `entity_type` is in
 /// `configured_entities` **and** its `score` is greater than or equal to
-/// `threshold`. All other entities are discarded.
+/// `threshold`. All other entities are discarded. When `content` is
+/// supplied, the entity's code-point offsets are converted to validated
+/// UTF-8 byte offsets relative to that content; entities with unmappable or
+/// inverted spans are dropped.
 ///
 /// Pure helper, exposed for unit/property testing (task 7.2).
 pub fn filter_entities(
     entities: Vec<PresidioEntity>,
     configured_entities: &HashSet<String>,
     threshold: f32,
+    content: Option<&str>,
 ) -> Vec<Finding> {
     entities
         .into_iter()
         .filter(|e| configured_entities.contains(&e.entity_type) && e.score >= threshold)
-        .map(|e| Finding {
-            entity_label: e.entity_type,
-            start: e.start,
-            end: e.end,
-            matched_text: None,
-            score: Some(e.score),
+        .filter_map(|e| {
+            let (start, end) = match content {
+                Some(content) => to_byte_span(content, &e)?,
+                None => (e.start, e.end),
+            };
+            Some(Finding {
+                entity_label: e.entity_type,
+                start,
+                end,
+                matched_text: None,
+                score: Some(e.score),
+            })
         })
         .collect()
 }
@@ -205,6 +249,7 @@ impl GuardrailProvider for PresidioProvider {
             entities,
             &self.entity_set,
             self.confidence_threshold,
+            Some(content),
         ))
     }
 
@@ -231,42 +276,107 @@ mod tests {
         }
     }
 
-    #[test]
-    fn filter_keeps_configured_entities_above_threshold() {
-        let entities = vec![
-            entity("EMAIL_ADDRESS", 0, 5, 0.9),
-            entity("US_SSN", 6, 15, 0.6),
-        ];
-        let findings = filter_entities(entities, &configured(&["EMAIL_ADDRESS", "US_SSN"]), 0.5);
-        assert_eq!(findings.len(), 2);
-        assert_eq!(findings[0].entity_label, "EMAIL_ADDRESS");
-        assert_eq!(findings[0].score, Some(0.9));
-        assert_eq!(findings[1].entity_label, "US_SSN");
-    }
+#[test]
+fn filter_keeps_configured_entities_above_threshold() {
+let entities = vec![
+entity("EMAIL_ADDRESS", 0, 5, 0.9),
+entity("US_SSN", 6, 15, 0.6),
+];
+let findings = filter_entities(entities, &configured(&["EMAIL_ADDRESS", "US_SSN"]), 0.5, None);
+assert_eq!(findings.len(), 2);
+assert_eq!(findings[0].entity_label, "EMAIL_ADDRESS");
+assert_eq!(findings[0].score, Some(0.9));
+assert_eq!(findings[1].entity_label, "US_SSN");
+}
 
-    #[test]
-    fn filter_ignores_entities_not_in_configured_list() {
-        // PERSON is detected but not configured → ignored (Req 6.2).
-        let entities = vec![
-            entity("PERSON", 0, 4, 0.99),
-            entity("EMAIL_ADDRESS", 5, 10, 0.8),
-        ];
-        let findings = filter_entities(entities, &configured(&["EMAIL_ADDRESS"]), 0.5);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].entity_label, "EMAIL_ADDRESS");
-    }
+#[test]
+fn filter_ignores_entities_not_in_configured_list() {
+// PERSON is detected but not configured → ignored (Req 6.2).
+let entities = vec![
+entity("PERSON", 0, 4, 0.99),
+entity("EMAIL_ADDRESS", 5, 10, 0.8),
+];
+let findings = filter_entities(entities, &configured(&["EMAIL_ADDRESS"]), 0.5, None);
+assert_eq!(findings.len(), 1);
+assert_eq!(findings[0].entity_label, "EMAIL_ADDRESS");
+}
 
-    #[test]
-    fn filter_discards_below_threshold() {
-        // Score below threshold is dropped; at-threshold is kept (>=) (Req 6.6).
-        let entities = vec![
-            entity("EMAIL_ADDRESS", 0, 5, 0.49),
-            entity("EMAIL_ADDRESS", 6, 11, 0.50),
-        ];
-        let findings = filter_entities(entities, &configured(&["EMAIL_ADDRESS"]), 0.5);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].start, 6);
-    }
+#[test]
+fn filter_discards_below_threshold() {
+// Score below threshold is dropped; at-threshold is kept (>=) (Req 6.6).
+let entities = vec![
+entity("EMAIL_ADDRESS", 0, 5, 0.49),
+entity("EMAIL_ADDRESS", 6, 11, 0.50),
+];
+let findings = filter_entities(entities, &configured(&["EMAIL_ADDRESS"]), 0.5, None);
+assert_eq!(findings.len(), 1);
+assert_eq!(findings[0].start, 6);
+}
+
+#[test]
+fn char_offsets_convert_to_byte_offsets_on_multibyte_content() {
+// "Café — reach me at john@example.com please": Presidio reports code-point
+// indices; the email starts after 20 code points but 21 bytes (é is 2 bytes).
+let content = "Café — reach me at john@example.com please";
+let email_start_char = content
+.find("john@example.com")
+.expect("email present");
+let email_start_cp = content[..email_start_char].chars().count();
+let email_len = "john@example.com".len();
+let entity = PresidioEntity {
+entity_type: "EMAIL_ADDRESS".to_string(),
+start: email_start_cp,
+end: email_start_cp + "john@example.com".chars().count(),
+score: 0.9,
+};
+let findings = filter_entities(
+vec![entity],
+&configured(&["EMAIL_ADDRESS"]),
+0.5,
+Some(content),
+);
+assert_eq!(findings.len(), 1);
+assert_eq!(findings[0].start, email_start_char);
+assert_eq!(findings[0].end, email_start_char + email_len);
+assert_eq!(
+&content[findings[0].start..findings[0].end],
+"john@example.com"
+);
+}
+
+#[test]
+fn out_of_range_or_inverted_char_offsets_are_dropped() {
+let content = "Café — reach me at john@example.com please";
+let invalid = vec![
+// End beyond the content length.
+entity("EMAIL_ADDRESS", 0, content.chars().count() + 5, 0.9),
+// Inverted span.
+entity("EMAIL_ADDRESS", 10, 5, 0.9),
+];
+let findings = filter_entities(invalid, &configured(&["EMAIL_ADDRESS"]), 0.5, Some(content));
+assert!(findings.is_empty());
+}
+
+#[test]
+fn emoji_content_char_offsets_map_onto_char_boundaries() {
+let content = "delivery: 🍣📦 sushi to anna@example.com";
+let email_start_char = content.find("anna@example.com").expect("email present");
+let email_start_cp = content[..email_start_char].chars().count();
+let entity = PresidioEntity {
+entity_type: "EMAIL_ADDRESS".to_string(),
+start: email_start_cp,
+end: email_start_cp + "anna@example.com".chars().count(),
+score: 0.9,
+};
+let findings = filter_entities(
+vec![entity],
+&configured(&["EMAIL_ADDRESS"]),
+0.5,
+Some(content),
+);
+assert_eq!(findings.len(), 1);
+assert_eq!(&content[findings[0].start..findings[0].end], "anna@example.com");
+}
 
     #[test]
     fn clamp_timeout_defaults_and_bounds() {
@@ -379,8 +489,8 @@ mod tests {
                 .map(|&i| ENTITY_POOL[i].to_string())
                 .collect();
 
-            let expected = oracle_filter(&entities, &configured_entities, threshold);
-            let actual = filter_entities(entities.clone(), &configured_entities, threshold);
+    let expected = oracle_filter(&entities, &configured_entities, threshold);
+    let actual = filter_entities(entities.clone(), &configured_entities, threshold, None);
 
             prop_assert_eq!(actual.clone(), expected);
 

@@ -3035,37 +3035,31 @@ async fn relay_site3_buffered_arm_relays_reasoning() {
         data_lines.last()
     );
 
-    let chunks = parse_sse_chunks(&raw);
+ let chunks = parse_sse_chunks(&raw);
 
-    // Reasoning relayed live BEFORE the final assembled content.
-    let first_reasoning = first_reasoning_index_in(&chunks)
-        .expect("site 3 must relay reasoning live while buffering for post-call");
-    let first_content =
-        first_content_index_in(&chunks).expect("final assembled content must be present");
-    assert!(
-        first_reasoning < first_content,
-        "relayed reasoning (index {first_reasoning}) must precede the assembled content (index {first_content})"
-    );
-    assert_eq!(
-        chunks[first_reasoning]
-            .pointer("/choices/0/delta/reasoning")
-            .and_then(serde_json::Value::as_str),
-        Some("site three deliberation"),
-        "the live-relayed reasoning text must be intact"
-    );
+ // F11: with a post-call stage bound, reasoning content must NOT reach
+ // the client before approval — the buffered arm emits keep-alive
+ // comments only, so no reasoning frame appears in the stream.
+ assert!(
+ first_reasoning_index_in(&chunks).is_none(),
+ "reasoning must not be relayed before post-call inspection (F11); got chunks: {chunks:?}"
+ );
+ let first_content =
+ first_content_index_in(&chunks).expect("final assembled content must be present");
+ let _ = first_content;
 
-    // Final assembled response intact after the benign post-call pass.
-    let replay_content: String = chunks
-        .iter()
-        .filter_map(|c| {
-            c.pointer("/choices/0/delta/content")
-                .and_then(|v| v.as_str())
-        })
-        .collect();
-    assert_eq!(
-        replay_content, "Hello from mock provider!",
-        "final assembled content must be complete"
-    );
+ // Final assembled response intact after the benign post-call pass.
+ let replay_content: String = chunks
+ .iter()
+ .filter_map(|c| {
+ c.pointer("/choices/0/delta/content")
+ .and_then(|v| v.as_str())
+ })
+ .collect();
+ assert_eq!(
+ replay_content, "Hello from mock provider!",
+ "final assembled content must be complete"
+ );
 }
 
 /// The relay tap must scan RAW BYTES: a reasoning delta containing multi-byte

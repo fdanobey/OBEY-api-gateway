@@ -21,10 +21,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::guardrail::config::{
-    FailurePolicy, GuardrailConfig, InstructionInsertionMode, PolicyAction, StagePhase,
-    ToolResultPhaseConfig,
+    FailoverCategory, FailurePolicy, GuardrailBindings, GuardrailConfig, InstructionInsertionMode,
+    PolicyAction, StagePhase, ToolResultPhaseConfig,
 };
 use crate::guardrail::provider::{GuardrailProvider, ProviderRegistry};
+use crate::guardrail::refusal::{RefusalBuildError, RefusalDetector};
 
 /// Describes the request attributes used to look up bound pipelines.
 ///
@@ -117,6 +118,9 @@ pub struct ResolvedPipeline {
     /// Per-pipeline `tool_result` phase tuning (indirect-injection defense):
     /// whether JSON-object tool-result content is serialized and scanned.
     pub tool_result: ToolResultPhaseConfig,
+    /// Per-pipeline refusal phrase override compiled once at resolver build;
+    /// `None` uses the engine-wide default detector.
+    pub refusal_detector: Option<Arc<RefusalDetector>>,
 }
 
 /// Error produced while compiling the [`PipelineResolver`] from configuration.
@@ -139,6 +143,12 @@ pub enum PipelineResolverError {
         stage_index: usize,
         provider: String,
     },
+    /// A pipeline's `refusal_phrase_list` entry failed to compile as a regex.
+    RefusalPhrase {
+        pipeline: String,
+        #[doc(hidden)]
+        source: RefusalBuildError,
+    },
 }
 
 impl std::fmt::Display for PipelineResolverError {
@@ -160,7 +170,11 @@ impl std::fmt::Display for PipelineResolverError {
             } => write!(
                 f,
                 "pipeline '{pipeline}' stage {stage_index} references provider '{provider}' \
-                 which has no provider configuration"
+                which has no provider configuration"
+            ),
+            PipelineResolverError::RefusalPhrase { pipeline, source } => write!(
+                f,
+                "pipeline '{pipeline}' has an invalid refusal_phrase_list: {source}"
             ),
         }
     }
@@ -185,8 +199,9 @@ pub struct PipelineResolver {
     model_groups: HashMap<String, String>,
     /// route path → pipeline name.
     routes: HashMap<String, String>,
-    /// Per-binding "failover if refusal is detected" overrides (Req 12.4).
-    failover_on_refusal_bindings: HashMap<String, bool>,
+    /// Per-binding "failover if refusal is detected" overrides, namespaced by
+    /// binding category plus the legacy shared map (Req 12.4).
+    bindings: GuardrailBindings,
 }
 
 impl PipelineResolver {
@@ -244,28 +259,39 @@ impl PipelineResolver {
                 });
             }
 
-            pipelines.insert(
-                pipeline.name.clone(),
-                ResolvedPipeline {
-                    name: pipeline.name.clone(),
-                    stages,
-                    redaction_notice_instruction: pipeline.redaction_notice_instruction.clone(),
-                    instruction_insertion_mode: pipeline.instruction_insertion_mode,
-                    failover_on_refusal: pipeline.failover_on_refusal,
-                    tool_result: pipeline.tool_result.clone(),
+        pipelines.insert(
+            pipeline.name.clone(),
+            ResolvedPipeline {
+                name: pipeline.name.clone(),
+                stages,
+                redaction_notice_instruction: pipeline.redaction_notice_instruction.clone(),
+                instruction_insertion_mode: pipeline.instruction_insertion_mode,
+                failover_on_refusal: pipeline.failover_on_refusal,
+                tool_result: pipeline.tool_result.clone(),
+                refusal_detector: match &pipeline.refusal_phrase_list {
+                    Some(phrases) => Some(Arc::new(
+                        RefusalDetector::from_strings(phrases).map_err(|source| {
+                            PipelineResolverError::RefusalPhrase {
+                                pipeline: pipeline.name.clone(),
+                                source,
+                            }
+                        })?,
+                    )),
+                    None => None,
                 },
-            );
-        }
-
-        Ok(Self {
-            pipelines,
-            global_default: config.global_default_pipeline.clone(),
-            virtual_keys: config.bindings.virtual_keys.clone(),
-            model_groups: config.bindings.model_groups.clone(),
-            routes: config.bindings.routes.clone(),
-            failover_on_refusal_bindings: config.bindings.failover_on_refusal.clone(),
-        })
+            },
+        );
     }
+
+    Ok(Self {
+        pipelines,
+        global_default: config.global_default_pipeline.clone(),
+        virtual_keys: config.bindings.virtual_keys.clone(),
+        model_groups: config.bindings.model_groups.clone(),
+        routes: config.bindings.routes.clone(),
+        bindings: config.bindings.clone(),
+    })
+}
 
     /// Resolve the ordered, flat list of stages that apply to a request.
     ///
@@ -394,26 +420,26 @@ impl PipelineResolver {
 
     /// Resolve the effective `failover_on_refusal` toggle for a request (Req 12.4).
     ///
-    /// The effective toggle is `true` if the per-binding setting for any matching
-    /// binding target is `true` OR the resolved pipeline's own toggle is `true`.
-    /// When no pipeline applies, returns `false`.
+    /// The category-specific override map is checked first for every matching
+    /// binding target; the legacy shared map applies only to unambiguous
+    /// identifiers (present in at most one binding category). The effective
+    /// toggle is `true` if any matching override is `true` OR the resolved
+    /// pipeline's own toggle is `true`. When no pipeline applies, returns
+    /// `false`.
     pub fn resolve_failover_on_refusal(&self, selector: &BindingSelector) -> bool {
-        // Check per-binding overrides: any matching target with `true` enables.
-        let binding_enabled = selector
-            .virtual_key_id
-            .as_ref()
-            .and_then(|k| self.failover_on_refusal_bindings.get(k).copied())
-            .unwrap_or(false)
-            || selector
-                .model_group
-                .as_ref()
-                .and_then(|g| self.failover_on_refusal_bindings.get(g).copied())
-                .unwrap_or(false)
-            || selector
-                .route_path
-                .as_ref()
-                .and_then(|r| self.failover_on_refusal_bindings.get(r).copied())
-                .unwrap_or(false);
+        let binding_enabled = [
+            (
+                FailoverCategory::VirtualKey,
+                selector.virtual_key_id.as_deref(),
+            ),
+            (FailoverCategory::ModelGroup, selector.model_group.as_deref()),
+            (FailoverCategory::Route, selector.route_path.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(category, id)| {
+            id.and_then(|id| self.bindings.failover_on_refusal_for(category, id))
+        })
+        .any(|enabled| enabled);
 
         if binding_enabled {
             return true;
@@ -443,6 +469,42 @@ impl PipelineResolver {
             .map(|p| p.failover_on_refusal)
             .unwrap_or(false)
     }
+
+/// Resolve the refusal detector for a request: the most-specific pipeline
+/// with a custom phrase list wins (route > model-group > virtual-key >
+/// global default), then the first resolved pipeline carrying an override.
+/// `None` means the engine-wide default detector applies.
+pub fn resolve_refusal_detector(
+    &self,
+    selector: &BindingSelector,
+) -> Option<&Arc<RefusalDetector>> {
+    let candidates = [
+        selector
+            .route_path
+            .as_ref()
+            .and_then(|r| self.routes.get(r)),
+        selector
+            .model_group
+            .as_ref()
+            .and_then(|g| self.model_groups.get(g)),
+        selector
+            .virtual_key_id
+            .as_ref()
+            .and_then(|v| self.virtual_keys.get(v)),
+        self.global_default.as_ref(),
+    ];
+    for name in candidates.into_iter().flatten() {
+        if let Some(pipeline) = self.pipelines.get(name) {
+            if pipeline.refusal_detector.is_some() {
+                return pipeline.refusal_detector.as_ref();
+            }
+        }
+    }
+    self.resolve(selector)
+        .iter()
+        .find_map(|stage| self.pipelines.get(&stage.pipeline_name))
+        .and_then(|pipeline| pipeline.refusal_detector.as_ref())
+}
 }
 
 #[cfg(test)]
@@ -542,6 +604,9 @@ mod tests {
                 model_groups: HashMap::from([("grp-a".to_string(), "group".to_string())]),
                 routes: HashMap::from([("/v1/chat".to_string(), "route".to_string())]),
                 failover_on_refusal: HashMap::new(),
+                failover_on_refusal_virtual_keys: HashMap::new(),
+                failover_on_refusal_model_groups: HashMap::new(),
+                failover_on_refusal_routes: HashMap::new(),
             },
             ..Default::default()
         }
@@ -826,6 +891,9 @@ mod tests {
                 model_groups,
                 routes,
                 failover_on_refusal: HashMap::new(),
+                failover_on_refusal_virtual_keys: HashMap::new(),
+                failover_on_refusal_model_groups: HashMap::new(),
+                failover_on_refusal_routes: HashMap::new(),
             },
             ..Default::default()
         };
@@ -916,14 +984,17 @@ mod tests {
                 } else {
                     None
                 },
-                bindings: GuardrailBindings {
-                    virtual_keys,
-                    model_groups,
-                    routes,
-                    failover_on_refusal: failover_on_refusal_bindings.clone(),
-                },
-                ..Default::default()
-            };
+            bindings: GuardrailBindings {
+                virtual_keys,
+                model_groups,
+                routes,
+                failover_on_refusal: failover_on_refusal_bindings.clone(),
+                failover_on_refusal_virtual_keys: HashMap::new(),
+                failover_on_refusal_model_groups: HashMap::new(),
+                failover_on_refusal_routes: HashMap::new(),
+            },
+            ..Default::default()
+        };
 
             let registry = registry_with(&[("p", "regex")]);
             let resolver = PipelineResolver::new(&config, &registry).unwrap();
@@ -1119,6 +1190,8 @@ mod tests {
                 tools_provided: false,
                 finish_reason_is_tool_call: false,
                 has_tool_calls: false,
+                tool_use_required: false,
+                tool_results_in_history: false,
             };
 
             // Simulate the first response (from the original dispatch) is also a
@@ -1279,11 +1352,205 @@ mod tests {
                 .map(|s| s.stage_name.clone())
                 .collect();
 
-            prop_assert_eq!(
-                resolved_names,
-                scenario.expected_names,
-                "resolved stage order must equal the fixed-order oracle concatenation"
-            );
-        }
+    prop_assert_eq!(
+        resolved_names,
+        scenario.expected_names,
+        "resolved stage order must equal the fixed-order oracle concatenation"
+    );
+}
+}
+
+// -----------------------------------------------------------------
+// F14a: per-pipeline refusal-phrase resolution
+// -----------------------------------------------------------------
+
+fn refusal_pipeline(name: &str, phrases: Option<Vec<String>>) -> PipelineConfig {
+    PipelineConfig {
+        name: name.to_string(),
+        stages: vec![],
+        redaction_notice_instruction: None,
+        instruction_insertion_mode: InstructionInsertionMode::default(),
+        failover_on_refusal: false,
+        refusal_phrase_list: phrases,
+        tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
     }
+}
+
+#[test]
+fn refusal_detector_resolution_prefers_most_specific_override() {
+    let config = GuardrailConfig {
+        providers: vec![provider_config("p", FailurePolicy::FailOpen, 5)],
+        pipelines: vec![
+            refusal_pipeline(
+                "p1",
+                Some(vec!["phrase one".to_string()]),
+            ),
+            refusal_pipeline(
+                "p2",
+                Some(vec!["phrase two".to_string()]),
+            ),
+            refusal_pipeline("p3", None),
+        ],
+        global_default_pipeline: Some("p3".to_string()),
+        bindings: GuardrailBindings {
+            virtual_keys: HashMap::from([("vk".to_string(), "p1".to_string())]),
+            model_groups: HashMap::from([("grp".to_string(), "p2".to_string())]),
+            routes: HashMap::from([("/r".to_string(), "p3".to_string())]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resolver = PipelineResolver::new(&config, &registry_with(&[("p", "regex")])).unwrap();
+
+    // Route binds p3 (no override); with no group/vk in the selector there is
+    // nothing more specific to fall through to, so the engine default applies.
+    let route_sel = BindingSelector::new(None, None, Some("/r".to_string()));
+    assert!(resolver.resolve_refusal_detector(&route_sel).is_none());
+
+    // Route + group: the route pipeline (p3) has no override, so the
+    // model-group override (p2) wins over the global default.
+    let route_group_sel = BindingSelector::new(None, Some("grp".to_string()), Some("/r".to_string()));
+    let detector = resolver
+        .resolve_refusal_detector(&route_group_sel)
+        .expect("model-group override wins after parameterless route pipeline");
+    assert!(detector.matches_phrase("phrase two"));
+    assert!(!detector.matches_phrase("phrase one"));
+
+    // Model-group selector → p2's detector.
+    let group_sel = BindingSelector::new(None, Some("grp".to_string()), None);
+    let detector = resolver.resolve_refusal_detector(&group_sel).unwrap();
+    assert!(detector.matches_phrase("phrase two"));
+
+    // Virtual-key selector → p1's detector.
+    let vk_sel = BindingSelector::new(Some("vk".to_string()), None, None);
+    let detector = resolver.resolve_refusal_detector(&vk_sel).unwrap();
+    assert!(detector.matches_phrase("phrase one"));
+
+    // No binding at all: global default p3 has no override, and no other
+    // resolved pipeline exists → engine default applies.
+    assert!(resolver
+        .resolve_refusal_detector(&BindingSelector::default())
+        .is_none());
+}
+
+#[test]
+fn refusal_detector_resolution_falls_back_to_first_resolved_override() {
+    let config = GuardrailConfig {
+        providers: vec![provider_config("p", FailurePolicy::FailOpen, 5)],
+        pipelines: vec![
+            refusal_pipeline("p1", Some(vec!["fallback phrase".to_string()])),
+            refusal_pipeline("p2", None),
+        ],
+        global_default_pipeline: Some("p2".to_string()),
+        bindings: GuardrailBindings {
+            virtual_keys: HashMap::from([("vk".to_string(), "p2".to_string())]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resolver = PipelineResolver::new(&config, &registry_with(&[("p", "regex")])).unwrap();
+    let sel = BindingSelector::new(Some("vk".to_string()), None, None);
+    // vk binds p2 (no override) and global default p2 (no override); neither
+    // carries an override → None (engine default).
+    assert!(resolver.resolve_refusal_detector(&sel).is_none());
+}
+
+#[test]
+fn invalid_refusal_phrase_fails_resolver_construction_with_named_variant() {
+    let config = GuardrailConfig {
+        providers: vec![provider_config("p", FailurePolicy::FailOpen, 5)],
+        pipelines: vec![refusal_pipeline(
+            "broken",
+            Some(vec!["(unclosed".to_string()]),
+        )],
+        global_default_pipeline: Some("broken".to_string()),
+        bindings: GuardrailBindings::default(),
+        ..Default::default()
+    };
+    let err = PipelineResolver::new(&config, &registry_with(&[("p", "regex")])).unwrap_err();
+    match err {
+        PipelineResolverError::RefusalPhrase { pipeline, .. } => assert_eq!(pipeline, "broken"),
+        other => panic!("expected RefusalPhrase, got {other:?}"),
+    }
+}
+
+// -----------------------------------------------------------------
+// F23: namespaced refusal-failover bindings
+// -----------------------------------------------------------------
+
+fn failover_pipeline_config(name: &str) -> PipelineConfig {
+    PipelineConfig {
+        name: name.to_string(),
+        stages: vec![stage("s", "p", StagePhase::PreCall, PolicyAction::Allow)],
+        redaction_notice_instruction: None,
+        instruction_insertion_mode: InstructionInsertionMode::default(),
+        failover_on_refusal: false,
+        refusal_phrase_list: None,
+        tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+    }
+}
+
+#[test]
+fn namespaced_failover_maps_resolve_independently_for_same_identifier() {
+    let config = GuardrailConfig {
+        providers: vec![provider_config("p", FailurePolicy::FailOpen, 5)],
+        pipelines: vec![
+            failover_pipeline_config("pvk"),
+            failover_pipeline_config("proute"),
+        ],
+        global_default_pipeline: None,
+        bindings: GuardrailBindings {
+            virtual_keys: HashMap::from([("shared".to_string(), "pvk".to_string())]),
+            routes: HashMap::from([("shared".to_string(), "proute".to_string())]),
+            failover_on_refusal: HashMap::new(),
+            failover_on_refusal_virtual_keys: HashMap::from([("shared".to_string(), true)]),
+            failover_on_refusal_routes: HashMap::from([("shared".to_string(), false)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resolver = PipelineResolver::new(&config, &registry_with(&[("p", "regex")])).unwrap();
+
+    let vk_sel = BindingSelector::new(Some("shared".to_string()), None, None);
+    assert!(resolver.resolve_failover_on_refusal(&vk_sel));
+    let route_sel = BindingSelector::new(None, None, Some("shared".to_string()));
+    assert!(!resolver.resolve_failover_on_refusal(&route_sel));
+}
+
+#[test]
+fn legacy_failover_map_still_applies_for_unambiguous_identifier() {
+    let config = GuardrailConfig {
+        providers: vec![provider_config("p", FailurePolicy::FailOpen, 5)],
+        pipelines: vec![failover_pipeline_config("p1")],
+        global_default_pipeline: None,
+        bindings: GuardrailBindings {
+            virtual_keys: HashMap::from([("vk-1".to_string(), "p1".to_string())]),
+            failover_on_refusal: HashMap::from([("vk-1".to_string(), true)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resolver = PipelineResolver::new(&config, &registry_with(&[("p", "regex")])).unwrap();
+    let sel = BindingSelector::new(Some("vk-1".to_string()), None, None);
+    assert!(resolver.resolve_failover_on_refusal(&sel));
+}
+
+#[test]
+fn legacy_failover_map_with_ambiguous_identifier_does_not_apply() {
+    let config = GuardrailConfig {
+        providers: vec![provider_config("p", FailurePolicy::FailOpen, 5)],
+        pipelines: vec![failover_pipeline_config("p1")],
+        global_default_pipeline: None,
+        bindings: GuardrailBindings {
+            virtual_keys: HashMap::from([("shared".to_string(), "p1".to_string())]),
+            routes: HashMap::from([("shared".to_string(), "p1".to_string())]),
+            failover_on_refusal: HashMap::from([("shared".to_string(), true)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resolver = PipelineResolver::new(&config, &registry_with(&[("p", "regex")])).unwrap();
+    let sel = BindingSelector::new(Some("shared".to_string()), None, None);
+    assert!(!resolver.resolve_failover_on_refusal(&sel));
+}
 }

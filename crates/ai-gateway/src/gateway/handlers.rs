@@ -175,11 +175,14 @@ completion_text: Option<String>,
     /// Content-free output cap application metadata when a cap was applied
     /// (response-output-caps spec, Task 5).
     output_cap_metadata: Option<serde_json::Value>,
-    /// Canonical coding-tool attribution token computed once from the
-    /// original client request's headers at the front door
-    /// (per-seat-coding-tool-spend-views spec, Req 1.1/1.5): the outcome
-    /// row and every drained attempt row inherit the same value.
-    client_tool: Option<String>,
+ /// Canonical coding-tool attribution token computed once from the
+ /// original client request's headers at the front door
+ /// (per-seat-coding-tool-spend-views spec, Req 1.1/1.5): the outcome
+ /// row and every drained attempt row inherit the same value.
+ client_tool: Option<String>,
+ /// Content-free guardrail summary (stages executed + non-pass action
+ /// labels, phase by phase) persisted with the request-log row.
+ guardrail_summary: Option<String>,
 }
 
 impl RequestLogContext {
@@ -401,12 +404,13 @@ fn with_prompt_meta(mut self, meta: Option<&PromptResolutionMeta>) -> Self {
         prompt_id: None,
         prompt_version: None,
         prompt_label: None,
-        output_cap_metadata: crate::router::router::current_request_output_cap_metadata(),
-        client_tool: None,
-    }
-}
+ output_cap_metadata: crate::router::router::current_request_output_cap_metadata(),
+ client_tool: None,
+ guardrail_summary: None,
+ }
+ }
 
-fn from_streaming_success(
+ fn from_streaming_success(
         request: &OpenAIRequest,
         trace_id: String,
         duration_ms: u64,
@@ -453,12 +457,13 @@ fn from_streaming_success(
         prompt_id: None,
         prompt_version: None,
         prompt_label: None,
-        output_cap_metadata: crate::router::router::current_request_output_cap_metadata(),
-        client_tool: None,
-    }
-}
+ output_cap_metadata: crate::router::router::current_request_output_cap_metadata(),
+ client_tool: None,
+ guardrail_summary: None,
+ }
+ }
 
-fn from_error(
+ fn from_error(
         request: &OpenAIRequest,
         trace_id: String,
         duration_ms: u64,
@@ -522,10 +527,11 @@ fn from_error(
         prompt_id: None,
         prompt_version: None,
         prompt_label: None,
-        output_cap_metadata: crate::router::router::current_request_output_cap_metadata(),
-        client_tool: None,
-    }
-}
+ output_cap_metadata: crate::router::router::current_request_output_cap_metadata(),
+ client_tool: None,
+ guardrail_summary: None,
+ }
+ }
 
 /// Tag this log context as originating from the Anthropic Messages
 /// front door (`/v1/messages`): sets `client_protocol = "anthropic"`
@@ -550,8 +556,15 @@ fn with_gemini_protocol(mut self, log_path: &'static str) -> Self {
 /// door (per-seat-coding-tool-spend-views spec, Req 1.1/1.5) so the
 /// outcome row and every drained attempt row carry the same value.
 fn with_client_tool(mut self, client_tool: Option<String>) -> Self {
-    self.client_tool = client_tool;
-    self
+self.client_tool = client_tool;
+self
+}
+
+/// Attach the content-free guardrail summary (stages executed and
+/// non-pass action labels only — never matched content).
+fn with_guardrail_summary(mut self, summary: Option<String>) -> Self {
+self.guardrail_summary = summary;
+self
 }
 }
 
@@ -838,10 +851,11 @@ fn write_request_log(
         virtual_key_id: context.virtual_key_id.clone(),
         prompt_id: context.prompt_id.clone(),
         prompt_version: context.prompt_version,
-        prompt_label: context.prompt_label.clone(),
-        output_cap_metadata: context.output_cap_metadata.clone(),
-        client_tool: context.client_tool.clone(),
-    };
+ prompt_label: context.prompt_label.clone(),
+ output_cap_metadata: context.output_cap_metadata.clone(),
+ client_tool: context.client_tool.clone(),
+ guardrail_summary: context.guardrail_summary.clone(),
+ };
     logger.log_with_reasoning_relay(entry, context.reasoning_relayed_frames)
 }
 
@@ -929,9 +943,10 @@ fn log_failed_attempts(
                         .clone()
                         .unwrap_or_else(|| "other".to_string()),
                 ),
-                output_cap_metadata: None,
-                client_tool: client_tool.map(str::to_string),
-            };
+            output_cap_metadata: None,
+            client_tool: client_tool.map(str::to_string),
+            guardrail_summary: None,
+        };
         if let Err(e) = logger.log(entry) {
             tracing::warn!(
                 error = %e,
@@ -1370,14 +1385,23 @@ fn tool_context(request: &OpenAIRequest, response: &OpenAIResponse) -> ToolConte
             .first()
             .and_then(|choice| choice.finish_reason.as_deref())
             == Some("tool_calls"),
-        has_tool_calls: response.choices.first().is_some_and(|choice| {
-            choice
-                .message
-                .extra
-                .get("tool_calls")
-                .and_then(|value| value.as_array())
-                .is_some_and(|tool_calls| !tool_calls.is_empty())
-        }),
+    has_tool_calls: response.choices.first().is_some_and(|choice| {
+        choice
+            .message
+            .extra
+            .get("tool_calls")
+            .and_then(|value| value.as_array())
+            .is_some_and(|tool_calls| !tool_calls.is_empty())
+    }),
+    tool_use_required: request
+        .extra
+        .get("tool_choice")
+        .map(|tool_choice| {
+            tool_choice.as_str() == Some("required")
+                || tool_choice.get("type").and_then(|t| t.as_str()) == Some("function")
+        })
+        .unwrap_or(false),
+    tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
     }
 }
 
@@ -1796,11 +1820,472 @@ fn guardrail_error_response(
         .active_handle()
         .map(|handle| handle.attempt_rows_total())
         .unwrap_or(0);
-    insert_attempt_count_header(
-        &mut response,
-        attempt_count_header_value_from_total(attempt_rows, false),
-    );
-    response
+ insert_attempt_count_header(
+ &mut response,
+ attempt_count_header_value_from_total(attempt_rows, false),
+ );
+ response
+}
+
+/// Stable policy-scope token mixed into cache keys when a guardrail
+/// engine is present: the authenticating virtual key (or `anonymous`)
+/// plus a fingerprint of the resolved stage list for `selector`. A
+/// changed policy or a different key yields a different scope, so
+/// stale or cross-policy cache entries are simply never hit. `None`
+/// without an engine preserves the legacy key derivation.
+fn guardrail_policy_scope(
+ engine: Option<&Arc<GuardrailEngine>>,
+ selector: &BindingSelector,
+) -> Option<String> {
+let engine = engine?;
+let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
+use std::hash::{Hash, Hasher};
+for stage in engine.resolver().resolve(selector) {
+ stage.pipeline_name.hash(&mut fingerprint);
+ stage.stage_name.hash(&mut fingerprint);
+ stage.provider_type.hash(&mut fingerprint);
+ stage.action.hash(&mut fingerprint);
+ stage.phase.hash(&mut fingerprint);
+}
+Some(format!(
+"{}:{:x}",
+selector.virtual_key_id.as_deref().unwrap_or(ANONYMOUS_KEY_ID),
+fingerprint.finish()
+))
+}
+
+/// Content-free guardrail summary for the request log (D05): phase by
+/// phase, the pipeline/stage labels and action names resolved for this
+/// selector. Only configuration labels — never matched content.
+fn guardrail_log_summary(
+ engine: Option<&Arc<GuardrailEngine>>,
+ selector: &BindingSelector,
+) -> Option<String> {
+let engine = engine?;
+let stages = engine.resolver().resolve(selector);
+if stages.is_empty() {
+return None;
+}
+    let mut parts: Vec<String> = Vec::new();
+    for stage in &stages {
+        let phase = match stage.phase {
+            StagePhase::PreCall => "pre_call",
+            StagePhase::PostCall => "post_call",
+            StagePhase::ToolCall => "tool_call",
+            StagePhase::ToolResult => "tool_result",
+        };
+        parts.push(format!(
+            "{}:{}:{}:{}",
+            phase,
+            stage.pipeline_name,
+            stage.stage_name,
+            serde_json::to_string(&stage.action).unwrap_or_default()
+        ));
+    }
+Some(parts.join(","))
+}
+
+/// Run the post-call pipeline (plus re-injection) on a cache-hit
+/// response before it is served. Cached payloads were stored
+/// post-guardrail, so allow/redact stages pass cleanly and re-injection
+/// restores this request's own placeholders from its own context.
+///
+/// Returns `Err(response)` when the pipeline halts (`block` → 403,
+/// service failure → 503); the response is fully rendered.
+async fn run_post_call_on_cached_response(
+    _state: &AppState,
+    request: &OpenAIRequest,
+    selector: &BindingSelector,
+    ctx: &mut GuardrailContext,
+    engine: &Arc<GuardrailEngine>,
+    cached: &mut OpenAIResponse,
+    trace_id: &str,
+    client_tool: Option<String>,
+) -> Result<(), Response> {
+let tool_ctx = tool_context(request, cached);
+let (post_outcome, refusal_decision) = engine
+.run_post_call(cached, selector, ctx, trace_id, &tool_ctx)
+.await;
+match post_outcome {
+PostCallOutcome::Proceed | PostCallOutcome::Replaced => {
+if !matches!(post_outcome, PostCallOutcome::Replaced)
+&& matches!(refusal_decision, RefusalDecision::Refusal(_))
+{
+engine.reinject_response(cached, ctx);
+}
+Ok(())
+}
+PostCallOutcome::Block(block) => {
+let err = GatewayError::GuardrailPolicyViolation {
+category: block.entity_label,
+};
+let mut response = err.into_response();
+attach_trace_id_header(&mut response, trace_id);
+let _ = client_tool;
+Err(response)
+}
+PostCallOutcome::ServiceFailure => {
+let err =
+GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+let mut response = err.into_response();
+attach_trace_id_header(&mut response, trace_id);
+Err(response)
+}
+}
+}
+
+/// Walk every string value in a JSON tree and replace exact matches of
+/// recorded originals with their transformed values (first match wins).
+/// Unknown fields and sibling values are preserved untouched.
+fn apply_transforms_to_json(value: &mut serde_json::Value, transforms: &[(String, String)]) {
+match value {
+serde_json::Value::String(text) => {
+for (original, transformed) in transforms {
+if text == original {
+*text = transformed.clone();
+return;
+}
+}
+}
+serde_json::Value::Array(items) => {
+for item in items {
+apply_transforms_to_json(item, transforms);
+}
+}
+serde_json::Value::Object(map) => {
+for (_key, item) in map.iter_mut() {
+apply_transforms_to_json(item, transforms);
+}
+}
+serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+}
+}
+
+/// Apply the exact-match transform walk to a relayed SSE frame's JSON
+/// payload. Non-JSON data (e.g. `[DONE]`) is returned unchanged.
+fn apply_transforms_to_sse_data(data: &str, transforms: &[(String, String)]) -> String {
+if transforms.is_empty() {
+return data.to_string();
+}
+let Ok(mut value) = serde_json::from_str::<serde_json::Value>(data) else {
+return data.to_string();
+};
+apply_transforms_to_json(&mut value, transforms);
+serde_json::to_string(&value).unwrap_or_else(|_| data.to_string())
+}
+
+/// Apply the request-side guardrail transforms to a raw native request
+/// body before dispatch: every string field that exactly matches a
+/// recorded original is replaced by its transformed value. The
+/// translation between the native body and the chat form preserves
+/// field strings 1:1, so exact matching is sound.
+fn apply_request_transforms_to_raw_body(
+raw_body: &mut serde_json::Value,
+transforms: &[(String, String)],
+) {
+apply_transforms_to_json(raw_body, transforms);
+}
+
+/// Append the redaction-notice instruction to a native request body
+/// when the guardrail context is non-empty and the protocol has a
+/// system-level carrier for it.
+fn inject_redaction_notice_into_raw_body(
+raw_body: &mut serde_json::Value,
+client_protocol: &'static str,
+ notice_text: &str,
+) {
+match client_protocol {
+"anthropic" => {
+let block = serde_json::json!({ "type": "text", "text": notice_text });
+match raw_body.get_mut("system") {
+Some(serde_json::Value::String(existing)) => {
+let merged = format!("{notice_text}\n\n{existing}");
+*raw_body
+.get_mut("system")
+.expect("system key exists") = serde_json::Value::String(merged);
+}
+Some(serde_json::Value::Array(blocks)) => {
+blocks.insert(0, block);
+}
+_ => {
+if let Some(map) = raw_body.as_object_mut() {
+map.insert("system".to_string(), serde_json::json!([block]));
+}
+}
+}
+}
+"gemini" => {
+let part = serde_json::json!({ "text": notice_text });
+match raw_body
+.get_mut("systemInstruction")
+.and_then(|v| v.as_object_mut())
+{
+Some(instruction) => match instruction.get_mut("parts") {
+Some(serde_json::Value::Array(parts)) => {
+parts.insert(0, part);
+}
+_ => {
+instruction.insert("parts".to_string(), serde_json::json!([part]));
+}
+},
+None => {
+if let Some(map) = raw_body.as_object_mut() {
+map.insert(
+"systemInstruction".to_string(),
+serde_json::json!({ "parts": [part] }),
+);
+}
+}
+}
+}
+_ => {}
+}
+}
+
+/// Record one refusal-failover episode: once per failover loop, after
+/// it settles (or before a terminal return inside it), with the number
+/// of re-dispatch attempts actually executed (excluding the original
+/// response). The engine's own log line carries no response content.
+fn record_refusal_failover_episode(
+ engine: &Arc<GuardrailEngine>,
+ selector: &BindingSelector,
+ attempt_count: usize,
+ trace_id: &str,
+) {
+    let resolved = engine.resolver().resolve(selector);
+    let pipeline_label = resolved
+        .first()
+        .map(|stage| stage.pipeline_name.as_str())
+        .unwrap_or("default");
+    let outcome = if attempt_count == 0 {
+        "exhausted"
+    } else {
+        "recovered"
+    };
+    engine.record_refusal_failover(pipeline_label, outcome, attempt_count, trace_id);
+}
+
+/// Snapshot the text slots of every message content, in message order,
+/// so pre-call redaction transforms can be paired positionally after
+/// the pipeline runs.
+fn snapshot_request_text_slots(request: &OpenAIRequest) -> Vec<Vec<String>> {
+request
+.messages
+.iter()
+.map(|message| match &message.content {
+serde_json::Value::String(text) => vec![text.clone()],
+serde_json::Value::Array(parts) => parts
+.iter()
+.filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+.map(str::to_owned)
+.collect(),
+_ => Vec::new(),
+})
+.collect()
+}
+
+/// Derive `(original, transformed)` pairs from a before/after snapshot
+/// of the request's text slots: a slot whose text changed is an
+/// original→transform pair. Unchanged slots produce nothing.
+fn diff_request_text_slots(
+ before: &[Vec<String>],
+ request_after: &OpenAIRequest,
+) -> Vec<(String, String)> {
+let mut pairs = Vec::new();
+for (message_idx, before_slots) in before.iter().enumerate() {
+let Some(message) = request_after.messages.get(message_idx) else {
+continue;
+};
+let after_slots: Vec<&str> = match &message.content {
+serde_json::Value::String(text) => vec![text.as_str()],
+serde_json::Value::Array(parts) => parts
+.iter()
+.filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+.collect(),
+_ => Vec::new(),
+};
+for (slot_idx, original) in before_slots.iter().enumerate() {
+let Some(transformed) = after_slots.get(slot_idx) else {
+continue;
+};
+if original != transformed && !original.is_empty() {
+pairs.push((original.clone(), transformed.to_string()));
+}
+}
+}
+pairs
+}
+
+/// Placeholder → original pairs from the guardrail context, oriented as
+/// `(original, transformed)` for the exact-match transform walk.
+fn request_transform_log(ctx: &GuardrailContext) -> Vec<(String, String)> {
+ctx.reinjection_map()
+.iter()
+.map(|(placeholder, original)| (original.clone(), placeholder.clone()))
+.collect()
+}
+
+/// Convert redacted chat messages into Codex envelope input items
+/// (`{"type":"message","role":..,"content":..}`), preserving text and
+/// tool-result structure. Used to rebuild the codex envelope from the
+/// guardrail-redacted translation so redaction reaches upstream.
+fn chat_messages_to_codex_input(chat_request: &OpenAIRequest) -> serde_json::Value {
+let items: Vec<serde_json::Value> = chat_request
+.messages
+.iter()
+.map(|message| {
+let content = match &message.content {
+serde_json::Value::String(text) => serde_json::json!(text),
+other => other.clone(),
+};
+serde_json::json!({
+"type": "message",
+"role": message.role,
+"content": content,
+})
+})
+.collect();
+serde_json::json!(items)
+}
+
+/// Build the Responses guardrail selector for a request: virtual key
+/// (when key enforcement is active), requested model, and the
+/// `/v1/responses` route (F30 identifier list).
+fn responses_guardrail_selector(
+ virtual_key_id: Option<&str>,
+ model: &str,
+) -> BindingSelector {
+BindingSelector::new(
+virtual_key_id.map(str::to_string),
+Some(model.to_string()),
+Some("/v1/responses".to_string()),
+)
+}
+
+/// Map a terminal pre-call outcome to a Responses-shaped error response
+/// (Block → 403 `guardrail_policy_violation`, InvalidAction → 400,
+/// Timeout/ServiceFailure → 503). `request_guard` is completed with the
+/// matching error status so the request-log row is written.
+fn responses_guardrail_pre_call_error(
+ request_guard: &mut RequestCompleteGuard,
+ outcome: PreCallOutcome,
+) -> Response {
+let (status, message, error_type) = match &outcome {
+PreCallOutcome::Block(block) => (
+StatusCode::FORBIDDEN,
+format!(
+"Request blocked by guardrail policy: {}",
+block.entity_label
+),
+"guardrail_policy_violation",
+),
+PreCallOutcome::InvalidAction => (
+StatusCode::BAD_REQUEST,
+"Guardrail pipeline configured an action invalid for the pre-call phase"
+.to_string(),
+"invalid_request_error",
+),
+PreCallOutcome::Timeout => (
+StatusCode::SERVICE_UNAVAILABLE,
+"Guardrail scan timed out".to_string(),
+"guardrail_unavailable",
+),
+PreCallOutcome::ServiceFailure => (
+StatusCode::SERVICE_UNAVAILABLE,
+"Guardrail service unavailable".to_string(),
+"guardrail_unavailable",
+),
+PreCallOutcome::Proceed => unreachable!("proceed is not an error"),
+};
+request_guard.complete_responses_outcome(
+status.as_u16(),
+None,
+Some(error_type.to_string()),
+None,
+None,
+);
+responses_error(status, &message, error_type)
+}
+
+/// Map a terminal post-call outcome to a Responses-shaped error
+/// response (Block → 403, ServiceFailure → 503).
+fn responses_guardrail_post_call_error(
+ request_guard: &mut RequestCompleteGuard,
+ outcome: PostCallOutcome,
+) -> Response {
+match outcome {
+PostCallOutcome::Block(block) => {
+request_guard.complete_responses_outcome(
+StatusCode::FORBIDDEN.as_u16(),
+None,
+Some("guardrail_policy_violation".to_string()),
+None,
+None,
+);
+responses_error(
+StatusCode::FORBIDDEN,
+&format!(
+"Response blocked by guardrail policy: {}",
+block.entity_label
+),
+"guardrail_policy_violation",
+)
+}
+PostCallOutcome::ServiceFailure => {
+request_guard.complete_responses_outcome(
+StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+None,
+Some("guardrail_unavailable".to_string()),
+None,
+None,
+);
+responses_error(
+StatusCode::SERVICE_UNAVAILABLE,
+"Guardrail service unavailable",
+"guardrail_unavailable",
+)
+}
+PostCallOutcome::Proceed | PostCallOutcome::Replaced => {
+unreachable!("proceed/replaced are not errors")
+}
+}
+}
+
+/// Run the post-call pipeline on a routed chat response for a Responses
+/// request. Returns `Err(response)` on a terminal outcome; re-injection
+/// for a refusal-detected proceed is applied here so every Responses
+/// arm shares one code path.
+async fn responses_run_post_call(
+ engine: &Arc<GuardrailEngine>,
+ chat_request: &OpenAIRequest,
+ chat_response: &mut OpenAIResponse,
+ selector: &BindingSelector,
+ guardrail_ctx: &mut GuardrailContext,
+ trace_id: &str,
+ request_guard: &mut RequestCompleteGuard,
+ active_handle: &crate::active_requests::ActiveRequestHandle,
+) -> Option<Response> {
+let tool_ctx = tool_context(chat_request, chat_response);
+let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(active_handle),
+crate::active_requests::StallReason::GuardrailReview,
+);
+let (post_outcome, refusal_decision) = engine
+.run_post_call(chat_response, selector, guardrail_ctx, trace_id, &tool_ctx)
+.await;
+match post_outcome {
+PostCallOutcome::Proceed | PostCallOutcome::Replaced => {
+if !matches!(post_outcome, PostCallOutcome::Replaced)
+&& matches!(refusal_decision, RefusalDecision::Refusal(_))
+{
+engine.reinject_response(chat_response, guardrail_ctx);
+}
+None
+}
+PostCallOutcome::Block(_) | PostCallOutcome::ServiceFailure => {
+Some(responses_guardrail_post_call_error(request_guard, post_outcome))
+}
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -2188,9 +2673,10 @@ claude_session_id: None,
             .as_ref()
             .and_then(|meta| meta.prompt_label.clone()),
                 error_class: Some(error_class.to_string()),
-                output_cap_metadata: None,
-                client_tool: self.client_tool.clone(),
-            };
+            output_cap_metadata: None,
+            client_tool: self.client_tool.clone(),
+            guardrail_summary: None,
+        };
         tracing::info!(
             trace_id = %trace_id,
             status_code,
@@ -2689,6 +3175,7 @@ fn build_active_request_info(
         outcome_logged: false,
         breaker_skips_recorded: false,
         reasoning_relay: None,
+        suppress_reasoning_content_relay: false,
     }
 }
 
@@ -3143,22 +3630,23 @@ pub async fn chat_completions(
                 )
                 .await
             } else {
-                chat_completions_non_stream(
-                    state,
-                    request,
-                    trace_id,
-                    virtual_key_id,
-                    mode,
-                    tool_disclosure,
-                    compression_restore,
-                    inbound_telemetry,
-                    prompt_meta,
-                    client_tool,
-                )
-                .await
-            }
-        })
-        .await
+ chat_completions_non_stream(
+ state,
+ request,
+ trace_id,
+ virtual_key_id,
+ mode,
+ tool_disclosure,
+ compression_restore,
+ inbound_telemetry,
+ prompt_meta,
+ client_tool,
+ None,
+ )
+ .await
+ }
+ })
+ .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3173,6 +3661,7 @@ async fn chat_completions_non_stream(
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
     prompt_meta: Option<PromptResolutionMeta>,
     client_tool: Option<String>,
+    route_override: Option<&str>,
 ) -> Response {
     state.metrics.start_request();
     let start = std::time::Instant::now();
@@ -3214,128 +3703,62 @@ async fn chat_completions_non_stream(
     let guardrail_engine = state.guardrail_engine.read().await.clone();
     let structured_output_engine = state.structured_output_engine.read().await.clone();
 
-    // Tier-1: exact-match in-memory cache.  Lookup is always safe — eligibility
-    // (deterministic temperature, n=1) is enforced internally.  Tool-using
-    // requests ARE looked up here; only writes are gated below by
-    // `should_cache_response`.
-    if let Some(cached_json) = state.exact_cache.get(&request) {
-        if let Ok(resp) =
-            serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
-        {
-        state.metrics.record_cache_hit();
-        request_guard.complete();
-        let mut http = openai_json_response(&resp);
-        attach_trace_id_header(&mut http, &trace_id);
-        // Exact-cache hit: no upstream attempt was made, so the request's
-        // ledger count at finalization is 0 (Req 5.1 — every response
-        // carries the header; no-try cache hits document "0").
-        insert_attempt_count_header(&mut http, 0);
-        return http;
-        }
-    } else if state.exact_cache.is_eligible(&request) {
-        state.metrics.record_cache_miss();
-    }
-
-    // Tier-2: semantic cache (paraphrase match). Skipped for tool-using
-    // requests — semantic similarity across different tool surfaces is too
-    // risky for code agents.
-    let skip_semantic =
-        request.extra.contains_key("tools") || request.extra.contains_key("tool_choice");
-    if !skip_semantic {
-        if let Some(ref cache) = state.cache {
-            // Embedding-backed lookup before the first attempt: mark it so the
-            // attempt-0 wait is explained on the dashboard.
-            let _cache_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-                Some(&active_handle),
-                crate::active_requests::StallReason::CacheLookup,
-            );
-            match cache.get(&request).await {
-                Ok(Some(cached_response)) => {
-                    state.metrics.record_cache_hit();
-                    match serde_json::from_str::<crate::models::openai::OpenAIResponse>(
-                        &cached_response,
-                    ) {
-            Ok(resp) => {
-                request_guard.complete();
-                let mut response = openai_json_response(&resp);
-                attach_trace_id_header(&mut response, &trace_id);
-                // Semantic-cache hit: no upstream attempt (see exact-cache).
-                insert_attempt_count_header(&mut response, 0);
-                return response;
-            }
-                        Err(_) => {
-                            tracing::warn!(
-                                "Failed to parse cached response, falling through to provider"
-                            );
-                        }
-                    }
-                }
-                Ok(None) => {
-                    state.metrics.record_cache_miss();
-                }
-                Err(e) => {
-                    tracing::warn!("Cache lookup failed: {}, falling through to provider", e);
-                    state.metrics.record_cache_miss();
-                }
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------
-    // Guardrail hooks (opt-in). NOTE: cache hits above are served WITHOUT
-    // guardrail evaluation. This matches the design's "pre-call before
-    // route_request" placement and keeps this task scoped; a cached reply is a
-    // verbatim replay of a response that already passed guardrails when first
-    // produced (post-call runs before caching below), so redact/replace effects
-    // are preserved in the cached payload. A pre-call `block` can still be
-    // bypassed by an exact/semantic cache hit — a known limitation to revisit if
-    // guardrails must gate cached replays.
-    // -----------------------------------------------------------------
-    // A request-scoped context carries the PII Re_Injection_Map from pre-call
-    // redaction into post-call re-injection (Req 9.5); it is dropped when this
-    // function returns (Req 2.6 / 4.6).
-    let mut guardrail_ctx = guardrail_engine
-        .as_ref()
-        .map(|e| e.new_context())
-        .unwrap_or_default();
-    // Bindings resolve from the authenticated virtual-key id (when key
-    // enforcement is active), the requested model group, and the route path
-    // (Req 1.3, 1.7).
-    let selector = BindingSelector::new(
-        virtual_key_id.clone(),
-        Some(request.model.clone()),
-        Some("/v1/chat/completions".to_string()),
-    );
+// -----------------------------------------------------------------
+// Guardrail hooks (opt-in). Pre-call runs BEFORE the cache lookups so
+// a `block` can never be bypassed by a cache hit and the lookups only
+// ever see the REDACTED request — cache key material never contains
+// raw PII, and the redaction placeholders become part of the key
+// (safe: re-injection is request-local). Cache keys additionally mix
+// in a policy scope (virtual key + resolved-stage fingerprint), so
+// entries never cross a policy boundary; a changed policy simply
+// produces different keys and stale entries are never hit.
+// -----------------------------------------------------------------
+// A request-scoped context carries the PII Re_Injection_Map from pre-call
+// redaction into post-call re-injection (Req 9.5); it is dropped when this
+// function returns (Req 2.6 / 4.6).
+let mut guardrail_ctx = guardrail_engine
+.as_ref()
+.map(|e| e.new_context())
+.unwrap_or_default();
+// Bindings resolve from the authenticated virtual-key id (when key
+// enforcement is active), the requested model group, and the route path
+// (Req 1.3, 1.7).
+let selector = BindingSelector::new(
+virtual_key_id.clone(),
+Some(request.model.clone()),
+Some(route_override.unwrap_or("/v1/chat/completions").to_string()),
+);
+let policy_scope = guardrail_policy_scope(guardrail_engine.as_ref(), &selector);
 
 if let Some(engine) = guardrail_engine.as_ref() {
-    // Scope the scan marker tightly to the pre-call await itself; a
-    // handler-lived guard would mislabel the routing/dispatch that follows.
-    let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-        Some(&active_handle),
-        crate::active_requests::StallReason::GuardrailScan,
-    );
-    match engine
-        .run_pre_call(&mut request, &selector, &mut guardrail_ctx, &trace_id)
-        .await
-    {
-        // Forward the (possibly redacted/masked) request to the router.
-        PreCallOutcome::Proceed => {}
-        // `block` fired → HTTP 403, do NOT route (Req 2.2).
-        PreCallOutcome::Block(block) => {
-            let err = GatewayError::GuardrailPolicyViolation {
-                category: block.entity_label,
-            };
-            return guardrail_error_response(
-                &state,
-                &request,
-                &mut request_guard,
-                &trace_id,
-                client_tool.clone(),
-                err,
-            );
-        }
-        // Action invalid for the pre-call phase → HTTP 400 (Req 2.7).
-        PreCallOutcome::InvalidAction => {
+// Scope the scan marker tightly to the pre-call await itself; a
+// handler-lived guard would mislabel the routing/dispatch that follows.
+let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::GuardrailScan,
+);
+match engine
+.run_pre_call(&mut request, &selector, &mut guardrail_ctx, &trace_id)
+.await
+{
+// Forward the (possibly redacted/masked) request to the router.
+PreCallOutcome::Proceed => {}
+// `block` fired → HTTP 403, do NOT route (Req 2.2).
+PreCallOutcome::Block(block) => {
+let err = GatewayError::GuardrailPolicyViolation {
+category: block.entity_label,
+};
+return guardrail_error_response(
+&state,
+&request,
+&mut request_guard,
+&trace_id,
+client_tool.clone(),
+err,
+);
+}
+// Action invalid for the pre-call phase → HTTP 400 (Req 2.7).
+PreCallOutcome::InvalidAction => {
             return guardrail_error_response(
                 &state,
                 &request,
@@ -3357,44 +3780,270 @@ if let Some(engine) = guardrail_engine.as_ref() {
                 err,
             );
         }
-        // fail_close provider error → HTTP 503 (Req 9.7).
-        PreCallOutcome::ServiceFailure => {
-            let err =
-                GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
-            return guardrail_error_response(
-                &state,
-                &request,
-                &mut request_guard,
-                &trace_id,
-                client_tool.clone(),
-                err,
-            );
-        }
-    }
-}
+ // fail_close provider error → HTTP 503 (Req 9.7).
+ PreCallOutcome::ServiceFailure => {
+ let err =
+ GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+ return guardrail_error_response(
+ &state,
+ &request,
+ &mut request_guard,
+ &trace_id,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+ }
 
-    // Context truncation is centralized here so memory observes the exact
-    // post-truncation request. Router compression remains provider-specific and
-    // therefore runs only after this handler-side injection boundary.
-request = state.router.prepare_post_truncation_request(&request);
-let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-    Some(&active_handle),
-    crate::active_requests::StallReason::MemoryRecall,
-);
-let memory_context = preprocess_memory_request(
-    &state,
-    &mut request,
-    virtual_key_id.as_deref(),
-    memory_mode,
-)
-.await;
-drop(memory_stall);
+ // Tier-1: exact-match in-memory cache. Lookup is always safe —
+ // eligibility (deterministic temperature, n=1) is enforced
+ // internally. The lookup sees the REDACTED request and is scoped to
+ // the active guardrail policy; a hit re-runs the post-call pipeline
+ // before serving.
+ if let Some(cached_json) = state
+ .exact_cache
+ .get_scoped(&request, policy_scope.as_deref())
+ {
+ if let Ok(mut resp) =
+ serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
+ {
+ let mut blocked: Option<Response> = None;
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailReview,
+ );
+ if let Err(response) = run_post_call_on_cached_response(
+ &state,
+ &request,
+ &selector,
+ &mut guardrail_ctx,
+ engine,
+ &mut resp,
+ &trace_id,
+ client_tool.clone(),
+ )
+ .await
+ {
+ blocked = Some(response);
+ }
+ }
+ if let Some(response) = blocked {
+ let duration_ms = request_guard.complete();
+ let log_context = RequestLogContext::from_error(
+ &request,
+ trace_id.clone(),
+ duration_ms,
+ &GatewayError::GuardrailPolicyViolation {
+ category: String::new(),
+ },
+ )
+ .with_client_tool(client_tool.clone());
+ log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+ let mut response = response;
+ attach_trace_id_header(&mut response, &trace_id);
+ insert_attempt_count_header(&mut response, 0);
+ return response;
+ }
+ state.metrics.record_cache_hit();
+ let duration_ms = request_guard.complete();
+ let log_context = RequestLogContext::from_response(
+ &request,
+ trace_id.clone(),
+ duration_ms,
+ &resp,
+ )
+ .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &resp))
+ .with_client_tool(client_tool.clone());
+ log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+ let mut http = openai_json_response(&resp);
+ attach_trace_id_header(&mut http, &trace_id);
+ // Exact-cache hit: no upstream attempt was made, so the request's
+ // ledger count at finalization is 0 (Req 5.1 — every response
+ // carries the header; no-try cache hits document "0").
+ insert_attempt_count_header(&mut http, 0);
+ return http;
+ }
+ } else if state.exact_cache.is_eligible(&request) {
+ state.metrics.record_cache_miss();
+ }
 
-match state
-    .router
-    .route_request(&request, Some(active_handle.clone()), compression_restore.clone())
-    .await
-    {
+ // Tier-2: semantic cache (paraphrase match). Skipped for tool-using
+ // requests — semantic similarity across different tool surfaces is too
+ // risky for code agents.
+ let skip_semantic =
+ request.extra.contains_key("tools") || request.extra.contains_key("tool_choice");
+ if !skip_semantic {
+ if let Some(ref cache) = state.cache {
+ // Embedding-backed lookup before the first attempt: mark it so the
+ // attempt-0 wait is explained on the dashboard.
+ let _cache_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::CacheLookup,
+ );
+ match cache.get_scoped(&request, policy_scope.as_deref()).await {
+ Ok(Some(cached_response)) => {
+ match serde_json::from_str::<crate::models::openai::OpenAIResponse>(
+ &cached_response,
+ ) {
+ Ok(mut resp) => {
+ let mut blocked: Option<Response> = None;
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailReview,
+ );
+ if let Err(response) = run_post_call_on_cached_response(
+ &state,
+ &request,
+ &selector,
+ &mut guardrail_ctx,
+ engine,
+ &mut resp,
+ &trace_id,
+ client_tool.clone(),
+ )
+ .await
+ {
+ blocked = Some(response);
+ }
+ }
+ if let Some(response) = blocked {
+ let duration_ms = request_guard.complete();
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: String::new(),
+ };
+ let log_context =
+ RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &err)
+ .with_client_tool(client_tool.clone());
+ log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+ let mut response = response;
+ attach_trace_id_header(&mut response, &trace_id);
+ insert_attempt_count_header(&mut response, 0);
+ return response;
+ }
+ state.metrics.record_cache_hit();
+ let duration_ms = request_guard.complete();
+ let log_context = RequestLogContext::from_response(
+ &request,
+ trace_id.clone(),
+ duration_ms,
+ &resp,
+ )
+ .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &resp))
+ .with_client_tool(client_tool.clone());
+ log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+ let mut response = openai_json_response(&resp);
+ attach_trace_id_header(&mut response, &trace_id);
+ // Semantic-cache hit: no upstream attempt (see exact-cache).
+ insert_attempt_count_header(&mut response, 0);
+ return response;
+ }
+ Err(_) => {
+ tracing::warn!(
+ "Failed to parse cached response, falling through to provider"
+ );
+ }
+ }
+ }
+ Ok(None) => {
+ state.metrics.record_cache_miss();
+ }
+ Err(e) => {
+ tracing::warn!("Cache lookup failed: {}, falling through to provider", e);
+ state.metrics.record_cache_miss();
+ }
+ }
+ }
+ }
+
+ // Context truncation is centralized here so memory observes the exact
+ // post-truncation request. Router compression remains provider-specific and
+ // therefore runs only after this handler-side injection boundary.
+ request = state.router.prepare_post_truncation_request(&request);
+ let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::MemoryRecall,
+ );
+ let memory_context = preprocess_memory_request(
+ &state,
+ &mut request,
+ virtual_key_id.as_deref(),
+ memory_mode,
+ )
+ .await;
+ drop(memory_stall);
+
+ // Recalled memory is injected AFTER the first pre-call pass, so the
+ // mutated request is scanned again with the SAME context before
+ // routing; only the injected content triggers new provider calls.
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailScan,
+ );
+ match engine
+ .run_pre_call(&mut request, &selector, &mut guardrail_ctx, &trace_id)
+ .await
+ {
+ PreCallOutcome::Proceed => {}
+ PreCallOutcome::Block(block) => {
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ };
+ return guardrail_error_response(
+ &state,
+ &request,
+ &mut request_guard,
+ &trace_id,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::InvalidAction => {
+ return guardrail_error_response(
+ &state,
+ &request,
+ &mut request_guard,
+ &trace_id,
+ client_tool.clone(),
+ GatewayError::GuardrailInvalidAction,
+ );
+ }
+ PreCallOutcome::Timeout => {
+ let err =
+ GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+ return guardrail_error_response(
+ &state,
+ &request,
+ &mut request_guard,
+ &trace_id,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::ServiceFailure => {
+ let err = GatewayError::GuardrailUnavailable(
+ "guardrail service unavailable".to_string(),
+ );
+ return guardrail_error_response(
+ &state,
+ &request,
+ &mut request_guard,
+ &trace_id,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+ }
+
+ match state
+ .router
+ .route_request(&request, Some(active_handle.clone()), compression_restore.clone())
+ .await
+ {
         Ok(mut response) => {
             // Post-call guardrails run on the freshly routed response BEFORE it
             // is cached or returned, using the SAME ctx so PII re-injection
@@ -3418,17 +4067,26 @@ match state
                         .first()
                         .and_then(|c| c.finish_reason.as_deref())
                         .map_or(false, |r| r == "tool_calls"),
-                    has_tool_calls: response.choices.first().map_or(false, |c| {
-                        c.message
-                            .extra
-                            .get("tool_calls")
-                            .and_then(|v| v.as_array())
-                            .map_or(false, |a| !a.is_empty())
-                    }),
-};
-let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-    Some(&active_handle),
-    crate::active_requests::StallReason::GuardrailReview,
+                has_tool_calls: response.choices.first().map_or(false, |c| {
+                    c.message
+                        .extra
+                        .get("tool_calls")
+                        .and_then(|v| v.as_array())
+                        .map_or(false, |a| !a.is_empty())
+                }),
+                tool_use_required: request
+                    .extra
+                    .get("tool_choice")
+                    .map(|tc| {
+                        tc.as_str() == Some("required")
+                            || tc.get("type").and_then(|t| t.as_str()) == Some("function")
+                    })
+                    .unwrap_or(false),
+                tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+            };
+            let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+                Some(&active_handle),
+                crate::active_requests::StallReason::GuardrailReview,
 );
 match engine
     .run_post_call(
@@ -3465,22 +4123,22 @@ match engine
                                     && crate::router::router::Router::should_cache_response(
                                         &response,
                                     );
-                                if cacheable {
-                                    let response_json =
-                                        serde_json::to_string(&response).unwrap_or_default();
-                                    if !response_json.is_empty() {
-                                        state.exact_cache.set(&request, response_json.clone());
-                                    }
-                                    if !skip_semantic {
-                                        if let Some(ref cache) = state.cache {
-                                            if let Err(e) =
-                                                cache.set(&request, &response_json, 0.0).await
-                                            {
-                                                tracing::warn!("Failed to cache response: {}", e);
-                                            }
-                                        }
-                                    }
-                                }
+ if cacheable {
+ let response_json =
+ serde_json::to_string(&response).unwrap_or_default();
+ if !response_json.is_empty() {
+ state.exact_cache.set_scoped(&request, policy_scope.as_deref(), response_json.clone());
+ }
+ if !skip_semantic {
+ if let Some(ref cache) = state.cache {
+ if let Err(e) =
+ cache.set_scoped(&request, policy_scope.as_deref(), &response_json, 0.0).await
+ {
+ tracing::warn!("Failed to cache response: {}", e);
+ }
+ }
+ }
+ }
         let duration_ms = request_guard.complete();
         let log_context = RequestLogContext::from_response(
             &request,
@@ -3512,152 +4170,181 @@ match engine
                             .unwrap_or("")
                             .to_string();
 
-                        let mut tried: Vec<String> = vec![already_tried_provider.clone()];
-                        let mut last_response = response;
-                        // Track whether the final response was a halting action
-                        // (replaced/block) that skips re-injection (Req 9.4).
-                        let mut skip_reinjection = false;
+ let mut tried: Vec<String> = vec![already_tried_provider.clone()];
+ let mut last_response = response;
+ // Track whether the final response was a halting action
+ // (replaced/block) that skips re-injection (Req 9.4).
+ let mut skip_reinjection = false;
+ // F15: re-dispatch attempts actually executed this episode
+ // (excluding the original response).
+ let mut failover_attempts: usize = 0;
 
-                        // Bounded re-dispatch loop (Req 12.7): attempt each
-                        // target at most once, bounded by ordering length.
-                        for target in &fallback_order {
-                            // Skip already-tried targets (Req 12.7).
-                            let target_key = format!("{}:{}", target.provider, target.model);
-                            if tried.contains(&target.provider) {
-                                continue;
-                            }
-                            // Skip targets whose circuit breaker is open (Req 12.10).
-                            let cb = state.router.get_circuit_breaker(&target_key).await;
-                            if !cb.is_available().await {
-                                tracing::debug!(
-                                    provider = %target.provider,
-                                    model = %target.model,
-                                    "Refusal failover: circuit breaker open, skipping"
-                                );
-                                continue;
-                            }
+ // Bounded re-dispatch loop (Req 12.7): attempt each
+ // target at most once, bounded by ordering length.
+ for target in &fallback_order {
+ // Skip already-tried targets (Req 12.7).
+ let target_key = format!("{}:{}", target.provider, target.model);
+ if tried.contains(&target.provider) {
+ continue;
+ }
+ // Skip targets whose circuit breaker is open (Req 12.10).
+ let cb = state.router.get_circuit_breaker(&target_key).await;
+ if !cb.is_available().await {
+ tracing::debug!(
+ provider = %target.provider,
+ model = %target.model,
+ "Refusal failover: circuit breaker open, skipping"
+ );
+ continue;
+ }
 
-                            tried.push(target.provider.clone());
+ tried.push(target.provider.clone());
+ failover_attempts += 1;
 
-                            // Re-dispatch the already-redacted request to this
-                            // single target via route_with_failover (Req 12.5).
-                            let attempt_result = state
-                                .router
-                                .route_with_failover(&request, vec![target.clone()], None, compression_restore.clone())
-                                .await;
+ // Re-dispatch the already-redacted request to this
+ // single target via route_with_failover (Req 12.5).
+ let attempt_result = state
+ .router
+ .route_with_failover(&request, vec![target.clone()], None, compression_restore.clone())
+ .await;
 
-                            match attempt_result {
-                                Ok(mut new_response) => {
-                                    // Re-run post-call + refusal detection on the new response.
-                                    let new_tool_ctx = ToolContext {
-                                        tool_use_allowed: request
-                                            .extra
-                                            .get("tool_choice")
-                                            .and_then(|v| v.as_str())
-                                            .map_or(true, |tc| tc != "none"),
-                                        tools_provided: request
-                                            .extra
-                                            .get("tools")
-                                            .and_then(|v| v.as_array())
-                                            .map_or(false, |t| !t.is_empty()),
-                                        finish_reason_is_tool_call: new_response
-                                            .choices
-                                            .first()
-                                            .and_then(|c| c.finish_reason.as_deref())
-                                            .map_or(false, |r| r == "tool_calls"),
-                                        has_tool_calls: new_response.choices.first().map_or(
-                                            false,
-                                            |c| {
-                                                c.message
-                                                    .extra
-                                                    .get("tool_calls")
-                                                    .and_then(|v| v.as_array())
-                                                    .map_or(false, |a| !a.is_empty())
-                                            },
-                                        ),
-        };
-        let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-            Some(&active_handle),
-            crate::active_requests::StallReason::GuardrailReview,
-        );
-        let (post_outcome, refusal_decision) = engine
-            .run_post_call(
-                &mut new_response,
-                &selector,
-                &mut guardrail_ctx,
-                &trace_id,
-                &new_tool_ctx,
-            )
-            .await;
-        drop(_post_call_stall);
+ match attempt_result {
+ Ok(mut new_response) => {
+ // Re-run post-call + refusal detection on the new response.
+ let new_tool_ctx = ToolContext {
+ tool_use_allowed: request
+ .extra
+ .get("tool_choice")
+ .and_then(|v| v.as_str())
+ .map_or(true, |tc| tc != "none"),
+ tools_provided: request
+ .extra
+ .get("tools")
+ .and_then(|v| v.as_array())
+ .map_or(false, |t| !t.is_empty()),
+ finish_reason_is_tool_call: new_response
+ .choices
+ .first()
+ .and_then(|c| c.finish_reason.as_deref())
+ .map_or(false, |r| r == "tool_calls"),
+ has_tool_calls: new_response.choices.first().map_or(
+ false,
+ |c| {
+ c.message
+ .extra
+ .get("tool_calls")
+ .and_then(|v| v.as_array())
+ .map_or(false, |a| !a.is_empty())
+ },
+ ),
+ tool_use_required: request
+ .extra
+ .get("tool_choice")
+ .map(|tc| {
+ tc.as_str() == Some("required")
+ || tc.get("type").and_then(|t| t.as_str()) == Some("function")
+ })
+ .unwrap_or(false),
+ tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+ };
+ let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailReview,
+ );
+ let (post_outcome, refusal_decision) = engine
+ .run_post_call(
+ &mut new_response,
+ &selector,
+ &mut guardrail_ctx,
+ &trace_id,
+ &new_tool_ctx,
+ )
+ .await;
+ drop(_post_call_stall);
 
-                                    match post_outcome {
-                                        // Block/ServiceFailure from post-call on failover target:
-                                        // return the error immediately.
-                                        PostCallOutcome::Block(block) => {
-                                            let err = GatewayError::GuardrailPolicyViolation {
-                                                category: block.entity_label,
-                                            };
-                                            return guardrail_error_response(
-                                                &state,
-                                                &request,
-                                                &mut request_guard,
-                                                &trace_id,
-                                                client_tool.clone(),
-                                                err,
-                                            );
-                                        }
-                                        PostCallOutcome::ServiceFailure => {
-                                            let err = GatewayError::GuardrailUnavailable(
-                                                "guardrail service unavailable".to_string(),
-                                            );
-                                            return guardrail_error_response(
-                                                &state,
-                                                &request,
-                                                &mut request_guard,
-                                                &trace_id,
-                                                client_tool.clone(),
-                                                err,
-                                            );
-                                        }
-                                        // Replaced means we got a policy message; treat as non-refusal.
-                                        // Re-injection is skipped for replaced responses (Req 9.4).
-                                        PostCallOutcome::Replaced => {
-                                            last_response = new_response;
-                                            skip_reinjection = true;
-                                            break;
-                                        }
-                                        PostCallOutcome::Proceed => {
-                                            if !refusal_decision.is_refusal() {
-                                                // First non-refusal: use it (Req 12.5).
-                                                // Re-injection runs once below on the final response.
-                                                last_response = new_response;
-                                                break;
-                                            }
-                                            // Still a refusal — record and continue loop.
-                                            last_response = new_response;
-                                        }
-                                    }
-                                }
-                                Err(_e) => {
-                                    // Provider error during failover — continue to next target.
-                                    tracing::debug!(
-                                        provider = %target.provider,
-                                        "Refusal failover: provider error, trying next"
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
+ match post_outcome {
+ // Block/ServiceFailure from post-call on failover target:
+ // record the episode, then return the error immediately.
+ PostCallOutcome::Block(block) => {
+ record_refusal_failover_episode(
+ &engine,
+ &selector,
+ failover_attempts,
+ &trace_id,
+ );
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ };
+ return guardrail_error_response(
+ &state,
+ &request,
+ &mut request_guard,
+ &trace_id,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PostCallOutcome::ServiceFailure => {
+ record_refusal_failover_episode(
+ &engine,
+ &selector,
+ failover_attempts,
+ &trace_id,
+ );
+ let err = GatewayError::GuardrailUnavailable(
+ "guardrail service unavailable".to_string(),
+ );
+ return guardrail_error_response(
+ &state,
+ &request,
+ &mut request_guard,
+ &trace_id,
+ client_tool.clone(),
+ err,
+ );
+ }
+ // Replaced means we got a policy message; treat as non-refusal.
+ // Re-injection is skipped for replaced responses (Req 9.4).
+ PostCallOutcome::Replaced => {
+ last_response = new_response;
+ skip_reinjection = true;
+ break;
+ }
+ PostCallOutcome::Proceed => {
+ if !refusal_decision.is_refusal() {
+ // First non-refusal: use it (Req 12.5).
+ // Re-injection runs once below on the final response.
+ last_response = new_response;
+ break;
+ }
+ // Still a refusal — record and continue loop.
+ last_response = new_response;
+ }
+ }
+ }
+ Err(_e) => {
+ // Provider error during failover — continue to next target.
+ tracing::debug!(
+ provider = %target.provider,
+ "Refusal failover: provider error, trying next"
+ );
+ continue;
+ }
+ }
+ }
 
-                        // PII re-injection runs exactly once on the finally
-                        // selected response (Req 9.5, 12.5), unless the response
-                        // was replaced by a policy message (Req 9.4).
-                        if !skip_reinjection {
-                            engine.reinject_response(&mut last_response, &guardrail_ctx);
-                        }
-                        response = last_response;
-                    }
+ // F15: the episode settled — record once with the number of
+ // re-dispatch attempts actually executed.
+ record_refusal_failover_episode(&engine, &selector, failover_attempts, &trace_id);
+
+ // PII re-injection runs exactly once on the finally
+ // selected response (Req 9.5, 12.5), unless the response
+ // was replaced by a policy message (Req 9.4).
+ if !skip_reinjection {
+ engine.reinject_response(&mut last_response, &guardrail_ctx);
+ }
+ response = last_response;
+ }
                     // `block` → discard response, HTTP 403 (Req 3.1).
                     (PostCallOutcome::Block(block), _) => {
                         let err = GatewayError::GuardrailPolicyViolation {
@@ -4004,21 +4691,23 @@ match engine
 
             // Cache responses that are safe to replay. Structured-output skips
             // and failures are never written to either cache tier.
-            let cacheable = cache_allowed_for_validation(&request, validation_status)
-                && crate::router::router::Router::should_cache_response(&response);
-            if cacheable {
-                let response_json = serde_json::to_string(&response).unwrap_or_default();
-                if !response_json.is_empty() {
-                    state.exact_cache.set(&request, response_json.clone());
-                }
-                if !skip_semantic {
-                    if let Some(ref cache) = state.cache {
-                        if let Err(e) = cache.set(&request, &response_json, 0.0).await {
-                            tracing::warn!("Failed to cache response: {}", e);
-                        }
-                    }
-                }
-            }
+let cacheable = cache_allowed_for_validation(&request, validation_status)
+&& crate::router::router::Router::should_cache_response(&response);
+if cacheable {
+let response_json = serde_json::to_string(&response).unwrap_or_default();
+if !response_json.is_empty() {
+state.exact_cache.set_scoped(&request, policy_scope.as_deref(), response_json.clone());
+}
+if !skip_semantic {
+if let Some(ref cache) = state.cache {
+if let Err(e) =
+cache.set_scoped(&request, policy_scope.as_deref(), &response_json, 0.0).await
+{
+tracing::warn!("Failed to cache response: {}", e);
+}
+}
+}
+}
             let request_uuid = uuid::Uuid::parse_str(&trace_id).ok();
             let is_thread_start = request.messages.iter().filter(|m| m.role == "user").count() <= 1;
             let (memory_suffix, memory_extraction) = finalize_memory_response(
@@ -4040,14 +4729,18 @@ match engine
             duration_ms,
             &response,
         )
-        .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-        .with_client_tool(client_tool.clone())
-        .with_memory(
-                memory_context
-                    .as_ref()
-                    .map(|memory| (&memory.context, &memory.injection)),
-                Some(memory_extraction),
-            );
+.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
+.with_client_tool(client_tool.clone())
+.with_guardrail_summary(guardrail_log_summary(
+guardrail_engine.as_ref(),
+&selector,
+))
+.with_memory(
+memory_context
+.as_ref()
+.map(|memory| (&memory.context, &memory.injection)),
+Some(memory_extraction),
+);
     // Log any failed provider attempts masked by this success BEFORE
     // the response's gateway extras are stripped for the client.
     log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
@@ -4145,126 +4838,52 @@ async fn chat_completions_stream(
         "Client requested streaming response; gateway currently buffers the full upstream response before synthesizing SSE"
     );
 
-request = state.router.prepare_post_truncation_request(&request);
-let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-    Some(&active_handle),
-    crate::active_requests::StallReason::MemoryRecall,
-);
-let memory_context = preprocess_memory_request(
-    &state,
-    &mut request,
-    virtual_key_id.as_deref(),
-    memory_mode,
-)
-.await;
-drop(memory_stall);
+// Streaming Reliability (Req 2): resolve the effective streaming settings
+// up front so every SSE path below (cache replay, early event, and the
+// buffer-and-replay fallback) can apply the configured keep-alive interval.
+// An absent `streaming` section falls back to defaults.
+let streaming_config = state
+.config
+.read()
+.await
+.streaming
+.clone()
+.unwrap_or_default();
 
-// Memory extraction is deliberately kept OFF the pre-routing critical path.
-// The previous implementation awaited `extract_explicit_response` here,
-    // before the request was even routed, so a slow memory store stalled the
-    // request while the dashboard showed it as `pending`. Extraction (explicit
-    // + automatic) is now spawned after the response is assembled, via
-    // `spawn_streaming_memory_extraction`, mirroring the non-stream
-    // `finalize_memory_response` ordering but without blocking delivery. The
-    // feedback suffix below is derived from injection counts only — the
-    // extraction-derived stored/rejected counts are surfaced through logs and
-    // dashboard events from the spawned task instead of being awaited inline.
-    let memory_suffix = memory_context.as_ref().and_then(|memory| {
-        if !memory.effective.show_feedback || requests_structured_output(&request) {
-            return None;
-        }
-        let is_thread_start = request.messages.iter().filter(|m| m.role == "user").count() <= 1;
-        // Extraction runs asynchronously now, so the inline suffix reflects
-        // injection only. `stored`/`sensitive_rejected` are reported 0 here;
-        // per `format_feedback_suffix` this yields an injection-only feedback
-        // line at thread start and no mid-conversation noise otherwise.
-        format_feedback_suffix(memory.injection.memories_injected, 0, 0, is_thread_start)
-    });
+// Snapshot request-scoped engines once before cache lookup, pre-call
+// processing, routing, or validation. The hot-reload locks are never held
+// across an await below.
+let guardrail_engine = state.guardrail_engine.read().await.clone();
+let structured_output_engine = state.structured_output_engine.read().await.clone();
 
-    // Streaming Reliability (Req 2): resolve the effective streaming settings
-    // up front so every SSE path below (cache replay, early event, and the
-    // buffer-and-replay fallback) can apply the configured keep-alive interval.
-    // An absent `streaming` section falls back to defaults.
-    let streaming_config = state
-        .config
-        .read()
-        .await
-        .streaming
-        .clone()
-        .unwrap_or_default();
-
-    // Snapshot request-scoped engines once before cache lookup, pre-call
-    // processing, routing, or validation. The hot-reload locks are never held
-    // across an await below.
-    let guardrail_engine = state.guardrail_engine.read().await.clone();
-    let structured_output_engine = state.structured_output_engine.read().await.clone();
-
-    // Tier-1 cache lookup for streaming requests. The cached payload is a
-    // full non-streaming `OpenAIResponse` JSON; we re-emit it as SSE chunks
-    // using the same path as a fresh provider response.  This means a single
-    // cached entry serves both stream and non-stream callers identically.
-if let Some(cached_json) = state.exact_cache.get(&request) {
- if let Ok(cached_resp) = serde_json::from_str::<OpenAIResponse>(&cached_json) {
- state.metrics.record_cache_hit();
- request_guard.complete();
- let stream_trace_id = trace_id.clone();
-
- // streaming-resume Task 5 (Component 2, cache-hit site): journal the
- // replayed cache stream under the cached response's own id so a
- // reconnecting client can resume it like any live stream. Fail-open:
- // `open` returning None (disabled/ceiling) leaves the frames plain.
- let journal = state
- .stream_journal
- .open(&cached_resp.id, &journal_owner(virtual_key_id.as_deref()));
- let stream = async_stream::stream! {
- tracing::debug!(trace_id = %stream_trace_id, "Streaming cached response from exact cache");
- for chunk in streaming_chunks_from_response(&cached_resp) {
- let payload = chunk.to_string();
- yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
- }
- yield Ok(journal_event(&journal, "[DONE]", None, None));
- if let Some(handle) = journal.as_ref() {
- handle.mark_terminal();
- }
- };
- let mut sse = Sse::new(stream)
-                .keep_alive(build_keepalive(&streaming_config))
-                .into_response();
-            attach_trace_id_header(&mut sse, &trace_id);
-            // Exact-cache hit on the stream path: no upstream attempt (0).
-            insert_attempt_count_header(&mut sse, 0);
-            return sse;
-        }
-    } else if state.exact_cache.is_eligible(&request) {
-        state.metrics.record_cache_miss();
-    }
-
-    // -----------------------------------------------------------------
-    // Guardrail hooks (opt-in) for streaming (Req 10). Run pre-call before
-    // routing; any bound post-call stage later forces full-response buffering.
-    // Cache hits above intentionally bypass both guardrails and validation.
-    // -----------------------------------------------------------------
-    let mut guardrail_ctx = guardrail_engine
-        .as_ref()
-        .map(|e| e.new_context())
-        .unwrap_or_default();
+// -----------------------------------------------------------------
+// Guardrail hooks (opt-in) for streaming (Req 10). Pre-call runs BEFORE
+// the cache lookup so a `block` can never be bypassed by a cache hit
+// and the lookup only ever sees the redacted request; any bound
+// post-call stage later forces full-response buffering.
+// -----------------------------------------------------------------
+let mut guardrail_ctx = guardrail_engine
+.as_ref()
+.map(|e| e.new_context())
+.unwrap_or_default();
 let selector = BindingSelector::new(
- virtual_key_id.clone(),
- Some(request.model.clone()),
- Some("/v1/chat/completions".to_string()),
+virtual_key_id.clone(),
+Some(request.model.clone()),
+Some("/v1/chat/completions".to_string()),
 );
+let policy_scope = guardrail_policy_scope(guardrail_engine.as_ref(), &selector);
 if let Some(engine) = guardrail_engine.as_ref() {
-    // Request-scoped context carrying the PII Re_Injection_Map from pre-call
-    // redaction into post-call re-injection (Req 9.5).
+// Request-scoped context carrying the PII Re_Injection_Map from pre-call
+// redaction into post-call re-injection (Req 9.5).
 
-    // Pre-call runs before routing. Nothing has streamed yet, so on a
-    // terminal pre-call outcome we return a plain JSON error response
-    // identical to the non-stream handler.
-    let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-        Some(&active_handle),
-        crate::active_requests::StallReason::GuardrailScan,
-    );
-        match engine
+// Pre-call runs before routing. Nothing has streamed yet, so on a
+// terminal pre-call outcome we return a plain JSON error response
+// identical to the non-stream handler.
+let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::GuardrailScan,
+);
+match engine
             .run_pre_call(&mut request, &selector, &mut guardrail_ctx, &trace_id)
             .await
         {
@@ -4303,21 +4922,203 @@ if let Some(engine) = guardrail_engine.as_ref() {
                     err,
                 );
             }
-            PreCallOutcome::ServiceFailure => {
-                let err =
-                    GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
-                return guardrail_error_response(
-                    &state,
-                    &request,
-                    &mut request_guard,
-                    &trace_id,
-                    client_tool.clone(),
-                    err,
-                );
-            }
-        }
+ PreCallOutcome::ServiceFailure => {
+ let err =
+ GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+ return guardrail_error_response(
+ &state,
+ &request,
+ &mut request_guard,
+ &trace_id,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+}
 
-        // Force the buffered path when either:
+// Tier-1 cache lookup for streaming requests. The cached payload is a
+// full non-streaming `OpenAIResponse` JSON; we re-emit it as SSE chunks
+// using the same path as a fresh provider response. This means a single
+// cached entry serves both stream and non-stream callers identically.
+// The lookup only runs after pre-call (so a block can never be bypassed
+// and only the redacted request reaches the key) and is scoped to the
+// active policy; a hit re-runs the post-call pipeline before replay.
+if let Some(cached_json) = state
+.exact_cache
+.get_scoped(&request, policy_scope.as_deref())
+{
+if let Ok(mut cached_resp) = serde_json::from_str::<OpenAIResponse>(&cached_json) {
+let mut blocked: Option<Response> = None;
+if let Some(engine) = guardrail_engine.as_ref() {
+let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::GuardrailReview,
+);
+if let Err(response) = run_post_call_on_cached_response(
+&state,
+&request,
+&selector,
+&mut guardrail_ctx,
+engine,
+&mut cached_resp,
+&trace_id,
+client_tool.clone(),
+)
+.await
+{
+blocked = Some(response);
+}
+}
+if let Some(mut response) = blocked {
+request_guard.complete();
+attach_trace_id_header(&mut response, &trace_id);
+insert_attempt_count_header(&mut response, 0);
+return response;
+}
+state.metrics.record_cache_hit();
+let duration_ms = request_guard.complete();
+let log_context = RequestLogContext::from_response(
+&request,
+trace_id.clone(),
+duration_ms,
+&cached_resp,
+)
+.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_resp))
+.with_client_tool(client_tool.clone());
+log_outcome(&state, &request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+let stream_trace_id = trace_id.clone();
+
+// streaming-resume Task 5 (Component 2, cache-hit site): journal the
+// replayed cache stream under the cached response's own id so a
+// reconnecting client can resume it like any live stream. Fail-open:
+// `open` returning None (disabled/ceiling) leaves the frames plain.
+let journal = state
+.stream_journal
+.open(&cached_resp.id, &journal_owner(virtual_key_id.as_deref()));
+let stream = async_stream::stream! {
+tracing::debug!(trace_id = %stream_trace_id, "Streaming cached response from exact cache");
+for chunk in streaming_chunks_from_response(&cached_resp) {
+let payload = chunk.to_string();
+yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
+}
+yield Ok(journal_event(&journal, "[DONE]", None, None));
+if let Some(handle) = journal.as_ref() {
+handle.mark_terminal();
+}
+};
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
+// Exact-cache hit on the stream path: no upstream attempt (0).
+insert_attempt_count_header(&mut sse, 0);
+return sse;
+}
+} else if state.exact_cache.is_eligible(&request) {
+state.metrics.record_cache_miss();
+}
+
+request = state.router.prepare_post_truncation_request(&request);
+let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::MemoryRecall,
+);
+let memory_context = preprocess_memory_request(
+&state,
+&mut request,
+virtual_key_id.as_deref(),
+memory_mode,
+)
+.await;
+drop(memory_stall);
+
+// Recalled memory is injected AFTER the first pre-call pass, so the
+// mutated request is scanned again with the SAME context before
+// routing; only the injected content triggers new provider calls.
+if let Some(engine) = guardrail_engine.as_ref() {
+let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::GuardrailScan,
+);
+match engine
+.run_pre_call(&mut request, &selector, &mut guardrail_ctx, &trace_id)
+.await
+{
+PreCallOutcome::Proceed => {}
+PreCallOutcome::Block(block) => {
+let err = GatewayError::GuardrailPolicyViolation {
+category: block.entity_label,
+};
+return guardrail_error_response(
+&state,
+&request,
+&mut request_guard,
+&trace_id,
+client_tool.clone(),
+err,
+);
+}
+PreCallOutcome::InvalidAction => {
+return guardrail_error_response(
+&state,
+&request,
+&mut request_guard,
+&trace_id,
+client_tool.clone(),
+GatewayError::GuardrailInvalidAction,
+);
+}
+PreCallOutcome::Timeout => {
+let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+return guardrail_error_response(
+&state,
+&request,
+&mut request_guard,
+&trace_id,
+client_tool.clone(),
+err,
+);
+}
+PreCallOutcome::ServiceFailure => {
+let err =
+GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+return guardrail_error_response(
+&state,
+&request,
+&mut request_guard,
+&trace_id,
+client_tool.clone(),
+err,
+);
+}
+}
+}
+
+// Memory extraction is deliberately kept OFF the pre-routing critical path.
+// The previous implementation awaited `extract_explicit_response` here,
+// before the request was even routed, so a slow memory store stalled the
+// request while the dashboard showed it as `pending`. Extraction (explicit
+// + automatic) is now spawned after the response is assembled, via
+// `spawn_streaming_memory_extraction`, mirroring the non-stream
+// `finalize_memory_response` ordering but without blocking delivery. The
+// feedback suffix below is derived from injection counts only — the
+// extraction-derived stored/rejected counts are surfaced through logs and
+// dashboard events from the spawned task instead of being awaited inline.
+let memory_suffix = memory_context.as_ref().and_then(|memory| {
+if !memory.effective.show_feedback || requests_structured_output(&request) {
+return None;
+}
+let is_thread_start = request.messages.iter().filter(|m| m.role == "user").count() <= 1;
+// Extraction runs asynchronously now, so the inline suffix reflects
+// injection only. `stored`/`sensitive_rejected` are reported 0 here;
+// per `format_feedback_suffix` this yields an injection-only feedback
+// line at thread start and no mid-conversation noise otherwise.
+format_feedback_suffix(memory.injection.memories_injected, 0, 0, is_thread_start)
+});
+
+if let Some(engine) = guardrail_engine.as_ref() {
+// Force the buffered path when either:
         //   (a) a post-call pipeline is bound (at least one resolved stage runs
         //       in the post-call phase for this selector), so the assembled
         //       response can be analyzed before any bytes reach the caller; OR
@@ -4582,14 +5383,14 @@ let stream = async_stream::stream! {
         )
         };
         match routing_result {
-                Ok(StreamingResponse::Buffered(mut response)) => {
-                    // Buffer-and-replay: cache the assembled response so a later
-                    // identical request replays without hitting the provider.
-                    if crate::router::router::Router::should_cache_response(&response) {
-                        if let Ok(json) = serde_json::to_string(&response) {
-                            state.exact_cache.set(&request, json);
-                        }
-                    }
+ Ok(StreamingResponse::Buffered(mut response)) => {
+ // Buffer-and-replay: cache the assembled response so a later
+ // identical request replays without hitting the provider.
+ if crate::router::router::Router::should_cache_response(&response) {
+ if let Ok(json) = serde_json::to_string(&response) {
+ state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+ }
+ }
 
                     // Task 8 (Req 5.1): relay telemetry rides the response extras
                     // into `RequestLogContext::from_response` and the log row; the
@@ -4812,6 +5613,7 @@ let stream = async_stream::stream! {
  memory_suffix.clone(),
  relay_memory_extraction,
  journal.clone(),
+ policy_scope.clone(),
  );
                                         // The relay emits its own terminal `[DONE]` (or a graceful
                                         // error event that appends one, or — on pre-content
@@ -4977,12 +5779,12 @@ let stream = async_stream::stream! {
         // Suppression rule (Task 8, Req 4.4): suppress
         // reasoning only when frames were relayed AND
         // none were dropped (full replay otherwise).
-        Ok(StreamingResponse::Buffered(response)) => {
-                                                            if crate::router::router::Router::should_cache_response(&response) {
-                                                                if let Ok(json) = serde_json::to_string(&response) {
-                                                                    state.exact_cache.set(&request, json);
-                                                                }
-                                                            }
+ Ok(StreamingResponse::Buffered(response)) => {
+ if crate::router::router::Router::should_cache_response(&response) {
+ if let Ok(json) = serde_json::to_string(&response) {
+ state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+ }
+ }
                                                             let duration_ms = start.elapsed().as_millis() as u64;
                                                             let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
 .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
@@ -5082,18 +5884,18 @@ let stream = async_stream::stream! {
         // replay the buffered fallback after the early
         // event, then terminate. Same suppression rule as
         // the truncation-retry fallback above.
-        Ok(StreamingResponse::Buffered(response)) => {
-                                                        if crate::router::router::Router::should_cache_response(&response) {
-                                                            if let Ok(json) = serde_json::to_string(&response) {
-                                                                state.exact_cache.set(&request, json);
-                                                            }
-                                                        }
-                                                        let duration_ms = start.elapsed().as_millis() as u64;
-                                                        let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
-.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-.with_client_tool(client_tool.clone());
-                                                        log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                                                        if let Some(memory) = memory_context.as_ref() {
+ Ok(StreamingResponse::Buffered(response)) => {
+ if crate::router::router::Router::should_cache_response(&response) {
+ if let Ok(json) = serde_json::to_string(&response) {
+ state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+ }
+ }
+ let duration_ms = start.elapsed().as_millis() as u64;
+ let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
+ .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
+ .with_client_tool(client_tool.clone());
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ if let Some(memory) = memory_context.as_ref() {
                                                             let response_content = response
                                                                 .choices
                                                                 .first()
@@ -5491,7 +6293,7 @@ attach_trace_id_header(&mut response, &trace_id);
                 // provider.
                 if crate::router::router::Router::should_cache_response(&response) {
                     if let Ok(json) = serde_json::to_string(&response) {
-                        state.exact_cache.set(&request, json);
+                        state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
                     }
                 }
 
@@ -5604,7 +6406,7 @@ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbou
     // finish_reason == stop, etc.).
     if crate::router::router::Router::should_cache_response(&response) {
         if let Ok(json) = serde_json::to_string(&response) {
-            state.exact_cache.set(&request, json);
+            state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
         }
     }
 
@@ -6561,12 +7363,12 @@ async fn stream_buffered_with_post_call(
     trace_id: String,
     start: std::time::Instant,
     streaming_config: StreamingConfig,
-    engine: Arc<GuardrailEngine>,
-    selector: BindingSelector,
-    mut guardrail_ctx: GuardrailContext,
-    request_guard: RequestCompleteGuard,
-    active: Option<crate::active_requests::ActiveRequestHandle>,
-    compression_restore: crate::router::router::ToolCompressionRestore,
+ engine: Arc<GuardrailEngine>,
+ selector: BindingSelector,
+ mut guardrail_ctx: GuardrailContext,
+ request_guard: RequestCompleteGuard,
+ active: Option<crate::active_requests::ActiveRequestHandle>,
+ compression_restore: crate::router::router::ToolCompressionRestore,
     client_tool: Option<String>,
 ) -> Response {
     let emit_early = streaming_config.emit_early_event;
@@ -6583,9 +7385,10 @@ async fn stream_buffered_with_post_call(
     // configured `0` (axum-default keepalive) does not spin the buffering loop.
     let keepalive_interval =
         Duration::from_secs(streaming_config.keepalive_interval_seconds.max(1));
-    // Premature-disconnect failure policy from the bound post-call stages (Req 10.5).
-    let discard_on_disconnect =
-        guardrail_stream::disconnect_discards_partial(&engine.resolver().resolve(&selector));
+ // Premature-disconnect failure policy from the bound post-call stages (Req 10.5).
+ let discard_on_disconnect =
+ guardrail_stream::disconnect_discards_partial(&engine.resolver().resolve(&selector));
+ let policy_scope = guardrail_policy_scope(Some(&engine), &selector);
 
     let stream_trace_id = trace_id.clone();
     let active_stream = active.clone();
@@ -6628,11 +7431,16 @@ async fn stream_buffered_with_post_call(
     Frame(RelayFrame),
     Routing(Result<StreamingResponse, GatewayError>),
     }
-    let (relay_handle, mut relay_rx) = RelayHandle::new();
-    let routed: Result<StreamingResponse, GatewayError> = if relay_enabled {
-        if let Some(active) = active_stream.as_ref() {
-            active.attach_reasoning_relay(relay_handle.clone());
-        }
+let (relay_handle, mut relay_rx) = RelayHandle::new();
+let routed: Result<StreamingResponse, GatewayError> = if relay_enabled {
+if let Some(active) = active_stream.as_ref() {
+active.attach_reasoning_relay(relay_handle.clone());
+// F11: post-call inspection is pending on this path, so reasoning
+// content must not reach the client before approval. The relay
+// keeps producing (for the final replay's reasoning tail) but the
+// forwarding loop below emits keep-alive comments only.
+active.suppress_reasoning_content_relay();
+}
         let router = Arc::clone(&state.router);
         let routed_request = request.clone();
         let active_for_routing = active_stream.clone();
@@ -6666,14 +7474,24 @@ async fn stream_buffered_with_post_call(
     })
     ),
     };
-    match step {
-    RelayStep3::Frame(RelayFrame::Reasoning { text }) => {
-    // Req 2.5: when no early role event was sent, the
-    // first relayed frame carries `delta.role` exactly
-    // once; with emit_early the role already went out.
-    let first_frame = !relayed_any;
-    relayed_any = true;
-    record_reasoning_forwarded(&relay_handle, &stream_trace_id);
+ match step {
+ RelayStep3::Frame(RelayFrame::Reasoning { text }) => {
+ // F11 gate: content relay suppressed while post-call
+ // inspection is pending — keep the keep-alive cadence
+ // with a comment frame, never the reasoning text.
+ if active_stream
+ .as_ref()
+ .is_some_and(|active| active.reasoning_content_relay_suppressed())
+ {
+ yield Ok(Event::default().comment("keepalive"));
+ continue;
+ }
+ // Req 2.5: when no early role event was sent, the
+ // first relayed frame carries `delta.role` exactly
+ // once; with emit_early the role already went out.
+ let first_frame = !relayed_any;
+ relayed_any = true;
+ record_reasoning_forwarded(&relay_handle, &stream_trace_id);
     let chunk = if emit_early || !first_frame {
     reasoning_relay_chunk(
     &response_id,
@@ -6691,14 +7509,20 @@ async fn stream_buffered_with_post_call(
     };
     yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
     }
-    RelayStep3::Routing(res) => {
-    // Routing resolved: cancel the abort-on-drop guard
-    // and drain any frames still queued in the relay
-    // channel (same fix as sites 1/2).
-    routing_task.0 = None;
-    while let Ok(frame) = relay_rx.try_recv() {
-    let RelayFrame::Reasoning { text } = frame;
-    let first_frame = !relayed_any;
+ RelayStep3::Routing(res) => {
+ // Routing resolved: cancel the abort-on-drop guard
+ // and drain any frames still queued in the relay
+ // channel (same fix as sites 1/2).
+ routing_task.0 = None;
+ let relay_suppressed = active_stream
+ .as_ref()
+ .is_some_and(|active| active.reasoning_content_relay_suppressed());
+ while let Ok(frame) = relay_rx.try_recv() {
+ let RelayFrame::Reasoning { text } = frame;
+ if relay_suppressed {
+ continue;
+ }
+ let first_frame = !relayed_any;
     relayed_any = true;
     record_reasoning_forwarded(&relay_handle, &stream_trace_id);
     let chunk = if emit_early || !first_frame {
@@ -6948,10 +7772,19 @@ assembled = Some(a.response);
                 tool_use_allowed: request.extra.get("tool_choice").and_then(|v| v.as_str()).map_or(true, |tc| tc != "none"),
                 tools_provided: request.extra.get("tools").and_then(|v| v.as_array()).map_or(false, |t| !t.is_empty()),
                 finish_reason_is_tool_call: response.choices.first().and_then(|c| c.finish_reason.as_deref()).map_or(false, |r| r == "tool_calls"),
-                has_tool_calls: response.choices.first().map_or(false, |c| {
-                    c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty())
-                }),
-        };
+has_tool_calls: response.choices.first().map_or(false, |c| {
+c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty())
+}),
+tool_use_required: request
+.extra
+.get("tool_choice")
+.map(|tc| {
+tc.as_str() == Some("required")
+|| tc.get("type").and_then(|t| t.as_str()) == Some("function")
+})
+.unwrap_or(false),
+tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+};
         let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
             _guard.active_handle(),
             crate::active_requests::StallReason::GuardrailReview,
@@ -7050,30 +7883,33 @@ assembled = Some(a.response);
                         .unwrap_or("")
                         .to_string();
 
-                    let mut tried: Vec<String> = vec![already_tried_provider.clone()];
-                    let mut last_response = response;
-                    let mut skip_reinjection = false;
+ let mut tried: Vec<String> = vec![already_tried_provider.clone()];
+ let mut last_response = response;
+ let mut skip_reinjection = false;
+ // F15: re-dispatch attempts actually executed this episode.
+ let mut failover_attempts: usize = 0;
 
-                    // Bounded re-dispatch loop (Req 12.7): attempt each target at
-                    // most once, bounded by ordering length. Re-dispatched targets in
-                    // a streaming context are likewise buffered before detection.
-                    for target in &fallback_order {
-                        let target_key = format!("{}:{}", target.provider, target.model);
-                        if tried.contains(&target.provider) {
-                            continue;
-                        }
-                        // Skip targets whose circuit breaker is open (Req 12.10).
-                        let cb = state.router.get_circuit_breaker(&target_key).await;
-                        if !cb.is_available().await {
-                            tracing::debug!(
-                                provider = %target.provider,
-                                model = %target.model,
-                                "Streaming refusal failover: circuit breaker open, skipping"
-                            );
-                            continue;
-                        }
+ // Bounded re-dispatch loop (Req 12.7): attempt each target at
+ // most once, bounded by ordering length. Re-dispatched targets in
+ // a streaming context are likewise buffered before detection.
+ for target in &fallback_order {
+ let target_key = format!("{}:{}", target.provider, target.model);
+ if tried.contains(&target.provider) {
+ continue;
+ }
+ // Skip targets whose circuit breaker is open (Req 12.10).
+ let cb = state.router.get_circuit_breaker(&target_key).await;
+ if !cb.is_available().await {
+ tracing::debug!(
+ provider = %target.provider,
+ model = %target.model,
+ "Streaming refusal failover: circuit breaker open, skipping"
+ );
+ continue;
+ }
 
-                        tried.push(target.provider.clone());
+ tried.push(target.provider.clone());
+ failover_attempts += 1;
 
                         // Re-dispatch the already-redacted request to this single
                         // target (Req 12.5). Buffer the response for detection.
@@ -7089,10 +7925,19 @@ assembled = Some(a.response);
                                     tool_use_allowed: request.extra.get("tool_choice").and_then(|v| v.as_str()).map_or(true, |tc| tc != "none"),
                                     tools_provided: request.extra.get("tools").and_then(|v| v.as_array()).map_or(false, |t| !t.is_empty()),
                                     finish_reason_is_tool_call: new_response.choices.first().and_then(|c| c.finish_reason.as_deref()).map_or(false, |r| r == "tool_calls"),
-                                    has_tool_calls: new_response.choices.first().map_or(false, |c| {
-                                        c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty())
-                                    }),
-            };
+has_tool_calls: new_response.choices.first().map_or(false, |c| {
+c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty())
+}),
+tool_use_required: request
+.extra
+.get("tool_choice")
+.map(|tc| {
+tc.as_str() == Some("required")
+|| tc.get("type").and_then(|t| t.as_str()) == Some("function")
+})
+.unwrap_or(false),
+tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+};
             let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
                 _guard.active_handle(),
                 crate::active_requests::StallReason::GuardrailReview,
@@ -7102,33 +7947,36 @@ assembled = Some(a.response);
                 .await;
             drop(_review_stall);
 
-                                match post_outcome {
-                                    PostCallOutcome::Block(block) => {
-                                        // Block from failover target → terminal SSE event (Req 10.3).
-                                        let payload = guardrail_stream::block_frame_payload(&block.entity_label);
-                                        let duration_ms = start.elapsed().as_millis() as u64;
-                                        let err = GatewayError::GuardrailPolicyViolation { category: block.entity_label.clone() };
-                                        let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
-            .with_client_tool(client_tool.clone());
-                                        log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                                        yield Ok(Event::default().data(payload.to_string()));
-                                        yield Ok(Event::default().data("[DONE]"));
-                                        _guard.complete();
-                                        return;
-                                    }
-                                    PostCallOutcome::ServiceFailure => {
-                                        let msg = "guardrail service unavailable".to_string();
-                                        let duration_ms = start.elapsed().as_millis() as u64;
-                                        let err = GatewayError::GuardrailUnavailable(msg.clone());
-                                        let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
-            .with_client_tool(client_tool.clone());
-                                        log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                                        for event in emit_sse_error_event("guardrail_unavailable", &msg, &stream_trace_id) {
-                                            yield Ok(event);
-                                        }
-                                        _guard.complete();
-                                        return;
-                                    }
+ match post_outcome {
+ PostCallOutcome::Block(block) => {
+ // Block from failover target → record the episode,
+ // then emit the terminal SSE event (Req 10.3).
+ record_refusal_failover_episode(&engine, &selector, failover_attempts, &stream_trace_id);
+ let payload = guardrail_stream::block_frame_payload(&block.entity_label);
+ let duration_ms = start.elapsed().as_millis() as u64;
+ let err = GatewayError::GuardrailPolicyViolation { category: block.entity_label.clone() };
+ let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
+ .with_client_tool(client_tool.clone());
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ yield Ok(Event::default().data(payload.to_string()));
+ yield Ok(Event::default().data("[DONE]"));
+ _guard.complete();
+ return;
+ }
+ PostCallOutcome::ServiceFailure => {
+ record_refusal_failover_episode(&engine, &selector, failover_attempts, &stream_trace_id);
+ let msg = "guardrail service unavailable".to_string();
+ let duration_ms = start.elapsed().as_millis() as u64;
+ let err = GatewayError::GuardrailUnavailable(msg.clone());
+ let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
+ .with_client_tool(client_tool.clone());
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ for event in emit_sse_error_event("guardrail_unavailable", &msg, &stream_trace_id) {
+ yield Ok(event);
+ }
+ _guard.complete();
+ return;
+ }
                                     PostCallOutcome::Replaced => {
                                         last_response = new_response;
                                         skip_reinjection = true;
@@ -7150,16 +7998,20 @@ assembled = Some(a.response);
                                     provider = %target.provider,
                                     "Streaming refusal failover: provider error, trying next"
                                 );
-                                continue;
-                            }
-                        }
-                    }
+ continue;
+ }
+ }
+ }
 
-                    // PII re-injection runs exactly once on the finally selected
-                    // response (Req 9.5, 12.5), unless replaced (Req 9.4).
-                    if !skip_reinjection {
-                        engine.reinject_response(&mut last_response, &guardrail_ctx);
-                    }
+ // F15: the episode settled — record once with the number of
+ // re-dispatch attempts actually executed.
+ record_refusal_failover_episode(&engine, &selector, failover_attempts, &stream_trace_id);
+
+ // PII re-injection runs exactly once on the finally selected
+ // response (Req 9.5, 12.5), unless replaced (Req 9.4).
+ if !skip_reinjection {
+ engine.reinject_response(&mut last_response, &guardrail_ctx);
+ }
 
         // Re-chunk the final response into SSE events (Req 10.4).
         // Task 8 (Req 4.4): suppress already-relayed reasoning in the
@@ -7172,12 +8024,12 @@ assembled = Some(a.response);
         } else {
             guardrail_stream::rechunk_full(&last_response)
         };
-        if crate::router::router::Router::should_cache_response(&last_response) {
-            if let Ok(json) = serde_json::to_string(&last_response) {
-                state.exact_cache.set(&request, json);
-            }
-        }
-        if relayed_frames > 0 {
+ if crate::router::router::Router::should_cache_response(&last_response) {
+ if let Ok(json) = serde_json::to_string(&last_response) {
+ state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+ }
+ }
+ if relayed_frames > 0 {
             last_response.extra.insert(
                 "gateway_reasoning_relayed_frames".to_string(),
                 serde_json::json!(relayed_frames),
@@ -8300,7 +9152,8 @@ fn relay_passthrough_stream(
  xml_detect: Option<XmlToolDetect>,
  memory_suffix: Option<String>,
  memory_extraction: Option<RelayMemoryExtraction>,
-    journal: Option<JournalHandle>,
+ journal: Option<JournalHandle>,
+ policy_scope: Option<String>,
 ) -> impl futures::Stream<Item = Result<Event, Infallible>> {
     // streaming-resume Task 6 (design Component 3, detached continuation):
     // the relay core runs as a spawned producer task that owns the upstream
@@ -8319,23 +9172,24 @@ fn relay_passthrough_stream(
     let journal_for_producer = journal.clone();
     let trace_for_producer = trace_id.clone();
     tokio::spawn(async move {
-        relay_passthrough_producer(
-            upstream,
-            streaming_config,
-            trace_for_producer,
-            total_timeout,
-            exact_cache,
-            metrics,
-            request,
-            outcome,
-            xml_detect,
-            memory_suffix,
-            memory_extraction,
-            journal_for_producer,
-            tx,
-        )
-        .await;
-    });
+ relay_passthrough_producer(
+ upstream,
+ streaming_config,
+ trace_for_producer,
+ total_timeout,
+ exact_cache,
+ metrics,
+ request,
+ outcome,
+ xml_detect,
+ memory_suffix,
+ memory_extraction,
+ journal_for_producer,
+ policy_scope,
+ tx,
+ )
+ .await;
+ });
     async_stream::stream! {
         while let Some(item) = rx.recv().await {
             yield item;
@@ -8357,19 +9211,20 @@ fn relay_passthrough_stream(
 ///   completion) observes the same terminal state.
 #[allow(clippy::too_many_arguments)]
 async fn relay_passthrough_producer(
-    upstream: reqwest::Response,
-    streaming_config: StreamingConfig,
-    trace_id: String,
-    total_timeout: Duration,
-    exact_cache: Arc<ExactCache>,
-    metrics: Arc<Metrics>,
-    request: OpenAIRequest,
-    outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
-    xml_detect: Option<XmlToolDetect>,
-    memory_suffix: Option<String>,
-    memory_extraction: Option<RelayMemoryExtraction>,
-    journal: Option<JournalHandle>,
-    client_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+ upstream: reqwest::Response,
+ streaming_config: StreamingConfig,
+ trace_id: String,
+ total_timeout: Duration,
+ exact_cache: Arc<ExactCache>,
+ metrics: Arc<Metrics>,
+ request: OpenAIRequest,
+ outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
+ xml_detect: Option<XmlToolDetect>,
+ memory_suffix: Option<String>,
+ memory_extraction: Option<RelayMemoryExtraction>,
+ journal: Option<JournalHandle>,
+ policy_scope: Option<String>,
+ client_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
 ) {
     // Client attachment state: `true` while events forward to the client.
     // Flipped to `false` on the first channel-send failure (receiver
@@ -8806,17 +9661,17 @@ match next {
                            }
                            // Req 3.10: cache only responses safe to replay (gate
                            // identical to the buffer-and-replay path).
-                           if crate::router::router::Router::should_cache_response(&assembled) {
-                               if let Ok(json) = serde_json::to_string(&assembled) {
-                                   if !json.is_empty() {
-                                       exact_cache.set(&request, json);
-                                       tracing::debug!(
-                                           trace_id = %trace_id,
-                                           "Cached reassembled streaming response in exact cache"
-                                       );
-                                   }
-                               }
-                           }
+ if crate::router::router::Router::should_cache_response(&assembled) {
+ if let Ok(json) = serde_json::to_string(&assembled) {
+ if !json.is_empty() {
+ exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+ tracing::debug!(
+ trace_id = %trace_id,
+ "Cached reassembled streaming response in exact cache"
+ );
+ }
+ }
+ }
                            // Touch metrics so the dependency is exercised even when the
                            // response is not cost-attributable here (no provider cost
                            // rates in the relay path); usage is logged above per Req 3.7.
@@ -9780,7 +10635,7 @@ async fn anthropic_create_buffered(
 	trace_id: String,
 	claude_session_id: Option<String>,
 	virtual_key_id: Option<String>,
-	raw_body: serde_json::Value,
+	mut raw_body: serde_json::Value,
 	headers: HeaderMap,
 	memory_mode: MemoryMode,
 	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
@@ -9811,33 +10666,151 @@ AbandonLogger::new(&state, &active_handle)
 state.telemetry_exporter.clone(),
 state.telemetry_snapshot.clone(),
 );
+ // Snapshot request-scoped engines once and release the hot-reload lock
+ // before cache lookup, guardrail evaluation, or routing (mirrors
+ // `chat_completions_non_stream`).
+ let guardrail_engine = state.guardrail_engine.read().await.clone();
 
-// Snapshot request-scoped engines once and release the hot-reload lock
-// before cache lookup, guardrail evaluation, or routing (mirrors
-// `chat_completions_non_stream`).
-    let guardrail_engine = state.guardrail_engine.read().await.clone();
+ // -----------------------------------------------------------------
+ // Guardrail pipeline parity (Req 6.1): the translated chat request
+ // runs the same pre-call hooks as the chat handler — engine snapshot,
+ // BindingSelector on virtual key/model/route, pre-call
+ // redaction/blocking, then dispatch. Pre-call runs BEFORE the cache
+ // lookup so a `block` can never be bypassed by a cache hit and the
+ // lookup only sees the redacted request. Post-call runs on the routed
+ // chat response before synthesis below; cache hits re-run it too.
+ // -----------------------------------------------------------------
 
-    // Tier-1 exact cache (Req 6.5): translated /v1/messages requests share
+ let mut guardrail_ctx = guardrail_engine
+ .as_ref()
+ .map(|e| e.new_context())
+ .unwrap_or_default();
+ let selector = BindingSelector::new(
+ virtual_key_id.clone(),
+ Some(chat_request.model.clone()),
+ Some("/v1/messages".to_string()),
+ );
+ let policy_scope = guardrail_policy_scope(guardrail_engine.as_ref(), &selector);
+ // Snapshot the request's text slots before pre-call so the exact
+ // redaction transforms can be replayed onto the native body actually
+ // sent upstream (the translator preserves field strings 1:1).
+ let text_slots_before = snapshot_request_text_slots(&chat_request);
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailScan,
+ );
+ match engine
+ .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+ .await
+ {
+ PreCallOutcome::Proceed => {}
+ PreCallOutcome::Block(block) => {
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ };
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::InvalidAction => {
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ GatewayError::GuardrailInvalidAction,
+ );
+ }
+ PreCallOutcome::Timeout => {
+ let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::ServiceFailure => {
+ let err =
+ GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+ }
+
+ // Tier-1 exact cache (Req 6.5): translated /v1/messages requests share
  // the chat handler's cache key space (keyed on the translated chat
  // form), so an identical Anthropic body served twice is answered from
- // cache with identical Anthropic-shaped output. Mirrors the chat
- // handler's hit path: record_cache_hit, complete the guard, log the
- // outcome, synthesize from the cached chat response.
- if let Some(cached_json) = state.exact_cache.get(&chat_request) {
- if let Ok(cached_chat) =
+ // cache with identical Anthropic-shaped output. The lookup runs after
+ // pre-call and is policy-scoped; a hit re-runs the post-call pipeline
+ // before synthesis so a post-call `block`/redact applies to replays.
+ if let Some(cached_json) = state
+ .exact_cache
+ .get_scoped(&chat_request, policy_scope.as_deref())
+ {
+ if let Ok(mut cached_chat) =
  serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
  {
+ let mut blocked: Option<Response> = None;
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailReview,
+ );
+ if let Err(response) = run_post_call_on_cached_response(
+ &state,
+ &chat_request,
+ &selector,
+ &mut guardrail_ctx,
+ engine,
+ &mut cached_chat,
+ &trace_id,
+ client_tool.clone(),
+ )
+ .await
+ {
+ blocked = Some(response);
+ }
+ }
+ if let Some(response) = blocked {
+ request_guard.complete();
+ return response;
+ }
  state.metrics.record_cache_hit();
  let duration_ms =
  u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-let log_context = RequestLogContext::from_response(
-&chat_request,
-trace_id.clone(),
-duration_ms,
-&cached_chat,
-)
-.with_anthropic_protocol(claude_session_id)
-        .with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
+ let log_context = RequestLogContext::from_response(
+ &chat_request,
+ trace_id.clone(),
+ duration_ms,
+ &cached_chat,
+ )
+ .with_anthropic_protocol(claude_session_id.clone())
+ .with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
  log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
  request_guard.complete();
  let synthesis_ctx = AnthropicSynthesisContext {
@@ -9848,236 +10821,242 @@ duration_ms,
  &cached_chat,
  &synthesis_ctx,
  );
-            let mut http = Json(&response).into_response();
-            attach_trace_id_header(&mut http, &trace_id);
-            // Exact-cache hit on /v1/messages: no upstream attempt (0).
-            insert_attempt_count_header(&mut http, 0);
-            return http;
-        }
-    } else if state.exact_cache.is_eligible(&chat_request) {
-        state.metrics.record_cache_miss();
-    }
+ let mut http = Json(&response).into_response();
+ attach_trace_id_header(&mut http, &trace_id);
+ // Exact-cache hit on /v1/messages: no upstream attempt (0).
+ insert_attempt_count_header(&mut http, 0);
+ return http;
+ }
+ } else if state.exact_cache.is_eligible(&chat_request) {
+ state.metrics.record_cache_miss();
+ }
 
-    // -----------------------------------------------------------------
-    // Guardrail pipeline parity (Req 6.1): the translated chat request
-    // runs the same pre-call hooks as the chat handler — engine snapshot,
-    // BindingSelector on virtual key/model/route, pre-call
-    // redaction/blocking, then dispatch. Post-call runs on the routed
-    // chat response before synthesis below. Cache hits above are served
-    // without guardrail evaluation, matching the chat handler's known
-    // limitation (a cached reply already passed guardrails when first
-    // produced).
-    // -----------------------------------------------------------------
-    let mut guardrail_ctx = guardrail_engine
-        .as_ref()
-        .map(|e| e.new_context())
-        .unwrap_or_default();
-let selector = BindingSelector::new(
-    virtual_key_id.clone(),
-    Some(chat_request.model.clone()),
-    Some("/v1/messages".to_string()),
-);
-if let Some(engine) = guardrail_engine.as_ref() {
-    let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-        Some(&active_handle),
-        crate::active_requests::StallReason::GuardrailScan,
-    );
-    match engine
-        .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
-        .await
-    {
-        PreCallOutcome::Proceed => {}
-        PreCallOutcome::Block(block) => {
-                let err = GatewayError::GuardrailPolicyViolation {
-                    category: block.entity_label,
-                };
-                return anthropic_guardrail_error_response(
-                    &state,
-                    &chat_request,
-                    &claude_session_id,
-                    &mut request_guard,
-                    &trace_id,
-                    &active_handle,
-                    client_tool.clone(),
-                    err,
-                );
-            }
-            PreCallOutcome::InvalidAction => {
-                return anthropic_guardrail_error_response(
-                    &state,
-                    &chat_request,
-                    &claude_session_id,
-                    &mut request_guard,
-                    &trace_id,
-                    &active_handle,
-                    client_tool.clone(),
-                    GatewayError::GuardrailInvalidAction,
-                );
-            }
-            PreCallOutcome::Timeout => {
-                let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
-                return anthropic_guardrail_error_response(
-                    &state,
-                    &chat_request,
-                    &claude_session_id,
-                    &mut request_guard,
-                    &trace_id,
-                    &active_handle,
-                    client_tool.clone(),
-                    err,
-                );
-            }
-            PreCallOutcome::ServiceFailure => {
-                let err =
-                    GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
-                return anthropic_guardrail_error_response(
-                    &state,
-                    &chat_request,
-                    &claude_session_id,
-                    &mut request_guard,
-                    &trace_id,
-                    &active_handle,
-                    client_tool.clone(),
-                    err,
-                );
-            }
-        }
-    }
+ // Memory injection + context-overflow compression (Req 6.1 best-effort
+ // parity with the chat path): the centralized post-truncation boundary
+ // and memory preprocessing both mutate the translated chat request
+ // exactly as in `chat_completions_non_stream` before dispatch.
+ chat_request = state.router.prepare_post_truncation_request(&chat_request);
+ let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::MemoryRecall,
+ );
+ let memory_context = preprocess_memory_request(
+ &state,
+ &mut chat_request,
+ virtual_key_id.as_deref(),
+ memory_mode,
+ )
+ .await;
+ drop(memory_stall);
 
-// Memory injection + context-overflow compression (Req 6.1 best-effort
-// parity with the chat path): the centralized post-truncation boundary
-// and memory preprocessing both mutate the translated chat request
-// exactly as in `chat_completions_non_stream` before dispatch.
-chat_request = state.router.prepare_post_truncation_request(&chat_request);
-let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-    Some(&active_handle),
-    crate::active_requests::StallReason::MemoryRecall,
-);
-let memory_context = preprocess_memory_request(
-    &state,
-    &mut chat_request,
-    virtual_key_id.as_deref(),
-    memory_mode,
-)
-.await;
-drop(memory_stall);
+ // Recalled memory is injected AFTER the first pre-call pass, so the
+ // mutated request is scanned again with the SAME context before
+ // dispatch; only the injected content triggers new provider calls.
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailScan,
+ );
+ match engine
+ .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+ .await
+ {
+ PreCallOutcome::Proceed => {}
+ PreCallOutcome::Block(block) => {
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ };
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::InvalidAction => {
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ GatewayError::GuardrailInvalidAction,
+ );
+ }
+ PreCallOutcome::Timeout => {
+ let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::ServiceFailure => {
+ let err =
+ GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+ }
 
-let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
-let result = passthrough_scope
-    .scope(async {
-        state
-            .router
-            .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
-            .await
-    })
-    .await;
+ // Redaction must reach the NATIVE body actually dispatched: replay the
+ // pre-call text transforms onto the raw request JSON (exact-match
+ // walk; the translator preserves field strings 1:1), and append the
+ // redaction-notice instruction when the context is non-empty.
+ if !guardrail_ctx.is_empty() {
+ let transforms = diff_request_text_slots(&text_slots_before, &chat_request);
+ apply_request_transforms_to_raw_body(&mut raw_body, &transforms);
+ if let Some(instruction) = guardrail_ctx.system_instruction() {
+ inject_redaction_notice_into_raw_body(
+ &mut raw_body,
+ "anthropic",
+ instruction,
+ );
+ }
+ }
 
-match result {
-        Ok(mut chat_response) => {
-            // Post-call guardrails run on the routed chat response BEFORE
-            // verbatim relay, synthesis, or cache write, using the SAME ctx
-            // so PII re-injection works (Req 6.1/9.5 parity with the chat
-            // path).
-        if let Some(engine) = guardrail_engine.as_ref() {
-            let tool_ctx = tool_context(&chat_request, &chat_response);
-            let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-                Some(&active_handle),
-                crate::active_requests::StallReason::GuardrailReview,
-            );
-            let (post_outcome, refusal_decision) = engine
-                .run_post_call(
-                    &mut chat_response,
-                    &selector,
-                    &mut guardrail_ctx,
-                    &trace_id,
-                    &tool_ctx,
-                )
-                .await;
-                match post_outcome {
-                    // Proceed/Replaced without refusal-failover: the chat
-                    // handler's bounded refusal re-dispatch loop (Req 12.5)
-                    // is deliberately NOT mirrored here — the Anthropic
-                    // surface keeps the first provider's answer (with
-                    // re-injection applied) to preserve verbatim-relay and
-                    // stop-sequence semantics; a refusal still surfaces via
-                    // the logged RefusalDecision.
-                    PostCallOutcome::Proceed
-                    | PostCallOutcome::Replaced => {
-                        if !matches!(post_outcome, PostCallOutcome::Replaced)
-                            && matches!(
-                                refusal_decision,
-                                RefusalDecision::Refusal(_)
-                            )
-                        {
-                            engine.reinject_response(&mut chat_response, &guardrail_ctx);
-                        }
-                    }
-                    PostCallOutcome::Block(block) => {
-                        let err = GatewayError::GuardrailPolicyViolation {
-                            category: block.entity_label,
-                        };
-                        return anthropic_guardrail_error_response(
-                            &state,
-                            &chat_request,
-                            &claude_session_id,
-                            &mut request_guard,
-                            &trace_id,
-                            &active_handle,
-                            client_tool.clone(),
-                            err,
-                        );
-                    }
-                    PostCallOutcome::ServiceFailure => {
-                        let err = GatewayError::GuardrailUnavailable(
-                            "guardrail service unavailable".to_string(),
-                        );
-                        return anthropic_guardrail_error_response(
-                            &state,
-                            &chat_request,
-                            &claude_session_id,
-                            &mut request_guard,
-                            &trace_id,
-                            &active_handle,
-                            client_tool.clone(),
-                            err,
-                        );
-                    }
-                }
-            }
-            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let log_context = RequestLogContext::from_response(
-                &chat_request,
-                trace_id.clone(),
-                duration_ms,
-                &chat_response,
-            )
-            .with_anthropic_protocol(claude_session_id.clone())
-        .with_client_tool(client_tool.clone())            .with_memory(
-                memory_context
-                    .as_ref()
-                    .map(|memory| (&memory.context, &memory.injection)),
-                None,
-            );
-            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
-            request_guard.complete();
+ let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
+ let result = passthrough_scope
+ .scope(async {
+ state
+ .router
+ .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+ .await
+ })
+ .await;
 
-            // Verbatim relay (decision D2, Req 2.1): a stashed upstream
-            // Anthropic body is emitted unchanged, including fields the
-            // gateway's own wire types do not model.
-            if let Some(raw) = chat_response
-                .extra
-                .get(crate::anthropic::passthrough::VERBATIM_RESPONSE_KEY)
-            {
-        let mut http = Json(&raw).into_response();
-        attach_trace_id_header(&mut http, &trace_id);
-        // Anthropic verbatim relay: routing resolved before headers —
-        // rows + 1 for the terminal successful send.
-        insert_attempt_count_header(
-            &mut http,
-            attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-        );
-        return http;
-    }
+ match result {
+ Ok(mut chat_response) => {
+ // Post-call guardrails run on the routed chat response BEFORE
+ // verbatim relay, synthesis, or cache write, using the SAME ctx
+ // so PII re-injection works (Req 6.1/9.5 parity with the chat
+ // path).
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let tool_ctx = tool_context(&chat_request, &chat_response);
+ let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailReview,
+ );
+ let (post_outcome, refusal_decision) = engine
+ .run_post_call(
+ &mut chat_response,
+ &selector,
+ &mut guardrail_ctx,
+ &trace_id,
+ &tool_ctx,
+ )
+ .await;
+ match post_outcome {
+ // Proceed/Replaced without refusal-failover: the chat
+ // handler's bounded refusal re-dispatch loop (Req 12.5)
+ // is deliberately NOT mirrored here — the Anthropic
+ // surface keeps the first provider's answer (with
+ // re-injection applied) to preserve verbatim-relay and
+ // stop-sequence semantics; a refusal still surfaces via
+ // the logged RefusalDecision.
+ PostCallOutcome::Proceed
+ | PostCallOutcome::Replaced => {
+ if !matches!(post_outcome, PostCallOutcome::Replaced)
+ && matches!(
+ refusal_decision,
+ RefusalDecision::Refusal(_)
+ )
+ {
+ engine.reinject_response(&mut chat_response, &guardrail_ctx);
+ }
+ }
+ PostCallOutcome::Block(block) => {
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ };
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PostCallOutcome::ServiceFailure => {
+ let err = GatewayError::GuardrailUnavailable(
+ "guardrail service unavailable".to_string(),
+ );
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+ }
+ let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+ let log_context = RequestLogContext::from_response(
+ &chat_request,
+ trace_id.clone(),
+ duration_ms,
+ &chat_response,
+ )
+ .with_anthropic_protocol(claude_session_id.clone())
+ .with_client_tool(client_tool.clone()) .with_memory(
+ memory_context
+ .as_ref()
+ .map(|memory| (&memory.context, &memory.injection)),
+ None,
+ );
+ log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+ request_guard.complete();
+
+ // Verbatim relay (decision D2, Req 2.1): a stashed upstream
+ // Anthropic body is relayed with the guardrail transforms applied
+ // (redacted placeholders, policy-message replacement), including
+ // fields the gateway's own wire types do not model.
+ if let Some(raw) = chat_response
+ .extra
+ .get(crate::anthropic::passthrough::VERBATIM_RESPONSE_KEY)
+ {
+ let mut raw = raw.clone();
+ if !guardrail_ctx.is_empty() {
+ let transforms = request_transform_log(&guardrail_ctx);
+ apply_transforms_to_json(&mut raw, &transforms);
+ }
+ let mut http = Json(&raw).into_response();
+ attach_trace_id_header(&mut http, &trace_id);
+ // Anthropic verbatim relay: routing resolved before headers —
+ // rows + 1 for the terminal successful send.
+ insert_attempt_count_header(
+ &mut http,
+ attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+ );
+ return http;
+ }
 
  let synthesis_ctx = AnthropicSynthesisContext {
  request_model: &request.model,
@@ -10096,7 +11075,7 @@ match result {
  if crate::router::router::Router::should_cache_response(&chat_response) {
  let response_json = serde_json::to_string(&chat_response).unwrap_or_default();
  if !response_json.is_empty() {
- state.exact_cache.set(&chat_request, response_json);
+ state.exact_cache.set_scoped(&chat_request, policy_scope.as_deref(), response_json);
  }
  }
         let mut http = Json(&response).into_response();
@@ -10157,7 +11136,7 @@ async fn anthropic_create_stream(
 	trace_id: String,
 	claude_session_id: Option<String>,
 	virtual_key_id: Option<String>,
-	raw_body: serde_json::Value,
+	mut raw_body: serde_json::Value,
 	headers: HeaderMap,
 	memory_mode: MemoryMode,
 	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
@@ -10212,12 +11191,13 @@ state.telemetry_snapshot.clone(),
         .as_ref()
         .map(|e| e.new_context())
         .unwrap_or_default();
-    let selector = BindingSelector::new(
-        virtual_key_id.clone(),
-        Some(chat_request.model.clone()),
-        Some("/v1/messages".to_string()),
-    );
-let mut post_call_forces_buffered = false;
+ let selector = BindingSelector::new(
+ virtual_key_id.clone(),
+ Some(chat_request.model.clone()),
+ Some("/v1/messages".to_string()),
+ );
+ let text_slots_before = snapshot_request_text_slots(&chat_request);
+ let mut post_call_forces_buffered = false;
 if let Some(engine) = guardrail_engine.as_ref() {
     let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
         Some(&active_handle),
@@ -10294,24 +11274,110 @@ if let Some(engine) = guardrail_engine.as_ref() {
             .resolve(&selector)
             .iter()
             .any(|s| matches!(s.phase, StagePhase::PostCall | StagePhase::ToolCall));
-        post_call_forces_buffered = post_call_bound || !guardrail_ctx.is_empty();
-    }
+ post_call_forces_buffered = post_call_bound || !guardrail_ctx.is_empty();
+ }
 
-// Memory injection + context-overflow compression (Req 6.1 best-effort
-// parity with the chat streaming handler).
-chat_request = state.router.prepare_post_truncation_request(&chat_request);
-let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-    Some(&active_handle),
-    crate::active_requests::StallReason::MemoryRecall,
-);
-let memory_context = preprocess_memory_request(
-    &state,
-    &mut chat_request,
-    virtual_key_id.as_deref(),
-    memory_mode,
-)
-.await;
-drop(memory_stall);
+ // Memory injection + context-overflow compression (Req 6.1 best-effort
+ // parity with the chat streaming handler).
+ chat_request = state.router.prepare_post_truncation_request(&chat_request);
+ let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::MemoryRecall,
+ );
+ let memory_context = preprocess_memory_request(
+ &state,
+ &mut chat_request,
+ virtual_key_id.as_deref(),
+ memory_mode,
+ )
+ .await;
+ drop(memory_stall);
+
+ // Recalled memory is injected AFTER the first pre-call pass, so the
+ // mutated request is scanned again with the SAME context before
+ // dispatch; only the injected content triggers new provider calls.
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailScan,
+ );
+ match engine
+ .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+ .await
+ {
+ PreCallOutcome::Proceed => {}
+ PreCallOutcome::Block(block) => {
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ };
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::InvalidAction => {
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ GatewayError::GuardrailInvalidAction,
+ );
+ }
+ PreCallOutcome::Timeout => {
+ let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::ServiceFailure => {
+ let err =
+ GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+ return anthropic_guardrail_error_response(
+ &state,
+ &chat_request,
+ &claude_session_id,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+ }
+
+ // Redaction must reach the NATIVE body actually dispatched: replay the
+ // pre-call text transforms onto the raw request JSON (exact-match
+ // walk; the translator preserves field strings 1:1), and append the
+ // redaction-notice instruction when the context is non-empty.
+ if !guardrail_ctx.is_empty() {
+ let transforms = diff_request_text_slots(&text_slots_before, &chat_request);
+ apply_request_transforms_to_raw_body(&mut raw_body, &transforms);
+ if let Some(instruction) = guardrail_ctx.system_instruction() {
+ inject_redaction_notice_into_raw_body(
+ &mut raw_body,
+ "anthropic",
+ instruction,
+ );
+ }
+ }
 
 // Input-side usage estimate (Req 2.1): tokenizer estimate on the
     // translated request, the same counting helper `/v1/messages/count_tokens`
@@ -10414,48 +11480,52 @@ err,
 }
 }
 
-// Verbatim SSE relay (decision D2, Req 2.1): the stashed upstream
-// Anthropic SSE text is replayed to the client byte-for-byte;
-// nothing is emitted before the buffered body existed, so
-// pre-content failover stays transparent.
-if let Some(raw_sse) = chat_response
-.extra
-.get(crate::anthropic::passthrough::VERBATIM_SSE_KEY)
-.and_then(|v| v.as_str())
-{
-let duration_ms =
-u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-let log_context = RequestLogContext::from_response(
-&chat_request,
-trace_id.clone(),
-duration_ms,
-&chat_response,
-)
-.with_anthropic_protocol(claude_session_id.clone())
-        .with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
-.with_memory(
-memory_context
-.as_ref()
-.map(|memory| (&memory.context, &memory.injection)),
-None,
-);
-log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
-request_guard.complete();
+ // Verbatim SSE relay (decision D2, Req 2.1): the stashed upstream
+ // Anthropic SSE text is replayed to the client with the guardrail
+ // transforms applied per frame (redacted placeholders, policy-message
+ // replacement); nothing is emitted before the buffered body existed,
+ // so pre-content failover stays transparent.
+ if let Some(raw_sse) = chat_response
+ .extra
+ .get(crate::anthropic::passthrough::VERBATIM_SSE_KEY)
+ .and_then(|v| v.as_str())
+ {
+ let duration_ms =
+ u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+ let log_context = RequestLogContext::from_response(
+ &chat_request,
+ trace_id.clone(),
+ duration_ms,
+ &chat_response,
+ )
+ .with_anthropic_protocol(claude_session_id.clone())
+ .with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
+ .with_memory(
+ memory_context
+ .as_ref()
+ .map(|memory| (&memory.context, &memory.injection)),
+ None,
+ );
+ log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+ request_guard.complete();
 
-let text = raw_sse.to_string();
-let stream = async_stream::stream! {
-for (event, data) in
-crate::anthropic::passthrough::sse_relay_frames(&text)
-{
-// Event-less upstream frames relay as data-only
-// frames (empty name → no `event:` field emitted).
-let mut frame = Event::default().data(data);
-if !event.is_empty() {
-frame = frame.event(event);
-}
-yield Ok::<_, Infallible>(frame);
-}
-};
+ let text = raw_sse.to_string();
+ let stream = async_stream::stream! {
+ for (event, data) in
+ crate::anthropic::passthrough::sse_relay_frames(&text)
+ {
+ // Apply request-local transforms to each frame's JSON
+ // payload before emitting (exact-match string walk).
+ let data = apply_transforms_to_sse_data(&data, &request_transform_log(&guardrail_ctx));
+ // Event-less upstream frames relay as data-only
+ // frames (empty name → no `event:` field emitted).
+ let mut frame = Event::default().data(data);
+ if !event.is_empty() {
+ frame = frame.event(event);
+ }
+ yield Ok::<_, Infallible>(frame);
+ }
+ };
             let mut sse = Sse::new(stream)
                 .keep_alive(build_keepalive(&streaming_config))
                 .into_response();
@@ -11402,7 +12472,7 @@ async fn gemini_generate_buffered(
     state: AppState,
     model: &str,
     mut chat_request: OpenAIRequest,
-    raw_body: serde_json::Value,
+    mut raw_body: serde_json::Value,
     trace_id: String,
     log_path: &'static str,
     virtual_key_id: Option<String>,
@@ -11436,122 +12506,159 @@ async fn gemini_generate_buffered(
             state.telemetry_snapshot.clone(),
         );
 
-    let guardrail_engine = state.guardrail_engine.read().await.clone();
+ let guardrail_engine = state.guardrail_engine.read().await.clone();
 
-    // Tier-1 exact cache parity (Req 6.5): the translated chat form shares
-    // the chat handler's cache key space.
-    if let Some(cached_json) = state.exact_cache.get(&chat_request) {
-        if let Ok(cached_chat) =
-            serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
-        {
-            state.metrics.record_cache_hit();
-            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let log_context = RequestLogContext::from_response(
-                &chat_request,
-                trace_id.clone(),
-                duration_ms,
-                &cached_chat,
-            )
-            .with_gemini_protocol(log_path)
-            .with_client_tool(client_tool.clone())
-            .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
-            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
-            request_guard.complete();
-            let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
-                request_model: model,
-            };
-            let response = crate::gemini::synthesize_response::synthesize_gemini_response(
-                &cached_chat,
-                &synthesis_ctx,
-            );
-            let mut http = Json(&response).into_response();
-            attach_trace_id_header(&mut http, &trace_id);
-            // Exact-cache hit: no upstream attempt (0).
-            insert_attempt_count_header(&mut http, 0);
-            return http;
-        }
-    } else if state.exact_cache.is_eligible(&chat_request) {
-        state.metrics.record_cache_miss();
-    }
+ // Guardrail pre-call parity (Req 6.1). Pre-call runs BEFORE the cache
+ // lookup so a `block` can never be bypassed by a cache hit and the
+ // lookup only sees the redacted request; the key is policy-scoped.
+ let mut guardrail_ctx = guardrail_engine
+ .as_ref()
+ .map(|e| e.new_context())
+ .unwrap_or_default();
+ let selector = BindingSelector::new(
+ virtual_key_id.clone(),
+ Some(chat_request.model.clone()),
+ Some(log_path.to_string()),
+ );
+ let policy_scope = guardrail_policy_scope(guardrail_engine.as_ref(), &selector);
+ // Snapshot the request's text slots before pre-call so the exact
+ // redaction transforms can be replayed onto the native body actually
+ // sent upstream (the translator preserves field strings 1:1).
+ let text_slots_before = snapshot_request_text_slots(&chat_request);
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailScan,
+ );
+ match engine
+ .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+ .await
+ {
+ PreCallOutcome::Proceed => {}
+ PreCallOutcome::Block(block) => {
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ };
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::InvalidAction => {
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ GatewayError::GuardrailInvalidAction,
+ );
+ }
+ PreCallOutcome::Timeout => {
+ let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::ServiceFailure => {
+ let err =
+ GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+ }
 
-    // Guardrail pre-call parity (Req 6.1).
-    let mut guardrail_ctx = guardrail_engine
-        .as_ref()
-        .map(|e| e.new_context())
-        .unwrap_or_default();
-    let selector = BindingSelector::new(
-        virtual_key_id.clone(),
-        Some(chat_request.model.clone()),
-        Some(log_path.to_string()),
-    );
-    if let Some(engine) = guardrail_engine.as_ref() {
-        let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-            Some(&active_handle),
-            crate::active_requests::StallReason::GuardrailScan,
-        );
-        match engine
-            .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
-            .await
-        {
-            PreCallOutcome::Proceed => {}
-            PreCallOutcome::Block(block) => {
-                let err = GatewayError::GuardrailPolicyViolation {
-                    category: block.entity_label,
-                };
-                return gemini_guardrail_error_response(
-                    &state,
-                    &chat_request,
-                    log_path,
-                    &mut request_guard,
-                    &trace_id,
-                    &active_handle,
-                    client_tool.clone(),
-                    err,
-                );
-            }
-            PreCallOutcome::InvalidAction => {
-                return gemini_guardrail_error_response(
-                    &state,
-                    &chat_request,
-                    log_path,
-                    &mut request_guard,
-                    &trace_id,
-                    &active_handle,
-                    client_tool.clone(),
-                    GatewayError::GuardrailInvalidAction,
-                );
-            }
-            PreCallOutcome::Timeout => {
-                let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
-                return gemini_guardrail_error_response(
-                    &state,
-                    &chat_request,
-                    log_path,
-                    &mut request_guard,
-                    &trace_id,
-                    &active_handle,
-                    client_tool.clone(),
-                    err,
-                );
-            }
-            PreCallOutcome::ServiceFailure => {
-                let err =
-                    GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
-                return gemini_guardrail_error_response(
-                    &state,
-                    &chat_request,
-                    log_path,
-                    &mut request_guard,
-                    &trace_id,
-                    &active_handle,
-                    client_tool.clone(),
-                    err,
-                );
-            }
-        }
-    }
+ // Tier-1 exact cache parity (Req 6.5): the translated chat form shares
+ // the chat handler's cache key space. The lookup runs after pre-call
+ // and is policy-scoped; a hit re-runs the post-call pipeline before
+ // synthesis so a post-call `block`/redact applies to replays.
+ if let Some(cached_json) = state
+ .exact_cache
+ .get_scoped(&chat_request, policy_scope.as_deref())
+ {
+ if let Ok(mut cached_chat) =
+ serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
+ {
+ let mut blocked: Option<Response> = None;
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailReview,
+ );
+ if let Err(response) = run_post_call_on_cached_response(
+ &state,
+ &chat_request,
+ &selector,
+ &mut guardrail_ctx,
+ engine,
+ &mut cached_chat,
+ &trace_id,
+ client_tool.clone(),
+ )
+ .await
+ {
+ blocked = Some(response);
+ }
+ }
+ if let Some(response) = blocked {
+ request_guard.complete();
+ return response;
+ }
+ state.metrics.record_cache_hit();
+ let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+ let log_context = RequestLogContext::from_response(
+ &chat_request,
+ trace_id.clone(),
+ duration_ms,
+ &cached_chat,
+ )
+ .with_gemini_protocol(log_path)
+ .with_client_tool(client_tool.clone())
+ .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
+ log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+ request_guard.complete();
+ let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
+ request_model: model,
+ };
+ let response = crate::gemini::synthesize_response::synthesize_gemini_response(
+ &cached_chat,
+ &synthesis_ctx,
+ );
+ let mut http = Json(&response).into_response();
+ attach_trace_id_header(&mut http, &trace_id);
+ // Exact-cache hit: no upstream attempt (0).
+ insert_attempt_count_header(&mut http, 0);
+ return http;
+ }
+ } else if state.exact_cache.is_eligible(&chat_request) {
+ state.metrics.record_cache_miss();
+ }
 
-    // Memory injection + context-overflow compression (Req 6.1 parity).
+ // Memory injection + context-overflow compression (Req 6.1 parity).
     chat_request = state.router.prepare_post_truncation_request(&chat_request);
     let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
         Some(&active_handle),
@@ -11563,10 +12670,92 @@ async fn gemini_generate_buffered(
         virtual_key_id.as_deref(),
         memory_mode,
     )
-    .await;
-    drop(memory_stall);
+ .await;
+ drop(memory_stall);
 
-    let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+ // Recalled memory is injected AFTER the first pre-call pass, so the
+ // mutated request is scanned again with the SAME context before
+ // dispatch; only the injected content triggers new provider calls.
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailScan,
+ );
+ match engine
+ .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+ .await
+ {
+ PreCallOutcome::Proceed => {}
+ PreCallOutcome::Block(block) => {
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ };
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::InvalidAction => {
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ GatewayError::GuardrailInvalidAction,
+ );
+ }
+ PreCallOutcome::Timeout => {
+ let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::ServiceFailure => {
+ let err =
+ GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+ }
+
+ // Redaction must reach the NATIVE body actually dispatched: replay the
+ // pre-call text transforms onto the raw request JSON (exact-match
+ // walk; the translator preserves field strings 1:1), and append the
+ // redaction-notice instruction when the context is non-empty.
+ if !guardrail_ctx.is_empty() {
+ let transforms = diff_request_text_slots(&text_slots_before, &chat_request);
+ apply_request_transforms_to_raw_body(&mut raw_body, &transforms);
+ if let Some(instruction) = guardrail_ctx.system_instruction() {
+ inject_redaction_notice_into_raw_body(&mut raw_body, "gemini", instruction);
+ }
+ }
+
+ let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
     let result = passthrough_scope
         .scope(async {
             state
@@ -11653,14 +12842,20 @@ async fn gemini_generate_buffered(
             log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
             request_guard.complete();
 
-            // Verbatim relay (decision D2, Req 2.1): a stashed upstream
-            // Gemini body is emitted unchanged, including fields the
-            // gateway's own wire types do not model.
-            if let Some(raw) = chat_response
-                .extra
-                .get(crate::gemini::passthrough::VERBATIM_RESPONSE_KEY)
-            {
-                let mut http = Json(&raw).into_response();
+ // Verbatim relay (decision D2, Req 2.1): a stashed upstream
+ // Gemini body is relayed with the guardrail transforms applied
+ // (redacted placeholders, policy-message replacement), including
+ // fields the gateway's own wire types do not model.
+ if let Some(raw) = chat_response
+ .extra
+ .get(crate::gemini::passthrough::VERBATIM_RESPONSE_KEY)
+ {
+ let mut raw = raw.clone();
+ if !guardrail_ctx.is_empty() {
+ let transforms = request_transform_log(&guardrail_ctx);
+ apply_transforms_to_json(&mut raw, &transforms);
+ }
+ let mut http = Json(&raw).into_response();
                 attach_trace_id_header(&mut http, &trace_id);
                 // Verbatim relay: routing resolved before headers —
                 // rows + 1 for the terminal successful send.
@@ -11687,7 +12882,7 @@ async fn gemini_generate_buffered(
 if crate::router::router::Router::should_cache_response(&chat_response) {
                 let response_json = serde_json::to_string(&chat_response).unwrap_or_default();
                 if !response_json.is_empty() {
-                    state.exact_cache.set(&chat_request, response_json);
+                    state.exact_cache.set_scoped(&chat_request, policy_scope.as_deref(), response_json);
                 }
             }
             let mut http = Json(&response).into_response();
@@ -11730,7 +12925,7 @@ async fn gemini_generate_stream(
     state: AppState,
     model: &str,
     mut chat_request: OpenAIRequest,
-    raw_body: serde_json::Value,
+    mut raw_body: serde_json::Value,
     trace_id: String,
     log_path: &'static str,
     virtual_key_id: Option<String>,
@@ -11780,12 +12975,13 @@ async fn gemini_generate_stream(
         .as_ref()
         .map(|e| e.new_context())
         .unwrap_or_default();
-    let selector = BindingSelector::new(
-        virtual_key_id.clone(),
-        Some(chat_request.model.clone()),
-        Some(log_path.to_string()),
-    );
-    let mut post_call_forces_buffered = false;
+ let selector = BindingSelector::new(
+ virtual_key_id.clone(),
+ Some(chat_request.model.clone()),
+ Some(log_path.to_string()),
+ );
+ let text_slots_before = snapshot_request_text_slots(&chat_request);
+ let mut post_call_forces_buffered = false;
     if let Some(engine) = guardrail_engine.as_ref() {
         let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
             Some(&active_handle),
@@ -11873,13 +13069,95 @@ async fn gemini_generate_stream(
         virtual_key_id.as_deref(),
         memory_mode,
     )
-    .await;
-    drop(memory_stall);
+ .await;
+ drop(memory_stall);
 
-    // Input-side usage estimate (Req 2.1): tokenizer estimate on the
-    // translated request, seeding the final chunk's usageMetadata when
-    // the provider reports none.
-    let input_usage = gemini_input_usage_estimate(&chat_request);
+ // Recalled memory is injected AFTER the first pre-call pass, so the
+ // mutated request is scanned again with the SAME context before
+ // dispatch; only the injected content triggers new provider calls.
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+ Some(&active_handle),
+ crate::active_requests::StallReason::GuardrailScan,
+ );
+ match engine
+ .run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+ .await
+ {
+ PreCallOutcome::Proceed => {}
+ PreCallOutcome::Block(block) => {
+ let err = GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ };
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::InvalidAction => {
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ GatewayError::GuardrailInvalidAction,
+ );
+ }
+ PreCallOutcome::Timeout => {
+ let err = GatewayError::GuardrailUnavailable("guardrail scan timeout".to_string());
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ PreCallOutcome::ServiceFailure => {
+ let err =
+ GatewayError::GuardrailUnavailable("guardrail service unavailable".to_string());
+ return gemini_guardrail_error_response(
+ &state,
+ &chat_request,
+ log_path,
+ &mut request_guard,
+ &trace_id,
+ &active_handle,
+ client_tool.clone(),
+ err,
+ );
+ }
+ }
+ }
+
+ // Redaction must reach the NATIVE body actually dispatched: replay the
+ // pre-call text transforms onto the raw request JSON (exact-match
+ // walk; the translator preserves field strings 1:1), and append the
+ // redaction-notice instruction when the context is non-empty.
+ if !guardrail_ctx.is_empty() {
+ let transforms = diff_request_text_slots(&text_slots_before, &chat_request);
+ apply_request_transforms_to_raw_body(&mut raw_body, &transforms);
+ if let Some(instruction) = guardrail_ctx.system_instruction() {
+ inject_redaction_notice_into_raw_body(&mut raw_body, "gemini", instruction);
+ }
+ }
+
+ // Input-side usage estimate (Req 2.1): tokenizer estimate on the
+ // translated request, seeding the final chunk's usageMetadata when
+ // the provider reports none.
+ let input_usage = gemini_input_usage_estimate(&chat_request);
 
     let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
     let result = if post_call_forces_buffered {
@@ -11967,47 +13245,52 @@ async fn gemini_generate_stream(
                 }
             }
 
-            // Verbatim SSE relay (decision D2, Req 2.1): the stashed
-            // upstream Gemini SSE text is replayed frame-for-frame.
-            if let Some(raw_sse) = chat_response
-                .extra
-                .get(crate::gemini::passthrough::VERBATIM_SSE_KEY)
-                .and_then(|v| v.as_str())
-            {
-                let duration_ms =
-                    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let log_context = RequestLogContext::from_response(
-                    &chat_request,
-                    trace_id.clone(),
-                    duration_ms,
-                    &chat_response,
-                )
-                .with_gemini_protocol(log_path)
-                .with_client_tool(client_tool.clone())
-                .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
-                .with_memory(
-                    memory_context
-                        .as_ref()
-                        .map(|memory| (&memory.context, &memory.injection)),
-                    None,
-                );
-                log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
-                request_guard.complete();
+ // Verbatim SSE relay (decision D2, Req 2.1): the stashed
+ // upstream Gemini SSE text is replayed frame-for-frame with the
+ // guardrail transforms applied per frame.
+ if let Some(raw_sse) = chat_response
+ .extra
+ .get(crate::gemini::passthrough::VERBATIM_SSE_KEY)
+ .and_then(|v| v.as_str())
+ {
+ let duration_ms =
+ u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+ let log_context = RequestLogContext::from_response(
+ &chat_request,
+ trace_id.clone(),
+ duration_ms,
+ &chat_response,
+ )
+ .with_gemini_protocol(log_path)
+ .with_client_tool(client_tool.clone())
+ .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
+ .with_memory(
+ memory_context
+ .as_ref()
+ .map(|memory| (&memory.context, &memory.injection)),
+ None,
+ );
+ log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+ request_guard.complete();
 
-                let text = raw_sse.to_string();
-                let stream = async_stream::stream! {
-                    for (event, data) in
-                        crate::gemini::passthrough::sse_relay_frames(&text)
-                    {
-                        // Event-less upstream frames relay as data-only
-                        // frames (empty name → no `event:` field emitted).
-                        let mut frame = Event::default().data(data);
-                        if !event.is_empty() {
-                            frame = frame.event(event);
-                        }
-                        yield Ok::<_, Infallible>(frame);
-                    }
-                };
+ let text = raw_sse.to_string();
+ let transforms = request_transform_log(&guardrail_ctx);
+ let stream = async_stream::stream! {
+ for (event, data) in
+ crate::gemini::passthrough::sse_relay_frames(&text)
+ {
+ // Apply request-local transforms to each frame's JSON
+ // payload before emitting (exact-match string walk).
+ let data = apply_transforms_to_sse_data(&data, &transforms);
+ // Event-less upstream frames relay as data-only
+ // frames (empty name → no `event:` field emitted).
+ let mut frame = Event::default().data(data);
+ if !event.is_empty() {
+ frame = frame.event(event);
+ }
+ yield Ok::<_, Infallible>(frame);
+ }
+ };
                 let mut sse = Sse::new(stream)
                     .keep_alive(build_keepalive(&streaming_config))
                     .into_response();
@@ -14665,6 +15948,7 @@ data: [DONE]\n\n";
             None,
             None,
         None,
+ None,
         );
         let events: Vec<_> = stream.collect().await;
         // 2 forwarded chunks + 1 terminal [DONE]. Malformed + upstream [DONE] dropped.
@@ -14699,6 +15983,7 @@ data: [DONE]\n\n";
             None,
             None,
         None,
+ None,
         );
         let text = relay_to_sse_text(stream).await;
 
@@ -14748,6 +16033,7 @@ data: [DONE]\n\n";
             None,
             None,
         None,
+ None,
         );
         let text = relay_to_sse_text(stream).await;
         assert!(
@@ -14778,6 +16064,7 @@ data: [DONE]\n\n";
             None,
             None,
         None,
+ None,
         );
         let events: Vec<_> = stream.collect().await;
         // 1 forwarded chunk + error event + [DONE] (the error path's own DONE).
@@ -14807,6 +16094,7 @@ data: [DONE]\n\n";
             None,
             None,
         None,
+ None,
         );
         let _events: Vec<_> = stream.collect().await;
 
@@ -14842,6 +16130,7 @@ data: [DONE]\n\n";
             None,
             None,
         None,
+ None,
         );
         let _events: Vec<_> = stream.collect().await;
         assert!(
@@ -14911,6 +16200,7 @@ data: [DONE]\n\n";
             None,
             None,
         None,
+ None,
         );
 
         let text = relay_to_sse_text(stream).await;
@@ -14957,6 +16247,7 @@ data: [DONE]\n\n";
             None,
             None,
         None,
+ None,
         );
 
         let text = relay_to_sse_text(stream).await;
@@ -15126,6 +16417,7 @@ data: [DONE]\n\n";
  None,
  None,
  None,
+ None,
  );
  let events: Vec<_> = stream.collect().await;
  assert!(
@@ -15157,6 +16449,7 @@ data: [DONE]\n\n";
  metrics,
  request,
  outcome.clone(),
+ None,
  None,
  None,
  None,
@@ -15970,25 +17263,26 @@ authenticated_key.as_ref().map(|Extension(key)| key),
         let inbound_telemetry =
             super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
         let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-        RequestOutputCapScope::new(output_cap_applied_value)
-            .with_metadata(output_cap_metadata)
-            .scope(async {
-            chat_completions_non_stream(
-                state,
-                request,
-                trace_id,
-                virtual_key_id,
-                memory_mode,
-                false,
-                crate::router::router::ToolCompressionRestore::default(),
-                inbound_telemetry,
-                // Legacy completions bodies carry no prompt-library field.
-                None,
-                client_tool,
-            )
-            .await
-        })
-        .await
+ RequestOutputCapScope::new(output_cap_applied_value)
+ .with_metadata(output_cap_metadata)
+ .scope(async {
+ chat_completions_non_stream(
+ state,
+ request,
+ trace_id,
+ virtual_key_id,
+ memory_mode,
+ false,
+ crate::router::router::ToolCompressionRestore::default(),
+ inbound_telemetry,
+ // Legacy completions bodies carry no prompt-library field.
+ None,
+ client_tool,
+ Some("/v1/completions"),
+ )
+ .await
+ })
+ .await
 }
 // ---------------------------------------------------------------------------
 // Provider pass-through endpoints (Req 2.3-2.5)
@@ -16597,12 +17891,67 @@ pub async fn create_run(
         return access_denied_response_run(&err);
     }
 
-    let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
-    state.active_runs.insert(run_id.clone(), abort_tx);
+ let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
+ state.active_runs.insert(run_id.clone(), abort_tx);
 
-    let router = Arc::clone(&state.router);
-    let request = execution.request.clone();
-    let route_future = router.route_request(&request, None, crate::router::router::ToolCompressionRestore::default());
+ // Guardrail enforcement for Assistants runs (F18b): runs dispatch to
+ // a provider through the same router, so the pre-call/post-call
+ // lifecycle applies with the `/v1/threads/{id}/runs` route. A
+ // terminal pre-call outcome fails the run without any model call.
+ let guardrail_engine = state.guardrail_engine.read().await.clone();
+ let selector = BindingSelector::new(
+ Some(authenticated_key.id.clone()),
+ Some(effective_model.clone()),
+ Some(format!("/v1/threads/{thread_id}/runs")),
+ );
+ let mut guardrail_ctx = guardrail_engine
+ .as_ref()
+ .map(|e| e.new_context())
+ .unwrap_or_default();
+ let mut request = execution.request.clone();
+ if let Some(engine) = guardrail_engine.as_ref() {
+ match engine
+ .run_pre_call(&mut request, &selector, &mut guardrail_ctx, &run_id)
+ .await
+ {
+ PreCallOutcome::Proceed => {}
+ PreCallOutcome::Block(block) => {
+ if let Err(store_error) = state.assistants_store.fail_run(
+ &owner,
+ &thread_id,
+ &run_id,
+ &format!("blocked by guardrail policy: {}", block.entity_label),
+ ) {
+ tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
+ }
+ state.active_runs.remove(&run_id);
+ return GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ }
+ .into_response();
+ }
+ PreCallOutcome::InvalidAction
+ | PreCallOutcome::Timeout
+ | PreCallOutcome::ServiceFailure => {
+ if let Err(store_error) = state.assistants_store.fail_run(
+ &owner,
+ &thread_id,
+ &run_id,
+ "guardrail pipeline unavailable",
+ ) {
+ tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
+ }
+ state.active_runs.remove(&run_id);
+ return GatewayError::GuardrailUnavailable(
+ "guardrail pipeline unavailable".to_string(),
+ )
+ .into_response();
+ }
+ }
+ }
+
+ let router = Arc::clone(&state.router);
+ let route_future = router.route_request(&request, None, crate::router::router::ToolCompressionRestore::default());
 
     tokio::pin!(route_future);
 
@@ -16631,11 +17980,60 @@ pub async fn create_run(
 
     state.active_runs.remove(&run_id);
 
-    match route_outcome {
-        Ok(response) => {
-            let completion_result = state
-                .assistants_store
-                .complete_run(&owner, &thread_id, &run_id, &response);
+ match route_outcome {
+ Ok(mut response) => {
+ // Post-call on the run's response before the run is marked
+ // complete (F18b): a terminal outcome fails the run; a refusal
+ // on proceed gets re-injection applied.
+ if let Some(engine) = guardrail_engine.as_ref() {
+ let tool_ctx = tool_context(&request, &response);
+ let (post_outcome, refusal_decision) = engine
+ .run_post_call(&mut response, &selector, &mut guardrail_ctx, &run_id, &tool_ctx)
+ .await;
+ match post_outcome {
+ PostCallOutcome::Proceed | PostCallOutcome::Replaced => {
+ if !matches!(post_outcome, PostCallOutcome::Replaced)
+ && matches!(refusal_decision, RefusalDecision::Refusal(_))
+ {
+ engine.reinject_response(&mut response, &guardrail_ctx);
+ }
+ }
+ PostCallOutcome::Block(block) => {
+ if let Err(store_error) = state.assistants_store.fail_run(
+ &owner,
+ &thread_id,
+ &run_id,
+ &format!(
+ "response blocked by guardrail policy: {}",
+ block.entity_label
+ ),
+ ) {
+ tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
+ }
+ return GatewayError::GuardrailPolicyViolation {
+ category: block.entity_label,
+ }
+ .into_response();
+ }
+ PostCallOutcome::ServiceFailure => {
+ if let Err(store_error) = state.assistants_store.fail_run(
+ &owner,
+ &thread_id,
+ &run_id,
+ "guardrail pipeline unavailable",
+ ) {
+ tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
+ }
+ return GatewayError::GuardrailUnavailable(
+ "guardrail pipeline unavailable".to_string(),
+ )
+ .into_response();
+ }
+ }
+ }
+ let completion_result = state
+ .assistants_store
+ .complete_run(&owner, &thread_id, &run_id, &response);
             match &completion_result {
                 Ok(_) => {
                     extract_run_usage_and_record(
@@ -17984,8 +19382,74 @@ pub async fn responses_create(
 
     let codex_provider = codex_dispatch.await;
 
-    if let Some((provider_cfg, provider_model)) = codex_provider {
-        let resolved_model = provider_model.model.clone();
+// Guardrail lifecycle for the Responses API (F1): pre-call runs on the
+// translated chat form BEFORE any provider dispatch, so a `block`
+// prevents dispatch on every arm (buffered, stream, codex buffered,
+// codex stream). Post-call runs on the routed chat response before
+// synthesis in each leaf handler below.
+let guardrail_engine = state.guardrail_engine.read().await.clone();
+let selector = responses_guardrail_selector(
+authenticated_key
+.as_ref()
+.map(|Extension(key)| key.id.as_str()),
+&request.model,
+);
+let mut guardrail_ctx = guardrail_engine
+.as_ref()
+.map(|e| e.new_context())
+.unwrap_or_default();
+
+if let Some((provider_cfg, provider_model)) = codex_provider {
+// Pre-call on a chat translation of the request (F1): the translated
+// form is scanned and redacted, then the codex envelope's input items
+// are rebuilt from the REDACTED chat messages so the redaction
+// actually reaches upstream. Post-call runs on the chat-equivalent
+// response before synthesis (in the leaf handlers below).
+let mut chat_translation = {
+let ctx = ResponsesTranslationContext {
+resolved_model: &request.model,
+model_supports_reasoning: false,
+};
+match translate_responses(&request, None, &ctx) {
+Ok(chat_req) => chat_req,
+Err(e) => {
+request_guard.complete_responses_outcome(
+StatusCode::BAD_REQUEST.as_u16(),
+None,
+Some("invalid_request_error".to_string()),
+None,
+None,
+);
+return responses_error(
+StatusCode::BAD_REQUEST,
+&format!("failed to translate request for guardrail scanning: {e}"),
+"invalid_request_error",
+);
+}
+}
+};
+if let Some(engine) = guardrail_engine.as_ref() {
+let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::GuardrailScan,
+);
+match engine
+.run_pre_call(
+&mut chat_translation,
+&selector,
+&mut guardrail_ctx,
+&trace_id,
+)
+.await
+{
+PreCallOutcome::Proceed => {}
+terminal => {
+return responses_guardrail_pre_call_error(&mut request_guard, terminal);
+}
+}
+}
+
+let resolved_model = provider_model.model.clone();
         let instructions = provider_cfg
             .instructions_override
             .clone()
@@ -18004,13 +19468,26 @@ pub async fn responses_create(
             &state.config.read().await.reasoning_models_allowlist,
         );
 
-        let envelope = build_codex_envelope(
-            &request,
-            &resolved_model,
-            &instructions,
-            &mapped_effort,
-            emit_reasoning,
-        );
+ let mut envelope = build_codex_envelope(
+ &request,
+ &resolved_model,
+ &instructions,
+ &mapped_effort,
+ emit_reasoning,
+ );
+ // Redaction must reach upstream: rebuild the envelope's input items
+ // from the REDACTED chat translation when pre-call modified it (the
+ // translator preserves field strings 1:1, so a modified translation
+ // means the original envelope input no longer matches what was
+ // scanned). The redaction-notice instruction is appended to the
+ // envelope's instructions when the context is non-empty.
+ if !guardrail_ctx.is_empty() {
+ envelope["input"] = chat_messages_to_codex_input(&chat_translation);
+ if let Some(instruction) = guardrail_ctx.system_instruction() {
+ let merged = format!("{instruction}\n\n{instructions}");
+ envelope["instructions"] = serde_json::json!(merged);
+ }
+ }
 
     let oauth = match state.router.oauth_manager() {
         Some(o) => o,
@@ -18087,33 +19564,39 @@ pub async fn responses_create(
             state.config.read().await.reasoning_models_allowlist.clone(),
         );
 
-        if request.stream {
-            responses_create_codex_stream(
-                state,
-                request,
-                codex_client,
-                envelope,
-                provider_cfg,
-                trace_id,
-                owner_id,
-                active_handle,
-                request_guard,
-            )
-            .await
-        } else {
-            responses_create_codex_buffered(
-                state,
-                request,
-                codex_client,
-                envelope,
-                provider_cfg,
-                trace_id,
-                owner_id,
-                active_handle,
-                request_guard,
-            )
-            .await
-        }
+if request.stream {
+responses_create_codex_stream(
+state,
+request,
+codex_client,
+envelope,
+provider_cfg,
+trace_id,
+owner_id,
+active_handle,
+request_guard,
+guardrail_engine.clone(),
+selector.clone(),
+guardrail_ctx,
+)
+.await
+} else {
+responses_create_codex_buffered(
+state,
+request,
+codex_client,
+envelope,
+provider_cfg,
+trace_id,
+owner_id,
+active_handle,
+request_guard,
+guardrail_engine.clone(),
+selector.clone(),
+guardrail_ctx,
+)
+.await
+}
     } else {
         let mut chat_request = {
             let history = if let Some(prev_id) = &request.previous_response_id {
@@ -18191,65 +19674,115 @@ if output_cap_application.is_some() {
 chat_request.extra.remove("max_tokens");
 state.metrics.record_output_cap_applied(&trace_id);
 }
-        let output_cap_applied_value = output_cap_application.as_ref().map(|a| a.applied_value);
-        let output_cap_metadata = output_cap_application.as_ref().map(|app| {
-            serde_json::json!({
-                "applied_value": app.applied_value,
-                "originals": app.originals.iter().map(|(field, value)| {
-                    (field.to_string(), value)
-                }).collect::<Vec<_>>()
-            })
-        });
+let output_cap_applied_value = output_cap_application.as_ref().map(|a| a.applied_value);
+let output_cap_metadata = output_cap_application.as_ref().map(|app| {
+serde_json::json!({
+"applied_value": app.applied_value,
+"originals": app.originals.iter().map(|(field, value)| {
+(field.to_string(), value)
+}).collect::<Vec<_>>()
+})
+});
 
-        RequestOutputCapScope::new(output_cap_applied_value)
-            .with_metadata(output_cap_metadata)
-            .scope(async {
-                if request.stream {
-                    responses_create_stream(
-                        state,
-                        request,
-                        chat_request,
-                        trace_id,
-                        owner_id,
-                        active_handle,
-                        request_guard,
-                    )
-                    .await
-                } else {
-                    responses_create_buffered(
-                        state,
-                        request,
-                        chat_request,
-                        trace_id,
-                        owner_id,
-                        active_handle,
-                        request_guard,
-                    )
-                    .await
-                }
-            })
-            .await
-    }
+// Pre-call on the translated chat request (F1): a terminal outcome
+// returns a Responses-shaped error before any provider dispatch, so
+// a `block` prevents dispatch on both the buffered and streaming arms.
+if let Some(engine) = guardrail_engine.as_ref() {
+let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::GuardrailScan,
+);
+match engine
+.run_pre_call(&mut chat_request, &selector, &mut guardrail_ctx, &trace_id)
+.await
+{
+PreCallOutcome::Proceed => {}
+terminal => {
+return responses_guardrail_pre_call_error(&mut request_guard, terminal);
+}
+}
+}
+
+RequestOutputCapScope::new(output_cap_applied_value)
+.with_metadata(output_cap_metadata)
+.scope(async {
+if request.stream {
+responses_create_stream(
+state,
+request,
+chat_request,
+trace_id,
+owner_id,
+active_handle,
+request_guard,
+guardrail_engine,
+selector,
+guardrail_ctx,
+)
+.await
+} else {
+responses_create_buffered(
+state,
+request,
+chat_request,
+trace_id,
+owner_id,
+active_handle,
+request_guard,
+guardrail_engine,
+selector,
+guardrail_ctx,
+)
+.await
+}
+})
+.await
+}
 }
 
 /// Buffered (non-streaming) create path.
+#[allow(clippy::too_many_arguments)]
 async fn responses_create_buffered(
-    state: AppState,
-    request: ResponsesRequest,
-    chat_request: OpenAIRequest,
-    trace_id: String,
-    owner_id: String,
-    active_handle: crate::active_requests::ActiveRequestHandle,
-    mut request_guard: RequestCompleteGuard,
+state: AppState,
+request: ResponsesRequest,
+chat_request: OpenAIRequest,
+trace_id: String,
+owner_id: String,
+active_handle: crate::active_requests::ActiveRequestHandle,
+mut request_guard: RequestCompleteGuard,
+guardrail_engine: Option<Arc<GuardrailEngine>>,
+    selector: BindingSelector,
+    mut guardrail_ctx: GuardrailContext,
 ) -> Response {
-let result = state
-    .router
-    .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
-    .await;
+    let result = state
+        .router
+        .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+.await;
 
 match result {
-    Ok(chat_response) => {
-        let synthesis_ctx = ResponsesSynthesisContext {
+Ok(mut chat_response) => {
+// Post-call on the routed response BEFORE synthesis (F1): a
+// terminal outcome returns a Responses-shaped error; a Replaced
+// outcome synthesizes from the replaced response; re-injection
+// already ran inside run_post_call (or the refusal branch below).
+if let Some(engine) = guardrail_engine.as_ref() {
+if let Some(error) = responses_run_post_call(
+engine,
+&chat_request,
+&mut chat_response,
+&selector,
+&mut guardrail_ctx,
+&trace_id,
+&mut request_guard,
+&active_handle,
+)
+.await
+{
+return error;
+}
+}
+
+let synthesis_ctx = ResponsesSynthesisContext {
             request_model: &request.model,
             request_instructions: request.instructions.as_deref(),
             request_temperature: request.temperature,
@@ -18340,16 +19873,20 @@ match result {
 }
 
 /// Buffered create path using native Codex API dispatch.
+#[allow(clippy::too_many_arguments)]
 async fn responses_create_codex_buffered(
-    state: AppState,
-    request: ResponsesRequest,
-    codex_client: crate::codex::client::CodexProviderClient,
-    envelope: serde_json::Value,
-    provider_cfg: crate::config::Provider,
-    trace_id: String,
-    owner_id: String,
-    active_handle: crate::active_requests::ActiveRequestHandle,
-    mut request_guard: RequestCompleteGuard,
+state: AppState,
+request: ResponsesRequest,
+codex_client: crate::codex::client::CodexProviderClient,
+envelope: serde_json::Value,
+provider_cfg: crate::config::Provider,
+trace_id: String,
+owner_id: String,
+active_handle: crate::active_requests::ActiveRequestHandle,
+mut request_guard: RequestCompleteGuard,
+guardrail_engine: Option<Arc<GuardrailEngine>>,
+selector: BindingSelector,
+mut guardrail_ctx: GuardrailContext,
 ) -> Response {
     let access_token = match codex_client.oauth().get_access_token().await {
         Some(t) => t,
@@ -18514,8 +20051,8 @@ async fn responses_create_codex_buffered(
         );
     };
 
-    let response_object = ResponseObject {
-        id: completed.id,
+let mut response_object = ResponseObject {
+id: completed.id,
         object: "response".to_string(),
         created_at: 0,
         status: "completed".to_string(),
@@ -18591,10 +20128,92 @@ async fn responses_create_codex_buffered(
             output_tokens_details: None,
             extra: Default::default(),
         }),
-        extra: Default::default(),
-    };
+ extra: Default::default(),
+};
 
-    if request.store {
+// Post-call on the chat-equivalent of the codex output (F1): the
+// output text is scanned as a chat response; a terminal outcome
+// returns a Responses-shaped error before anything reaches the
+// client. Redaction/replacement effects are written back into the
+// ResponseObject's output text so synthesis and storage see the
+// guarded content.
+if let Some(engine) = guardrail_engine.as_ref() {
+let output_text = response_object
+.output
+.iter()
+.filter_map(|item| match item {
+OutputItem::Message(message) => Some(
+message
+.content
+.iter()
+.filter_map(|part| match part {
+OutputContentPart::OutputText { text, .. } => Some(text.clone()),
+_ => None,
+})
+.collect::<Vec<_>>()
+.join("\n"),
+),
+_ => None,
+})
+.collect::<Vec<_>>()
+.join("\n");
+let mut scan_response = OpenAIResponse {
+id: response_object.id.clone(),
+object: "chat.completion".to_string(),
+created: response_object.created_at,
+model: response_object.model.clone(),
+choices: vec![crate::models::openai::Choice {
+index: 0,
+message: crate::models::openai::Message {
+role: "assistant".to_string(),
+content: serde_json::Value::String(output_text),
+extra: Default::default(),
+},
+finish_reason: Some("stop".to_string()),
+extra: Default::default(),
+}],
+usage: crate::models::openai::Usage::default(),
+extra: Default::default(),
+};
+ let chat_equivalent_request = OpenAIRequest {
+ model: response_object.model.clone(),
+ messages: Vec::new(),
+ stream: false,
+ temperature: None,
+ max_tokens: None,
+ extra: Default::default(),
+ };
+if let Some(error) = responses_run_post_call(
+engine,
+&chat_equivalent_request,
+&mut scan_response,
+&selector,
+&mut guardrail_ctx,
+&trace_id,
+&mut request_guard,
+&active_handle,
+)
+.await
+{
+return error;
+}
+let guarded_text = scan_response
+.choices
+.first()
+.map(|choice| choice.message.content_as_text())
+.unwrap_or_default();
+for item in response_object.output.iter_mut() {
+if let OutputItem::Message(message) = item {
+for part in message.content.iter_mut() {
+if let OutputContentPart::OutputText { text, .. } = part {
+*text = guarded_text.clone();
+}
+}
+}
+}
+}
+
+if request.store {
         let input_items = extract_input_items(&request);
         let stored = response_object_to_stored(
             &response_object,
@@ -18656,7 +20275,44 @@ async fn responses_create_codex_stream(
     owner_id: String,
     active_handle: crate::active_requests::ActiveRequestHandle,
     mut request_guard: RequestCompleteGuard,
+    guardrail_engine: Option<Arc<GuardrailEngine>>,
+    selector: BindingSelector,
+    guardrail_ctx: GuardrailContext,
 ) -> Response {
+    // Post-call inspection requires the assembled response (F1): when
+    // any post-call/tool_call stage is bound (or pre-call left pending
+    // re-injection), fall back to the fully-buffered codex path, which
+    // runs post-call before synthesis and emits the stream from the
+    // guarded response.
+    let post_call_bound = guardrail_engine
+        .as_ref()
+        .is_some_and(|engine| {
+            engine
+                .resolver()
+                .resolve(&selector)
+                .iter()
+                .any(|stage| matches!(stage.phase, StagePhase::PostCall | StagePhase::ToolCall))
+        });
+    if post_call_bound || !guardrail_ctx.is_empty() {
+        let mut buffered_request = request;
+        buffered_request.stream = false;
+        return responses_create_codex_buffered(
+            state,
+            buffered_request,
+            codex_client,
+            envelope,
+            provider_cfg,
+            trace_id,
+            owner_id,
+            active_handle,
+            request_guard,
+            guardrail_engine,
+            selector,
+            guardrail_ctx,
+        )
+        .await;
+    }
+
     let streaming_config = state
         .config
         .read()
@@ -18950,6 +20606,9 @@ async fn responses_create_stream(
     owner_id: String,
     active_handle: crate::active_requests::ActiveRequestHandle,
     mut request_guard: RequestCompleteGuard,
+    guardrail_engine: Option<Arc<GuardrailEngine>>,
+    selector: BindingSelector,
+    mut guardrail_ctx: GuardrailContext,
 ) -> Response {
     let streaming_config = state
         .config
@@ -18959,30 +20618,73 @@ async fn responses_create_stream(
         .clone()
         .unwrap_or_default();
 
-    let result = state
-        .router
-        .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
-        .await;
+    // Post-call inspection needs the assembled response (F1): when any
+    // post-call/tool_call stage is bound (or pre-call left pending
+    // re-injection), force the non-streaming route and emit the stream
+    // from the guarded full response via the synthetic replay arm.
+    let needs_buffering = guardrail_engine
+        .as_ref()
+        .is_some_and(|engine| {
+            engine
+                .resolver()
+                .resolve(&selector)
+                .iter()
+                .any(|stage| matches!(stage.phase, StagePhase::PostCall | StagePhase::ToolCall))
+        })
+        || !guardrail_ctx.is_empty();
 
-    match result {
-        Ok(StreamingResponse::Buffered(chat_response)) => {
-            let synthesis_ctx = ResponsesSynthesisContext {
-                request_model: &request.model,
-                request_instructions: request.instructions.as_deref(),
-                request_temperature: request.temperature,
-                request_top_p: request.top_p,
-                request_tools: &request.tools,
-                request_tool_choice: request.tool_choice.as_ref(),
-                request_metadata: request.metadata.as_ref(),
-                request_store: request.store,
-                request_previous_response_id: request.previous_response_id.as_deref(),
-                request_truncation: request.truncation.as_deref(),
-                request_text: request.text.as_ref(),
-                request_parallel_tool_calls: request.parallel_tool_calls,
-                request_reasoning: request.reasoning.as_ref(),
-            };
+    let result = if needs_buffering {
+        state
+            .router
+            .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+            .await
+            .map(StreamingResponse::Buffered)
+    } else {
+        state
+            .router
+            .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+            .await
+    };
 
-            let response_object = synthesize_responses(&chat_response, &synthesis_ctx);
+ match result {
+ Ok(StreamingResponse::Buffered(mut chat_response)) => {
+ // Post-call on the routed response BEFORE synthesis (F1): a
+ // terminal outcome returns a Responses-shaped error; a Replaced
+ // outcome synthesizes from the replaced response.
+ if let Some(engine) = guardrail_engine.as_ref() {
+ if let Some(error) = responses_run_post_call(
+ engine,
+ &chat_request,
+ &mut chat_response,
+ &selector,
+ &mut guardrail_ctx,
+ &trace_id,
+ &mut request_guard,
+ &active_handle,
+ )
+ .await
+ {
+ return error;
+ }
+ }
+
+ let synthesis_ctx = ResponsesSynthesisContext {
+ request_model: &request.model,
+ request_instructions: request.instructions.as_deref(),
+ request_temperature: request.temperature,
+ request_top_p: request.top_p,
+ request_tools: &request.tools,
+ request_tool_choice: request.tool_choice.as_ref(),
+ request_metadata: request.metadata.as_ref(),
+ request_store: request.store,
+ request_previous_response_id: request.previous_response_id.as_deref(),
+ request_truncation: request.truncation.as_deref(),
+ request_text: request.text.as_ref(),
+ request_parallel_tool_calls: request.parallel_tool_calls,
+ request_reasoning: request.reasoning.as_ref(),
+ };
+
+ let response_object = synthesize_responses(&chat_response, &synthesis_ctx);
 
             if request.store {
                 let input_items = extract_input_items(&request);
@@ -19585,6 +21287,138 @@ reasoning_tokens,
 }
 
 // ---------------------------------------------------------------------
+// Guardrail seam helper tests (guardrail-integration remediation)
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod guardrail_seam_tests {
+    use super::{
+        apply_request_transforms_to_raw_body, apply_transforms_to_json,
+        apply_transforms_to_sse_data, diff_request_text_slots,
+        inject_redaction_notice_into_raw_body, snapshot_request_text_slots,
+    };
+    use crate::models::openai::{Message, OpenAIRequest};
+
+    fn text_request(texts: &[&str]) -> OpenAIRequest {
+        let messages = texts
+            .iter()
+            .map(|text| Message {
+                role: "user".to_string(),
+                content: serde_json::Value::String(text.to_string()),
+                extra: Default::default(),
+            })
+            .collect();
+        OpenAIRequest {
+            model: "gpt-4".to_string(),
+            messages,
+            ..serde_json::from_str::<OpenAIRequest>(r#"{"model":"gpt-4","messages":[]}"#)
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn transform_walk_replaces_exact_matches_only() {
+        let mut body = serde_json::json!({
+            "messages": [{ "role": "user", "content": "a@b.com" }],
+            "metadata": { "note": "a@b.com", "other": "untouched" }
+        });
+        apply_request_transforms_to_raw_body(
+            &mut body,
+            &[("a@b.com".to_string(), "<<PII_EMAIL_1>>".to_string())],
+        );
+        assert_eq!(body["messages"][0]["content"], "<<PII_EMAIL_1>>");
+        assert_eq!(body["metadata"]["note"], "<<PII_EMAIL_1>>");
+        assert_eq!(body["metadata"]["other"], "untouched");
+        assert_eq!(body["messages"][0]["role"], "user");
+
+        // A near-miss (substring, not exact) is left alone.
+        let mut near = serde_json::json!({ "content": "email me at a@b.com" });
+        apply_transforms_to_json(&mut near, &[("a@b.com".to_string(), "X".to_string())]);
+        assert_eq!(near["content"], "email me at a@b.com");
+    }
+
+    #[test]
+    fn transform_walk_leaves_non_string_values_untouched() {
+        let mut body = serde_json::json!({ "n": 42, "b": true, "nil": null });
+        apply_transforms_to_json(&mut body, &[("42".to_string(), "x".to_string())]);
+        assert_eq!(body["n"], 42);
+        assert_eq!(body["b"], true);
+        assert_eq!(body["nil"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn anthropic_notice_prepends_system_string_and_block_forms() {
+        let mut body = serde_json::json!({ "system": "be terse" });
+        inject_redaction_notice_into_raw_body(&mut body, "anthropic", "NOTICE");
+        assert_eq!(body["system"], "NOTICE\n\nbe terse");
+
+        let mut block_body = serde_json::json!({
+            "system": [{ "type": "text", "text": "existing" }]
+        });
+        inject_redaction_notice_into_raw_body(&mut block_body, "anthropic", "NOTICE");
+        assert_eq!(block_body["system"][0]["text"], "NOTICE");
+        assert_eq!(block_body["system"][1]["text"], "existing");
+    }
+
+    #[test]
+    fn gemini_notice_inserts_system_instruction_part() {
+        let mut body = serde_json::json!({ "contents": [] });
+        inject_redaction_notice_into_raw_body(&mut body, "gemini", "NOTICE");
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "NOTICE");
+
+        let mut existing = serde_json::json!({
+            "systemInstruction": { "parts": [{ "text": "old" }] }
+        });
+        inject_redaction_notice_into_raw_body(&mut existing, "gemini", "NOTICE");
+        assert_eq!(existing["systemInstruction"]["parts"][0]["text"], "NOTICE");
+        assert_eq!(existing["systemInstruction"]["parts"][1]["text"], "old");
+    }
+
+    #[test]
+    fn sse_transform_walk_handles_non_json_and_json_frames() {
+        let transforms = vec![("secret".to_string(), "[REDACTED]".to_string())];
+        assert_eq!(
+            apply_transforms_to_sse_data("[DONE]", &transforms),
+            "[DONE]"
+        );
+        let frame = r#"{"delta":{"text":"secret"}}"#;
+        let out = apply_transforms_to_sse_data(frame, &transforms);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["delta"]["text"], "[REDACTED]");
+    }
+
+    #[test]
+    fn text_slot_diff_pairs_changed_slots_positionally() {
+        let before = snapshot_request_text_slots(&text_request(&["one", "two"]));
+        let mut after = text_request(&["one", "<<PII_2>>"]);
+        after.messages[0].content = serde_json::Value::String("one".to_string());
+        let pairs = diff_request_text_slots(&before, &after);
+        assert_eq!(
+            pairs,
+            vec![("two".to_string(), "<<PII_2>>".to_string())]
+        );
+    }
+
+    #[test]
+    fn text_slot_diff_handles_content_part_arrays() {
+        let mut request = text_request(&["placeholder"]);
+        request.messages = vec![Message {
+            role: "user".to_string(),
+            content: serde_json::json!([{ "type": "text", "text": "alpha" }]),
+            extra: Default::default(),
+        }];
+        let before = snapshot_request_text_slots(&request);
+        request.messages[0].content =
+            serde_json::json!([{ "type": "text", "text": "<<PII_ALPHA>>" }]);
+        let pairs = diff_request_text_slots(&before, &request);
+        assert_eq!(
+            pairs,
+            vec![("alpha".to_string(), "<<PII_ALPHA>>".to_string())]
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
 // Gemini front door handler tests (task 9b)
 // ---------------------------------------------------------------------
 
@@ -19814,6 +21648,7 @@ fn abandon_protocol_path_override_wins_over_chat_defaults() {
         outcome_logged: false,
         breaker_skips_recorded: false,
         reasoning_relay: None,
+    suppress_reasoning_content_relay: false,
     });
 
     // Chat default (no override): protocol falls back to "chat" and the

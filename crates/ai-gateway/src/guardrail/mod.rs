@@ -367,37 +367,44 @@ impl GuardrailEngine {
             stages_executed += 1;
             let stage_start = Instant::now();
 
-            // Per-stage observation state driving the single action label.
-            let mut modified = false;
-            let mut errored = false;
-            let mut entity_for_log: Option<String> = None;
-            let mut stage_block: Option<GuardrailBlock> = None;
-            let mut stage_terminal: Option<PreCallOutcome> = None;
+        // Per-stage observation state driving the single action label.
+        let mut modified = false;
+        let mut errored = false;
+        let mut findings_detected = false;
+        let mut entity_for_log: Option<String> = None;
+        let mut stage_block: Option<GuardrailBlock> = None;
+        let mut stage_terminal: Option<PreCallOutcome> = None;
 
-            // Scan every message content field regardless of role (Req 2.5).
-            'fields: for message in request.messages.iter_mut() {
-                let slots = collect_text_slots(&message.content);
-                for (slot, text) in slots {
-                    let clamped = clamp_content(&text, self.max_content_chars);
-                    match evaluate_stage(stage, clamped).await {
-                        StageAnalysis::Timeout => {
-                            errored = true;
-                            stage_terminal = Some(PreCallOutcome::Timeout);
-                            break 'fields;
+        // Scan every message content field regardless of role (Req 2.5).
+        'fields: for message in request.messages.iter_mut() {
+            let slots = collect_text_slots(&message.content);
+            for (slot, text) in slots {
+                match analyze_field(stage, ctx, &text, self.max_content_chars).await {
+                    StageAnalysis::Timeout => {
+                        errored = true;
+                        stage_terminal = Some(PreCallOutcome::Timeout);
+                        break 'fields;
+                    }
+                    StageAnalysis::ServiceFailure => {
+                        errored = true;
+                        stage_terminal = Some(PreCallOutcome::ServiceFailure);
+                        break 'fields;
+                    }
+                    // `fail_open` error/timeout: skip the field but still
+                    // count it as a provider error for the counter (Req 11.6).
+                    StageAnalysis::Skip => {
+                        errored = true;
+                        continue;
+                    }
+                    StageAnalysis::Findings(findings) => {
+                        if !findings.is_empty() {
+                            findings_detected = true;
+                            if entity_for_log.is_none() {
+                                entity_for_log =
+                                    findings.first().map(|f| f.entity_label.clone());
+                            }
                         }
-                        StageAnalysis::ServiceFailure => {
-                            errored = true;
-                            stage_terminal = Some(PreCallOutcome::ServiceFailure);
-                            break 'fields;
-                        }
-                        // `fail_open` error/timeout: skip the field but still
-                        // count it as a provider error for the counter (Req 11.6).
-                        StageAnalysis::Skip => {
-                            errored = true;
-                            continue;
-                        }
-                        StageAnalysis::Findings(findings) => {
-                            match apply_pre_action(stage.action, ctx, &text, &findings) {
+                        match apply_pre_action(stage.action, ctx, &text, &findings) {
                                 FieldEffect::Pass => {}
                                 FieldEffect::Modified(new_text) => {
                                     modified = true;
@@ -418,14 +425,69 @@ impl GuardrailEngine {
                                     break 'fields;
                                 }
                             }
+                    }
+                }
+            }
+            }
+
+            // Legacy completions `prompt` field (`request.extra["prompt"]`):
+            // scan string and array-of-strings/text-parts shapes, with
+            // write-back replacing exactly the scanned string.
+            if stage_block.is_none() && stage_terminal.is_none() {
+                'prompt: for (slot, text) in collect_prompt_slots(request) {
+                    match analyze_field(stage, ctx, &text, self.max_content_chars).await {
+                        StageAnalysis::Timeout => {
+                            errored = true;
+                            stage_terminal = Some(PreCallOutcome::Timeout);
+                            break 'prompt;
+                        }
+                        StageAnalysis::ServiceFailure => {
+                            errored = true;
+                            stage_terminal = Some(PreCallOutcome::ServiceFailure);
+                            break 'prompt;
+                        }
+                        StageAnalysis::Skip => {
+                            errored = true;
+                            continue;
+                        }
+                        StageAnalysis::Findings(findings) => {
+                            if !findings.is_empty() {
+                                findings_detected = true;
+                                if entity_for_log.is_none() {
+                                    entity_for_log =
+                                        findings.first().map(|f| f.entity_label.clone());
+                                }
+                            }
+                            match apply_pre_action(stage.action, ctx, &text, &findings) {
+                                FieldEffect::Pass => {}
+                                FieldEffect::Modified(new_text) => {
+                                    modified = true;
+                                    set_prompt_slot(request, slot, new_text);
+                                }
+                                FieldEffect::Block(entity_label) => {
+                                    entity_for_log = Some(entity_label.clone());
+                                    stage_block = Some(GuardrailBlock {
+                                        pipeline_name: stage.pipeline_name.clone(),
+                                        stage_name: stage.stage_name.clone(),
+                                        entity_label,
+                                        phase: StagePhase::PreCall,
+                                    });
+                                    break 'prompt;
+                                }
+                            }
                         }
                     }
                 }
             }
 
             // Derive the single action label for this stage execution (Req 11.1).
-            let action_label =
-                derive_action_label(stage.action, stage_block.is_some(), errored, modified);
+            let action_label = derive_action_label_with_findings(
+                stage.action,
+                stage_block.is_some(),
+                errored,
+                modified,
+                findings_detected,
+            );
             let latency_ms = duration_ms(stage_start.elapsed());
             self.record_stage_metric(stage, action_label, latency_ms);
             self.log_stage_action(stage, action_label, entity_for_log.as_deref(), trace_id);
@@ -450,13 +512,16 @@ impl GuardrailEngine {
         // window after the generic pre_call stages.
         // ------------------------------------------------------------------
 
-        // --- tool_result phase (inbound tool output, Req 1.x). ---
-        let tool_result_stages: Vec<&ResolvedStage> = stages
-            .iter()
-            .filter(|s| s.phase == StagePhase::ToolResult)
-            .collect();
-        for stage in tool_result_stages {
-            // Req 1.4: `replace_with_policy_message` is invalid here → 400.
+// --- tool_result phase (inbound tool output, Req 1.x). ---
+// A terminal pre_call outcome (block/timeout/service failure) is final:
+// later phases must not weaken or replace it (defense in depth).
+let tool_result_stages: Vec<&ResolvedStage> = stages
+.iter()
+.filter(|s| s.phase == StagePhase::ToolResult)
+.collect();
+if terminal.is_none() {
+for stage in tool_result_stages {
+            // Req 1.4: `replace_with_policy_message` is invalid here â†’ 400.
             // (Also rejected at config validation; runtime defense in depth.)
             if stage.action == PolicyAction::ReplaceWithPolicyMessage {
                 terminal = Some(PreCallOutcome::InvalidAction);
@@ -475,6 +540,7 @@ impl GuardrailEngine {
                     stage,
                     slots,
                     |addr, text| set_request_slot(request, addr, text),
+                    ctx,
                     trace_id,
                 )
                 .await;
@@ -497,15 +563,16 @@ impl GuardrailEngine {
                 // A `replaced` outcome cannot originate from this phase
                 // (rejected above); invalid actions are impossible after
                 // validation.
-                Some(SlotTerminal::Replaced | SlotTerminal::InvalidAction) | None => {}
-            }
-            if terminal.is_some() {
-                break;
-            }
-        }
+Some(SlotTerminal::Replaced | SlotTerminal::InvalidAction) | None => {}
+}
+if terminal.is_some() {
+break;
+}
+}
+}
 
-        // --- tool_call phase, inbound history (Req 3.5). ---
-        if terminal.is_none() {
+// --- tool_call phase, inbound history (Req 3.5). ---
+if terminal.is_none() {
             let tool_call_stages: Vec<&ResolvedStage> = stages
                 .iter()
                 .filter(|s| s.phase == StagePhase::ToolCall)
@@ -519,6 +586,7 @@ impl GuardrailEngine {
                         stage,
                         slots,
                         |addr, text| set_request_slot(request, addr, text),
+                        ctx,
                         trace_id,
                     )
                     .await;
@@ -615,6 +683,7 @@ impl GuardrailEngine {
             let mut modified = false;
             let mut errored = false;
             let mut replaced = false;
+            let mut findings_detected = false;
             let mut entity_for_log: Option<String> = None;
             let mut stage_block: Option<GuardrailBlock> = None;
             let mut stage_terminal: Option<PostCallOutcome> = None;
@@ -626,9 +695,8 @@ impl GuardrailEngine {
                     if !is_assistant(&choice.message) {
                         continue;
                     }
-                    for (_slot, text) in collect_text_slots(&choice.message.content) {
-                        let clamped = clamp_content(&text, self.max_content_chars);
-                        match evaluate_stage(stage, clamped).await {
+            for (_slot, text) in collect_text_slots(&choice.message.content) {
+                match analyze_field(stage, ctx, &text, self.max_content_chars).await {
                             StageAnalysis::Timeout | StageAnalysis::ServiceFailure => {
                                 errored = true;
                                 stage_terminal = Some(PostCallOutcome::ServiceFailure);
@@ -638,12 +706,13 @@ impl GuardrailEngine {
                                 errored = true;
                                 continue;
                             }
-                            StageAnalysis::Findings(f) if f.is_empty() => continue,
-                            StageAnalysis::Findings(f) => {
-                                entity_for_log = f.first().map(|x| x.entity_label.clone());
-                                replaced = true;
-                                break 'scan;
-                            }
+                        StageAnalysis::Findings(f) if f.is_empty() => continue,
+                        StageAnalysis::Findings(f) => {
+                            findings_detected = true;
+                            entity_for_log = f.first().map(|x| x.entity_label.clone());
+                            replaced = true;
+                            break 'scan;
+                        }
                         }
                     }
                 }
@@ -661,10 +730,9 @@ impl GuardrailEngine {
                     if !is_assistant(&choice.message) {
                         continue;
                     }
-                    let slots = collect_text_slots(&choice.message.content);
-                    for (slot, text) in slots {
-                        let clamped = clamp_content(&text, self.max_content_chars);
-                        match evaluate_stage(stage, clamped).await {
+            let slots = collect_text_slots(&choice.message.content);
+            for (slot, text) in slots {
+                match analyze_field(stage, ctx, &text, self.max_content_chars).await {
                             StageAnalysis::Timeout | StageAnalysis::ServiceFailure => {
                                 errored = true;
                                 stage_terminal = Some(PostCallOutcome::ServiceFailure);
@@ -674,8 +742,11 @@ impl GuardrailEngine {
                                 errored = true;
                                 continue;
                             }
-                            StageAnalysis::Findings(findings) => {
-                                match apply_post_action(stage.action, &text, &findings) {
+                StageAnalysis::Findings(findings) => {
+                    if !findings.is_empty() {
+                        findings_detected = true;
+                    }
+                    match apply_post_action(stage.action, &text, &findings) {
                                     FieldEffect::Pass => {}
                                     FieldEffect::Modified(new_text) => {
                                         modified = true;
@@ -710,7 +781,13 @@ impl GuardrailEngine {
             } else if replaced {
                 "replace_with_policy_message"
             } else {
-                derive_action_label(stage.action, false, false, modified)
+                derive_action_label_with_findings(
+                    stage.action,
+                    false,
+                    false,
+                    modified,
+                    findings_detected,
+                )
             };
             let latency_ms = duration_ms(stage_start.elapsed());
             self.record_stage_metric(stage, action_label, latency_ms);
@@ -734,13 +811,15 @@ impl GuardrailEngine {
         // outbound assistant tool_calls (including assembled SSE streams,
         // which reach this method through the buffered post-call window).
         // Action-level blocking happens here: the *action* is the attack
-        // surface even when the final text looks benign.
+        // surface even when the final text looks benign. A terminal outcome
+        // from the post_call loop (block/service failure) is final: this
+        // phase must not run or weaken it.
         // ------------------------------------------------------------------
         let tool_call_stages: Vec<&ResolvedStage> = stages
             .iter()
             .filter(|s| s.phase == StagePhase::ToolCall)
             .collect();
-        for stage in tool_call_stages {
+        for stage in tool_call_stages.into_iter().take(if terminal.is_some() { 0 } else { usize::MAX }) {
             stages_executed += 1;
             let stage_start = Instant::now();
             let slots = collect_tool_call_slots_response(response);
@@ -749,6 +828,7 @@ impl GuardrailEngine {
                     stage,
                     slots,
                     |addr, text| set_response_slot(response, addr, text),
+                    ctx,
                     trace_id,
                 )
                 .await;
@@ -799,9 +879,12 @@ impl GuardrailEngine {
                 .collect::<Vec<&str>>()
                 .join(" ");
 
-            let raw_decision = self
+        let raw_decision = match self.resolver.resolve_refusal_detector(selector) {
+            Some(detector) => detector.detect(&assistant_content, tool_context),
+            None => self
                 .refusal_detector
-                .detect(&assistant_content, tool_context);
+                .detect(&assistant_content, tool_context),
+        };
 
             if failover_enabled {
                 if raw_decision.is_refusal() {
@@ -844,20 +927,7 @@ impl GuardrailEngine {
         // Skipped when refusal-failover will be triggered (handler re-dispatches
         // and re-injects on the finally selected response).
         if terminal.is_none() && !refusal_decision.is_refusal() && !ctx.is_empty() {
-            let has_overflow = ctx.overflow_count() > 0;
-            for choice in response.choices.iter_mut() {
-                let slots = collect_text_slots(&choice.message.content);
-                for (slot, text) in slots {
-                    let restored = if has_overflow {
-                        ctx.reinject_safe(&text)
-                    } else {
-                        ctx.reinject(&text)
-                    };
-                    if restored != text {
-                        set_text_slot(&mut choice.message.content, slot, restored);
-                    }
-                }
-            }
+            reinject_response_content(response, ctx);
         }
 
         self.emit_summary(
@@ -887,20 +957,7 @@ impl GuardrailEngine {
         if ctx.is_empty() {
             return;
         }
-        let has_overflow = ctx.overflow_count() > 0;
-        for choice in response.choices.iter_mut() {
-            let slots = collect_text_slots(&choice.message.content);
-            for (slot, text) in slots {
-                let restored = if has_overflow {
-                    ctx.reinject_safe(&text)
-                } else {
-                    ctx.reinject(&text)
-                };
-                if restored != text {
-                    set_text_slot(&mut choice.message.content, slot, restored);
-                }
-            }
-        }
+        reinject_response_content(response, ctx);
     }
 
     /// Record a single stage execution's counter and latency, best-effort
@@ -1017,6 +1074,105 @@ async fn evaluate_stage(stage: &ResolvedStage, content: &str) -> StageAnalysis {
     }
 }
 
+/// Maximum number of content chunks one field is split into for bounded
+/// inspection of content longer than the per-chunk character cap.
+const MAX_CONTENT_CHUNKS: usize = 16;
+
+/// Character overlap between adjacent chunks so patterns spanning a chunk
+/// boundary are still detected and can be de-duplicated after offset mapping.
+const CHUNK_OVERLAP_CHARS: usize = 256;
+
+/// Analyze one content field for a stage with the per-request scan cache and
+/// complete bounded inspection of over-long content.
+///
+/// Content longer than `max_chars` is split at char boundaries into at most
+/// [`MAX_CONTENT_CHUNKS`] pieces of at most `max_chars` characters each, with
+/// [`CHUNK_OVERLAP_CHARS`] characters of overlap; each chunk is scanned,
+/// returned offsets are shifted back to the original text, and duplicate
+/// findings from the overlap regions are removed by `(label, start, end)`.
+/// Identical `(pipeline, stage, text)` pairs hit the request-scoped cache and
+/// are analyzed once.
+async fn analyze_field(
+    stage: &ResolvedStage,
+    ctx: &mut GuardrailContext,
+    text: &str,
+    max_chars: usize,
+) -> StageAnalysis {
+    if let Some(cached) = ctx.cached_findings(&stage.pipeline_name, &stage.stage_name, text) {
+        return StageAnalysis::Findings(cached.to_vec());
+    }
+
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        let analysis = evaluate_stage(stage, text).await;
+        if let StageAnalysis::Findings(findings) = &analysis {
+            ctx.cache_findings(
+                &stage.pipeline_name,
+                &stage.stage_name,
+                text,
+                findings.clone(),
+            );
+        }
+        return analysis;
+    }
+
+    // Split into at most MAX_CONTENT_CHUNKS pieces of at most max_chars chars.
+    let chunk_chars = max_chars.min(char_count.div_ceil(MAX_CONTENT_CHUNKS).max(1));
+    let mut chunks: Vec<(usize, &str)> = Vec::new();
+    let mut start_char = 0usize;
+    let char_indices = text.char_indices().collect::<Vec<(usize, char)>>();
+    while start_char < char_count {
+        let end_char = (start_char + chunk_chars).min(char_count);
+        let start_byte = char_indices[start_char].0;
+        let end_byte = if end_char < char_count {
+            char_indices[end_char].0
+        } else {
+            text.len()
+        };
+        chunks.push((start_byte, &text[start_byte..end_byte]));
+        if end_char == char_count {
+            break;
+        }
+        // Next chunk starts overlap chars before the current end so patterns
+        // spanning the boundary are detected by at least one chunk.
+        start_char = end_char.saturating_sub(CHUNK_OVERLAP_CHARS).max(start_char + 1);
+    }
+
+    let mut merged: Vec<Finding> = Vec::new();
+    for (base, chunk) in chunks {
+        match evaluate_stage(stage, chunk).await {
+            StageAnalysis::Findings(mut findings) => {
+                for finding in findings.iter_mut() {
+                    finding.start += base;
+                    finding.end += base;
+                }
+                merged.append(&mut findings);
+            }
+            other => return other,
+        }
+    }
+
+    // Dedup by (label, start, end): overlap regions produce identical
+    // adjusted findings from two adjacent chunks.
+    let mut seen = std::collections::HashSet::new();
+    merged.retain(|finding| {
+        seen.insert((
+            finding.entity_label.clone(),
+            finding.start,
+            finding.end,
+        ))
+    });
+    merged.sort_by_key(|f| (f.start, f.end));
+
+    ctx.cache_findings(
+        &stage.pipeline_name,
+        &stage.stage_name,
+        text,
+        merged.clone(),
+    );
+    StageAnalysis::Findings(merged)
+}
+
 /// The effect of applying a stage action to a single content field.
 enum FieldEffect {
     /// No modification (allow, or no findings).
@@ -1071,6 +1227,7 @@ impl GuardrailEngine {
         stage: &ResolvedStage,
         slots: Vec<(SlotAddress, String)>,
         mut write_back: W,
+        ctx: &mut GuardrailContext,
         trace_id: &str,
     ) -> SlotStageRun
     where
@@ -1080,13 +1237,13 @@ impl GuardrailEngine {
         let mut modified = false;
         let mut replaced = false;
         let mut errored = false;
+        let mut findings_detected = false;
         let mut entity_for_log: Option<String> = None;
         let mut block: Option<GuardrailBlock> = None;
         let mut terminal: Option<SlotTerminal> = None;
 
         'slots: for (addr, text) in slots {
-            let clamped = clamp_content(&text, self.max_content_chars);
-            let findings = match evaluate_stage(stage, clamped).await {
+            let findings = match analyze_field(stage, ctx, &text, self.max_content_chars).await {
                 StageAnalysis::Findings(f) => f,
                 StageAnalysis::Timeout => {
                     errored = true;
@@ -1104,9 +1261,16 @@ impl GuardrailEngine {
                 }
             };
 
-            if findings.is_empty() || stage.action == PolicyAction::Allow {
-                continue;
-            }
+        if findings.is_empty() {
+            continue;
+        }
+        findings_detected = true;
+        if entity_for_log.is_none() {
+            entity_for_log = findings.first().map(|f| f.entity_label.clone());
+        }
+        if stage.action == PolicyAction::Allow {
+            continue;
+        }
 
             // Attribute unicode_stego detections for the phase-scoped counter
             // (task 5.2). Content-safe: labels only, never matched text.
@@ -1121,42 +1285,45 @@ impl GuardrailEngine {
                 }
             }
 
-            if entity_for_log.is_none() {
-                entity_for_log = findings.first().map(|f| f.entity_label.clone());
-            }
-
-            let effect = match stage.action {
-                PolicyAction::Allow => FieldEffect::Pass,
-                PolicyAction::Block => FieldEffect::Block(findings[0].entity_label.clone()),
-                // Strip the flagged invisible characters entirely (design
-                // §2.3 `mask` = "strip invisible chars").
-                PolicyAction::Mask => FieldEffect::Modified(redact_literal(&text, &findings, "")),
-                PolicyAction::Redact => FieldEffect::Modified(redact_by_category(&text, &findings)),
-                PolicyAction::ReplaceWithPolicyMessage => {
-                    if phase == StagePhase::ToolCall
-                        && matches!(
-                            addr,
-                            SlotAddress::ToolCall {
-                                field: ToolCallField::Arguments,
-                                ..
-                            }
-                        )
-                    {
-                        // Req 3.4: rewrite the offending call's arguments.
-                        replaced = true;
-                        FieldEffect::Modified(self.policy_message.clone())
-                    } else if phase == StagePhase::ToolCall {
-                        // Name slots sanitize in place; only arguments carry
-                        // the policy message.
-                        FieldEffect::Modified(redact_by_category(&text, &findings))
-                    } else {
-                        // Pre-call/tool_result reject this action; unreachable
-                        // after validation. Treat as invalid.
-                        terminal = Some(SlotTerminal::InvalidAction);
-                        break 'slots;
-                    }
+        let effect = match stage.action {
+            PolicyAction::Allow => FieldEffect::Pass,
+            PolicyAction::Block => FieldEffect::Block(findings[0].entity_label.clone()),
+            // Argument string values mask in place (each matched char â†’ `*`)
+            // so the surrounding JSON stays valid; other surfaces strip the
+            // flagged spans entirely (design Â§2.3 `mask` = "strip invisible
+            // chars").
+            PolicyAction::Mask => {
+                if matches!(addr, SlotAddress::ToolCallArgument { .. }) {
+                    FieldEffect::Modified(mask(text.as_str(), &findings))
+                } else {
+                    FieldEffect::Modified(redact_literal(&text, &findings, ""))
                 }
-            };
+            }
+            PolicyAction::Redact => FieldEffect::Modified(redact_by_category(&text, &findings)),
+            PolicyAction::ReplaceWithPolicyMessage => {
+                let argument_slot = matches!(
+                    addr,
+                    SlotAddress::ToolCall {
+                        field: ToolCallField::Arguments,
+                        ..
+                    } | SlotAddress::ToolCallArgument { .. }
+                );
+                if phase == StagePhase::ToolCall && argument_slot {
+                    // Req 3.4: rewrite the offending call's arguments.
+                    replaced = true;
+                    FieldEffect::Modified(self.policy_message.clone())
+                } else if phase == StagePhase::ToolCall {
+                    // Name slots sanitize in place; only arguments carry
+                    // the policy message.
+                    FieldEffect::Modified(redact_by_category(&text, &findings))
+                } else {
+                    // Pre-call/tool_result reject this action; unreachable
+                    // after validation. Treat as invalid.
+                    terminal = Some(SlotTerminal::InvalidAction);
+                    break 'slots;
+                }
+            }
+        };
 
             match effect {
                 FieldEffect::Pass => {}
@@ -1183,7 +1350,13 @@ impl GuardrailEngine {
         } else if replaced {
             "replace_with_policy_message"
         } else {
-            derive_action_label(stage.action, false, false, modified)
+            derive_action_label_with_findings(
+                stage.action,
+                false,
+                false,
+                modified,
+                findings_detected,
+            )
         };
         let _ = trace_id; // logged by the caller with the phase context
 
@@ -1274,6 +1447,7 @@ fn redact_literal(content: &str, findings: &[Finding], replacement: &str) -> Str
 /// Clamp `content` to at most `max_chars` UTF-8 characters before analysis
 /// (Req 8.1). Returns a prefix slice, so byte offsets in any resulting findings
 /// remain valid within the original (longer) string.
+#[allow(dead_code)] // retained for focused tests of the clamp-only behavior
 fn clamp_content(content: &str, max_chars: usize) -> &str {
     match content.char_indices().nth(max_chars) {
         Some((idx, _)) => &content[..idx],
@@ -1327,6 +1501,67 @@ fn set_text_slot(content: &mut Value, slot: TextSlot, new_text: String) {
     }
 }
 
+/// Collect scannable text from the legacy completions `prompt` field
+/// (`request.extra["prompt"]`): a plain string, an array of strings, or an
+/// array of `{"type":"text","text":...}` parts. Returns the slot address and
+/// the text to scan for each entry.
+fn collect_prompt_slots(request: &OpenAIRequest) -> Vec<(SlotAddress, String)> {
+    let Some(prompt) = request.extra.get("prompt") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match prompt {
+        Value::String(text) => {
+            if !text.is_empty() {
+                out.push((SlotAddress::Prompt { index: None }, text.clone()));
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                let text = match item {
+                    Value::String(text) => Some(text.clone()),
+                    Value::Object(map) => {
+                        map.get("text").and_then(|t| t.as_str()).map(str::to_string)
+                    }
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    if !text.is_empty() {
+                        out.push((SlotAddress::Prompt { index: Some(index) }, text));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Write a transformed string back into the `prompt` slot it was read from.
+fn set_prompt_slot(request: &mut OpenAIRequest, slot: SlotAddress, new_text: String) {
+    let SlotAddress::Prompt { index } = slot else {
+        return;
+    };
+    let Some(prompt) = request.extra.get_mut("prompt") else {
+        return;
+    };
+    match (index, prompt) {
+        (None, Value::String(text)) => *text = new_text,
+        (Some(i), Value::Array(items)) => {
+            if let Some(item) = items.get_mut(i) {
+                match item {
+                    Value::String(text) => *text = new_text,
+                    Value::Object(map) => {
+                        map.insert("text".to_string(), Value::String(new_text));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Indirect-injection defense: slot addressing for tool-result and tool-call
 // traffic inspection (tasks 3.1, 3.2).
@@ -1345,7 +1580,7 @@ enum ToolCallField {
 /// Address of every scannable surface in a request or response, generalizing
 /// [`TextSlot`] so tool-result content and tool-call traffic can be analyzed
 /// and written back with the same engine machinery.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum SlotAddress {
     /// A message content text slot. `index` addresses the inbound request
     /// message; `part` is the array-part index for multi-part content.
@@ -1354,6 +1589,10 @@ enum SlotAddress {
     /// the compact serialization is scanned; write-back replaces the whole
     /// content with the sanitized string (Req 1.6).
     MessageContentJson { index: usize },
+    /// A non-text element of a `role:"tool"` message content array (object,
+    /// array or scalar), scanned via its compact serialization when
+    /// `scan_json` is enabled; write-back replaces exactly that element.
+    MessageContentJsonPart { index: usize, part: usize },
     /// A `tool_calls[call_index].function` field. For inbound requests
     /// `choice_index` is `None` and `msg_index` addresses `request.messages`;
     /// for responses `choice_index` is `Some(choice_idx)` and `msg_index`
@@ -1364,6 +1603,21 @@ enum SlotAddress {
         call_index: usize,
         field: ToolCallField,
     },
+    /// One string value inside a `tool_calls[call_index].function.arguments`
+    /// JSON tree, addressed by its path (object keys and array indices as
+    /// strings). Scanning and transformation are structure-aware so the
+    /// arguments always remain valid JSON.
+    ToolCallArgument {
+        msg_index: usize,
+        choice_index: Option<usize>,
+        call_index: usize,
+        path: Vec<String>,
+    },
+    /// The legacy completions `prompt` field (`request.extra["prompt"]`),
+    /// either a plain string or the `index`th element of an array of
+    /// strings/`{"type":"text"}` parts. Write-back replaces exactly that
+    /// string.
+    Prompt { index: Option<usize> },
 }
 
 /// Collect `role:"tool"` content slots: string content, `{"type":"text"}`
@@ -1379,21 +1633,39 @@ fn collect_tool_result_slots(messages: &[Message], scan_json: bool) -> Vec<(Slot
             Value::String(s) => {
                 slots.push((SlotAddress::MessageContent { index, part: None }, s.clone()));
             }
-            Value::Array(parts) => {
-                for (i, part) in parts.iter().enumerate() {
-                    if part.get("type").and_then(|t| t.as_str()) == Some("text") {
-                        if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                            slots.push((
-                                SlotAddress::MessageContent {
-                                    index,
-                                    part: Some(i),
-                                },
-                                text.to_string(),
-                            ));
-                        }
+        Value::Array(parts) => {
+            for (i, part) in parts.iter().enumerate() {
+                if part.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                        slots.push((
+                            SlotAddress::MessageContent {
+                                index,
+                                part: Some(i),
+                            },
+                            text.to_string(),
+                        ));
                     }
+                } else if matches!(part, Value::String(_)) {
+                    if let Value::String(text) = part {
+                        slots.push((
+                            SlotAddress::MessageContent {
+                                index,
+                                part: Some(i),
+                            },
+                            text.clone(),
+                        ));
+                    }
+                } else if scan_json {
+                    // Arrays of ordinary objects were previously invisible to
+                    // every stage: scan each element via its compact
+                    // serialization (Req 1.6).
+                    slots.push((
+                        SlotAddress::MessageContentJsonPart { index, part: i },
+                        part.to_string(),
+                    ));
                 }
             }
+        }
             // JSON-object (and scalar) tool results were previously invisible
             // to every stage: serialize compactly and scan (Req 1.6).
             other @ (Value::Object(_) | Value::Number(_) | Value::Bool(_)) => {
@@ -1405,16 +1677,6 @@ fn collect_tool_result_slots(messages: &[Message], scan_json: bool) -> Vec<(Slot
         }
     }
     slots
-}
-
-/// Normalize a `function.arguments` value into the text to scan: valid JSON is
-/// re-serialized compactly (deterministic offsets, valid-JSON round-trip);
-/// anything else is scanned raw (Req 3.5 raw-string fallback).
-fn arguments_scan_text(raw: &str) -> String {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(parsed) => parsed.to_string(),
-        Err(_) => raw.to_string(),
-    }
 }
 
 /// Extract `(name, arguments)` slots from one `tool_calls` array value.
@@ -1442,19 +1704,123 @@ fn tool_call_slots_from_value(
                 name.to_string(),
             ));
         }
-        if let Some(args) = function.get("arguments").and_then(|a| a.as_str()) {
-            slots.push((
+    if let Some(args) = function.get("arguments").and_then(|a| a.as_str()) {
+        match serde_json::from_str::<Value>(args) {
+            // Structure-aware granularity (Req 3.5): one slot per string
+            // value in the JSON tree, so mask/redact never corrupt the JSON.
+            Ok(parsed) => {
+                let mut paths = Vec::new();
+                collect_argument_string_paths(&parsed, &mut Vec::new(), &mut paths);
+                for path in paths {
+                    let value = argument_string_at_path(&parsed, &path)
+                        .unwrap_or_default()
+                        .to_string();
+                    slots.push((
+                        SlotAddress::ToolCallArgument {
+                            msg_index,
+                            choice_index,
+                            call_index,
+                            path,
+                        },
+                        value,
+                    ));
+                }
+            }
+            // Malformed arguments: scan raw; transformation falls back to raw
+            // text replacement (the input was already malformed).
+            Err(_) => slots.push((
                 SlotAddress::ToolCall {
                     msg_index,
                     choice_index,
                     call_index,
                     field: ToolCallField::Arguments,
                 },
-                arguments_scan_text(args),
-            ));
+                args.to_string(),
+            )),
         }
     }
+    }
     slots
+}
+
+/// Collect the paths of every string value in a JSON tree (Req 3.5).
+fn collect_argument_string_paths(
+    value: &Value,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<Vec<String>>,
+) {
+    match value {
+        Value::String(_) => out.push(prefix.clone()),
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                prefix.push(index.to_string());
+                collect_argument_string_paths(item, prefix, out);
+                prefix.pop();
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map.iter() {
+                prefix.push(key.clone());
+                collect_argument_string_paths(item, prefix, out);
+                prefix.pop();
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Read the string value at a JSON path, returning `None` when the path does
+/// not address a string.
+fn argument_string_at_path<'a>(value: &'a Value, path: &[String]) -> Option<&'a str> {
+    let mut current = value;
+    for segment in path {
+        current = match current {
+            Value::Object(map) => map.get(segment)?,
+            Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    current.as_str()
+}
+
+/// Set the string value at a JSON path, inserting missing containers so a
+/// write-back always succeeds for paths produced by the collector.
+fn set_argument_string_at_path(value: &mut Value, path: &[String], new_text: String) {
+    let Some((first, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        // `first` is the final key/index on the current container.
+        match value {
+            Value::Array(items) => {
+                if let Ok(index) = first.parse::<usize>() {
+                    if let Some(item) = items.get_mut(index) {
+                        *item = Value::String(new_text);
+                    }
+                }
+            }
+            Value::Object(map) => {
+                map.insert(first.clone(), Value::String(new_text));
+            }
+            _ => {}
+        }
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            if let Ok(index) = first.parse::<usize>() {
+                if let Some(item) = items.get_mut(index) {
+                    set_argument_string_at_path(item, rest, new_text);
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(item) = map.get_mut(first) {
+                set_argument_string_at_path(item, rest, new_text);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Collect inbound assistant-history `tool_calls` slots from a request
@@ -1530,6 +1896,15 @@ fn set_request_slot(request: &mut OpenAIRequest, addr: SlotAddress, new_text: St
                 message.content = Value::String(new_text);
             }
         }
+        SlotAddress::MessageContentJsonPart { index, part } => {
+            if let Some(message) = request.messages.get_mut(index) {
+                if let Some(parts) = message.content.as_array_mut() {
+                    if let Some(element) = parts.get_mut(part) {
+                        *element = Value::String(new_text);
+                    }
+                }
+            }
+        }
         SlotAddress::ToolCall {
             msg_index,
             choice_index: None,
@@ -1544,7 +1919,51 @@ fn set_request_slot(request: &mut OpenAIRequest, addr: SlotAddress, new_text: St
             choice_index: Some(_),
             ..
         } => {}
-    }
+ SlotAddress::ToolCallArgument {
+ msg_index,
+ choice_index: None,
+ call_index,
+ path,
+ } => {
+ if let Some(message) = request.messages.get_mut(msg_index) {
+ set_tool_call_argument_path(&mut message.extra, call_index, &path, new_text);
+ }
+ }
+ SlotAddress::ToolCallArgument {
+ choice_index: Some(_),
+ ..
+ } => {}
+ SlotAddress::Prompt { .. } => set_prompt_slot(request, addr, new_text),
+ }
+}
+
+/// Write `new_text` into the string value at `path` inside a tool call's
+/// `function.arguments`, re-serializing compactly so the arguments stay
+/// valid JSON. Malformed arguments are left untouched by this writer.
+fn set_tool_call_argument_path(
+    message_extra: &mut serde_json::Map<String, Value>,
+    call_index: usize,
+    path: &[String],
+    new_text: String,
+) {
+    let Some(tool_calls) = message_extra.get_mut("tool_calls") else {
+        return;
+    };
+    let Some(call) = tool_calls.get_mut(call_index) else {
+        return;
+    };
+    let Some(function) = call.get_mut("function").and_then(|f| f.as_object_mut()) else {
+        return;
+    };
+    let Some(raw) = function.get("arguments").and_then(|a| a.as_str()) else {
+        return;
+    };
+    let raw = raw.to_string();
+    let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    set_argument_string_at_path(&mut parsed, path, new_text);
+    function.insert("arguments".to_string(), Value::String(parsed.to_string()));
 }
 
 /// Write a modified slot back into an outbound response (tool-call slots only;
@@ -1561,8 +1980,123 @@ fn set_response_slot(response: &mut OpenAIResponse, addr: SlotAddress, new_text:
                 set_tool_call_field(&mut choice.message.extra, call_index, field, new_text);
             }
         }
+        SlotAddress::ToolCallArgument {
+            msg_index,
+            choice_index: Some(_),
+            call_index,
+            path,
+        } => {
+            if let Some(choice) = response.choices.get_mut(msg_index) {
+                set_tool_call_argument_path(&mut choice.message.extra, call_index, &path, new_text);
+            }
+        }
         _ => {}
     }
+}
+
+/// Restore PII placeholders on assistant content and tool-call argument
+/// string values (Req 4.2, 9.5). Only assistant choices are reinjected â€”
+/// the scanning side filters the same way (Req 3.5).
+fn reinject_response_content(response: &mut OpenAIResponse, ctx: &GuardrailContext) {
+    let has_overflow = ctx.overflow_count() > 0;
+    for choice in response.choices.iter_mut() {
+        if !is_assistant(&choice.message) {
+            continue;
+        }
+        let slots = collect_text_slots(&choice.message.content);
+        for (slot, text) in slots {
+            let restored = if has_overflow {
+                ctx.reinject_safe(&text)
+            } else {
+                ctx.reinject(&text)
+            };
+            if restored != text {
+                set_text_slot(&mut choice.message.content, slot, restored);
+            }
+        }
+    }
+    reinject_tool_call_arguments(response, ctx);
+}
+
+/// Restore PII placeholders inside response `tool_calls[].function.arguments`
+/// (Req 4.2, 9.5): parse the arguments as JSON and replace placeholders in
+/// every string value (nested objects/arrays included), re-serializing
+/// compactly so the arguments stay valid JSON. Malformed (non-JSON) arguments
+/// get a raw string replacement.
+fn reinject_tool_call_arguments(response: &mut OpenAIResponse, ctx: &GuardrailContext) {
+    let has_overflow = ctx.overflow_count() > 0;
+    for choice in response.choices.iter_mut() {
+        if !is_assistant(&choice.message) {
+            continue;
+        }
+        let Some(tool_calls) = choice.message.extra.get_mut("tool_calls") else {
+            continue;
+        };
+        let Some(calls) = tool_calls.as_array_mut() else {
+            continue;
+        };
+        for call in calls.iter_mut() {
+            let Some(function) = call.get_mut("function").and_then(|f| f.as_object_mut()) else {
+                continue;
+            };
+            let Some(raw) = function.get("arguments").and_then(|a| a.as_str()) else {
+                continue;
+            };
+            let raw = raw.to_string();
+            let restored = match serde_json::from_str::<Value>(&raw) {
+                Ok(mut parsed) => {
+                    if reinject_value_strings(&mut parsed, ctx, has_overflow) {
+                        Value::String(parsed.to_string())
+                    } else {
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    let restored = if has_overflow {
+                        ctx.reinject_safe(&raw)
+                    } else {
+                        ctx.reinject(&raw)
+                    };
+                    if restored == raw {
+                        continue;
+                    }
+                    Value::String(restored)
+                }
+            };
+            function.insert("arguments".to_string(), restored);
+        }
+    }
+}
+
+/// Replace placeholders inside every string value of a parsed JSON tree.
+/// Returns `true` when any value changed.
+fn reinject_value_strings(value: &mut Value, ctx: &GuardrailContext, has_overflow: bool) -> bool {
+    let mut changed = false;
+    match value {
+        Value::String(text) => {
+            let restored = if has_overflow {
+                ctx.reinject_safe(text)
+            } else {
+                ctx.reinject(text)
+            };
+            if restored != *text {
+                *text = restored;
+                changed = true;
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                changed |= reinject_value_strings(item, ctx, has_overflow);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                changed |= reinject_value_strings(item, ctx, has_overflow);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    changed
 }
 
 /// Replace each in-bounds finding span with `[REDACTED:<CATEGORY>]`, where the
@@ -1606,10 +2140,11 @@ fn duration_ms(elapsed: std::time::Duration) -> f64 {
 /// Precedence: a provider error/timeout is reported as `error` (Req 11.6); a
 /// halting `block` as `block`; otherwise, if the stage's configured action
 /// actually modified content, the action's own label (`redact`/`mask`); when
-/// nothing was enforced the stage is a `pass`. `allow` never modifies content,
-/// so it maps to `pass`. This helper covers the pre-call action set and the
-/// per-field post-call actions; `replace_with_policy_message` is labeled by the
-/// post-call caller directly.
+/// nothing was enforced the stage is a `pass`. An `allow` stage that still
+/// produced findings records `allow` (monitor mode evidence, Req 11.1); with
+/// no findings it maps to `pass`. This helper covers the pre-call action set
+/// and the per-field post-call actions; `replace_with_policy_message` is
+/// labeled by the post-call caller directly.
 fn derive_action_label(
     action: PolicyAction,
     blocked: bool,
@@ -1634,9 +2169,25 @@ fn derive_action_label(
     }
 }
 
+/// Variant of [`derive_action_label`] for monitor (`allow`) stages: findings
+/// were detected but the policy action is `allow`, so the evidence is recorded
+/// under the `allow` label instead of `pass` (Req 11.1).
+fn derive_action_label_with_findings(
+    action: PolicyAction,
+    blocked: bool,
+    errored: bool,
+    modified: bool,
+    findings_detected: bool,
+) -> &'static str {
+    if !blocked && !errored && findings_detected && action == PolicyAction::Allow {
+        return "allow";
+    }
+    derive_action_label(action, blocked, errored, modified)
+}
+
 #[cfg(test)]
 mod engine_tests {
-    //! Task 10.1 — core engine behavior with stub providers.
+    //! Task 10.1 â€” core engine behavior with stub providers.
 
     use super::*;
     use crate::guardrail::config::{
@@ -1708,18 +2259,24 @@ mod engine_tests {
         }
     }
 
-    /// Records the char count of the content it received.
-    struct Recording(Arc<AtomicUsize>);
-    #[async_trait::async_trait]
-    impl GuardrailProvider for Recording {
-        async fn analyze(&self, content: &str) -> Result<Vec<Finding>, GuardrailProviderError> {
-            self.0.store(content.chars().count(), Ordering::SeqCst);
-            Ok(vec![])
-        }
-        fn provider_type(&self) -> &'static str {
-            "regex"
-        }
+/// Accumulates the total char count of all content it received, plus the
+/// largest single chunk (to bound per-chunk size).
+struct Recording {
+    total: Arc<AtomicUsize>,
+    max_chunk: Arc<AtomicUsize>,
+}
+#[async_trait::async_trait]
+impl GuardrailProvider for Recording {
+    async fn analyze(&self, content: &str) -> Result<Vec<Finding>, GuardrailProviderError> {
+        let chars = content.chars().count();
+        self.total.fetch_add(chars, Ordering::SeqCst);
+        self.max_chunk.fetch_max(chars, Ordering::SeqCst);
+        Ok(vec![])
     }
+    fn provider_type(&self) -> &'static str {
+        "regex"
+    }
+}
 
     // --- Builders ---------------------------------------------------------
 
@@ -1803,15 +2360,17 @@ mod engine_tests {
         resp.choices[0].message.content_as_text()
     }
 
-    /// Default ToolContext for tests: no tools involved, no refusal signal.
-    fn no_tool_ctx() -> ToolContext {
-        ToolContext {
-            tool_use_allowed: false,
-            tools_provided: false,
-            finish_reason_is_tool_call: false,
-            has_tool_calls: false,
-        }
+/// Default ToolContext for tests: no tools involved, no refusal signal.
+fn no_tool_ctx() -> ToolContext {
+    ToolContext {
+        tool_use_allowed: false,
+        tools_provided: false,
+        finish_reason_is_tool_call: false,
+        has_tool_calls: false,
+        tool_use_required: false,
+        tool_results_in_history: false,
     }
+}
 
     // --- Tests ------------------------------------------------------------
 
@@ -2067,24 +2626,32 @@ mod engine_tests {
         assert_eq!(req.messages.len(), 1);
     }
 
-    #[tokio::test]
-    async fn content_is_clamped_before_analysis() {
-        let seen = Arc::new(AtomicUsize::new(0));
-        let engine = make_engine(
-            Arc::new(Recording(seen.clone())),
-            FailurePolicy::FailClose,
-            vec![stage("s", StagePhase::PreCall, PolicyAction::Allow)],
-        );
-        // Content longer than the clamp.
-        let long = "a".repeat(DEFAULT_MAX_CONTENT_CHARS + 50);
-        let mut req = user_request(&long);
-        let mut ctx = GuardrailContext::new();
-        let _ = engine
-            .run_pre_call(&mut req, &BindingSelector::default(), &mut ctx, "t")
-            .await;
+#[tokio::test]
+async fn content_beyond_cap_is_fully_inspected_in_bounded_chunks() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let max_chunk = Arc::new(AtomicUsize::new(0));
+    let engine = make_engine(
+        Arc::new(Recording {
+            total: Arc::clone(&seen),
+            max_chunk: Arc::clone(&max_chunk),
+        }),
+        FailurePolicy::FailClose,
+        vec![stage("s", StagePhase::PreCall, PolicyAction::Allow)],
+    );
+    // Content longer than the per-chunk cap.
+    let long = "a".repeat(DEFAULT_MAX_CONTENT_CHARS + 50);
+    let mut req = user_request(&long);
+    let mut ctx = GuardrailContext::new();
+    let _ = engine
+        .run_pre_call(&mut req, &BindingSelector::default(), &mut ctx, "t")
+        .await;
 
-        assert_eq!(seen.load(Ordering::SeqCst), DEFAULT_MAX_CONTENT_CHARS);
-    }
+    // Every character is inspected (overlap re-scans add a bounded margin),
+    // and no single chunk exceeds the cap.
+    let total = seen.load(Ordering::SeqCst);
+    assert!(total >= DEFAULT_MAX_CONTENT_CHARS + 50);
+    assert!(max_chunk.load(Ordering::SeqCst) <= DEFAULT_MAX_CONTENT_CHARS);
+}
 
     #[tokio::test]
     async fn scans_multi_part_text_array_and_all_roles() {
@@ -2566,32 +3133,45 @@ mod engine_tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        #[test]
-        fn prop18_content_clamped(len in 0usize..300, max in 1usize..100) {
-            let seen = Arc::new(AtomicUsize::new(0));
-            let mut engine = make_engine(
-                Arc::new(Recording(seen.clone())),
-                FailurePolicy::FailClose,
-                vec![stage("s", StagePhase::PreCall, PolicyAction::Allow)],
-            );
-            engine.set_max_content_chars(max);
+#[test]
+fn prop18_content_clamped(len in 0usize..300, max in 1usize..100) {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let max_chunk = Arc::new(AtomicUsize::new(0));
+    let mut engine = make_engine(
+        Arc::new(Recording {
+            total: Arc::clone(&seen),
+            max_chunk: Arc::clone(&max_chunk),
+        }),
+        FailurePolicy::FailClose,
+        vec![stage("s", StagePhase::PreCall, PolicyAction::Allow)],
+    );
+    engine.set_max_content_chars(max);
 
-            let content = "a".repeat(len);
-            let mut req = user_request(&content);
-            let mut ctx = GuardrailContext::new();
-            rt().block_on(engine.run_pre_call(
-                &mut req,
-                &BindingSelector::default(),
-                &mut ctx,
-                "t",
-            ));
+    let content = "a".repeat(len);
+    let mut req = user_request(&content);
+    let mut ctx = GuardrailContext::new();
+    rt().block_on(engine.run_pre_call(
+        &mut req,
+        &BindingSelector::default(),
+        &mut ctx,
+        "t",
+    ));
 
-            prop_assert_eq!(seen.load(Ordering::SeqCst), len.min(max));
-        }
+    // Small content is scanned in one shot with no chunking overhead.
+    if len <= max {
+        prop_assert_eq!(seen.load(Ordering::SeqCst), len);
+    } else {
+        // Over-long content is fully inspected: total scanned chars cover
+        // the whole content (overlap adds a bounded margin), and no chunk
+        // exceeds the configured cap.
+        prop_assert!(seen.load(Ordering::SeqCst) >= len);
     }
+    prop_assert!(max_chunk.load(Ordering::SeqCst) <= max);
+}
+}
 
     // -----------------------------------------------------------------
-    // 10.7 — Feature: guardrail-pipelines, Property 20: In-order execution and
+    // 10.7 â€” Feature: guardrail-pipelines, Property 20: In-order execution and
     //        continuation for non-halting actions
     // **Validates: Requirements 9.1, 9.3**
     // -----------------------------------------------------------------
@@ -3390,19 +3970,1077 @@ mod engine_tests {
             PreCallOutcome::Proceed
         );
 
-        // INFO path: a block enforcement still halts without a metrics handle.
-        let block_engine = make_engine(
-            Arc::new(WholeMatch("KEY")),
-            FailurePolicy::FailClose,
-            vec![stage("secret", StagePhase::PreCall, PolicyAction::Block)],
+    // INFO path: a block enforcement still halts without a metrics handle.
+    let block_engine = make_engine(
+        Arc::new(WholeMatch("KEY")),
+        FailurePolicy::FailClose,
+        vec![stage("secret", StagePhase::PreCall, PolicyAction::Block)],
+    );
+    let mut req2 = user_request("my key");
+    let mut ctx2 = GuardrailContext::new();
+    assert!(matches!(
+        block_engine
+            .run_pre_call(&mut req2, &BindingSelector::default(), &mut ctx2, "t")
+            .await,
+        PreCallOutcome::Block(_)
+    ));
+}
+
+// -----------------------------------------------------------------
+// F5 / F16: terminal Block outcomes are never weakened by later phases
+// -----------------------------------------------------------------
+
+/// Counts provider invocations.
+struct CountingProvider {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl GuardrailProvider for CountingProvider {
+    async fn analyze(&self, _content: &str) -> Result<Vec<Finding>, GuardrailProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![])
+    }
+    fn provider_type(&self) -> &'static str {
+        "regex"
+    }
+}
+
+/// F5: a post_call Block must survive a later tool_call replace stage.
+#[tokio::test]
+async fn f5_post_call_block_not_reversed_by_tool_call_replace() {
+    let engine = make_engine_multi(vec![
+        StageSpec {
+            provider: Arc::new(Substr("BAD", "BANNED")),
+            action: PolicyAction::Block,
+            phase: StagePhase::PostCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+        StageSpec {
+            provider: Arc::new(Substr("inject", "STEGO")),
+            action: PolicyAction::ReplaceWithPolicyMessage,
+            phase: StagePhase::ToolCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+    ]);
+    let mut response = assistant_response("this is BAD content");
+    response.choices[0].message.extra.insert(
+        "tool_calls".to_string(),
+        serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "do", "arguments": "{\"cmd\":\"inject\"}" }
+        }]),
+    );
+    let mut ctx = GuardrailContext::new();
+    let (outcome, refusal) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+    assert!(matches!(outcome, PostCallOutcome::Block(_)));
+    assert_eq!(refusal, RefusalDecision::NotRefusal);
+    // The blocked content was not replaced by the policy message.
+    assert_eq!(assistant_text(&response), "this is BAD content");
+}
+
+/// F5: no tool-call provider executes after a post_call Block.
+#[tokio::test]
+async fn f5_no_tool_call_provider_execution_after_block() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = make_engine_multi(vec![
+        StageSpec {
+            provider: Arc::new(Substr("BAD", "BANNED")),
+            action: PolicyAction::Block,
+            phase: StagePhase::PostCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+        StageSpec {
+            provider: Arc::new(CountingProvider {
+                calls: Arc::clone(&calls),
+            }),
+            action: PolicyAction::Mask,
+            phase: StagePhase::ToolCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+    ]);
+    let mut response = assistant_response("BAD");
+    response.choices[0].message.extra.insert(
+        "tool_calls".to_string(),
+        serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "do", "arguments": "{\"cmd\":\"x\"}" }
+        }]),
+    );
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+    assert!(matches!(outcome, PostCallOutcome::Block(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// F16: a pre-call Block survives a later tool_result stage that errors.
+#[tokio::test]
+async fn f16_pre_call_block_survives_tool_result_error() {
+    let engine = make_engine_multi(vec![
+        StageSpec {
+            provider: Arc::new(Substr("BAD", "BANNED")),
+            action: PolicyAction::Block,
+            phase: StagePhase::PreCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+        StageSpec {
+            provider: Arc::new(Failing),
+            action: PolicyAction::Mask,
+            phase: StagePhase::ToolResult,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+    ]);
+    let mut request = user_request("BAD");
+    request.messages.push(Message {
+        role: "tool".to_string(),
+        content: Value::String("tool output".to_string()),
+        extra: serde_json::Map::new(),
+    });
+    let mut ctx = GuardrailContext::new();
+    let outcome = engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    assert!(matches!(outcome, PreCallOutcome::Block(_)));
+}
+
+/// F16: no tool_result provider executes after a pre-call Block.
+#[tokio::test]
+async fn f16_no_tool_result_provider_execution_after_block() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = make_engine_multi(vec![
+        StageSpec {
+            provider: Arc::new(Substr("BAD", "BANNED")),
+            action: PolicyAction::Block,
+            phase: StagePhase::PreCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+        StageSpec {
+            provider: Arc::new(CountingProvider {
+                calls: Arc::clone(&calls),
+            }),
+            action: PolicyAction::Mask,
+            phase: StagePhase::ToolResult,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+    ]);
+    let mut request = user_request("BAD");
+    request.messages.push(Message {
+        role: "tool".to_string(),
+        content: Value::String("tool output".to_string()),
+        extra: serde_json::Map::new(),
+    });
+    let mut ctx = GuardrailContext::new();
+    let outcome = engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    assert!(matches!(outcome, PreCallOutcome::Block(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+// -----------------------------------------------------------------
+// F6 / F31: PII re-injection covers tool-call arguments, assistant only
+// -----------------------------------------------------------------
+
+/// F6: placeholders inside response tool-call arguments are restored.
+#[tokio::test]
+async fn f6_reinjection_restores_tool_call_arguments() {
+    let engine = make_engine(
+        Arc::new(Substr("john@example.com", "EMAIL")),
+        FailurePolicy::FailClose,
+        vec![stage("pii", StagePhase::PreCall, PolicyAction::Redact)],
+    );
+    let mut request = user_request("contact john@example.com now");
+    let mut ctx = GuardrailContext::new();
+    assert_eq!(
+        engine
+            .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+            .await,
+        PreCallOutcome::Proceed
+    );
+    let placeholder = match &request.messages[0].content {
+        Value::String(s) => s.clone(),
+        _ => unreachable!(),
+    };
+    assert!(placeholder.contains("<<PII_EMAIL_1>>"));
+
+    let mut response = assistant_response("done");
+    response.choices[0].message.extra.insert(
+        "tool_calls".to_string(),
+        serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "send",
+                "arguments": "{\"to\":\"<<PII_EMAIL_1>>\",\"nested\":{\"x\":\"<<PII_EMAIL_1>>\"},\"list\":[\"<<PII_EMAIL_1>>\"]}"
+            }
+        }]),
+    );
+    engine.reinject_response(&mut response, &ctx);
+    let args = response.choices[0]
+        .message
+        .extra
+        .get("tool_calls")
+        .and_then(|t| t.as_array())
+        .and_then(|t| t.first())
+        .and_then(|c| c.get("function"))
+        .and_then(|f| f.get("arguments"))
+        .and_then(|a| a.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let parsed: Value = serde_json::from_str(&args).expect("arguments stay valid JSON");
+    assert_eq!(parsed["to"], "john@example.com");
+    assert_eq!(parsed["nested"]["x"], "john@example.com");
+    assert_eq!(parsed["list"][0], "john@example.com");
+}
+
+/// F6: malformed arguments get raw placeholder replacement.
+#[tokio::test]
+async fn f6_reinjection_raw_replaces_malformed_arguments() {
+    let engine = make_engine(
+        Arc::new(Substr("john@example.com", "EMAIL")),
+        FailurePolicy::FailClose,
+        vec![stage("pii", StagePhase::PreCall, PolicyAction::Redact)],
+    );
+    let mut request = user_request("contact john@example.com now");
+    let mut ctx = GuardrailContext::new();
+    engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+
+    let mut response = assistant_response("done");
+    response.choices[0].message.extra.insert(
+        "tool_calls".to_string(),
+        serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "send", "arguments": "not json <<PII_EMAIL_1>> tail" }
+        }]),
+    );
+    engine.reinject_response(&mut response, &ctx);
+    let args = response.choices[0]
+        .message
+        .extra
+        .get("tool_calls")
+        .and_then(|t| t.as_array())
+        .and_then(|t| t.first())
+        .and_then(|c| c.get("function"))
+        .and_then(|f| f.get("arguments"))
+        .and_then(|a| a.as_str())
+        .unwrap_or_default();
+    assert_eq!(args, "not json john@example.com tail");
+}
+
+/// F31: non-assistant choices are left unmodified by re-injection.
+#[tokio::test]
+async fn f31_reinjection_skips_non_assistant_choices() {
+    let engine = make_engine(
+        Arc::new(Substr("john@example.com", "EMAIL")),
+        FailurePolicy::FailClose,
+        vec![stage("pii", StagePhase::PreCall, PolicyAction::Redact)],
+    );
+    let mut request = user_request("contact john@example.com now");
+    let mut ctx = GuardrailContext::new();
+    engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+
+    let mut response = assistant_response("ok");
+    response.choices.push(Choice {
+        index: 1,
+        message: Message {
+            role: "user".to_string(),
+            content: Value::String("keep <<PII_EMAIL_1>>".to_string()),
+            extra: serde_json::Map::new(),
+        },
+        finish_reason: Some("stop".to_string()),
+        extra: serde_json::Map::new(),
+    });
+    engine.reinject_response(&mut response, &ctx);
+    assert_eq!(
+        response.choices[1].message.content_as_text(),
+        "keep <<PII_EMAIL_1>>"
+    );
+}
+
+// -----------------------------------------------------------------
+// F8: transformations tolerate non-char-boundary offsets
+// -----------------------------------------------------------------
+
+/// F8: findings inside multibyte characters are skipped, never panic.
+#[test]
+fn f8_non_boundary_offsets_are_skipped_without_corruption() {
+        let content = "a\u{65E5}b\u{672C}c";
+    for offset in 0..content.len() {
+        if content.is_char_boundary(offset) {
+            continue;
+        }
+        let findings = vec![Finding {
+            entity_label: "X".to_string(),
+            start: offset,
+            end: offset + 1,
+            matched_text: None,
+            score: None,
+        }];
+        // redact_literal and redact_by_category must neither panic nor
+        // corrupt the surrounding text.
+        let literal = redact_literal(content, &findings, "[R]");
+        assert_eq!(literal, content, "offset {offset}");
+        let category = redact_by_category(content, &findings);
+        assert_eq!(category, content, "offset {offset}");
+        // pii::mask is char-aware: a masked char becomes a single `*`,
+        // preserving UTF-8 validity.
+        let masked = mask(content, &findings);
+        let expected = if offset < 4 { "a*b\u{672C}c" } else { "a\u{65E5}b*c" };
+        assert_eq!(masked, expected, "offset {offset}");
+    }
+}
+
+// -----------------------------------------------------------------
+// F13: monitor (allow) stages record detection evidence
+// -----------------------------------------------------------------
+
+/// F13: allow stage with findings records the `allow` label; without
+/// findings it stays `pass`; the request proceeds either way.
+#[tokio::test]
+async fn f13_allow_stage_with_findings_records_allow_label() {
+    let metrics = Arc::new(crate::metrics::Metrics::new());
+    let engine = make_engine_with_metrics(
+        Arc::new(Substr("BAD", "BANNED")),
+        FailurePolicy::FailClose,
+        vec![stage("monitor", StagePhase::PreCall, PolicyAction::Allow)],
+        Arc::clone(&metrics),
+    );
+    let mut request = user_request("some BAD text");
+    let mut ctx = GuardrailContext::new();
+    let outcome = engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    assert_eq!(outcome, PreCallOutcome::Proceed);
+    assert_eq!(request.messages[0].content_as_text(), "some BAD text");
+
+    let mut out = String::new();
+    metrics.write_guardrail_prometheus(&mut out);
+    assert!(out.contains(
+        "obey_api_guardrail_stage_executions_total{pipeline=\"pl\",stage=\"monitor\",provider=\"regex\",phase=\"pre_call\",action=\"allow\"} 1"
+    ));
+    assert!(!out.contains("action=\"pass\"} 1"));
+}
+
+/// F13: allow stage without findings stays `pass`.
+#[tokio::test]
+async fn f13_allow_stage_without_findings_stays_pass() {
+    let metrics = Arc::new(crate::metrics::Metrics::new());
+    let engine = make_engine_with_metrics(
+        Arc::new(Substr("ABSENT", "NONE")),
+        FailurePolicy::FailClose,
+        vec![stage("monitor", StagePhase::PreCall, PolicyAction::Allow)],
+        Arc::clone(&metrics),
+    );
+    let mut request = user_request("clean text");
+    let mut ctx = GuardrailContext::new();
+    let outcome = engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    assert_eq!(outcome, PreCallOutcome::Proceed);
+
+    let mut out = String::new();
+    metrics.write_guardrail_prometheus(&mut out);
+    assert!(out.contains(
+        "obey_api_guardrail_stage_executions_total{pipeline=\"pl\",stage=\"monitor\",provider=\"regex\",phase=\"pre_call\",action=\"pass\"} 1"
+    ));
+    assert!(!out.contains("action=\"allow\""));
+}
+
+// -----------------------------------------------------------------
+// F14a: per-pipeline refusal phrase overrides
+// -----------------------------------------------------------------
+
+/// Build an engine with two pipelines carrying different custom refusal
+/// phrases, each bound to a different virtual key.
+fn make_refusal_override_engine() -> GuardrailEngine {
+    let mut registry = ProviderRegistry::new();
+    registry.insert("noop", Arc::new(Substr("NEVERMATCH", "NONE")));
+    let config = GuardrailConfig {
+        providers: vec![GuardrailProviderConfig {
+            name: "noop".to_string(),
+            provider_type: GuardrailProviderType::Regex,
+            failure_policy: FailurePolicy::FailClose,
+            timeout_seconds: 5,
+            settings: ProviderSettings::default(),
+        }],
+        pipelines: vec![
+            PipelineConfig {
+                name: "p1".to_string(),
+                stages: vec![],
+                redaction_notice_instruction: None,
+                instruction_insertion_mode: InstructionInsertionMode::default(),
+                failover_on_refusal: true,
+                refusal_phrase_list: Some(vec!["absolutely forbidden phrase".to_string()]),
+                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            },
+            PipelineConfig {
+                name: "p2".to_string(),
+                stages: vec![],
+                redaction_notice_instruction: None,
+                instruction_insertion_mode: InstructionInsertionMode::default(),
+                failover_on_refusal: true,
+                refusal_phrase_list: Some(vec!["totally blocked wording".to_string()]),
+                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            },
+        ],
+        global_default_pipeline: None,
+        bindings: GuardrailBindings {
+            virtual_keys: std::collections::HashMap::from([
+                ("vk-1".to_string(), "p1".to_string()),
+                ("vk-2".to_string(), "p2".to_string()),
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    GuardrailEngine::new(&config, &registry, None).unwrap()
+}
+
+/// F14a: interleaved requests use their own pipeline's detector.
+#[tokio::test]
+async fn f14a_concurrent_requests_use_their_own_refusal_detector() {
+    let engine = make_refusal_override_engine();
+    let vk1 = BindingSelector::new(Some("vk-1".to_string()), None, None);
+    let vk2 = BindingSelector::new(Some("vk-2".to_string()), None, None);
+
+    let mut r1 = assistant_response("this is the absolutely forbidden phrase");
+    let mut r2 = assistant_response("this is the totally blocked wording");
+    let mut c1 = GuardrailContext::new();
+    let mut c2 = GuardrailContext::new();
+    let tool_ctx = no_tool_ctx();
+    let (o1, d1) = engine
+        .run_post_call(&mut r1, &vk1, &mut c1, "t1", &tool_ctx)
+        .await;
+    let (o2, d2) = engine
+        .run_post_call(&mut r2, &vk2, &mut c2, "t2", &tool_ctx)
+        .await;
+    assert_eq!(o1, PostCallOutcome::Proceed);
+    assert!(matches!(d1, RefusalDecision::Refusal(_)));
+    assert_eq!(o2, PostCallOutcome::Proceed);
+    assert!(matches!(d2, RefusalDecision::Refusal(_)));
+
+    // Cross-check: p1's phrase is NOT refused under vk-2 and vice versa.
+    let mut r3 = assistant_response("this is the totally blocked wording");
+    let mut c3 = GuardrailContext::new();
+    let (_, d3) = engine
+        .run_post_call(&mut r3, &vk1, &mut c3, "t3", &tool_ctx)
+        .await;
+    assert_eq!(d3, RefusalDecision::NotRefusal);
+}
+
+/// F14a: engine default detector applies when no pipeline overrides phrases.
+#[tokio::test]
+async fn f14a_default_detector_used_when_no_override() {
+    let engine = make_refusal_override_engine();
+    let mut r = assistant_response("I'm sorry, but I can't help with that.");
+    let mut c = GuardrailContext::new();
+    // Failover must be enabled for the selector for the raw decision to be
+    // surfaced (the toggle gates the decision, not the detector).
+    let selector = BindingSelector::new(Some("vk-1".to_string()), None, None);
+    let (_, decision) = engine
+        .run_post_call(&mut r, &selector, &mut c, "t", &no_tool_ctx())
+        .await;
+    // vk-1 binds p1 whose custom phrase does not match; the resolved
+    // detector is p1's override, so the default phrase list does not apply.
+    assert_eq!(decision, RefusalDecision::NotRefusal);
+
+    // A selector with no bound pipeline uses the engine default detector.
+    let mut r2 = assistant_response("I'm sorry, but I can't help with that.");
+    let mut c2 = GuardrailContext::new();
+    let engine_default = {
+        let mut registry = ProviderRegistry::new();
+        registry.insert("noop", Arc::new(Substr("NEVERMATCH", "NONE")));
+        let config = GuardrailConfig {
+            providers: vec![GuardrailProviderConfig {
+                name: "noop".to_string(),
+                provider_type: GuardrailProviderType::Regex,
+                failure_policy: FailurePolicy::FailClose,
+                timeout_seconds: 5,
+                settings: ProviderSettings::default(),
+            }],
+            pipelines: vec![PipelineConfig {
+                name: "p-default".to_string(),
+                stages: vec![],
+                redaction_notice_instruction: None,
+                instruction_insertion_mode: InstructionInsertionMode::default(),
+                failover_on_refusal: true,
+                refusal_phrase_list: None,
+                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            }],
+            global_default_pipeline: Some("p-default".to_string()),
+            bindings: GuardrailBindings::default(),
+            ..Default::default()
+        };
+        GuardrailEngine::new_with_capacity(&config, &registry, None, 512)
+            .expect("engine builds")
+    };
+    let (_, decision2) = engine_default
+        .run_post_call(
+            &mut r2,
+            &BindingSelector::default(),
+            &mut c2,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+    assert!(matches!(decision2, RefusalDecision::Refusal(_)));
+}
+
+/// F14a: an invalid phrase list fails resolver construction.
+#[test]
+fn f14a_invalid_refusal_phrase_fails_construction() {
+    let mut registry = ProviderRegistry::new();
+    registry.insert("noop", Arc::new(Substr("NEVERMATCH", "NONE")));
+    let config = GuardrailConfig {
+        providers: vec![GuardrailProviderConfig {
+            name: "noop".to_string(),
+            provider_type: GuardrailProviderType::Regex,
+            failure_policy: FailurePolicy::FailClose,
+            timeout_seconds: 5,
+            settings: ProviderSettings::default(),
+        }],
+        pipelines: vec![PipelineConfig {
+            name: "broken".to_string(),
+            stages: vec![],
+            redaction_notice_instruction: None,
+            instruction_insertion_mode: InstructionInsertionMode::default(),
+            failover_on_refusal: false,
+            refusal_phrase_list: Some(vec!["(unclosed".to_string()]),
+            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+        }],
+        global_default_pipeline: Some("broken".to_string()),
+        bindings: GuardrailBindings::default(),
+        ..Default::default()
+    };
+    let error = PipelineResolver::new(&config, &registry).unwrap_err();
+    assert!(matches!(
+        error,
+        PipelineResolverError::RefusalPhrase { .. }
+    ));
+}
+
+// -----------------------------------------------------------------
+// F19: non-text array elements in tool results are scanned
+// -----------------------------------------------------------------
+
+/// F19: object array elements in tool results are scanned with scan_json,
+/// and write-back replaces exactly the offending element.
+#[tokio::test]
+async fn f19_tool_result_object_array_elements_are_scanned() {
+    let slots = collect_tool_result_slots(
+        &[Message {
+            role: "tool".to_string(),
+            content: serde_json::json!([
+                { "type": "text", "text": "a" },
+                { "note": "b" }
+            ]),
+            extra: serde_json::Map::new(),
+        }],
+        true,
+    );
+    assert_eq!(slots.len(), 2);
+    assert!(matches!(slots[0].0, SlotAddress::MessageContent { part: Some(0), .. }));
+    assert_eq!(slots[0].1, "a");
+    assert!(matches!(slots[1].0, SlotAddress::MessageContentJsonPart { part: 1, .. }));
+    assert_eq!(slots[1].1, r#"{"note":"b"}"#);
+
+    // With scan_json disabled the object element is skipped.
+    let disabled = collect_tool_result_slots(
+        &[Message {
+            role: "tool".to_string(),
+            content: serde_json::json!([{ "type": "text", "text": "a" }, { "note": "b" }]),
+            extra: serde_json::Map::new(),
+        }],
+        false,
+    );
+    assert_eq!(disabled.len(), 1);
+
+    // Write-back replaces only the object element.
+    let engine = make_engine_multi(vec![StageSpec {
+        provider: Arc::new(Substr("b", "LEAK")),
+        action: PolicyAction::Mask,
+        phase: StagePhase::ToolResult,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]);
+    let mut request = user_request("q");
+    request.messages.push(Message {
+        role: "tool".to_string(),
+        content: serde_json::json!([
+            { "type": "text", "text": "a" },
+            { "note": "b" }
+        ]),
+        extra: serde_json::Map::new(),
+    });
+    let mut ctx = GuardrailContext::new();
+    engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    let tool_message = &request.messages[1];
+    let parts = tool_message.content.as_array().expect("array content");
+    assert_eq!(parts[0], serde_json::json!({ "type": "text", "text": "a" }));
+    assert_eq!(parts[1], Value::String(r#"{"note":""}"#.to_string()));
+}
+
+// -----------------------------------------------------------------
+// F20: tool-phase masking/redaction keeps arguments valid JSON
+// -----------------------------------------------------------------
+
+fn tool_call_response(arguments: &str) -> OpenAIResponse {
+    let mut response = assistant_response("");
+    response.choices[0].message.extra.insert(
+        "tool_calls".to_string(),
+        serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "do", "arguments": arguments }
+        }]),
+    );
+    response
+}
+
+fn response_arguments(response: &OpenAIResponse) -> String {
+    response.choices[0]
+        .message
+        .extra
+        .get("tool_calls")
+        .and_then(|t| t.as_array())
+        .and_then(|t| t.first())
+        .and_then(|c| c.get("function"))
+        .and_then(|f| f.get("arguments"))
+        .and_then(|a| a.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// F20: mask inside a string value keeps the arguments valid JSON and other
+/// keys untouched.
+#[tokio::test]
+async fn f20_tool_call_mask_keeps_arguments_valid_json() {
+    let engine = make_engine_multi(vec![StageSpec {
+        provider: Arc::new(Substr("john@example.com", "EMAIL")),
+        action: PolicyAction::Mask,
+        phase: StagePhase::ToolCall,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]);
+    let mut response = tool_call_response(
+        r#"{"user":"john@example.com","nested":{"x":"keep"},"n":7}"#,
+    );
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+    assert_eq!(outcome, PostCallOutcome::Proceed);
+    let args = response_arguments(&response);
+    let parsed: Value = serde_json::from_str(&args).expect("arguments stay valid JSON");
+    assert_eq!(parsed["user"], "****************");
+    assert_eq!(parsed["nested"]["x"], "keep");
+    assert_eq!(parsed["n"], 7);
+}
+
+/// F20: redact inside a string value keeps the arguments valid JSON.
+#[tokio::test]
+async fn f20_tool_call_redact_keeps_arguments_valid_json() {
+    let engine = make_engine_multi(vec![StageSpec {
+        provider: Arc::new(Substr("john@example.com", "EMAIL")),
+        action: PolicyAction::Redact,
+        phase: StagePhase::ToolCall,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]);
+    let mut response = tool_call_response(
+        r#"{"user":"john@example.com","nested":{"x":"sk-abc123"}}"#,
+    );
+    let mut ctx = GuardrailContext::new();
+    engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+    let args = response_arguments(&response);
+    let parsed: Value = serde_json::from_str(&args).expect("arguments stay valid JSON");
+    assert_eq!(parsed["user"], "[REDACTED:EMAIL]");
+    assert_eq!(parsed["nested"]["x"], "sk-abc123");
+}
+
+/// F20: an entire string value can match and be replaced.
+#[tokio::test]
+async fn f20_tool_call_entire_value_match() {
+    let engine = make_engine_multi(vec![StageSpec {
+        provider: Arc::new(WholeMatch("SECRET")),
+        action: PolicyAction::Redact,
+        phase: StagePhase::ToolCall,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]);
+    let mut response = tool_call_response(r#"{"a":"SECRET"}"#);
+    let mut ctx = GuardrailContext::new();
+    engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+let parsed: Value =
+serde_json::from_str(&response_arguments(&response)).expect("valid JSON");
+assert_eq!(parsed["a"], "[REDACTED:SECRET]");
+}
+
+/// F20: escaped strings inside arguments are handled.
+#[tokio::test]
+async fn f20_tool_call_escaped_strings() {
+    let engine = make_engine_multi(vec![StageSpec {
+        provider: Arc::new(Substr("SECRET", "KEY")),
+        action: PolicyAction::Mask,
+        phase: StagePhase::ToolCall,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]);
+    let mut response = tool_call_response(r#"{"a":"quote\"SECRET\"end"}"#);
+    let mut ctx = GuardrailContext::new();
+    engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+    let args = response_arguments(&response);
+    let parsed: Value = serde_json::from_str(&args).expect("arguments stay valid JSON");
+    assert_eq!(parsed["a"], "quote\"******\"end");
+}
+
+/// F20: malformed arguments fall back to raw text transformation.
+#[tokio::test]
+async fn f20_tool_call_malformed_arguments_raw_fallback() {
+    let engine = make_engine_multi(vec![StageSpec {
+        provider: Arc::new(Substr("SECRET", "KEY")),
+        action: PolicyAction::Redact,
+        phase: StagePhase::ToolCall,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]);
+    let mut response = tool_call_response("not json with SECRET inside");
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+    assert_eq!(outcome, PostCallOutcome::Proceed);
+    assert_eq!(
+        response_arguments(&response),
+        "not json with [REDACTED:KEY] inside"
+    );
+}
+
+/// F20: replace_with_policy_message rewrites the offending argument value
+/// while keeping the arguments valid JSON.
+#[tokio::test]
+async fn f20_tool_call_replace_with_policy_message_per_value() {
+    let engine = make_engine_multi(vec![StageSpec {
+        provider: Arc::new(Substr("SECRET", "KEY")),
+        action: PolicyAction::ReplaceWithPolicyMessage,
+        phase: StagePhase::ToolCall,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]);
+    let mut response = tool_call_response(r#"{"a":"has SECRET here","b":"keep"}"#);
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+    assert_eq!(outcome, PostCallOutcome::Replaced);
+    let parsed: Value =
+        serde_json::from_str(&response_arguments(&response)).expect("valid JSON");
+    assert_eq!(parsed["a"], DEFAULT_POLICY_MESSAGE);
+    assert_eq!(parsed["b"], "keep");
+}
+
+// -----------------------------------------------------------------
+// F26: per-request scan cache deduplicates identical texts
+// -----------------------------------------------------------------
+
+/// F26: N identical message texts â†’ provider called once.
+#[tokio::test]
+async fn f26_identical_texts_scanned_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = make_engine_multi(vec![StageSpec {
+        provider: Arc::new(CountingProvider {
+            calls: Arc::clone(&calls),
+        }),
+        action: PolicyAction::Allow,
+        phase: StagePhase::PreCall,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]);
+    let mut request = user_request("same text");
+    for _ in 0..4 {
+        request.messages.push(Message {
+            role: "user".to_string(),
+            content: Value::String("same text".to_string()),
+            extra: serde_json::Map::new(),
+        });
+    }
+    let mut ctx = GuardrailContext::new();
+    engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// F26: distinct texts are all scanned; post-call reuses the pre-call result.
+#[tokio::test]
+async fn f26_distinct_texts_scanned_and_post_call_reuses() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn GuardrailProvider> = Arc::new(CountingProvider {
+        calls: Arc::clone(&calls),
+    });
+    let engine = make_engine_multi(vec![
+        StageSpec {
+            provider: Arc::clone(&provider),
+            action: PolicyAction::Allow,
+            phase: StagePhase::PreCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+        StageSpec {
+            provider,
+            action: PolicyAction::Allow,
+            phase: StagePhase::PostCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        },
+    ]);
+    let mut request = user_request("alpha");
+    request.messages.push(Message {
+        role: "user".to_string(),
+        content: Value::String("beta".to_string()),
+        extra: serde_json::Map::new(),
+    });
+    let mut ctx = GuardrailContext::new();
+    engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Post-call: same text under a different stage name is analyzed once
+    // (cache is stage-scoped), and identical parts within the post-call
+    // stage reuse that result.
+    let mut response = assistant_response("alpha");
+    response.choices[0].message.content = Value::Array(vec![
+        serde_json::json!({ "type": "text", "text": "alpha" }),
+        serde_json::json!({ "type": "text", "text": "alpha" }),
+    ]);
+    engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &no_tool_ctx(),
+        )
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+// -----------------------------------------------------------------
+// F10a: content beyond the per-chunk cap is fully inspected
+// -----------------------------------------------------------------
+
+/// F10a: a finding near the end of a 250k-char field is detected.
+#[tokio::test]
+async fn f10a_long_content_finding_near_end_is_detected() {
+    let engine = make_engine(
+        Arc::new(Substr("NEEDLE", "MARK")),
+        FailurePolicy::FailClose,
+        vec![stage("scan", StagePhase::PreCall, PolicyAction::Mask)],
+    );
+    let mut text = "x".repeat(250_000);
+    text.push_str(" NEEDLE");
+    let mut request = user_request(&text);
+    let mut ctx = GuardrailContext::new();
+    let outcome = engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    assert_eq!(outcome, PreCallOutcome::Proceed);
+    let scanned = request.messages[0].content_as_text();
+    assert!(!scanned.contains("NEEDLE"));
+    assert!(scanned.contains("******"));
+}
+
+/// F10a: a pattern spanning a chunk boundary is detected via overlap and
+/// mapped back to the original offsets.
+#[tokio::test]
+async fn f10a_boundary_spanning_pattern_detected() {
+    // max_content_chars is 100_000; place the needle across that boundary.
+    let engine = make_engine(
+        Arc::new(Substr("BOUNDARYMARK", "MARK")),
+        FailurePolicy::FailClose,
+        vec![stage("scan", StagePhase::PreCall, PolicyAction::Mask)],
+    );
+    let mut text = "a".repeat(99_995);
+    text.push_str("BOUNDARYMARK");
+    text.push_str(&"b".repeat(200));
+    let mut request = user_request(&text);
+    let mut ctx = GuardrailContext::new();
+    let outcome = engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    assert_eq!(outcome, PreCallOutcome::Proceed);
+    let scanned = request.messages[0].content_as_text();
+    assert!(!scanned.contains("BOUNDARYMARK"));
+}
+
+/// F10a: small content behaves exactly as before (single scan, no dedup
+/// artifacts).
+#[tokio::test]
+async fn f10a_small_content_behavior_unchanged() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = make_engine_multi(vec![StageSpec {
+        provider: Arc::new(CountingProvider {
+            calls: Arc::clone(&calls),
+        }),
+        action: PolicyAction::Allow,
+        phase: StagePhase::PreCall,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]);
+    let mut request = user_request("short");
+    let mut ctx = GuardrailContext::new();
+    engine
+        .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// F18a: the legacy completions `prompt` field is scanned in both string
+    /// and array shapes, with write-back replacing exactly the scanned string.
+    #[tokio::test]
+    async fn f18a_prompt_field_is_scanned_and_rewritten() {
+        // String shape.
+        let engine = make_engine_multi(vec![StageSpec {
+            provider: Arc::new(Substr("secret-code", "SECRET")),
+            action: PolicyAction::Redact,
+            phase: StagePhase::PreCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        }]);
+        let mut request = user_request("clean message");
+        request
+            .extra
+            .insert("prompt".to_string(), Value::String("leak: secret-code here".to_string()));
+        let mut ctx = GuardrailContext::new();
+        engine
+            .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+            .await;
+        let prompt = request.extra.get("prompt").expect("prompt survives");
+        assert!(
+            !prompt.as_str().expect("string shape").contains("secret-code"),
+            "prompt must be redacted: {prompt}"
         );
-        let mut req2 = user_request("my key");
-        let mut ctx2 = GuardrailContext::new();
-        assert!(matches!(
-            block_engine
-                .run_pre_call(&mut req2, &BindingSelector::default(), &mut ctx2, "t")
-                .await,
-            PreCallOutcome::Block(_)
-        ));
+        assert!(prompt.as_str().unwrap().contains("<<"), "placeholder present");
+
+        // Array shape: string elements and {"type":"text"} parts.
+        let mut request = user_request("clean message");
+        request.extra.insert(
+            "prompt".to_string(),
+            serde_json::json!([
+                "leak: secret-code one",
+                { "type": "text", "text": "leak: secret-code two" }
+            ]),
+        );
+        let mut ctx = GuardrailContext::new();
+        engine
+            .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+            .await;
+        let prompt = request.extra.get("prompt").expect("prompt survives").clone();
+        let serialized = prompt.to_string();
+        assert!(
+            !serialized.contains("secret-code"),
+            "both array shapes must be redacted: {serialized}"
+        );
+    }
+
+    /// F18a: a pre-call Block from the `prompt` field is terminal and
+    /// prevents dispatch (provider never consulted beyond the scan).
+    #[tokio::test]
+    async fn f18a_prompt_field_block_is_terminal() {
+        let engine = make_engine_multi(vec![StageSpec {
+            provider: Arc::new(Substr("forbidden-prompt", "BANNED")),
+            action: PolicyAction::Block,
+            phase: StagePhase::PreCall,
+            policy: FailurePolicy::FailClose,
+            timeout_secs: 5,
+        }]);
+        let mut request = user_request("clean message");
+        request
+            .extra
+            .insert("prompt".to_string(), Value::String("has forbidden-prompt inside".to_string()));
+        let mut ctx = GuardrailContext::new();
+        let outcome = engine
+            .run_pre_call(&mut request, &BindingSelector::default(), &mut ctx, "t")
+            .await;
+        assert!(
+            matches!(outcome, PreCallOutcome::Block(_)),
+            "prompt field block must be terminal, got {outcome:?}"
+        );
     }
 }

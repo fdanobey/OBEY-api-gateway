@@ -1888,6 +1888,7 @@ updates: Default::default(),
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
+        guardrail_summary: None,
         })
         .unwrap();
     }
@@ -1960,6 +1961,7 @@ updates: Default::default(),
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
+        guardrail_summary: None,
         })
         .unwrap();
 
@@ -2026,6 +2028,7 @@ updates: Default::default(),
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
+        guardrail_summary: None,
         }
     }
 

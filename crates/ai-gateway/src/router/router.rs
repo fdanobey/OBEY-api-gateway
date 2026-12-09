@@ -18198,6 +18198,7 @@ updates: Default::default(),
                 outcome_logged: false,
                 breaker_skips_recorded: false,
                 reasoning_relay: None,
+            suppress_reasoning_content_relay: false,
             },
         )
     }
@@ -21100,6 +21101,7 @@ extra: Default::default(),
             outcome_logged: false,
             breaker_skips_recorded: false,
             reasoning_relay: None,
+        suppress_reasoning_content_relay: false,
         })));
         let result = router
             .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
@@ -21757,6 +21759,7 @@ extra: Default::default(),
                 outcome_logged: false,
                 breaker_skips_recorded: false,
                 reasoning_relay: None,
+            suppress_reasoning_content_relay: false,
             },
         );
 

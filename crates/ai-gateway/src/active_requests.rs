@@ -194,10 +194,15 @@ pub struct ActiveRequestInfo {
     /// Breaker pre-filter skips were already recorded for this request.
     #[serde(skip)]
     pub breaker_skips_recorded: bool,
-    /// Tap for forwarding buffered reasoning deltas to a waiting client
-    /// (never serialized to the dashboard).
-    #[serde(skip)]
-    pub reasoning_relay: Option<RelayHandle>,
+ /// Tap for forwarding buffered reasoning deltas to a waiting client
+ /// (never serialized to the dashboard).
+ #[serde(skip)]
+ pub reasoning_relay: Option<RelayHandle>,
+ /// When true, the handler forwards keep-alive comments only and never
+ /// reasoning content frames: post-call inspection is pending, so
+ /// reasoning must not reach the client before approval (F11).
+ #[serde(skip)]
+ pub suppress_reasoning_content_relay: bool,
 }
 
 impl ActiveRequestInfo {
@@ -408,13 +413,30 @@ info.reasoning_relay = None;
 }
 }
 
-    /// Clone the attached reasoning relay handle, if any.
-    pub fn reasoning_relay(&self) -> Option<RelayHandle> {
-        self.0
-            .lock()
-            .ok()
-            .and_then(|info| info.reasoning_relay.clone())
-    }
+/// Clone the attached reasoning relay handle, if any.
+pub fn reasoning_relay(&self) -> Option<RelayHandle> {
+self.0
+.lock()
+.ok()
+.and_then(|info| info.reasoning_relay.clone())
+}
+
+/// Suppress reasoning-content relay for this request: the handler keeps
+/// the keep-alive cadence but forwards no reasoning frames until the
+/// assembled response clears post-call inspection (F11).
+pub fn suppress_reasoning_content_relay(&self) {
+if let Ok(mut info) = self.0.lock() {
+info.suppress_reasoning_content_relay = true;
+}
+}
+
+/// Whether reasoning-content relay is suppressed for this request.
+pub fn reasoning_content_relay_suppressed(&self) -> bool {
+self.0
+.lock()
+.map(|info| info.suppress_reasoning_content_relay)
+.unwrap_or(false)
+}
 }
 
 /// RAII stall scope created by [`ActiveRequestHandle::begin_stall`].
@@ -545,10 +567,11 @@ mod tests {
         failed_attempts: Vec::new(),
         attempt_rows_total: 0,
         rate_limit_wait_done: false,
-        outcome_logged: false,
-        breaker_skips_recorded: false,
-        reasoning_relay: None,
-    }
+ outcome_logged: false,
+ breaker_skips_recorded: false,
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ }
 }
 
     #[test]

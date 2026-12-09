@@ -278,6 +278,7 @@ pub fn sample_log_entry(
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
+        guardrail_summary: None,
         }
     }
 

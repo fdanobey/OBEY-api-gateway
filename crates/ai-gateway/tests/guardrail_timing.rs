@@ -241,12 +241,14 @@ async fn stream_assemble_analyze_and_rechunk_completes_well_under_500ms() {
 
     let start = Instant::now();
     // Post-call analysis (regex redact stage) ...
-    let tool_ctx = ai_gateway::guardrail::ToolContext {
-        tool_use_allowed: false,
-        tools_provided: false,
-        finish_reason_is_tool_call: false,
-        has_tool_calls: false,
-    };
+ let tool_ctx = ai_gateway::guardrail::ToolContext {
+ tool_use_allowed: false,
+ tools_provided: false,
+ finish_reason_is_tool_call: false,
+ has_tool_calls: false,
+ tool_use_required: false,
+ tool_results_in_history: false,
+ };
     let (outcome, _refusal) = engine
         .run_post_call(
             &mut response,

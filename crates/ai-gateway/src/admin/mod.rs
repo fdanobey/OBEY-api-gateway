@@ -1456,7 +1456,21 @@ async fn stop_smart_routing_ab_test() -> Response {
 async fn get_config(State(state): State<AppState>) -> Response {
     let config = state.config.read().await;
     let body = redact_config_for_response(&config);
-    (StatusCode::OK, Json(body)).into_response()
+    // Surface the last guardrail engine rebuild failure (if any) so the
+    // operator can tell the active policy from the attempted-but-rejected
+    // configuration (guardrail reload visibility).
+    let reload_error = state.guardrail_reload_error.read().await.clone();
+    let response = match (reload_error, serde_json::to_value(&body)) {
+        (Some(error), Ok(serde_json::Value::Object(mut map))) => {
+            map.insert(
+                "guardrail_reload_error".to_string(),
+                serde_json::Value::String(error),
+            );
+            serde_json::Value::Object(map)
+        }
+        _ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
+    };
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// PUT /admin/config — validate, persist to YAML, and apply (Req 13.11)
@@ -1670,14 +1684,26 @@ async fn reload_config(State(state): State<AppState>) -> Response {
 
  tracing::info!("Configuration reloaded from {}", config_path.display());
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "ok",
-            "message": "Configuration reloaded successfully"
-        })),
-    )
-        .into_response()
+    let guardrail_reload_error = state.guardrail_reload_error.read().await.clone();
+    match guardrail_reload_error {
+        Some(error) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "message": "Configuration reloaded, but the guardrail engine rebuild failed; the previous guardrail policy remains active",
+                "guardrail_reload_error": error
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "message": "Configuration reloaded successfully"
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// POST /admin/metrics/reset-active — reset the active request counter
