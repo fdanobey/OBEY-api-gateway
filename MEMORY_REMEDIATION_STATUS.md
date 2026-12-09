@@ -1,0 +1,1628 @@
+# Persistent Memory Remediation — Status Ledger
+
+Authoritative tracker for the memory remediation task
+(`.agents/tasks/memory-remediation-2026-12-09/TASK.md`). The coordinating
+agent owns this file. Every implementing step updates only the entries it is
+assigned, in the same commit as the code change.
+
+- Branch: `memory-remediation` (worktree `.worktrees/memory-remediation`), base `development` @ `6aa4bf16b7dd2932b65ab962680812a1f01a236a`.
+- Plan: `.agents/tasks/memory-remediation-2026-12-09/plan.md` (task queue T1–T10 = FEAT-001–FEAT-010).
+- Baseline (6aa4bf1, `baseline.md`): `cargo check -p ai-gateway --all-targets` with `RUSTFLAGS=-D warnings` clean; `cargo test -p ai-gateway` 5234 passed / 0 failed / 23 ignored; `cargo test -p ai-gateway --lib memory` 267 passed / 0 failed / 1 ignored.
+- Guardrail remediation (commit 6aa4bf1) is finished; guardrail code is stable existing code. No external process owns files in this worktree.
+- Line numbers below are from 6aa4bf1 and are approximate; symbols are authoritative.
+
+## Status vocabulary (TASK §6)
+
+`Pending` · `In progress` · `Implemented; verification incomplete` · `Fixed and verified` · `Already correct; verified with evidence` · `Disproven or not applicable; supported by evidence` · `Blocked; unresolved`.
+Blocked and verification-incomplete items remain outstanding.
+
+## Entry format
+
+Heading: `ID · Severity · title`. Fields: Reported (original reported behavior), Assessment (current-code assessment, Wave 1), Files/symbols, Decision (TASK §3), Depends on, Assigned, Status, Remediation, Acceptance, then Changes · Tests · Verification · Blockers (filled by the implementing step).
+Parent entries (F1–F25) roll up their children: a parent closes only when every child is closed.
+
+## Checkpoint
+
+| Date | Step | State |
+|---|---|---|
+| 2026-12-09 | Wave 1 discovery (planner) | Ledger created; every finding re-verified against 6aa4bf1; all items Pending except where marked Already correct. |
+
+## Summary counts (Wave 1)
+
+185 tracked IDs: 25 findings (F1–F25), 148 subfindings, 12 documentation items (D01–D12).
+Already correct with evidence: F4.7, F4.9. Everything else: Pending.
+
+---
+
+## F1 · Critical · Sensitive-content protection misses documented PII
+
+### F1 · Critical · Parent
+- Reported: Wiki promises email/phone/SSN/card rejection; gateway passes `pii_provider: None`; only 4 built-in secret patterns plus custom patterns.
+- Assessment: Confirmed. Children F1.1–F1.11. Three new defects found in Wave 1 (F1.6 reload, F1.7 validation, F1.8 raw-content log, F1.11 provider timeout).
+- Files/symbols: `memory/sensitive.rs` `SECRET_PATTERNS`, `SensitiveContentScanner`; `memory/mod.rs` `MemorySystem::new_with_vector`, `reload`; `gateway/mod.rs` `build_memory_system`, `apply_runtime_config_update`; `memory/extractor.rs` `store_candidates`.
+- Decision: §3.1, §3.2, §3.3 · Depends on: F2/F20/F21 lifecycle wiring (FEAT-002) · Assigned: FEAT-003 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F1 criteria; all children closed.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.1 · Critical · Built-in detection lacks email, phone, SSN, payment card
+- Reported: Documented PII categories are persistable under defaults.
+- Assessment: Confirmed. `SECRET_PATTERNS` holds only `openai_key`, `aws_access_key`, `bearer_token`, `url_password`.
+- Files/symbols: `memory/sensitive.rs` `SECRET_PATTERNS`, `scan_with_options`.
+- Decision: §3.1 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Remediation: Add bounded, context-aware built-in detectors: email, phone (E.164 and NANP-style with separators, minimum digit count), US SSN (area/group/serial validity rules), payment card (13–19 digits with separators, Luhn checksum). Return metadata only.
+- Acceptance: Synthetic positives detected; near-miss negatives (version strings, dates, order numbers, Luhn-invalid digit runs) not flagged; no matched values in results or logs.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.2 · Critical · Modern secret formats missed
+- Reported: `sk-proj-`, `sk-ant-`, `ghp_` keys not detected.
+- Assessment: Confirmed. `\bsk-[A-Za-z0-9]{20,}\b` fails on the hyphen in `sk-proj-…`/`sk-ant-…`; no GitHub token pattern.
+- Files/symbols: `memory/sensitive.rs` `SECRET_PATTERNS`.
+- Decision: §3.1 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Remediation: Patterns for OpenAI project/service keys (`sk-proj-`, `sk-svcacct-`, `sk-admin-`), Anthropic (`sk-ant-`), GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), keeping legacy patterns.
+- Acceptance: Each format detected in synthetic tests; legacy formats still detected.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.3 · Critical · Gateway never wires a PII provider
+- Reported: `pii_provider: None` at memory initialization.
+- Assessment: Confirmed in both `build_memory_system` (startup) and the `(None, Some(config))` arm of `apply_runtime_config_update` (reload).
+- Files/symbols: `gateway/mod.rs` `build_memory_system`, `apply_runtime_config_update`; `guardrail/factory.rs` `build_registry`.
+- Decision: §3.2 · Depends on: F21.2 (central build path) · Assigned: FEAT-003 · Status: Pending
+- Remediation: Resolve the memory PII provider from `guardrails.providers` through the existing `build_registry` / `GuardrailProvider` abstraction; pass it at startup and on every reload.
+- Acceptance: A configured mock PII provider is invoked on memory writes (integration test counts calls).
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.4 · Critical · No deterministic provider selection
+- Reported: Selection rules undefined.
+- Assessment: Confirmed. `MemoryConfig` has no provider reference.
+- Files/symbols: `memory/config.rs` `MemoryConfig`; `config/validation.rs` memory block.
+- Decision: §3.2 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Remediation: `memory.pii_provider` (explicit guardrail provider name; eligible types `presidio`, `regex`, `custom_http`; others rejected by validation). When unset: exactly one `presidio` provider → auto-selected; zero → none; more than one → none selected, status `ambiguous`, warning logged. Validation errors for unknown names and ineligible types.
+- Acceptance: Tests for none, one eligible, multiple, explicit, invalid name, ineligible type.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.5 · Critical · Required-provider failure policy
+- Reported: Writes must fail closed when a required provider cannot inspect.
+- Assessment: Partially correct. `PiiProviderFailurePolicy::Surface` (default) already returns an error and admin/extraction/consolidation paths abort the write; there is no configuration to mark a provider optional and no distinction in metrics.
+- Files/symbols: `memory/sensitive.rs` `PiiProviderFailurePolicy`; `memory/config.rs`.
+- Decision: §3.3 · Depends on: F1.4 · Assigned: FEAT-003 · Status: Pending
+- Remediation: `memory.pii_provider_failure_policy: fail_closed (default) | fail_open`. Fail-closed rejects the write with a content-safe reason and a metric; primary inference unaffected. Fail-open applies only when explicitly configured; never silently substitutes built-ins for a required provider.
+- Acceptance: Outage/timeout/malformed-response tests: write rejected, chat request still 200, no row/FTS/vector record created.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.6 · High · Hot reload ignores sensitive-protection changes (new)
+- Reported: (Wave 1) not in review.
+- Assessment: Confirmed. `MemorySystem::reload` never rebuilds the scanner; `custom_sensitive_patterns` changes apply only after restart.
+- Files/symbols: `memory/mod.rs` `MemorySystem::reload`, `sensitive_scanner`; `memory/extractor.rs` `MemoryExtractor.sensitive_scanner`; `memory/mod.rs` `MemoryConsolidationRunner`.
+- Decision: §3.2, §3.11 · Depends on: F20 precheck · Assigned: FEAT-003 · Status: Pending
+- Remediation: Make the scanner hot-swappable (shared `Arc<SensitiveContentScanner>` with an internal swappable snapshot) and replace it atomically on reload.
+- Acceptance: Reload adding a custom pattern rejects matching content on the next write without restart.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.7 · High · Custom patterns not validated by config validation (new)
+- Reported: (Wave 1).
+- Assessment: Confirmed. `MemoryConfig::validate` does not compile `custom_sensitive_patterns`; an invalid regex makes `MemorySystem::new` fail (memory silently disabled at startup) or reload fail (logged only).
+- Files/symbols: `memory/config.rs` `MemoryConfig::validate`.
+- Decision: §3.11 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Remediation: Compile each pattern in validation; error names the index, never echoes the pattern.
+- Acceptance: PUT /admin/config with an invalid pattern returns 400 naming `memory.custom_sensitive_patterns[i]`.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.8 · High · Raw memory content written to logs (new)
+- Reported: (Wave 1); TASK requires rejected content never reaches logs.
+- Assessment: Confirmed. `store_candidates` logs `content_preview` (first 100 chars) for image-like candidates before the sensitive scan.
+- Files/symbols: `memory/extractor.rs` `store_candidates` (`looks_like_image_or_binary` branch).
+- Decision: §3.1 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Remediation: Log only metadata (character count, reason).
+- Acceptance: Captured-log test asserts no candidate text appears.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.9 · Critical · Every write path inspected
+- Reported: Protect auto-extract, explicit triggers, admin create/edit, supersession, consolidation, import.
+- Assessment: Scanner is called in `store_candidates` (explicit, automatic, compression heuristic), `admin_create`, `admin_edit`, consolidation `validate_merge`. Supersession writes no content. No import endpoint exists (N/A). Needs retained integration tests proving rejected content creates no SQLite/FTS/vector/retry state.
+- Files/symbols: `memory/extractor.rs` `store_candidates`; `memory/mod.rs` `admin_create`, `admin_edit`; `memory/consolidation.rs` `validate_merge`.
+- Decision: §3.1 · Depends on: F1.1–F1.5 · Assigned: FEAT-003 · Status: Pending
+- Remediation: Keep scan-before-write ordering in every path; add path-by-path regression tests.
+- Acceptance: For each path, sensitive synthetic content leaves `memories`, `memories_fts`, vector tier and retry columns untouched.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.10 · Medium · Protection state not exposed; sensitive storage choice not explicit enough
+- Reported: Expose active protection without credentials; enabling sensitive storage must be explicit.
+- Assessment: Confirmed. `warn_sensitive_storage_once` logs once; no admin view of built-in categories, custom pattern count, selected provider, failure policy. Admin checkbox toggles `allow_sensitive_storage` without confirmation.
+- Files/symbols: `memory/mod.rs` `warn_sensitive_storage_once`; `memory/admin.rs` `stats`; `admin/static/index.html` `mem-allow-sensitive`.
+- Decision: §3.2, §3.3 · Depends on: F1.4 · Assigned: FEAT-003 · Status: Pending
+- Remediation: Add `sensitive_protection` block to `GET /admin/memory/stats` (categories, custom pattern count, provider name/type/selection mode, failure policy, bypass flag); UI shows it and confirms before enabling sensitive storage.
+- Acceptance: Stats response contains the block and no credentials; UI confirm present.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F1.11 · High · PII provider call has no timeout (new)
+- Reported: (Wave 1).
+- Assessment: Confirmed. `scan_with_options` awaits `provider.analyze` with no deadline; a hung provider stalls extraction workers and admin writes.
+- Files/symbols: `memory/sensitive.rs` `scan_with_options`.
+- Decision: §3.3 · Depends on: F1.4 · Assigned: FEAT-003 · Status: Pending
+- Remediation: Bound the call with the guardrail provider's `timeout_seconds`; a timeout is a provider failure under the configured policy.
+- Acceptance: Deterministic timeout test (paused clock or short timeout) rejects the write under fail_closed.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F2 · High · Administrative memory saves silently delete configuration
+
+### F2 · High · Parent
+- Reported: Memory tab rebuilds config from visible fields, dropping `custom_sensitive_patterns`, `default_prompts`, and resetting Qdrant threshold/timeout/query-chars.
+- Assessment: Confirmed. Children F2.1–F2.9.
+- Files/symbols: `admin/static/index.html` `collectMemory`, `populateMemory`, `mem-save-btn` handler, `collectConfig`; `admin/mod.rs` `update_config`, `get_config`.
+- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F2 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F2.1 · High · Memory tab drops patterns and prompt overrides
+- Reported: Saving removes `custom_sensitive_patterns`, `default_prompts`.
+- Assessment: Confirmed. `collectMemory` builds a fresh object; the tab handler sets `fullCfg.memory = memCfg`.
+- Files/symbols: `index.html` `collectMemory`, `mem-save-btn` listener.
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Remediation: Tab save sends only changed fields through `PATCH /admin/config/memory`.
+- Acceptance: Persisted YAML keeps both lists after an unrelated tab save (regression test on the backend merge + browser check).
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F2.2 · High · Qdrant hidden fields reset
+- Reported: `similarity_threshold`, `retrieval_timeout_seconds`, `retrieval_query_max_chars` reset.
+- Assessment: Confirmed. Omitted from `mem.qdrant`; serde defaults apply.
+- Files/symbols: `index.html` `collectMemory`; `memory/config.rs` `MemoryQdrantConfig::default`.
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Remediation: Merge semantics preserve them; add UI controls (F2.9).
+- Acceptance: Before/after comparison test keeps explicit values.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F2.3 · High · Global Save has the same loss
+- Reported: (Wave 1 extension).
+- Assessment: Confirmed. `collectConfig` sets `cfg.memory = collectMemory()`.
+- Files/symbols: `index.html` `collectConfig`, `saveConfig`.
+- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Remediation: `collectMemory` overlays form values onto a deep copy of the loaded `config.memory`.
+- Acceptance: Global save keeps hidden memory fields.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F2.4 · Medium · Falsy-zero coercion and default drift in the form
+- Reported: (Wave 1).
+- Assessment: Confirmed. `parseInt(...)||500` turns `max_injection_tokens: 0` into 500; `parseFloat(...)||0.4` turns weight 0 into 0.4; UI vector weight default 0.5 vs backend 0.6.
+- Files/symbols: `index.html` `collectMemory`, `populateMemory`.
+- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Remediation: Parse with explicit empty/NaN checks; align displayed defaults with `MemoryConfig::default`/`MemoryQdrantConfig::default`.
+- Acceptance: Zero values round-trip; defaults match backend.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F2.5 · High · No backend partial update
+- Reported: Prefer backend field-aware merge.
+- Assessment: Confirmed. Only `PUT /admin/config` (full replace).
+- Files/symbols: `admin/mod.rs` `admin_routes` config_api, `update_config`.
+- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Remediation: `PATCH /admin/config/memory` applying JSON merge-patch (RFC 7386) onto the live memory section, validated, prechecked, saved, applied.
+- Acceptance: Unit/integration tests: absent keys unchanged, nested merge, arrays replace only when present, unknown keys 400, invalid values 400 with no partial apply.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F2.6 · High · Stale read-modify-write overwrites concurrent changes
+- Reported: Avoid silent overwrite of concurrent admin changes.
+- Assessment: Confirmed. No revision mechanism exists for config.
+- Files/symbols: `admin/mod.rs` `get_config`, `update_config`.
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Remediation: `memory_revision` (SHA-256 of the canonical stored memory section) in GET responses; PATCH requires `base_revision`; PUT rejects a changed memory section when the echoed `memory_revision` is stale. Conflict → 409 with current revision.
+- Acceptance: Two-writer test: second stale write gets 409 and the first change survives.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F2.7 · High · Credentials survive saves
+- Reported: Masked or omitted credentials must not be replaced with blanks.
+- Assessment: Provider keys already preserved by `normalize_config_for_storage`. Memory has no credential today; the new Qdrant API key (F17) must follow the Jev-classifier pattern.
+- Files/symbols: `admin/mod.rs` `normalize_config_for_storage`, `redact_config_for_response`.
+- Decision: §3.4 · Depends on: F17.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Preserve encrypted Qdrant key when the client omits it; redact in GET; never accept the mask literal.
+- Acceptance: PATCH/PUT without key keeps the stored encrypted key.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F2.8 · Medium · Explicit reset distinguishable from omission
+- Reported: Explicit reset must differ from omitted field.
+- Assessment: Not possible with full-replace PUT.
+- Files/symbols: new PATCH handler in `admin/mod.rs`.
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Remediation: Merge-patch `null` resets a field to its default (or removes `qdrant`); absent leaves it unchanged.
+- Acceptance: Tests for null reset vs absent.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F2.9 · Medium · YAML-only memory fields lack admin controls (new)
+- Reported: (Wave 1, AGENTS.md admin-panel parity).
+- Assessment: Confirmed. No UI controls for `default_prompts`, `custom_sensitive_patterns`, `qdrant.similarity_threshold`, `qdrant.retrieval_timeout_seconds`, `qdrant.retrieval_query_max_chars`.
+- Files/symbols: `index.html` memory section (`mem-*` controls near line 2588–2730).
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Remediation: Add the controls; later FEATs add controls for their new fields.
+- Acceptance: chrome-devtools check: controls render, populate, and save via PATCH.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F3 · High · Deleted, edited, and merged memories are recreated
+
+### F3 · High · Parent
+- Reported: Historical messages re-extracted each turn; read-only messages extracted later.
+- Assessment: Confirmed, plus a compression-heuristic path (F3.7). Children F3.1–F3.7.
+- Files/symbols: `memory/extractor.rs` `extract_explicit`, `spawn_after_delivery`, `store_candidates`; `memory/store.rs` `find_duplicate`; `gateway/handlers.rs` `extraction_messages`; `router/router.rs` `run_memory_compression_hook`.
+- Decision: §3.5 · Depends on: FEAT-001, FEAT-004 · Assigned: FEAT-001 (store) + FEAT-005 (extraction) · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F3 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F3.1 · High · Explicit triggers scan every historical user message
+- Assessment: Confirmed. `extract_explicit` filters all caller user messages.
+- Files/symbols: `memory/extractor.rs` `extract_explicit`; `gateway/handlers.rs` `extraction_messages`.
+- Reported: Historical messages repeatedly processed. · Decision: §3.5 · Depends on: — · Assigned: FEAT-005 · Status: Pending
+- Remediation: Only user messages after the last assistant message are candidates.
+- Acceptance: Deleting a trigger-created memory and sending the next turn does not recreate it.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F3.2 · High · Automatic extraction resubmits the full conversation
+- Assessment: Confirmed. `schedule_automatic_extraction` sends `messages` (all) plus the response.
+- Files/symbols: `memory/mod.rs` `schedule_automatic_extraction`, `process_response`; `memory/extractor.rs` `spawn_after_delivery`.
+- Reported: Historical messages re-extracted. · Decision: §3.5, §3.7 · Depends on: F3.1 · Assigned: FEAT-005 · Status: Pending
+- Remediation: Send new user messages + current response + bounded prior-assistant context marked context-only.
+- Acceptance: Provider request payload size is constant in conversation length (test with 2 vs 200 historical messages).
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F3.3 · High · Read-only/disabled historical messages extracted later
+- Assessment: Confirmed as a consequence of F3.1/F3.2; the mode only gates the current request.
+- Files/symbols: `gateway/handlers.rs` `MemoryMode`, `finalize_memory_response`.
+- Reported: Read-only messages extracted on later writable turns. · Decision: §3.5 · Depends on: F3.1, F3.2 · Assigned: FEAT-005 · Status: Pending
+- Remediation: New-message boundary ensures only messages submitted with the current (writable) request are candidates.
+- Acceptance: Turn 1 read-only with trigger phrase, turn 2 writable → nothing stored from turn 1.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F3.4 · High · Duplicate detection excludes superseded entries
+- Assessment: Confirmed. `find_duplicate` filters `superseded_by IS NULL`; existing test `find_duplicate_ignores_superseded_rows` asserts this and must be inverted.
+- Files/symbols: `memory/store.rs` `find_duplicate`.
+- Reported: Merged entries recreated. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Pending
+- Remediation: Indexed lookup includes superseded rows.
+- Acceptance: Content equal to a superseded entry is skipped as duplicate.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F3.5 · High · Duplicate jobs/retries can write duplicates
+- Assessment: Confirmed. `find_duplicate` and `store_entry` are separate lock acquisitions.
+- Files/symbols: `memory/extractor.rs` `store_candidates`; `memory/store.rs`.
+- Reported: Retries cause duplicate writes. · Decision: §3.5 · Depends on: F13.3 · Assigned: FEAT-001 · Status: Pending
+- Remediation: Single-transaction check-and-insert store API.
+- Acceptance: Concurrent identical inserts produce one row.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F3.6 · High · Stale in-flight jobs undo admin lifecycle operations
+- Assessment: Confirmed. No generation or version check.
+- Files/symbols: `memory/store.rs` (new namespace generation table), `memory/mod.rs` admin ops, `memory/extractor.rs`.
+- Reported: Resurrection after delete/edit/merge/supersede. · Decision: §3.5 · Depends on: — · Assigned: FEAT-001 (store API) + FEAT-005 (capture/check) · Status: Pending
+- Remediation: Per-namespace lifecycle generation bumped by delete/edit/supersede/merge/clear; extraction captures it at request preprocessing and the insert transaction skips candidates when it changed. No content tombstones.
+- Acceptance: Delete during an in-flight job → candidate skipped, `stale_generation` counted.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F3.7 · High · Compression heuristic extracts history and ignores memory mode (new)
+- Assessment: Confirmed. `run_memory_compression_hook` extracts from every compressed (historical) message on every turn and runs for `read-only`/`off` requests because the router has no mode information.
+- Files/symbols: `router/router.rs` `run_memory_compression_hook`.
+- Reported: (Wave 1). · Decision: §3.5 · Depends on: F4.3 (request scope) · Assigned: FEAT-005 · Status: Pending
+- Remediation: Hook reads a request-scoped memory write scope (task-local); skips unless extraction allowed; only candidates whose source message is in the new-turn range persist.
+- Acceptance: Read-only request with compression produces no stored memory; historical compressed message never stored.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F4 · Critical · Namespace isolation and documentation
+
+### F4 · Critical · Parent
+- Reported: Wiki namespace examples wrong; callers without virtual keys share `user::default`.
+- Assessment: Confirmed, plus a cross-tenant write path (F4.3). Children F4.1–F4.9.
+- Files/symbols: `memory/namespace.rs` `ResolvedNamespace::resolve`; `gateway/handlers.rs` `preprocess_memory_request`; `router/router.rs` `run_memory_compression_hook`; wiki.
+- Decision: §3.6 · Depends on: FEAT-002 · Assigned: FEAT-004 coder (code), FEAT-010 (docs) · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F4 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F4.1 · Critical · Unidentified callers share `user::default` by default
+- Assessment: Confirmed. `virtual_keys` enforcement defaults to disabled; `vk_id: None` → `user::default`.
+- Files/symbols: `memory/namespace.rs` `resolve`; `gateway/handlers.rs` `preprocess_memory_request`.
+- Reported: Cross-user disclosure risk. · Decision: §3.6 · Depends on: F4.2 · Assigned: FEAT-004 · Status: Pending
+- Remediation: No trusted identity and no opt-in → no retrieval, injection or extraction.
+- Acceptance: Anonymous request with stored `user::default` memories gets no injection and stores nothing.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F4.2 · Critical · No explicit shared-memory opt-in
+- Assessment: Confirmed.
+- Files/symbols: `memory/config.rs` `MemoryConfig`.
+- Reported: Shared behavior must be explicit. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Remediation: `memory.anonymous_access: disabled (default) | shared`; `shared` keeps the existing `user::default` namespace so current shared deployments keep their data. Admin UI control with warning text.
+- Acceptance: `shared` restores old behavior (existing integration tests opt in).
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F4.3 · Critical · Compression-heuristic writes ignore the caller identity (new)
+- Assessment: Confirmed. `run_memory_compression_hook` uses `ResolvedNamespace::resolve(None, ..)`, so authenticated users' compressed content lands in `user::default…`.
+- Files/symbols: `router/router.rs` `run_memory_compression_hook`.
+- Reported: (Wave 1). · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Remediation: Handler installs a task-local memory write scope (resolved namespace, mode) around routing; the hook uses it and skips when absent.
+- Acceptance: VK request compression stores under `user::{vk}…` only; anonymous+disabled stores nothing.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F4.4 · High · Invalid context namespace falls back to a shared scope
+- Assessment: Confirmed in code (`resolve_context_scope` returns `user::default::{kind}::default`); unreachable with current length bounds (max 161 chars).
+- Files/symbols: `memory/namespace.rs` `resolve_context_scope`.
+- Reported: Namespace escape. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Remediation: Fall back to the caller's user scope (no context scope).
+- Acceptance: Unit test forcing the fallback keeps the caller's user scope.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F4.5 · High · Wrong namespace examples (wiki and admin form)
+- Assessment: Confirmed. Wiki `user::project::myapp`, `user_abc123::project::my-web-app`; admin create placeholder `user::project::abc123`.
+- Files/symbols: `wiki/Persistent-Memory.md`; `index.html` `mem-create-ns`.
+- Reported: Misleading examples. · Decision: §3.6 · Depends on: F4.1 · Assigned: FEAT-004 (UI) + FEAT-010 (wiki, D03) · Status: Pending
+- Remediation: Use `user::{vk_uuid}`, `user::{vk_uuid}::project::{16-hex}`, `user::{vk_uuid}::agent::{16-hex}`.
+- Acceptance: Examples match `ResolvedNamespace::resolve` output.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F4.6 · Critical · Vector retrieval isolation
+- Assessment: Confirmed; tracked as F7.
+- Files/symbols: `memory/vector.rs` `search`; `memory/injector.rs` `retrieve_with_vector_fallback`.
+- Reported: SQLite and vector isolation must agree. · Decision: §3.6, §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: See F7.
+- Acceptance: Vector query filter equals the SQLite namespace pair.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F4.7 · Medium · Namespace sanitization collisions
+- Assessment: Already correct. VK ids are `Uuid::new_v4().to_string()` (`virtual_keys/mod.rs` ~157, `auth.rs` `stored_to_authenticated`), whose characters all survive `sanitize_vk_id`; property tests in `memory/namespace.rs` pass in baseline.
+- Files/symbols: `memory/namespace.rs` `sanitize_vk_id`.
+- Reported: Sanitization must remain effective. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 (re-verify after changes) · Status: Already correct; verified with evidence
+- Remediation: None; keep property tests.
+- Acceptance: Property tests still pass after FEAT-004.
+- Changes: — · Tests: baseline `--lib memory` (267 pass) · Verification: code reading + baseline · Blockers: —
+
+### F4.8 · High · Migration guidance for `user::default`
+- Assessment: Missing.
+- Files/symbols: wiki.
+- Reported: Provide guidance; no automatic redistribution. · Decision: §3.6 · Depends on: F4.2 · Assigned: FEAT-010 · Status: Pending
+- Remediation: Document `anonymous_access: shared`, exporting/clearing `user::default`, and that no automatic reassignment happens.
+- Acceptance: Wiki section present and accurate.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F4.9 · High · Admin memory endpoints keep parent authentication
+- Assessment: Already correct. Routes are nested under `/admin` (`admin/mod.rs` `.nest("/memory", memory_api)`); test `memory_admin_routes_share_parent_authentication` passes in baseline.
+- Files/symbols: `admin/mod.rs` `admin_routes`; `memory/admin.rs` `routes`.
+- Reported: Do not weaken admin auth. · Decision: — · Depends on: — · Assigned: FEAT-002/FEAT-008 must keep it (new routes nest under the same layer) · Status: Already correct; verified with evidence
+- Remediation: New routes (`/admin/config/memory`, `/admin/memory/qdrant/reconcile`) get the same test coverage.
+- Acceptance: Auth test extended to new routes.
+- Changes: — · Tests: baseline suite · Verification: code reading + baseline test · Blockers: —
+
+---
+
+## F5 · High · Responses API receives no memory functionality
+
+### F5 · High · Parent
+- Reported: `/v1/responses` outside the memory lifecycle.
+- Assessment: Confirmed; Anthropic/Gemini front doors also lack extraction; native passthrough drops injected memory. Children F5.1–F5.8.
+- Files/symbols: `gateway/handlers.rs` `responses_create`, `responses_create_buffered`, `responses_create_stream`, `responses_create_codex_buffered`, `responses_create_codex_stream`, `anthropic_create_buffered`, `anthropic_create_stream`, `gemini_generate_buffered`, `gemini_generate_stream`.
+- Decision: §3.5, §3.6, §3.8 · Depends on: FEAT-004, FEAT-005, FEAT-006 · Assigned: FEAT-009 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F5 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F5.1 · High · Non-Codex Responses paths: no retrieval/injection
+- Assessment: Confirmed. No `preprocess_memory_request` call in `responses_create`.
+- Files/symbols: `gateway/handlers.rs` `responses_create` (non-codex arm).
+- Reported: No memory for Responses. · Decision: §3.6 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Remediation: Inject into the translated chat request after output cap and before the pre-call guardrail pass.
+- Acceptance: Upstream body contains the recalled block; stream and buffered.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F5.2 · High · Codex Responses path: no memory
+- Assessment: Confirmed.
+- Files/symbols: `gateway/handlers.rs` `responses_create` (codex arm), `build_codex_envelope`.
+- Reported: Codex CLI traffic. · Decision: §3.6 · Depends on: F5.1 · Assigned: FEAT-009 · Status: Pending
+- Remediation: Inject into `chat_translation` before pre-call; prepend the recalled block to `envelope["instructions"]`.
+- Acceptance: Envelope instructions carry the block; guardrail sees it.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F5.3 · High · Responses: no extraction, memory mode ignored
+- Assessment: Confirmed.
+- Files/symbols: as F5.1/F5.2 leaf handlers.
+- Reported: Triggers/auto-extract/mode. · Decision: §3.5 · Depends on: FEAT-005 boundary API · Assigned: FEAT-009 · Status: Pending
+- Remediation: Read `X-Obey-Memory-Mode`; after delivery run explicit + automatic extraction on new input items only (history from `previous_response_id` excluded).
+- Acceptance: Trigger phrase in Responses input stored; read-only header prevents it.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F5.4 · Critical · Recalled content before provider-bound guardrails
+- Assessment: Chat paths already re-run pre-call after injection; Responses must inject before its single pre-call.
+- Files/symbols: `gateway/handlers.rs` `responses_create`.
+- Reported: Recall cannot bypass guardrails. · Decision: §3.6 · Depends on: F5.1, F5.2 · Assigned: FEAT-009 · Status: Pending
+- Remediation: Ordering as above.
+- Acceptance: A blocking pre-call stage matching only recalled content blocks the Responses request.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F5.5 · High · Anthropic and Gemini front doors never extract (new)
+- Assessment: Confirmed. Those handlers call `preprocess_memory_request` but never `finalize_memory_response`/`spawn_streaming_memory_extraction`.
+- Files/symbols: `gateway/handlers.rs` `anthropic_create_buffered`, `anthropic_create_stream`, `gemini_generate_buffered`, `gemini_generate_stream`.
+- Reported: (Wave 1; "equivalent endpoints"). · Decision: §3.5 · Depends on: FEAT-005 · Assigned: FEAT-009 · Status: Pending
+- Remediation: Post-delivery extraction on those paths (no response-text feedback).
+- Acceptance: Trigger phrase via `/v1/messages` and Gemini stored.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F5.6 · High · Native passthrough drops injected memory (new)
+- Assessment: Confirmed by code reading. `anthropic_passthrough_scope(&raw_body, …)` and the Gemini equivalent post the raw client body; guardrail redactions are mirrored by `apply_request_transforms_to_raw_body`, memory injection is not, yet access metadata and dashboard injection counts are recorded.
+- Files/symbols: `gateway/handlers.rs` `anthropic_create_buffered/_stream`, `gemini_generate_buffered/_stream`, `inject_redaction_notice_into_raw_body`.
+- Reported: (prior notes). · Decision: §3.6 · Depends on: injected block exposure · Assigned: FEAT-009 · Status: Pending
+- Remediation: Mirror the recalled block into the raw body (`system` / `systemInstruction`) with the same helper pattern.
+- Acceptance: Passthrough upstream body contains the block.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F5.7 · Medium · Continuation and stored responses
+- Assessment: Stored input items come from `extract_input_items(&request)` (original input), so injected memory is not persisted; history from `previous_response_id` must not become extraction candidates.
+- Files/symbols: `gateway/handlers.rs` `responses_create_buffered` (`extract_input_items`).
+- Reported: Continuation workflows. · Decision: §3.5 · Depends on: F5.3 · Assigned: FEAT-009 · Status: Pending
+- Remediation: Extraction boundary = current request's `input` items only.
+- Acceptance: Test with `previous_response_id`: history trigger not re-stored; stored response has no recalled block.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F5.8 · High · Protocol validity for structured input/tools
+- Assessment: No Responses feedback exists; must stay that way.
+- Files/symbols: Responses synthesis.
+- Reported: Payloads/events remain protocol-valid. · Decision: §3.8 · Depends on: F5.1–F5.3 · Assigned: FEAT-009 · Status: Pending
+- Remediation: No text feedback on Responses; function_call items untouched.
+- Acceptance: SSE event sequence test unchanged except upstream content.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F6 · High · Automatic extraction bypasses routing; unbounded workload
+
+### F6 · High · Parent
+- Reported: Direct Bearer POST; no failover/limits/logging; serial, uncapped, full conversations.
+- Assessment: Confirmed. Children F6.1–F6.8.
+- Files/symbols: `memory/extraction_adapter.rs` `GatewayExtractionAdapter`; `gateway/memory_dispatch.rs` `RoutedMemoryAdapter::extract`; `memory/extractor.rs` `spawn_after_delivery`.
+- Decision: §3.7 · Depends on: FEAT-001, FEAT-003, FEAT-004 · Assigned: FEAT-005 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F6 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F6.1 · High · Direct Bearer POST breaks non-static auth
+- Assessment: Confirmed. Non-consolidation requests go to `GatewayExtractionAdapter::extract` (reqwest bearer).
+- Files/symbols: `gateway/memory_dispatch.rs` `RoutedMemoryAdapter::extract`.
+- Reported: OAuth/Copilot/Codex/Bedrock/Azure fail. · Decision: §3.7 · Depends on: — · Assigned: FEAT-005 · Status: Pending
+- Remediation: Route through `dispatch_internal_chat` (pinned provider/model or model group).
+- Acceptance: Test inverts `auto_extract_requests_bypass_the_router`: request appears in logs with `client_protocol = memory_extraction`.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F6.2 · High · No routing, failover, limits, logging
+- Assessment: Confirmed by existing test asserting zero log rows.
+- Files/symbols: `gateway/handlers.rs` `dispatch_internal_chat`; `active_requests.rs` `RequestOrigin`.
+- Reported: Bypass. · Decision: §3.7 · Depends on: F6.1 · Assigned: FEAT-005 · Status: Pending
+- Remediation: `RequestOrigin::MemoryExtraction` ("memory_extraction"); one rate token per upstream call (ADR 0002).
+- Acceptance: Failover test (primary 500 → backup) and rate-token test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F6.3 · High · Unbounded background queue
+- Assessment: Confirmed. One `tokio::spawn` per response, all waiting on `Semaphore::new(1)`.
+- Files/symbols: `memory/extractor.rs` `spawn_after_delivery`, `provider_semaphore`.
+- Reported: No queue cap. · Decision: §3.7 · Depends on: — · Assigned: FEAT-005 · Status: Pending
+- Remediation: Bounded mpsc queue + fixed worker pool; overflow dropped with metric and warning.
+- Acceptance: Flood test: queue length never exceeds capacity; drops counted.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F6.4 · High · Complete conversations resent
+- Assessment: Confirmed (same root as F3.2).
+- Files/symbols: `memory/mod.rs` `schedule_automatic_extraction`.
+- Reported: Cost growth. · Decision: §3.7 · Depends on: F3.2 · Assigned: FEAT-005 · Status: Pending
+- Remediation: See F3.2.
+- Acceptance: Payload-size measurement recorded in FEAT findings.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F6.5 · High · Recursion prevention for internal extraction
+- Assessment: Partially correct. `dispatch_internal_chat` scopes `INTERNAL_REQUEST_TAG`; the router skips compression and the memory hook. Handler-level memory is not reached by internal calls (they bypass HTTP handlers).
+- Files/symbols: `router/router.rs` `scope_internal_request`, `current_internal_request_tag`.
+- Reported: Prevent recursion. · Decision: §3.7 · Depends on: F6.1 · Assigned: FEAT-005 · Status: Pending
+- Remediation: Keep the tag on extraction dispatch; test that no memory write/retrieval happens inside it.
+- Acceptance: Test with memory enabled: extraction dispatch creates no extraction job.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F6.6 · High · Extraction failure must not fail primary inference
+- Assessment: Currently correct (spawned after delivery; errors logged). Must stay true with the queue.
+- Files/symbols: `gateway/handlers.rs` `finalize_memory_response`.
+- Reported: Keep primary inference available. · Decision: §3.7 · Depends on: F6.3 · Assigned: FEAT-005 · Status: Pending
+- Remediation: Enqueue is non-blocking; failures are metrics only.
+- Acceptance: Extraction provider 500 → client still 200.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F6.7 · Medium · No dedupe, fairness, overload observability
+- Assessment: Confirmed.
+- Files/symbols: `memory/extractor.rs`; `memory/metrics.rs`.
+- Reported: Dedupe/fairness/overload handling. · Decision: §3.7 · Depends on: F6.3 · Assigned: FEAT-005 · Status: Pending
+- Remediation: Job key (namespace + hash of new messages) dedupe; per-namespace queued-job cap; metrics `obey_memory_extraction_jobs_total{outcome}` and queue depth.
+- Acceptance: Duplicate enqueue rejected; per-namespace cap enforced; metrics exported.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F6.8 · Medium · No model-group routing option for auto-extract
+- Assessment: Confirmed (consolidation has `consolidation_model_group`).
+- Files/symbols: `memory/config.rs`.
+- Reported: Failover must operate. · Decision: §3.7 · Depends on: F6.1 · Assigned: FEAT-005 · Status: Pending
+- Remediation: `auto_extract_model_group` (wins over provider/model) with validation and admin control.
+- Acceptance: Validation and routing tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F7 · Critical · Qdrant searches do not filter by namespace
+
+### F7 · Critical · Parent
+- Reported: Unfiltered vector search; privacy and top-k starvation.
+- Assessment: Confirmed. Children F7.1–F7.5.
+- Files/symbols: `memory/vector.rs` `MemoryVectorTier::search`, `QdrantMemoryVectorTier::search`; `memory/injector.rs` `retrieve_with_vector_fallback`.
+- Decision: §3.10 · Depends on: FEAT-004 · Assigned: FEAT-007 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F7 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F7.1 · Critical · Search API has no namespace parameter
+- Assessment: Confirmed. `search(query, limit)`; `SearchPointsBuilder` without filter.
+- Files/symbols: `memory/vector.rs`.
+- Reported: Unfiltered queries. · Decision: §3.10 · Depends on: — · Assigned: FEAT-007 · Status: Pending
+- Remediation: `search(query, namespaces, limit)` with a `Filter` of `namespace` keyword matches; empty namespace list returns no results (no unfiltered fallback).
+- Acceptance: Filter-construction unit test inspects the built `Filter`; recording tier test sees namespaces.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F7.2 · High · Top-k starvation
+- Assessment: Confirmed. Limit 50 across all tenants, then post-filter.
+- Files/symbols: `memory/injector.rs` `retrieve_with_vector_fallback`.
+- Reported: Unrelated namespaces consume top-k. · Decision: §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Server-side filter.
+- Acceptance: Fake tier with 100 foreign-namespace hits still returns the caller's matches.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F7.3 · High · Revalidation against SQLite
+- Assessment: Partially correct. `get_entries_by_ids` drops superseded and missing rows; namespace post-filter exists.
+- Files/symbols: `memory/store.rs` `get_entries_by_ids`; `memory/injector.rs`.
+- Reported: Ineligible entries must not be injected. · Decision: §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Keep both checks (defense in depth) and add regression tests.
+- Acceptance: Deleted/superseded/foreign ids returned by the tier are never injected.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F7.4 · High · Payload index and migration
+- Assessment: `index()` already writes `namespace` payload, so existing points are filterable; no payload index exists.
+- Files/symbols: `memory/vector.rs` `ensure_collection`, `index`.
+- Reported: Existing collections must migrate safely. · Decision: §3.10, §11 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Idempotently create a keyword payload index on `namespace`; points without the payload are excluded by the filter and re-indexed by reconciliation (F16.6). Collections are never dropped.
+- Acceptance: Init on an existing collection creates the index without data loss (live Qdrant test `#[ignore]`).
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F7.5 · High · Tests must inspect actual filters
+- Assessment: None exist.
+- Files/symbols: `memory/vector.rs` tests.
+- Reported: Inspect Qdrant request filters. · Decision: §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Unit test on the request builder; optional live test against a Qdrant container (`#[ignore]`).
+- Acceptance: Test passes; ignored live test documented.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F8 · High (documentation) · Wiki documents an unsupported memory type
+
+### F8 · High · Parent
+- Reported: Wiki lists Correction; enum is preference/fact/context/decision.
+- Assessment: Confirmed. Children F8.1–F8.3.
+- Files/symbols: `memory/mod.rs` `MemoryType`; `memory/store.rs` CHECK constraint; `memory/extraction_adapter.rs` `EXTRACTION_SYSTEM_PROMPT`; `index.html` `mem-create-type`; wiki.
+- Decision: — · Depends on: — · Assigned: FEAT-010 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F8 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F8.1 · High · Wiki type table wrong
+- Assessment: Confirmed (wiki "Correction" row; "Create Memory Entry — … or corrections").
+- Files/symbols: `wiki/Persistent-Memory.md`.
+- Reported: Correction listed. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Remediation: Document the four types; explain correction via PATCH edit and supersede.
+- Acceptance: Wiki matches enum.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F8.2 · Medium · Type consistency across layers
+- Assessment: Enum, CHECK constraint, prompt, admin form options, search filter, `update_entry` agree on four types. `parse_response` maps unknown provider types to `Fact` (lenient parsing, non-regression list).
+- Files/symbols: see parent.
+- Reported: Verify consistency. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Remediation: Retained test enumerating the four types through admin create.
+- Acceptance: Test passes.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F8.3 · Medium · Unsupported type error is actionable
+- Assessment: Likely correct (serde `unknown variant` via `JsonRejection::body_text`); needs a retained test.
+- Files/symbols: `memory/admin.rs` `create_entry`, `edit_entry`.
+- Reported: `correction` → 400. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Remediation: Test asserts 400 and message lists accepted values.
+- Acceptance: Test passes.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F9 · Medium · Lexical retrieval queries are unbounded without Qdrant
+
+### F9 · Medium · Parent
+- Reported: `retrieval_query_max_chars` only via Qdrant; whole conversation → FTS MATCH with unbounded OR terms.
+- Assessment: Confirmed. Children F9.1–F9.5.
+- Files/symbols: `gateway/handlers.rs` `preprocess_memory_request`, `truncate_query_tail`; `memory/store.rs` `fts_query_from_user_text`.
+- Decision: §3.9 · Depends on: FEAT-004 · Assigned: FEAT-006 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F9 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F9.1 · Medium · Cap is 0 without Qdrant
+- Assessment: Confirmed (`map_or(0, …)`).
+- Files/symbols: `gateway/handlers.rs` `preprocess_memory_request`.
+- Reported: Qdrant-disabled unbounded. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Remediation: Top-level `memory.retrieval_query_max_chars` (default 4096) for lexical; `qdrant.retrieval_query_max_chars` keeps governing the embedding query; documented precedence.
+- Acceptance: Qdrant-disabled test bounds query length.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F9.2 · Medium · No term or expression cap
+- Assessment: Confirmed.
+- Files/symbols: `memory/store.rs` `fts_query_from_user_text`.
+- Reported: Tens of thousands of OR terms. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Remediation: Deduplicate, drop stopwords and 1-char tokens, cap terms (32) and expression bytes; keep quoting.
+- Acceptance: 100k-word input yields ≤32 terms; construction time bounded.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F9.3 · Medium · Query uses every message, not current intent
+- Assessment: Confirmed (all messages incl. system/assistant joined).
+- Files/symbols: `gateway/handlers.rs` `preprocess_memory_request`.
+- Reported: Prefer current user intent. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Remediation: Newest user message first, then bounded recent user context; exclude system and gateway-injected text.
+- Acceptance: Test: system prompt words never appear in the FTS expression.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F9.4 · Low · Unicode boundary safety
+- Assessment: `truncate_query_tail` is char-safe; new builder must stay char-safe.
+- Files/symbols: `gateway/handlers.rs` `truncate_query_tail`.
+- Reported: Handle Unicode safely. · Decision: §3.9 · Depends on: F9.2 · Assigned: FEAT-006 · Status: Pending
+- Remediation: Property test on multibyte input.
+- Acceptance: Property test passes.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F9.5 · Low · Admin search uses the same builder
+- Assessment: `search_entries_sorted` calls `fts_query_from_user_text`.
+- Files/symbols: `memory/store.rs` `search_entries_sorted`.
+- Reported: Malformed/hostile input. · Decision: §3.9 · Depends on: F9.2 · Assigned: FEAT-006 · Status: Pending
+- Remediation: Same caps; existing special-character tests keep passing.
+- Acceptance: `search_with_fts5_special_characters_never_panics` and new cap test pass.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F10 · Medium · Lexical relevance is effectively discarded
+
+### F10 · Medium · Parent
+- Reported: One shared common word injects unrelated memories.
+- Assessment: Confirmed. Children F10.1–F10.4.
+- Files/symbols: `memory/store.rs` `retrieve`, `normalize_fts_rank`; `memory/injector.rs` `merge_retrieval_scores`.
+- Decision: §3.9 · Depends on: F9 · Assigned: FEAT-006 · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F10 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F10.1 · Medium · bm25 normalized to ≈1
+- Assessment: Confirmed. For negative bm25 r, `-r/(-r+1e-6)` ≈ 1.
+- Files/symbols: `memory/store.rs` `normalize_fts_rank`.
+- Reported: Relevance discarded. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Remediation: Relative normalization within the candidate set (best = 1) plus matched-term coverage; minimum lexical relevance gate.
+- Acceptance: Ranking fixtures: strong match outranks incidental.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F10.2 · Medium · Stopword matches
+- Assessment: Confirmed.
+- Files/symbols: `memory/store.rs` `fts_query_from_user_text`.
+- Reported: `the` injects memories. · Decision: §3.9 · Depends on: F9.2 · Assigned: FEAT-006 · Status: Pending
+- Remediation: Stopword removal; coverage threshold.
+- Acceptance: Query sharing only stopwords injects nothing.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F10.3 · Medium · Hybrid merge inflates weak matches
+- Assessment: Confirmed. Lexical scores normalized to the set maximum; vector-only additions unconditioned.
+- Files/symbols: `memory/injector.rs` `merge_retrieval_scores`.
+- Reported: Vector-assisted retrieval meaningful. · Decision: §3.9 · Depends on: F10.1 · Assigned: FEAT-006 · Status: Pending
+- Remediation: Merge absolute normalized lexical relevance and vector similarity; final minimum score.
+- Acceptance: Fixtures for lexical-only, vector-only, hybrid.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F10.4 · Medium · Deterministic ranking evidence
+- Assessment: None.
+- Files/symbols: `memory/store.rs` tests.
+- Reported: Fixtures demonstrate quality. · Decision: §3.9 · Depends on: F10.1–F10.3 · Assigned: FEAT-006 · Status: Pending
+- Remediation: Fixture set with expected order; token budget respected.
+- Acceptance: Tests pass.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F11 · Medium · Old memories unreachable; decay hits active memories
+
+### F11 · Medium · Parent
+- Reported: Recency × fixed 0.25 cutoff blocks old memories; decay lowers all entries.
+- Assessment: Confirmed. Children F11.1–F11.6.
+- Files/symbols: `memory/store.rs` `retrieve`, `run_decay_cycle`; `memory/decay.rs` `spawn_scheduler`; `memory/scoring.rs`.
+- Decision: §3.9 · Depends on: F10 · Assigned: FEAT-006 · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F11 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F11.1 · Medium · ~31-day cutoff
+- Assessment: Confirmed. Rank ≈1, relevance 1.0: `1/(1+0.1d) < 0.25` for d > 30.
+- Files/symbols: `memory/store.rs` `retrieve` (`DEFAULT_MIN_RELEVANCE_THRESHOLD`).
+- Reported: Unreachable after ~31 days. · Decision: §3.9 · Depends on: F10.1 · Assigned: FEAT-006 · Status: Pending
+- Remediation: Eligibility from lexical/vector relevance; recency/importance only reorder eligible candidates (bounded multiplier floor).
+- Acceptance: Strong match 365 days old is retrieved; test covers 31 days.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F11.2 · Medium · ~1-week context cutoff with decay
+- Assessment: Confirmed. 0.85^6 × 1/1.6 ≈ 0.236 < 0.25.
+- Files/symbols: `memory/store.rs` `run_decay_cycle`.
+- Reported: Context unreachable in ~a week. · Decision: §3.9 · Depends on: F11.1 · Assigned: FEAT-006 · Status: Pending
+- Remediation: As F11.1; decay affects ordering and eviction only.
+- Acceptance: Test with 7 decay cycles retrieves a strong context match.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F11.3 · Medium · Decay applies to all entries
+- Assessment: Confirmed (UPDATE without inactivity filter).
+- Files/symbols: `memory/store.rs` `run_decay_cycle`.
+- Reported: Wiki says unused only. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Remediation: Decay only rows with `last_accessed_at` older than one decay period.
+- Acceptance: Recently accessed row keeps its score.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F11.4 · Medium · Scheduler not restart-safe (new detail)
+- Assessment: Confirmed. `interval_at(now + period)` restarts on every reload and process start; `last_decay_cycle` metadata unused; frequent restarts mean decay never runs; repeated jobs are not guarded.
+- Files/symbols: `memory/decay.rs` `spawn_scheduler`, `restart_decay_scheduler`; `memory/store.rs` `record_decay_cycle`.
+- Reported: Deterministic and restart-safe. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Remediation: First tick at `last_decay_cycle + period` (or now if overdue); cycle is a no-op when less than one period has elapsed (guard inside the transaction).
+- Acceptance: Two back-to-back `run_once` calls decay once; restart honours stored timestamp. Cancellation tests still pass.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F11.5 · Low · Capacity and eviction policy undocumented
+- Assessment: Unreachable rows still count toward `max_memories_per_namespace`; eviction orders by relevance/last access.
+- Files/symbols: `memory/store.rs` `store_entry`, `run_decay_cycle`.
+- Reported: Document capacity. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 (code comments/tests) + FEAT-010 (docs) · Status: Pending
+- Remediation: Keep eviction policy; document separate ranking/decay/eviction policies.
+- Acceptance: Wiki section; eviction tests unchanged.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F11.6 · Low · Frequently used memories not penalized
+- Assessment: `update_access_metadata` refreshes `last_accessed_at` and +0.1 relevance; with F11.3 they are not decayed.
+- Files/symbols: `memory/store.rs` `update_access_metadata`.
+- Reported: No unintended inactivity penalty. · Decision: §3.9 · Depends on: F11.3 · Assigned: FEAT-006 · Status: Pending
+- Remediation: Test.
+- Acceptance: Accessed entry unchanged after a decay cycle.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F12 · Medium · Automatic project detection is unstable
+
+### F12 · Medium · Parent
+- Reported: URLs read as paths; stray system paths change the project.
+- Assessment: Confirmed. Children F12.1–F12.7.
+- Files/symbols: `memory/context_detector.rs` `UNIX_PATH_RE`, `detect_project`, `project_prefix`.
+- Decision: §3.6 · Depends on: FEAT-002 · Assigned: FEAT-004 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F12 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F12.1 · Medium · URLs produce project identities
+- Assessment: Confirmed. In `https://host/a/b` the second slash starts a match `/host/a/b`.
+- Files/symbols: `context_detector.rs` `UNIX_PATH_RE`.
+- Reported: URLs as paths. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Remediation: Strip URLs (`scheme://…`) before path extraction.
+- Acceptance: URL-only messages → no project.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F12.2 · Medium · Stray system/dependency path changes the project
+- Assessment: Confirmed. Common prefix of all paths collapses to none when `/usr/lib/...` appears.
+- Files/symbols: `context_detector.rs` `project_prefix`.
+- Reported: `/usr/lib/...`. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Remediation: Ignore OS/dependency roots (`/usr`, `/lib`, `/etc`, `/opt`, `/proc`, `/var`, `/tmp`, `node_modules`, `.cargo/registry`, `site-packages`, `C:\Windows`, `C:\Program Files`, …); choose the dominant project root by frequency instead of the global common prefix.
+- Acceptance: Stray system path does not change detection.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F12.3 · Medium · Paths from model/tool output considered
+- Assessment: Confirmed (all messages).
+- Files/symbols: `context_detector.rs` `detect_messages_with_label`.
+- Reported: Incidental paths in logs/model output. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Remediation: Use user and system messages only.
+- Acceptance: Assistant-only paths ignored.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F12.4 · Medium · No explicit project identifier
+- Assessment: Confirmed.
+- Files/symbols: `gateway/handlers.rs` (headers); `memory/namespace.rs`.
+- Reported: Prefer explicit IDs. · Decision: §3.6 · Depends on: F4.1 · Assigned: FEAT-004 · Status: Pending
+- Remediation: `X-Obey-Memory-Project` header (1–128 chars, `[A-Za-z0-9._-]`), hashed to a 16-hex project id under the caller's user scope; invalid value → ignored with debug log (no request failure).
+- Acceptance: Header wins over heuristics; cannot leave the user scope.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F12.5 · Medium · No conversation-stable selection
+- Assessment: Confirmed. No trustworthy conversation identity exists for chat completions.
+- Files/symbols: `context_detector.rs`.
+- Reported: Stable selection. · Decision: §3.6 · Depends on: F12.2 · Assigned: FEAT-004 · Status: Pending
+- Remediation: Deterministic dominant-root selection is stable while the history grows; uncertain → user scope.
+- Acceptance: Adding one incidental path to a 10-turn conversation keeps the same project hash.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F12.6 · Low · Windows paths
+- Assessment: Existing handling (drive-letter split, case-insensitive) works.
+- Files/symbols: `context_detector.rs` `split_windows_match`.
+- Reported: Windows paths correct. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Remediation: Keep tests; add `C:\Windows\…` exclusion test.
+- Acceptance: Tests pass.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F12.7 · High · Project cannot override authorization
+- Assessment: Project ids are hashes under `user::{vk}`; correct by construction.
+- Files/symbols: `memory/namespace.rs` `resolve_context_scope`.
+- Reported: Detection cannot override authorization. · Decision: §3.6 · Depends on: F4.4 · Assigned: FEAT-004 · Status: Pending
+- Remediation: Property test over header/detection inputs.
+- Acceptance: Every context scope starts with the caller's user scope.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F13 · Medium · Duplicate detection scans the namespace per candidate
+
+### F13 · Medium · Parent
+- Reported: `find_duplicate` loads every active row.
+- Assessment: Confirmed. Children F13.1–F13.5.
+- Files/symbols: `memory/store.rs` `find_duplicate`, `initialize_schema`, `migrate_schema`, `SCHEMA_VERSION`.
+- Decision: §3.5, §11 · Depends on: — · Assigned: FEAT-001 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F13 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F13.1 · Medium · Namespace-wide scan
+- Assessment: Confirmed.
+- Files/symbols: `store.rs` `find_duplicate`.
+- Reported: Full scan. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Pending
+- Remediation: Lookup by `(namespace, content_hash)` then compare trimmed content.
+- Acceptance: Query plan uses the index.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F13.2 · Medium · Schema v5 with hash column, index, backfill
+- Assessment: Schema is v4 with additive `add_column_if_missing` migrations.
+- Files/symbols: `store.rs` `migrate_schema`, `initialize_schema`.
+- Reported: Migration + backfill. · Decision: §11 · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Remediation: Add `content_hash TEXT` (SHA-256 hex of trimmed content), index `idx_memories_namespace_content_hash`, batched backfill, `memory_namespace_generations` table; `user_version` 5; idempotent.
+- Acceptance: v3→v5 and v4→v5 migration tests preserve ids, FTS, supersession; rerun is a no-op.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F13.3 · Medium · Concurrent duplicate inserts
+- Assessment: Confirmed (see F3.5).
+- Files/symbols: `store.rs` (new checked insert).
+- Reported: Transactional safety. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Pending
+- Remediation: Check and insert in one transaction under the connection mutex.
+- Acceptance: Parallel inserts test → one row.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F13.4 · Medium · Include superseded entries
+- Assessment: = F3.4.
+- Files/symbols: `store.rs` `find_duplicate`.
+- Reported: Superseded included. · Decision: §3.5 · Depends on: F13.1 · Assigned: FEAT-001 · Status: Pending
+- Remediation: See F3.4.
+- Acceptance: See F3.4.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F13.5 · Medium · Scaling evidence
+- Assessment: None.
+- Files/symbols: `store.rs` tests.
+- Reported: Query plan / benchmark. · Decision: §12.5 · Depends on: F13.1 · Assigned: FEAT-001 · Status: Pending
+- Remediation: `EXPLAIN QUERY PLAN` test (default run) and a 100k-row `#[ignore]` timing test.
+- Acceptance: Plan names the index; timings recorded in FEAT findings.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F14 · Medium · Synchronous SQLite on async workers
+
+### F14 · Medium · Parent
+- Reported: Several paths lock `Mutex<Connection>` inline.
+- Assessment: Confirmed; more paths than reported. Children F14.1–F14.8.
+- Files/symbols: `memory/mod.rs` `spawn_store_task`.
+- Decision: §3.10 (SQLite authoritative), TASK F14 · Depends on: — · Assigned: FEAT-001/005/006/007/008 (per child) · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F14 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F14.1 · Medium · Extractor `store_candidates`
+- Assessment: Confirmed (`find_duplicate`, `store_entry` inline).
+- Files/symbols: `memory/extractor.rs` `store_candidates`.
+- Reported: extractor.rs:805/832. · Decision: — · Depends on: F13.3 · Assigned: FEAT-005 · Status: Pending
+- Remediation: One `spawn_store_task` per candidate write (checked insert); scans stay async outside the lock.
+- Acceptance: Code review + test that extraction completes while another task holds the store mutex briefly.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F14.2 · Medium · `MemoryVectorRetryCallback::retry_pending`
+- Assessment: Confirmed.
+- Files/symbols: `memory/mod.rs` `MemoryVectorRetryCallback`.
+- Reported: mod.rs:616. · Decision: — · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Remediation: Replaced by the vector index worker using `spawn_store_task`.
+- Acceptance: No inline store call remains (review) + tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F14.3 · Medium · `schedule_vector_index_task`
+- Assessment: Confirmed (`mark_vector_pending/indexed/retry` inline).
+- Files/symbols: `memory/mod.rs` `schedule_vector_index_task`, `mark_vector_retry`.
+- Reported: mod.rs:1336. · Decision: — · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Remediation: As F14.2.
+- Acceptance: As F14.2.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F14.4 · Medium · `admin_create` store write inline (new)
+- Assessment: Confirmed (`self.store.store_entry` in async fn).
+- Files/symbols: `memory/mod.rs` `admin_create`.
+- Reported: (Wave 1). · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Remediation: `spawn_store_task`.
+- Acceptance: Review + existing admin tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F14.5 · Medium · `schedule_unindexed_entries` on the response path (new)
+- Assessment: Confirmed (inline `mark_unconfigured…`, `list_pending_vector_retries`).
+- Files/symbols: `memory/mod.rs` `schedule_unindexed_entries`.
+- Reported: (Wave 1). · Decision: — · Depends on: F19.1 · Assigned: FEAT-008 · Status: Pending
+- Remediation: Removed from the response path (F19.1).
+- Acceptance: Function gone or blocking-pool only.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F14.6 · Medium · Access-metadata update inline in `process_request` (new)
+- Assessment: Confirmed (`inject_candidates` → `update_access_metadata`).
+- Files/symbols: `memory/injector.rs` `inject_candidates`; `memory/mod.rs` `process_request`.
+- Reported: (Wave 1). · Decision: — · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Remediation: Return selected ids; update via `spawn_store_task`.
+- Acceptance: Review + injection tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F14.7 · Medium · Vector fallback loads entries inline (new)
+- Assessment: Confirmed (`store.get_entries_by_ids`).
+- Files/symbols: `memory/injector.rs` `retrieve_with_vector_fallback`.
+- Reported: (Wave 1). · Decision: — · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: `spawn_store_task`.
+- Acceptance: Review + vector fallback tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F14.8 · Medium · Router compression hook persistence
+- Assessment: Uses `persist_compression_candidates` → `store_candidates` (F14.1).
+- Files/symbols: `router/router.rs` `run_memory_compression_hook`.
+- Reported: (Wave 1). · Decision: — · Depends on: F14.1 · Assigned: FEAT-005 · Status: Pending
+- Remediation: Covered by F14.1.
+- Acceptance: As F14.1.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F15 · Medium · Inconsistent admin content validation
+
+### F15 · Medium · Parent
+- Reported: Create accepts `Hello`; edit rejects it.
+- Assessment: Confirmed. Children F15.1–F15.4.
+- Files/symbols: `memory/mod.rs` `admin_create`, `admin_edit`, `validate_memory_content_words`; `memory/consolidation.rs` `validate_merge`; `memory/extractor.rs` constants.
+- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F15 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F15.1 · Medium · Create lacks the 3-word rule
+- Assessment: Confirmed.
+- Files/symbols: `memory/mod.rs` `admin_create`.
+- Reported: Create/edit inconsistent. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 · Status: Pending
+- Remediation: Shared validator on create.
+- Acceptance: `Hello` → 400 on create.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F15.2 · Medium · Validation duplicated in four places
+- Assessment: Confirmed (`store::validate_content`, `admin_create`, `admin_edit`, `consolidation::validate_merge`, extractor constants).
+- Files/symbols: as above.
+- Reported: Centralize. · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Remediation: One `validate_memory_content` (5–4096 chars after trim, ≥3 whitespace words) used by create, edit, merge, extraction; store keeps char bounds only so legacy rows load.
+- Acceptance: Boundary tests (4/5 chars, 4096/4097, 2/3 words, mixed whitespace).
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F15.3 · Low · Legacy short entries manageable
+- Assessment: Delete/supersede do not validate content; edit requires valid new content (repair path).
+- Files/symbols: `memory/admin.rs`.
+- Reported: Allow repair. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 · Status: Pending
+- Remediation: Test that a legacy 1-word row can be listed, edited to valid content, superseded, deleted.
+- Acceptance: Test passes.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F15.4 · Low · Admin form/doc text disagree
+- Assessment: Confirmed (placeholder "5–4096 characters").
+- Files/symbols: `index.html` `mem-create-content`.
+- Reported: Forms agree with backend. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 (UI) + FEAT-010 (docs) · Status: Pending
+- Remediation: Text "5–4096 characters, at least 3 words".
+- Acceptance: UI text updated.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F16 · Medium · Evicted entries remain in Qdrant
+
+### F16 · Medium · Parent
+- Reported: Eviction does not delete vectors.
+- Assessment: Confirmed, plus supersede and stale-task gaps. Children F16.1–F16.8.
+- Files/symbols: `memory/store.rs` `store_entry`, `run_decay_cycle`; `memory/admin.rs` `supersede_entry`; `memory/mod.rs` `schedule_vector_index_task`.
+- Decision: §3.10 · Depends on: FEAT-001, FEAT-007 · Assigned: FEAT-008 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F16 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F16.1 · Medium · Capacity eviction in `store_entry`
+- Assessment: Confirmed (DELETE inside insert transaction, ids not returned).
+- Files/symbols: `store.rs` `store_entry`.
+- Reported: Eviction leaves vectors. · Decision: §3.10 · Depends on: FEAT-001 evicted-id API · Assigned: FEAT-008 · Status: Pending
+- Remediation: Enqueue vector deletes for returned evicted ids.
+- Acceptance: Recording tier sees delete for evicted id.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F16.2 · Medium · Decay-cycle eviction
+- Assessment: Confirmed.
+- Files/symbols: `store.rs` `run_decay_cycle`; `decay.rs`.
+- Reported: As above. · Decision: §3.10 · Depends on: FEAT-001 · Assigned: FEAT-008 · Status: Pending
+- Remediation: Return evicted ids from the cycle; enqueue deletes.
+- Acceptance: Test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F16.3 · Medium · Admin supersede keeps the vector (new)
+- Assessment: Confirmed (`supersede_entry` only marks).
+- Files/symbols: `memory/admin.rs` `supersede_entry`.
+- Reported: (Wave 1). · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: Superseded entries are not vector-eligible; enqueue delete.
+- Acceptance: Test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F16.4 · Medium · Deletes lost during outages
+- Assessment: Confirmed (best-effort, no retry).
+- Files/symbols: `memory/mod.rs` `schedule_vector_delete_task`.
+- Reported: Survive outages. · Decision: §3.10 · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Remediation: Pending-delete queue retried by the vector worker; reconciliation catches the rest.
+- Acceptance: Delete during outage applied after recovery.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F16.5 · Medium · Stale index job resurrects a deleted point
+- Assessment: Confirmed (no re-check after embed/upsert).
+- Files/symbols: `memory/mod.rs` `schedule_vector_index_task`.
+- Reported: Stale indexing. · Decision: §3.10 · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Remediation: After upsert, re-read the row; if missing, superseded or content hash changed, delete or re-enqueue.
+- Acceptance: Delete during slow index → no point remains.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F16.6 · Medium · No reconciliation for stale vectors
+- Assessment: Confirmed.
+- Files/symbols: `memory/vector.rs` (new scroll), `memory/admin.rs` (new route).
+- Reported: Bounded repair. · Decision: §3.10 · Depends on: F7.4 · Assigned: FEAT-008 · Status: Pending
+- Remediation: Bounded reconciliation pass (paged scroll, max pages per run) after tier init and via `POST /admin/memory/qdrant/reconcile`; deletes points whose id is not an active row; never touches other collections.
+- Acceptance: Fake-tier test; admin route auth test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F16.7 · Low · Namespace clear scope
+- Assessment: `delete_namespace` filters by exact `namespace` payload; correct but untested for neighbours.
+- Files/symbols: `vector.rs` `delete_namespace`.
+- Reported: Never remove unrelated vectors. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: Test that the filter is an exact match.
+- Acceptance: Test passes.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F16.8 · Low · Consolidation vector bookkeeping
+- Assessment: Merge indexes the merged entry and deletes sources best-effort, without status bookkeeping.
+- Files/symbols: `memory/consolidation.rs` `apply_merge`, `schedule_vector_index`.
+- Reported: Lifecycle consistency. · Decision: §3.10 · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Remediation: Route through the vector worker (status tracked, retried).
+- Acceptance: Consolidation tests still pass; status `indexed`.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F17 · Medium · Qdrant authentication unsupported
+
+### F17 · Medium · Parent
+- Reported: No API key; secured clusters and Qdrant Cloud unusable.
+- Assessment: Confirmed. Children F17.1–F17.5.
+- Files/symbols: `memory/config.rs` `MemoryQdrantConfig`; `memory/vector.rs` `QdrantMemoryVectorTier::new`; `memory/admin.rs` `recreate_qdrant_collection`; `admin/mod.rs`.
+- Decision: §3.10 · Depends on: FEAT-002 · Assigned: FEAT-007 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F17 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F17.1 · Medium · No API key configuration
+- Assessment: Confirmed.
+- Files/symbols: `MemoryQdrantConfig`; `QdrantMemoryVectorTier::new`.
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-007 · Status: Pending
+- Remediation: `api_key` (input only, skip_serializing), `api_key_encrypted`, `api_key_env` mirroring `JevConfig`; client built with `.api_key(..)` (qdrant-client 1.20 builder).
+- Acceptance: Unit test resolves key from each source; builder receives it.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F17.2 · Medium · Recreate endpoint builds an unauthenticated client
+- Assessment: Confirmed.
+- Files/symbols: `memory/admin.rs` `recreate_qdrant_collection`.
+- Reported: — · Decision: §3.10 · Depends on: F17.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Shared client constructor.
+- Acceptance: Review + test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F17.3 · Medium · Secret handling
+- Assessment: N/A until F17.1.
+- Files/symbols: `admin/mod.rs` `normalize_config_for_storage`, `redact_config_for_response`.
+- Reported: No exposure in responses/forms/logs. · Decision: §3.4 · Depends on: F17.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Encrypt plaintext on save, redact in GET (`api_key_configured`), never log.
+- Acceptance: GET never contains the key; log capture test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F17.4 · Low · TLS
+- Assessment: `https://` URLs use TLS in the gRPC client; untested here.
+- Files/symbols: `vector.rs`.
+- Reported: Support TLS. · Decision: §3.10 · Depends on: F23 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Document; URL validation keeps `https`.
+- Acceptance: Normalization test keeps https.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F17.5 · Low · Actionable auth errors
+- Assessment: Errors are `Qdrant … failed: {error}`; may include server text but no key.
+- Files/symbols: `vector.rs`.
+- Reported: Content-safe errors. · Decision: §3.10 · Depends on: F18.4 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Classify Unauthenticated/PermissionDenied as `auth_failed` with a fixed message.
+- Acceptance: Classification unit test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F18 · Medium · Qdrant does not recover after startup failure
+
+### F18 · Medium · Parent
+- Reported: Vector search disabled until restart; misleading recreate message.
+- Assessment: Confirmed. Children F18.1–F18.5.
+- Files/symbols: `gateway/mod.rs` `build_memory_vector_tier`, `apply_runtime_config_update`; `memory/admin.rs` `recreate_qdrant_collection`.
+- Decision: §3.10 · Depends on: FEAT-007 · Assigned: FEAT-008 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F18 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F18.1 · Medium · Startup failure is permanent
+- Assessment: Confirmed (tier `None`, never retried).
+- Files/symbols: `gateway/mod.rs` `build_memory_vector_tier`.
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: Vector tier supervisor owned by `MemorySystem` retrying with bounded exponential backoff and jitter.
+- Acceptance: Fake connector fails twice then succeeds → tier installed without restart.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F18.2 · Medium · Reload only rebuilds on Qdrant config change
+- Assessment: Confirmed.
+- Files/symbols: `gateway/mod.rs` `apply_runtime_config_update` (`qdrant_config_changed`).
+- Reported: — · Decision: §3.10 · Depends on: F18.1 · Assigned: FEAT-008 · Status: Pending
+- Remediation: Supervisor recovers independently; reload restarts it only on config change.
+- Acceptance: Test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F18.3 · Low · Recreate message is wrong
+- Assessment: Confirmed ("Reload config or restart gateway to reinitialize").
+- Files/symbols: `memory/admin.rs` `recreate_qdrant_collection`.
+- Reported: — · Decision: §3.11 · Depends on: F18.1 · Assigned: FEAT-008 · Status: Pending
+- Remediation: Trigger supervisor reinit; message states actual behavior.
+- Acceptance: Response text test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F18.4 · Medium · No error classification or status
+- Assessment: Confirmed.
+- Files/symbols: `vector.rs`.
+- Reported: Distinguish connectivity/auth/missing collection/dimension/config. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: Error classes; persistent classes stop retrying; status in `GET /admin/memory/stats` `vector_status`.
+- Acceptance: Unit tests per class.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F18.5 · Low · No duplicate workers
+- Assessment: New requirement for the supervisor.
+- Files/symbols: new supervisor.
+- Reported: — · Decision: §3.10 · Depends on: F18.1 · Assigned: FEAT-008 · Status: Pending
+- Remediation: One supervisor task per system; replaced (aborted) on reconfigure and on drop.
+- Acceptance: Repeated reload test: one task.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F19 · Medium · Indexing outages amplify retries
+
+### F19 · Medium · Parent
+- Reported: Each response requeues every pending entry; ~5-minute delay reset.
+- Assessment: Confirmed. Children F19.1–F19.6.
+- Files/symbols: `memory/mod.rs` `schedule_unindexed_entries`, `schedule_vector_index_task`, `mark_vector_retry`; `memory/store.rs` `mark_vector_pending`, `list_pending_vector_retries`.
+- Decision: §3.10 · Depends on: FEAT-001 · Assigned: FEAT-008 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F19 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F19.1 · Medium · Response path requeues all pending
+- Assessment: Confirmed (`extract_explicit_response` → `schedule_unindexed_entries`).
+- Files/symbols: `memory/mod.rs`.
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: Remove; the vector worker owns retries.
+- Acceptance: Two responses during an outage → zero extra index attempts.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F19.2 · Medium · `mark_vector_pending` resets the deadline
+- Assessment: Confirmed (`vector_next_retry_at = NULL`).
+- Files/symbols: `store.rs` `mark_vector_pending`.
+- Reported: Delay reset. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: New-entry enqueue only for `not_configured`/new rows; retries keep their deadline.
+- Acceptance: Deadline preserved test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F19.3 · Medium · Fixed 5-minute delay
+- Assessment: Confirmed.
+- Files/symbols: `memory/mod.rs` `mark_vector_retry`.
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: Exponential backoff (30 s base, ×2, cap 1 h) with ±10 % deterministic-seedable jitter, from `vector_retry_count`.
+- Acceptance: Schedule unit test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F19.4 · Medium · No in-flight dedupe
+- Assessment: Confirmed.
+- Files/symbols: `memory/mod.rs`.
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: In-flight id set in the worker; bounded queue.
+- Acceptance: Concurrent enqueue of one id → one index call.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F19.5 · Medium · Periodic retry only every decay cycle
+- Assessment: Confirmed (`VectorRetryCallback` invoked after decay).
+- Files/symbols: `memory/decay.rs`.
+- Reported: Resume after recovery. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: Worker scans due rows every 60 s in bounded batches.
+- Acceptance: Recovery test with paused clock.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F19.6 · Medium · Retries for superseded entries
+- Assessment: Confirmed (`list_pending_vector_retries` has no `superseded_by` filter).
+- Files/symbols: `store.rs` `list_pending_vector_retries`.
+- Reported: No stale retries. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Remediation: Filter superseded; re-check before upsert (F16.5).
+- Acceptance: Test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F20 · Medium · database_path change silently discards other reload changes
+
+### F20 · Medium · Parent
+- Reported: Path change drops the other memory settings of the save.
+- Assessment: Confirmed. Children F20.1–F20.6.
+- Files/symbols: `gateway/mod.rs` `apply_runtime_config_update`; `admin/mod.rs` `update_config`, `reload_config`; `gateway/handlers.rs` `reload_config`; `config_history/admin.rs` restore; `prompt_library/admin.rs`; `webhooks/admin.rs`.
+- Decision: §3.11 · Depends on: — · Assigned: FEAT-002 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F20 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F20.1 · Medium · Memory changes dropped while live config shows them
+- Assessment: Confirmed. Old system kept; `state.config` already holds the new config.
+- Files/symbols: `gateway/mod.rs` `apply_runtime_config_update` (memory match arm).
+- Reported: — · Decision: §3.11 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Remediation: Precheck before any mutation; reject the whole update.
+- Acceptance: Reload with path change leaves every live setting unchanged.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F20.2 · Medium · Success reported
+- Assessment: Confirmed (200 "Configuration updated/reloaded successfully").
+- Files/symbols: `admin/mod.rs` `update_config`, `reload_config`.
+- Reported: — · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Remediation: 409 `restart_required` naming `memory.database_path`.
+- Acceptance: Integration test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F20.3 · Medium · `MemorySystem::reload` errors swallowed (new)
+- Assessment: Confirmed (warn only).
+- Files/symbols: `gateway/mod.rs`.
+- Reported: (Wave 1). · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Remediation: Precheck builds the memory components; failures reject with the field.
+- Acceptance: Test with invalid memory component config.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F20.4 · Low · Smart-router reload failure is a silent early return (new)
+- Assessment: Confirmed (`reload_smart_router` error → `return`, callers report success).
+- Files/symbols: `gateway/mod.rs` `apply_runtime_config_update`.
+- Reported: (Wave 1, §3.11 "do not report success"). · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Remediation: Return it as a rejection through the new result type.
+- Acceptance: Callers surface the error.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F20.5 · Medium · YAML saved before rejection
+- Assessment: Confirmed (`save_config` precedes apply in `update_config` and config-history restore).
+- Files/symbols: `admin/mod.rs` `update_config`; `config_history/admin.rs`.
+- Reported: — · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Remediation: Precheck before save.
+- Acceptance: Rejected PUT leaves the file byte-identical.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F20.6 · Low · Active vs attempted not distinguishable
+- Assessment: Confirmed.
+- Files/symbols: `admin/mod.rs` `get_config`.
+- Reported: — · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Remediation: GET returns active config plus `memory_reload_error` (last rejection) like `guardrail_reload_error`; UI shows rejection text.
+- Acceptance: Test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F21 · Medium · Reload-enabled memory misses dashboard eviction events
+
+### F21 · Medium · Parent
+- Reported: Startup and reload wiring differ.
+- Assessment: Confirmed. Children F21.1–F21.4.
+- Files/symbols: `gateway/mod.rs` `build_memory_system`, `apply_runtime_config_update`; `memory/mod.rs` `set_eviction_publisher`.
+- Decision: §3.11 · Depends on: FEAT-001 · Assigned: FEAT-002 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F21 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F21.1 · Medium · Publisher not set on reload enable
+- Assessment: Confirmed.
+- Files/symbols: `gateway/mod.rs` `(None, Some(config))` arm.
+- Reported: — · Decision: §3.11 · Depends on: F21.2 · Assigned: FEAT-002 · Status: Pending
+- Remediation: Single build function used by both paths.
+- Acceptance: Reload-enable then forced eviction → dashboard event.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F21.2 · Medium · Duplicated construction drifts
+- Assessment: Confirmed (two `MemorySystem::new_with_vector` call sites).
+- Files/symbols: `gateway/mod.rs`.
+- Reported: — · Decision: §3.11 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Remediation: `build_memory_runtime` helper.
+- Acceptance: One construction site.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F21.3 · Medium · Capacity evictions never reach the dashboard (new)
+- Assessment: Confirmed (only decay-cycle evictions publish).
+- Files/symbols: `store.rs` `store_entry`; `memory/mod.rs`.
+- Reported: (Wave 1). · Decision: §3.11 · Depends on: FEAT-001 evicted ids · Assigned: FEAT-002 · Status: Pending
+- Remediation: Publish eviction events for capacity evictions.
+- Acceptance: Test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F21.4 · Low · Disable stops workers; no duplicates on repeated reloads
+- Assessment: Decay scheduler cancels on drop; new workers (extraction queue, vector supervisor) must follow.
+- Files/symbols: `memory/decay.rs` `Drop`; new workers.
+- Reported: — · Decision: §3.11 · Depends on: F21.2 · Assigned: FEAT-002 (pattern) · Status: Pending
+- Remediation: `MemorySystem` owns worker handles and aborts them on drop; repeated reload does not duplicate subscriptions.
+- Acceptance: Test with repeated reloads.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F22 · Medium · Memory feedback modifies responses; documented as headers
+
+### F22 · Medium · Parent
+- Reported: `show_feedback` appends text; wiki says headers.
+- Assessment: Confirmed. Children F22.1–F22.8.
+- Files/symbols: `memory/config.rs` `MemoryConfig::default`; `memory/mod.rs` `format_feedback_suffix`; `gateway/handlers.rs` `finalize_memory_response`, `memory_feedback_chunk`, `relay_passthrough_producer`; `index.html`.
+- Decision: §3.8 · Depends on: — · Assigned: FEAT-009 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F22 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F22.1 · Medium · Default true
+- Assessment: Confirmed.
+- Files/symbols: `MemoryConfig::default`.
+- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Remediation: Default false; explicit true preserved.
+- Acceptance: Default request body unchanged.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F22.2 · Medium · UI treats absent as true
+- Assessment: Confirmed (`mem.show_feedback !== false`).
+- Files/symbols: `index.html` `populateMemory`.
+- Reported: — · Decision: §3.8 · Depends on: F22.1 · Assigned: FEAT-009 · Status: Pending
+- Remediation: `=== true`.
+- Acceptance: Browser check.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F22.3 · Medium · Wiki says headers
+- Assessment: Confirmed.
+- Files/symbols: wiki.
+- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-010 (D08) · Status: Pending
+- Remediation: Document response-text placement.
+- Acceptance: Wiki.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F22.4 · Medium · Buffered streaming: feedback after the finish chunk
+- Assessment: Likely by code reading (`streaming_chunks_after_early_event` chunks then feedback chunk, then `[DONE]`); verify in FEAT-009.
+- Files/symbols: `gateway/handlers.rs` `chat_completions_stream` arms using `memory_feedback_chunk`.
+- Reported: Streaming sequences valid. · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Remediation: Emit the feedback delta before the chunk carrying `finish_reason`.
+- Acceptance: SSE order test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F22.5 · Medium · Pass-through relay emits feedback without a tool-call check (new)
+- Assessment: Confirmed (`relay_passthrough_producer` appends feedback after upstream finish unconditionally).
+- Files/symbols: `gateway/handlers.rs` `relay_passthrough_producer`.
+- Reported: (Wave 1). · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Remediation: No feedback on pass-through relays (cannot be placed before the upstream finish); documented limitation.
+- Acceptance: Relay test with tool calls: no feedback chunk.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F22.6 · Low · Streaming feedback injection-only at thread start
+- Assessment: Confirmed; intentional.
+- Files/symbols: `gateway/handlers.rs` (stream `memory_suffix`).
+- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 (keep) + FEAT-010 (docs) · Status: Pending
+- Remediation: Keep; document.
+- Acceptance: Existing tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F22.7 · Medium · Structured/tool exclusions complete
+- Assessment: `requests_structured_output` (json_object/json_schema) and tool-call turn checks exist on chat paths.
+- Files/symbols: `gateway/handlers.rs` `requests_structured_output`, `is_tool_call_turn`, `append_feedback_to_response`.
+- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Remediation: Keep; add tests with feedback enabled.
+- Acceptance: Tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F22.8 · Low · Count semantics
+- Assessment: Non-stream counts injection + explicit stores; automatic extraction not counted.
+- Files/symbols: `format_feedback_suffix`.
+- Reported: Accurate counts. · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 + FEAT-010 · Status: Pending
+- Remediation: Document; unit test.
+- Acceptance: Test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F23 · Low · Qdrant URL normalization corrupts ports
+
+### F23 · Low · Parent
+- Reported: Substring `:6333` replacement.
+- Assessment: Confirmed. Children F23.1–F23.3.
+- Files/symbols: `memory/vector.rs` `normalize_qdrant_url`; `memory/config.rs` `validate_http_url`.
+- Decision: §3.10 · Depends on: — · Assigned: FEAT-007 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F23 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F23.1 · Low · `:63330` → `:63340`
+- Assessment: Confirmed.
+- Files/symbols: `normalize_qdrant_url`.
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-007 · Status: Pending
+- Remediation: Parse with `reqwest::Url`; rewrite only when the port equals exactly 6333.
+- Acceptance: 63330, 16333, 6333 tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F23.2 · Low · Silent 6333→6334
+- Assessment: The client is gRPC (6334); conversion is compatibility.
+- Files/symbols: `normalize_qdrant_url`.
+- Reported: — · Decision: §3.10 · Depends on: F23.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Keep exact-port conversion with an info log; document.
+- Acceptance: Test + docs.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F23.3 · Low · URL variants and errors
+- Assessment: No-port, https, IPv6, hosted, malformed untested.
+- Files/symbols: `normalize_qdrant_url`, `validate_http_url`.
+- Reported: — · Decision: §3.10 · Depends on: F23.1 · Assigned: FEAT-007 · Status: Pending
+- Remediation: Return `Result`; malformed → actionable error.
+- Acceptance: Table test.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F24 · Low · Inconsistent timestamp JSON
+
+### F24 · Low · Parent
+- Reported: `updated_at` epoch integer vs RFC 3339 siblings.
+- Assessment: Confirmed. Children F24.1–F24.2.
+- Files/symbols: `memory/mod.rs` `MemoryEntry.updated_at`; `memory/store.rs` `memory_entry_from_row`, inserts.
+- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F24 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F24.1 · Low · Field type
+- Assessment: Confirmed (`Option<i64>`).
+- Files/symbols: `MemoryEntry`.
+- Reported: — · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Remediation: `Option<DateTime<Utc>>` serialized RFC 3339; SQLite stays epoch seconds.
+- Acceptance: Serialization tests incl. null.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F24.2 · Low · Compatibility
+- Assessment: Admin UI `memFmtTs` already accepts both forms; no documented contract for the integer.
+- Files/symbols: `index.html` `memFmtTs`; `MemoryEntry` Deserialize.
+- Reported: — · Decision: — · Depends on: F24.1 · Assigned: FEAT-001 · Status: Pending
+- Remediation: Deserializer accepts integer or string; document the change.
+- Acceptance: Round-trip tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## F25 · Low · Storage size ignores WAL
+
+### F25 · Low · Parent
+- Reported: Only the main file is measured.
+- Assessment: Confirmed. Children F25.1–F25.2.
+- Files/symbols: `memory/store.rs` `stats`.
+- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: Pending
+- Remediation: all children.
+- Acceptance: TASK §7 F25 criteria.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F25.1 · Low · Sidecars excluded
+- Assessment: Confirmed.
+- Files/symbols: `store.rs` `stats`.
+- Reported: — · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Remediation: Sum main + `-wal` + `-shm`; missing sidecars count 0; metadata errors on sidecars ignored.
+- Acceptance: WAL-mode test shows size grows with uncheckpointed writes.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### F25.2 · Low · Metric scope documented
+- Assessment: Undocumented.
+- Files/symbols: `store.rs` `MemoryStats`; wiki.
+- Reported: — · Decision: — · Depends on: F25.1 · Assigned: FEAT-001 (doc comment) + FEAT-010 · Status: Pending
+- Remediation: Doc comment and wiki: bytes, files included, no checkpoint.
+- Acceptance: Docs.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+---
+
+## Documentation items
+
+All D items: Assigned FEAT-010 coder; Depends on the listed implementation FEATs (docs describe verified behavior only). Severity follows the linked finding.
+
+### D01 · High · Supported memory types
+- Reported: Wiki lists Correction. · Assessment: Confirmed (wiki "Memory Types" table). · Files/symbols: `wiki/Persistent-Memory.md`, README. · Decision: — · Depends on: F8 · Assigned: FEAT-010 · Status: Pending
+- Remediation: Four types; correction via PATCH edit / supersede. · Acceptance: Matches `MemoryType`.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D02 · Critical · Sensitive-content protection
+- Reported: Promises unimplemented PII protection. · Assessment: Confirmed. · Files/symbols: wiki "Sensitive Content Protection". · Decision: §3.1–3.3 · Depends on: FEAT-003 · Assigned: FEAT-010 · Status: Pending
+- Remediation: Categories, custom patterns, provider selection, failure policy, `allow_sensitive_storage`, limits, synthetic examples. · Acceptance: Matches FEAT-003 behavior.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D03 · Critical · Namespaces, isolation, project detection
+- Reported: Wrong examples. · Assessment: Confirmed. · Files/symbols: wiki "Namespaces". · Decision: §3.6 · Depends on: FEAT-004, FEAT-007 · Assigned: FEAT-010 · Status: Pending
+- Remediation: Formats, trusted identity, `anonymous_access`, `X-Obey-Memory-Project`, detection rules, migration. · Acceptance: Examples match code.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D04 · Medium · Injection envelope
+- Reported: `[Recalled context …]` vs `[Recalled memories]`. · Assessment: Confirmed (`injector.rs` `RECALLED_MEMORIES_HEADER/FOOTER`, `- [type] content`). · Files/symbols: wiki "Injection Strategies". · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Remediation: Document the real envelope and both strategies. · Acceptance: Verified against `format_memories` output in a test fixture.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D05 · Medium · Admin API
+- Reported: Five endpoints documented. · Assessment: Confirmed; router has 13 routes plus new ones. · Files/symbols: `memory/admin.rs` `routes`; wiki; README table. · Decision: — · Depends on: FEAT-002, FEAT-008 · Assigned: FEAT-010 · Status: Pending
+- Remediation: Every route, method, schema, status codes, auth placeholders in curl. · Acceptance: Each example checked against the router.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D06 · Medium · Memory modes and trigger phrases
+- Reported: Undocumented. · Assessment: `X-Obey-Memory-Mode` values `off`, `read-only` (case-insensitive; others → configured); triggers `my preference is`, `remember this`, `always use`, `never use`, `save this`, `i prefer` (`extractor.rs` `TRIGGER_RE`). · Files/symbols: wiki. · Decision: §3.5 · Depends on: FEAT-005 · Assigned: FEAT-010 · Status: Pending
+- Remediation: Document modes, precedence, historical-message semantics, exact triggers and their type classification. · Acceptance: Matches code.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D07 · Medium · Qdrant configuration
+- Reported: Incomplete. · Assessment: Confirmed. · Files/symbols: wiki "Vector Search". · Decision: §3.10 · Depends on: FEAT-006–FEAT-008 · Assigned: FEAT-010 · Status: Pending
+- Remediation: All fields, auth, TLS, URL/port rules, filtering, retries, recovery, reconciliation, lexical limits and precedence. · Acceptance: Matches config structs.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D08 · Medium · Feedback
+- Reported: Header claim. · Assessment: Confirmed. · Files/symbols: wiki fields table. · Decision: §3.8 · Depends on: FEAT-009 · Assigned: FEAT-010 · Status: Pending
+- Remediation: Default false, placement, exclusions, streaming, counts, migration. · Acceptance: Matches code.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D09 · Medium · Invalid YAML example
+- Reported: Three keys not under `memory:`. · Assessment: Confirmed (`auto_extract_min_turns`, `auto_extract_timeout_seconds`, `decay_schedule_hours` at column 0). · Files/symbols: wiki "Configuration". · Decision: — · Depends on: all config FEATs · Assigned: FEAT-010 · Status: Pending
+- Remediation: Fix; add a test that extracts the wiki's memory YAML blocks, parses them into `Config`, and validates. · Acceptance: Test passes.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D10 · Low · `auto_extract_min_turns` semantics
+- Reported: Counts messages. · Assessment: Confirmed (`spawn_after_delivery` counts caller user+assistant messages incl. the current response). · Files/symbols: `extractor.rs` `spawn_after_delivery`. · Decision: §3.5 · Depends on: FEAT-005 (keeps semantics) · Assigned: FEAT-010 · Status: Pending
+- Remediation: Document counting with examples and interaction with new-message-only extraction (threshold over whole conversation; candidates only new messages). · Acceptance: Matches code.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D11 · Low · `/projects` semantics
+- Reported: Returns every namespace. · Assessment: Confirmed (`projects` and `namespaces` both call `list_namespaces`); admin UI `memLoadProjects` consumes it as a namespace list. · Files/symbols: `memory/admin.rs` `projects`. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Remediation: Keep behavior (consumer relies on it); document as alias of `/namespaces`. · Acceptance: Docs.
+- Changes: — · Tests: — · Verification: — · Blockers: —
+
+### D12 · Medium · Retrieval, aging, lifecycle, operations
+- Reported: Remaining behavior undocumented. · Assessment: Confirmed. · Files/symbols: wiki, README. · Decision: §3.5–3.11 · Depends on: FEAT-001–FEAT-009 · Assigned: FEAT-010 · Status: Pending
+- Remediation: Every D12 bullet in TASK §8. · Acceptance: Each claim traceable to code/tests.
+- Changes: — · Tests: — · Verification: — · Blockers: —
