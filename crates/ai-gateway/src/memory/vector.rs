@@ -13,15 +13,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use qdrant_client::config::QdrantConfig;
+use qdrant_client::qdrant::point_id::PointIdOptions;
 use qdrant_client::qdrant::r#match::MatchValue;
 use qdrant_client::qdrant::{
     vectors_config, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
-    DeletePointsBuilder, Distance, FieldType, Filter, PointStruct, PointsIdsList, SearchPoints,
-    SearchPointsBuilder, UpsertPointsBuilder, VectorParamsBuilder,
+    DeletePointsBuilder, Distance, FieldType, Filter, PayloadIncludeSelector, PointId,
+    PointStruct, PointsIdsList, ScrollPointsBuilder, SearchPoints, SearchPointsBuilder,
+    UpsertPointsBuilder, VectorParamsBuilder,
 };
 use qdrant_client::{Qdrant, QdrantError};
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::Provider;
@@ -42,6 +44,7 @@ const GRPC_DEADLINE_EXCEEDED: i32 = 4;
 const GRPC_NOT_FOUND: i32 = 5;
 const GRPC_ALREADY_EXISTS: i32 = 6;
 const GRPC_PERMISSION_DENIED: i32 = 7;
+const GRPC_INTERNAL: i32 = 13;
 const GRPC_UNAVAILABLE: i32 = 14;
 const GRPC_UNAUTHENTICATED: i32 = 16;
 
@@ -60,7 +63,8 @@ pub struct VectorMatch {
 }
 
 /// Failure class of a vector-tier operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VectorErrorClass {
     /// Server unreachable, overloaded or timed out.
     Unavailable,
@@ -73,6 +77,51 @@ pub enum VectorErrorClass {
     /// URL, key or other configuration cannot be used.
     InvalidConfig,
     Other,
+}
+
+impl VectorErrorClass {
+    /// `true` for failures retrying cannot fix (credentials, collection
+    /// dimension, configuration); the connection supervisor stops on them.
+    pub fn is_persistent(self) -> bool {
+        matches!(
+            self,
+            Self::AuthFailed | Self::DimensionMismatch | Self::InvalidConfig
+        )
+    }
+}
+
+/// A classified, content-safe failure: the class decides retrying, the
+/// text is for logs and admin responses.
+pub type VectorFailure = (VectorErrorClass, String);
+
+/// One stored point as seen by reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorPoint {
+    /// The memory entry id (`memory_id` payload, else the point id).
+    pub id: Uuid,
+    /// The `namespace` payload, `None` when the point has none.
+    pub namespace: Option<String>,
+}
+
+/// One page of [`MemoryVectorTier::scroll_point_ids`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VectorPointPage {
+    pub points: Vec<VectorPoint>,
+    /// Offset of the next page; `None` after the last page.
+    pub next_offset: Option<Uuid>,
+}
+
+/// Builds a ready vector tier. The connection supervisor calls `connect`
+/// until it succeeds or fails with a persistent class.
+#[async_trait]
+pub trait VectorTierConnector: Send + Sync {
+    async fn connect(&self) -> Result<Arc<dyn MemoryVectorTier>, VectorFailure>;
+
+    /// Delete the configured collection (a missing one is not an error).
+    /// Default no-op for connectors without a collection.
+    async fn delete_collection(&self) -> Result<(), VectorFailure> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -97,6 +146,16 @@ pub trait MemoryVectorTier: Send + Sync {
     async fn delete_namespace(&self, _namespace: &str) -> Result<(), MemoryError> {
         Ok(())
     }
+
+    /// One page of stored points, starting at `offset`, for reconciliation.
+    /// Default: no points (nothing to reconcile).
+    async fn scroll_point_ids(
+        &self,
+        _offset: Option<Uuid>,
+        _limit: usize,
+    ) -> Result<VectorPointPage, MemoryError> {
+        Ok(VectorPointPage::default())
+    }
 }
 
 pub struct QdrantMemoryVectorTier {
@@ -116,13 +175,25 @@ impl QdrantMemoryVectorTier {
         config: &MemoryQdrantConfig,
         provider: &Provider,
     ) -> Result<Self, MemoryError> {
+        Self::connect(config, provider)
+            .await
+            .map_err(|(_, message)| MemoryError::Qdrant(message))
+    }
+
+    /// [`Self::new`] with the failure class the connection supervisor needs.
+    pub(crate) async fn connect(
+        config: &MemoryQdrantConfig,
+        provider: &Provider,
+    ) -> Result<Self, VectorFailure> {
         if provider.auth_method.as_deref() == Some("oauth") {
-            return Err(MemoryError::Qdrant(
+            return Err((
+                VectorErrorClass::InvalidConfig,
                 "OAuth embedding providers are unsupported for direct memory indexing".to_owned(),
             ));
         }
         if provider.provider_type == "bedrock" {
-            return Err(MemoryError::Qdrant(
+            return Err((
+                VectorErrorClass::InvalidConfig,
                 "Bedrock embedding providers are unsupported by the OpenAI-compatible memory adapter"
                     .to_owned(),
             ));
@@ -133,20 +204,23 @@ impl QdrantMemoryVectorTier {
             .map(normalize_embedding_base_url)
             .filter(|url| !url.is_empty())
             .ok_or_else(|| {
-                MemoryError::Qdrant(format!(
-                    "embedding provider '{}' has no HTTP base URL",
-                    provider.name
-                ))
+                (
+                    VectorErrorClass::InvalidConfig,
+                    format!("embedding provider '{}' has no HTTP base URL", provider.name),
+                )
             })?;
         let api_key = provider.resolve_api_key().unwrap_or_default();
-        let qdrant = qdrant_client(config)?;
+        let qdrant = build_qdrant_client(config).await?;
         let tier = Self {
             qdrant: Arc::new(qdrant),
             http: Client::builder()
                 .pool_max_idle_per_host(10)
                 .build()
                 .map_err(|error| {
-                    MemoryError::Qdrant(format!("embedding HTTP client build failed: {error}"))
+                    (
+                        VectorErrorClass::Other,
+                        format!("embedding HTTP client build failed: {error}"),
+                    )
                 })?,
             collection: config.qdrant_collection.clone(),
             similarity_threshold: config.similarity_threshold,
@@ -160,7 +234,7 @@ impl QdrantMemoryVectorTier {
         Ok(tier)
     }
 
-    async fn ensure_collection(&self) -> Result<(), MemoryError> {
+    async fn ensure_collection(&self) -> Result<(), VectorFailure> {
         // Resolve dimension first (three-tier: override → lookup → probe)
         let dimension = if let Some(d) = self.vector_dimension_override {
             tracing::info!("Using manual vector_dimension override: {d}");
@@ -176,7 +250,7 @@ impl QdrantMemoryVectorTier {
             .qdrant
             .collection_exists(&self.collection)
             .await
-            .map_err(|error| qdrant_failure("collection check", &error))?;
+            .map_err(|error| classified_qdrant_failure("collection check", &error))?;
 
         if exists {
             // Validate existing collection's vector dimension against resolved dimension
@@ -184,7 +258,7 @@ impl QdrantMemoryVectorTier {
                 .qdrant
                 .collection_info(&self.collection)
                 .await
-                .map_err(|error| qdrant_failure("collection info query", &error))?;
+                .map_err(|error| classified_qdrant_failure("collection info query", &error))?;
 
             let existing_dimension = info
                 .result
@@ -199,10 +273,13 @@ impl QdrantMemoryVectorTier {
 
             if let Some(existing) = existing_dimension {
                 if existing != dimension {
-                    return Err(MemoryError::Qdrant(format!(
-                        "Qdrant collection '{}' has vector dimension {} but the configured embedding model produces dimension {}. Recreate the collection or set vector_dimension = {} in config.",
-                        self.collection, existing, dimension, dimension
-                    )));
+                    return Err((
+                        VectorErrorClass::DimensionMismatch,
+                        format!(
+                            "Qdrant collection '{}' has vector dimension {} but the configured embedding model produces dimension {}. Recreate the collection or set vector_dimension = {} in config.",
+                            self.collection, existing, dimension, dimension
+                        ),
+                    ));
                 }
             }
         } else {
@@ -212,7 +289,7 @@ impl QdrantMemoryVectorTier {
                         .vectors_config(VectorParamsBuilder::new(dimension, Distance::Cosine)),
                 )
                 .await
-                .map_err(|error| qdrant_failure("collection creation", &error))?;
+                .map_err(|error| classified_qdrant_failure("collection creation", &error))?;
         }
         self.ensure_namespace_index().await
     }
@@ -221,7 +298,7 @@ impl QdrantMemoryVectorTier {
     /// Idempotent: run on every startup, it also migrates collections created
     /// before the index existed (points keep their data; points without a
     /// `namespace` payload never match a search filter).
-    async fn ensure_namespace_index(&self) -> Result<(), MemoryError> {
+    async fn ensure_namespace_index(&self) -> Result<(), VectorFailure> {
         let request = CreateFieldIndexCollectionBuilder::new(
             &self.collection,
             NAMESPACE_PAYLOAD_KEY,
@@ -231,12 +308,15 @@ impl QdrantMemoryVectorTier {
         match self.qdrant.create_field_index(request).await {
             Ok(_) => Ok(()),
             Err(error) if is_already_exists(&error) => Ok(()),
-            Err(error) => Err(qdrant_failure("namespace payload index creation", &error)),
+            Err(error) => Err(classified_qdrant_failure(
+                "namespace payload index creation",
+                &error,
+            )),
         }
     }
 
-    async fn probe_dimension(&self) -> Result<u64, MemoryError> {
-        let embedding = self.embed("dimension probe").await?;
+    async fn probe_dimension(&self) -> Result<u64, VectorFailure> {
+        let embedding = self.embed_classified("dimension probe").await?;
         let dimension = embedding.len() as u64;
         tracing::info!(
             dimension,
@@ -247,6 +327,12 @@ impl QdrantMemoryVectorTier {
     }
 
     async fn embed(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
+        self.embed_classified(text)
+            .await
+            .map_err(|(_, message)| MemoryError::Qdrant(message))
+    }
+
+    async fn embed_classified(&self, text: &str) -> Result<Vec<f32>, VectorFailure> {
         let url = format!("{}/embeddings", self.embedding_base_url);
         let mut request = self.http.post(url).json(&serde_json::json!({
             "model": self.embedding_model,
@@ -256,24 +342,33 @@ impl QdrantMemoryVectorTier {
             request = request.bearer_auth(&self.embedding_api_key);
         }
         let response = request.send().await.map_err(|error| {
-            MemoryError::Qdrant(format!(
-                "embedding request to provider '{}' failed: {error}",
-                self.embedding_provider
-            ))
+            (
+                VectorErrorClass::Unavailable,
+                format!(
+                    "embedding request to provider '{}' failed: {error}",
+                    self.embedding_provider
+                ),
+            )
         })?;
         let status = response.status();
         if !status.is_success() {
-            return Err(MemoryError::Qdrant(format!(
-                "embedding provider '{}' returned HTTP {}",
-                self.embedding_provider,
-                status.as_u16()
-            )));
+            return Err((
+                class_for_embedding_status(status.as_u16()),
+                format!(
+                    "embedding provider '{}' returned HTTP {}",
+                    self.embedding_provider,
+                    status.as_u16()
+                ),
+            ));
         }
         let response: EmbeddingResponse = response.json().await.map_err(|error| {
-            MemoryError::Qdrant(format!(
-                "embedding response from '{}' was invalid: {error}",
-                self.embedding_provider
-            ))
+            (
+                VectorErrorClass::Other,
+                format!(
+                    "embedding response from '{}' was invalid: {error}",
+                    self.embedding_provider
+                ),
+            )
         })?;
         response
             .data
@@ -282,11 +377,88 @@ impl QdrantMemoryVectorTier {
             .map(|item| item.embedding)
             .filter(|embedding| !embedding.is_empty())
             .ok_or_else(|| {
-                MemoryError::Qdrant(format!(
-                    "embedding response from '{}' contained no vector",
-                    self.embedding_provider
-                ))
+                (
+                    VectorErrorClass::Other,
+                    format!(
+                        "embedding response from '{}' contained no vector",
+                        self.embedding_provider
+                    ),
+                )
             })
+    }
+}
+
+/// Production connector: the authenticated Qdrant client plus the embedding
+/// provider entry, both taken from the current configuration.
+pub struct QdrantConnector {
+    config: MemoryQdrantConfig,
+    provider: Option<Provider>,
+}
+
+impl QdrantConnector {
+    /// `provider` is the entry named by `config.embedding_provider`; `None`
+    /// when no such provider exists (connecting then fails as invalid
+    /// configuration).
+    pub fn new(config: MemoryQdrantConfig, provider: Option<Provider>) -> Self {
+        Self { config, provider }
+    }
+}
+
+#[async_trait]
+impl VectorTierConnector for QdrantConnector {
+    async fn connect(&self) -> Result<Arc<dyn MemoryVectorTier>, VectorFailure> {
+        let Some(provider) = self.provider.as_ref() else {
+            return Err((
+                VectorErrorClass::InvalidConfig,
+                format!(
+                    "embedding provider '{}' is not configured",
+                    self.config.embedding_provider
+                ),
+            ));
+        };
+        let tier = QdrantMemoryVectorTier::connect(&self.config, provider).await?;
+        Ok(Arc::new(tier))
+    }
+
+    async fn delete_collection(&self) -> Result<(), VectorFailure> {
+        let qdrant = build_qdrant_client(&self.config).await?;
+        let collection = &self.config.qdrant_collection;
+        let exists = qdrant
+            .collection_exists(collection)
+            .await
+            .map_err(|error| classified_qdrant_failure("collection check", &error))?;
+        if exists {
+            qdrant
+                .delete_collection(collection)
+                .await
+                .map_err(|error| classified_qdrant_failure("collection delete", &error))?;
+        }
+        Ok(())
+    }
+}
+
+/// [`qdrant_client`] on the blocking pool: the client build runs a
+/// synchronous health check that can take seconds against an unreachable
+/// server, which must not hold an async worker.
+async fn build_qdrant_client(config: &MemoryQdrantConfig) -> Result<Qdrant, VectorFailure> {
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || qdrant_client(&config))
+        .await
+        .map_err(|error| {
+            (
+                VectorErrorClass::Other,
+                format!("Qdrant client build task failed: {error}"),
+            )
+        })?
+}
+
+/// Class of an embedding HTTP error status: credentials are persistent,
+/// throttling and server errors are temporary.
+fn class_for_embedding_status(status: u16) -> VectorErrorClass {
+    match status {
+        401 | 403 => VectorErrorClass::AuthFailed,
+        408 | 429 | 500..=599 => VectorErrorClass::Unavailable,
+        _ => VectorErrorClass::Other,
     }
 }
 
@@ -328,15 +500,56 @@ impl MemoryVectorTier for QdrantMemoryVectorTier {
         self.qdrant
             .delete_points(
                 DeletePointsBuilder::new(&self.collection)
-                    .points(Filter::must([Condition::matches(
-                        "namespace",
-                        namespace.to_owned(),
-                    )]))
+                    .points(namespace_delete_filter(namespace))
                     .wait(true),
             )
             .await
             .map_err(|error| qdrant_failure("namespace delete", &error))?;
         Ok(())
+    }
+
+    async fn scroll_point_ids(
+        &self,
+        offset: Option<Uuid>,
+        limit: usize,
+    ) -> Result<VectorPointPage, MemoryError> {
+        let mut request = ScrollPointsBuilder::new(&self.collection)
+            .limit(u32::try_from(limit).unwrap_or(u32::MAX))
+            .with_payload(PayloadIncludeSelector::new(vec![
+                "memory_id".to_owned(),
+                NAMESPACE_PAYLOAD_KEY.to_owned(),
+            ]))
+            .with_vectors(false);
+        if let Some(offset) = offset {
+            request = request.offset(offset.to_string());
+        }
+        let response = self
+            .qdrant
+            .scroll(request)
+            .await
+            .map_err(|error| qdrant_failure("scroll", &error))?;
+        let points = response
+            .result
+            .into_iter()
+            .filter_map(|point| {
+                let id = point
+                    .payload
+                    .get("memory_id")
+                    .and_then(|value| value.as_str())
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .or_else(|| point.id.as_ref().and_then(point_uuid))?;
+                let namespace = point
+                    .payload
+                    .get(NAMESPACE_PAYLOAD_KEY)
+                    .and_then(|value| value.as_str())
+                    .map(|value| value.to_string());
+                Some(VectorPoint { id, namespace })
+            })
+            .collect();
+        Ok(VectorPointPage {
+            points,
+            next_offset: response.next_page_offset.as_ref().and_then(point_uuid),
+        })
     }
 
     async fn search(
@@ -404,6 +617,22 @@ pub(crate) fn namespace_filter(namespaces: &[String]) -> Option<Filter> {
     (!conditions.is_empty()).then(|| Filter::should(conditions))
 }
 
+/// Points of exactly `namespace` (keyword match on the payload): a clear
+/// never touches neighbouring namespaces such as `<namespace>::child`.
+pub(crate) fn namespace_delete_filter(namespace: &str) -> Filter {
+    Filter::must([Condition::matches(
+        NAMESPACE_PAYLOAD_KEY,
+        MatchValue::Keyword(namespace.to_owned()),
+    )])
+}
+
+fn point_uuid(id: &PointId) -> Option<Uuid> {
+    match id.point_id_options.as_ref()? {
+        PointIdOptions::Uuid(value) => Uuid::parse_str(value).ok(),
+        PointIdOptions::Num(_) => None,
+    }
+}
+
 /// The search request sent to Qdrant; the filter is always set.
 fn search_request(
     collection: &str,
@@ -447,11 +676,13 @@ pub(crate) fn qdrant_client_config(config: &MemoryQdrantConfig) -> Result<Qdrant
 }
 
 /// The authenticated Qdrant client for `config`, shared by the vector tier
-/// and the admin collection-recreate endpoint.
-pub(crate) fn qdrant_client(config: &MemoryQdrantConfig) -> Result<Qdrant, MemoryError> {
-    qdrant_client_config(config)?
+/// and the collection-recreate path. Blocking (health check): call it
+/// through [`build_qdrant_client`].
+fn qdrant_client(config: &MemoryQdrantConfig) -> Result<Qdrant, VectorFailure> {
+    qdrant_client_config(config)
+        .map_err(|error| (VectorErrorClass::InvalidConfig, error.to_string()))?
         .build()
-        .map_err(|error| qdrant_failure("client build", &error))
+        .map_err(|error| classified_qdrant_failure("client build", &error))
 }
 
 fn is_loopback_url(url: &str) -> bool {
@@ -473,13 +704,26 @@ fn is_loopback_url(url: &str) -> bool {
 /// (`Unauthenticated`, `PermissionDenied`) are [`VectorErrorClass::AuthFailed`].
 pub(crate) fn classify_qdrant_error(error: &QdrantError) -> VectorErrorClass {
     match error {
-        QdrantError::ResponseError { status } => class_for_grpc_code(i32::from(status.code())),
+        QdrantError::ResponseError { status } => {
+            class_for_grpc_status(i32::from(status.code()), status.message())
+        }
         QdrantError::ResourceExhaustedError { .. } | QdrantError::Io(_) => {
             VectorErrorClass::Unavailable
         }
         QdrantError::InvalidUri(_) => VectorErrorClass::InvalidConfig,
         _ => VectorErrorClass::Other,
     }
+}
+
+/// qdrant-client reports a failed TCP/TLS connect as gRPC `Internal` with
+/// this message prefix (`channel_pool.rs`); it is a connectivity failure.
+const QDRANT_CONNECT_FAILURE_PREFIX: &str = "Failed to connect to";
+
+fn class_for_grpc_status(code: i32, message: &str) -> VectorErrorClass {
+    if code == GRPC_INTERNAL && message.starts_with(QDRANT_CONNECT_FAILURE_PREFIX) {
+        return VectorErrorClass::Unavailable;
+    }
+    class_for_grpc_code(code)
 }
 
 fn class_for_grpc_code(code: i32) -> VectorErrorClass {
@@ -506,10 +750,14 @@ fn content_safe_detail(class: VectorErrorClass, detail: &dyn std::fmt::Display) 
 }
 
 fn qdrant_failure(operation: &str, error: &QdrantError) -> MemoryError {
-    MemoryError::Qdrant(format!(
-        "Qdrant {operation} failed: {}",
-        describe_qdrant_error(error)
-    ))
+    MemoryError::Qdrant(classified_qdrant_failure(operation, error).1)
+}
+
+fn classified_qdrant_failure(operation: &str, error: &QdrantError) -> VectorFailure {
+    (
+        classify_qdrant_error(error),
+        format!("Qdrant {operation} failed: {}", describe_qdrant_error(error)),
+    )
 }
 
 fn is_already_exists(error: &QdrantError) -> bool {
@@ -705,6 +953,79 @@ mod tests {
         assert_eq!(request.limit, 50);
         assert_eq!(request.score_threshold, Some(0.7));
         assert_eq!(request.filter, Some(filter));
+    }
+
+    #[test]
+    fn namespace_delete_filter_is_one_exact_keyword_match() {
+        use qdrant_client::qdrant::condition::ConditionOneOf;
+
+        for namespace in ["user::vk-alpha", "project::vk-alpha::repo", "user::with space"] {
+            let filter = namespace_delete_filter(namespace);
+            assert!(filter.should.is_empty() && filter.must_not.is_empty());
+            assert_eq!(filter.must.len(), 1, "{namespace}");
+            match filter.must[0].condition_one_of.as_ref() {
+                Some(ConditionOneOf::Field(field)) => {
+                    assert_eq!(field.key, "namespace");
+                    // Keyword = exact equality; a Text match would also hit
+                    // `user::vk-alpha::child` or token overlaps.
+                    assert_eq!(
+                        field.r#match.as_ref().and_then(|m| m.match_value.clone()),
+                        Some(MatchValue::Keyword(namespace.to_owned()))
+                    );
+                }
+                other => panic!("expected a field condition, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn connect_failures_are_classified_for_the_supervisor() {
+        // A refused connection arrives as `Internal` from qdrant-client.
+        assert_eq!(
+            class_for_grpc_status(
+                13,
+                "Failed to connect to http://127.0.0.1:9/: tcp connect error"
+            ),
+            VectorErrorClass::Unavailable
+        );
+        assert_eq!(class_for_grpc_status(13, "segment failure"), VectorErrorClass::Other);
+        assert_eq!(class_for_grpc_status(16, "Failed to connect to"), VectorErrorClass::AuthFailed);
+
+        assert!(VectorErrorClass::AuthFailed.is_persistent());
+        assert!(VectorErrorClass::DimensionMismatch.is_persistent());
+        assert!(VectorErrorClass::InvalidConfig.is_persistent());
+        assert!(!VectorErrorClass::Unavailable.is_persistent());
+        assert!(!VectorErrorClass::NotFound.is_persistent());
+        assert!(!VectorErrorClass::Other.is_persistent());
+
+        assert_eq!(class_for_embedding_status(401), VectorErrorClass::AuthFailed);
+        assert_eq!(class_for_embedding_status(403), VectorErrorClass::AuthFailed);
+        assert_eq!(class_for_embedding_status(429), VectorErrorClass::Unavailable);
+        assert_eq!(class_for_embedding_status(503), VectorErrorClass::Unavailable);
+        assert_eq!(class_for_embedding_status(400), VectorErrorClass::Other);
+        assert_eq!(
+            serde_json::to_value(VectorErrorClass::DimensionMismatch).unwrap(),
+            serde_json::json!("dimension_mismatch")
+        );
+    }
+
+    #[tokio::test]
+    async fn unusable_embedding_providers_fail_as_invalid_config_without_network() {
+        let missing = QdrantConnector::new(MemoryQdrantConfig::default(), None);
+        let (class, message) = missing.connect().await.err().expect("no provider");
+        assert_eq!(class, VectorErrorClass::InvalidConfig);
+        assert!(message.contains("is not configured"), "{message}");
+
+        for provider in [
+            serde_json::json!({"name": "oauth", "type": "openai", "base_url": "http://127.0.0.1:1", "auth_method": "oauth"}),
+            serde_json::json!({"name": "bedrock", "type": "bedrock"}),
+            serde_json::json!({"name": "no-url", "type": "openai"}),
+        ] {
+            let provider: Provider = serde_json::from_value(provider).unwrap();
+            let connector = QdrantConnector::new(MemoryQdrantConfig::default(), Some(provider));
+            let (class, _) = connector.connect().await.err().expect("unusable provider");
+            assert_eq!(class, VectorErrorClass::InvalidConfig);
+        }
     }
 
     /// A tier whose Qdrant and embedding endpoints would both fail or be
@@ -924,8 +1245,32 @@ mod tests {
         assert_eq!(found[0].namespace.as_deref(), Some("user::vk-live-mine"));
         assert!(tier.search("anything", &[], 3).await.unwrap().is_empty());
 
+        // Reconciliation reads every point with its memory id and namespace,
+        // page by page.
+        let mut scrolled = Vec::new();
+        let mut offset = None;
+        loop {
+            let page = tier.scroll_point_ids(offset, 2).await.unwrap();
+            assert!(page.points.len() <= 2);
+            scrolled.extend(page.points);
+            offset = page.next_offset;
+            if offset.is_none() {
+                break;
+            }
+        }
+        assert_eq!(scrolled.len(), 6);
+        assert!(scrolled.contains(&VectorPoint {
+            id: mine.id,
+            namespace: Some("user::vk-live-mine".to_owned()),
+        }));
+        // A namespace delete removes exactly that namespace's points.
+        tier.delete_namespace("user::vk-live-foreign").await.unwrap();
+        let remaining = tier.scroll_point_ids(None, 256).await.unwrap().points;
+        assert_eq!(remaining.iter().map(|point| point.id).collect::<Vec<_>>(), vec![mine.id]);
+
         // Re-initialising on the existing collection keeps the data and the index.
         let again = QdrantMemoryVectorTier::new(&config, &provider).await.unwrap();
+        // (`mine` is the only point left after the namespace delete above.)
         let info = again.qdrant.collection_info(&collection).await.unwrap();
         let schema = info.result.expect("collection info").payload_schema;
         assert!(schema.contains_key("namespace"), "payload index missing: {schema:?}");

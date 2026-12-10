@@ -232,6 +232,27 @@ pub enum StoreOutcome {
     StaleGeneration,
 }
 
+/// An entry with the vector state an index job decides on.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VectorIndexTarget {
+    pub(crate) entry: MemoryEntry,
+    /// `not_configured`, `pending`, `indexed` or `retry`.
+    pub(crate) status: String,
+    pub(crate) retry_count: u64,
+    pub(crate) next_retry_at: Option<DateTime<Utc>>,
+    pub(crate) content_hash: Option<String>,
+}
+
+/// A row of `memory_vector_pending_deletes`: a point delete still owed to
+/// the vector tier. `key` is the entry id, or `namespace:<namespace>` for a
+/// namespace-wide delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingVectorDelete {
+    pub(crate) key: String,
+    pub(crate) namespace: String,
+    pub(crate) attempts: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorRetryCandidate {
     pub entry: MemoryEntry,
@@ -467,9 +488,14 @@ impl MemoryStore {
         };
         let mut conn = self.connection()?;
         let transaction = conn.transaction()?;
+        // An indexed point now holds stale content: the row goes back to
+        // `pending` in the same transaction, so the re-index survives a lost
+        // job or a restart. Retry deadlines are kept.
         let updated = transaction.execute(
             "UPDATE memories
-             SET content = ?2, memory_type = ?3, updated_at = ?4, content_hash = ?5
+             SET content = ?2, memory_type = ?3, updated_at = ?4, content_hash = ?5,
+                 vector_index_status = CASE vector_index_status
+                     WHEN 'indexed' THEN 'pending' ELSE vector_index_status END
              WHERE id = ?1",
             params![
                 id.to_string(),
@@ -859,44 +885,213 @@ pub fn namespace_count(&self, namespace: &str) -> Result<u64, MemoryError> {
     )
 }
 
+    /// Queue every active entry that was never handed to a vector tier.
     pub fn mark_unconfigured_vector_entries_pending(&self) -> Result<u64, MemoryError> {
         let updated = self.connection()?.execute(
             "UPDATE memories SET vector_index_status = 'pending'
-WHERE vector_index_status = 'not_configured'",
+WHERE vector_index_status = 'not_configured' AND superseded_by IS NULL",
             [],
         )?;
         u64::try_from(updated).map_err(store_external_error)
     }
 
+    /// Queue every entry for re-indexing now (after the collection was
+    /// recreated): retry deadlines and counters are reset.
     pub fn mark_all_vector_entries_pending(&self) -> Result<u64, MemoryError> {
-        let updated = self
-            .connection()?
-            .execute("UPDATE memories SET vector_index_status = 'pending'", [])?;
+        let updated = self.connection()?.execute(
+            "UPDATE memories SET vector_index_status = 'pending', vector_retry_count = 0,
+             vector_next_retry_at = NULL, vector_last_error = NULL",
+            [],
+        )?;
         u64::try_from(updated).map_err(store_external_error)
     }
 
+    /// Mark one entry as needing indexing. Only `not_configured` and
+    /// `indexed` rows change: a `pending` or `retry` row keeps its state and
+    /// its retry deadline, so repeated enqueues never reset the backoff.
     pub fn mark_vector_pending(&self, id: Uuid) -> Result<bool, MemoryError> {
         Ok(self.connection()?.execute(
-            "UPDATE memories
-             SET vector_index_status = 'pending', vector_next_retry_at = NULL,
-                 vector_last_error = NULL
-             WHERE id = ?1",
+            "UPDATE memories SET vector_index_status = 'pending'
+             WHERE id = ?1 AND vector_index_status IN ('not_configured', 'indexed')",
             [id.to_string()],
         )? != 0)
     }
 
-    pub fn mark_vector_indexed(
+    /// Mark the `indexed` rows among `ids` pending (their points need a
+    /// rewrite); returns how many changed.
+    pub(crate) fn mark_vector_entries_pending(&self, ids: &[Uuid]) -> Result<u64, MemoryError> {
+        let conn = self.connection()?;
+        let mut statement = conn.prepare(
+            "UPDATE memories SET vector_index_status = 'pending'
+             WHERE id = ?1 AND superseded_by IS NULL AND vector_index_status = 'indexed'",
+        )?;
+        let mut updated = 0_u64;
+        for id in ids {
+            if statement.execute([id.to_string()])? != 0 {
+                updated = updated.saturating_add(1);
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Mark the `indexed` rows of `namespace` pending; used after a
+    /// namespace-wide point delete so entries written since are re-indexed.
+    pub(crate) fn mark_namespace_vectors_pending(&self, namespace: &str) -> Result<u64, MemoryError> {
+        let updated = self.connection()?.execute(
+            "UPDATE memories SET vector_index_status = 'pending'
+             WHERE namespace = ?1 AND vector_index_status = 'indexed'",
+            [namespace],
+        )?;
+        u64::try_from(updated).map_err(store_external_error)
+    }
+
+    /// The row an index job works from: the entry plus its vector state.
+    pub(crate) fn vector_index_target(
         &self,
         id: Uuid,
+    ) -> Result<Option<VectorIndexTarget>, MemoryError> {
+        self.connection()?
+            .query_row(
+                "SELECT id, namespace, content, memory_type, relevance_score,
+                 created_at, last_accessed_at, access_count, source_request_id,
+                 updated_at, superseded_by,
+                 vector_index_status, vector_retry_count, vector_next_retry_at, content_hash
+                 FROM memories WHERE id = ?1",
+                [id.to_string()],
+                |row| {
+                    Ok(VectorIndexTarget {
+                        entry: memory_entry_from_row(row)?,
+                        status: row.get(11)?,
+                        retry_count: checked_db_u64(row.get(12)?, 12)?,
+                        next_retry_at: optional_timestamp_from_db(row.get(13)?, 13)?,
+                        content_hash: row.get(14)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Mark an entry indexed only if it is still active and its content
+    /// hash still equals `content_hash` (the content that was upserted).
+    /// `false` means the row changed, was superseded or deleted meanwhile.
+    /// Resets the retry counter, so a later failure starts at the base delay.
+    pub(crate) fn mark_vector_indexed_if_current(
+        &self,
+        id: Uuid,
+        content_hash: Option<&str>,
         attempted_at: DateTime<Utc>,
     ) -> Result<bool, MemoryError> {
         Ok(self.connection()?.execute(
             "UPDATE memories
-             SET vector_index_status = 'indexed', vector_last_attempt_at = ?2,
-                 vector_next_retry_at = NULL, vector_last_error = NULL
-             WHERE id = ?1",
-            params![id.to_string(), attempted_at.timestamp()],
+             SET vector_index_status = 'indexed', vector_retry_count = 0,
+                 vector_last_attempt_at = ?3, vector_next_retry_at = NULL,
+                 vector_last_error = NULL
+             WHERE id = ?1 AND superseded_by IS NULL AND content_hash IS ?2",
+            params![id.to_string(), content_hash, attempted_at.timestamp()],
         )? != 0)
+    }
+
+    /// Namespace of each id in `ids` that is an active (stored, not
+    /// superseded) entry.
+    pub(crate) fn active_entry_namespaces(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>, MemoryError> {
+        let conn = self.connection()?;
+        let mut statement = conn.prepare(
+            "SELECT namespace FROM memories WHERE id = ?1 AND superseded_by IS NULL",
+        )?;
+        let mut active = HashMap::new();
+        for id in ids {
+            if let Some(namespace) = statement
+                .query_row([id.to_string()], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                active.insert(*id, namespace);
+            }
+        }
+        Ok(active)
+    }
+
+    /// Record a vector delete that could not run yet (no tier, full queue);
+    /// due immediately. An existing row keeps its attempts and deadline.
+    pub(crate) fn queue_vector_delete(
+        &self,
+        key: &str,
+        namespace: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), MemoryError> {
+        self.connection()?.execute(
+            "INSERT INTO memory_vector_pending_deletes (id, namespace, attempts, next_attempt_at)
+             VALUES (?1, ?2, 0, ?3) ON CONFLICT(id) DO NOTHING",
+            params![key, namespace, now.timestamp()],
+        )?;
+        Ok(())
+    }
+
+    /// Failed attempts recorded for a pending vector delete (0 when none).
+    pub(crate) fn vector_delete_attempts(&self, key: &str) -> Result<u64, MemoryError> {
+        let attempts = self
+            .connection()?
+            .query_row(
+                "SELECT attempts FROM memory_vector_pending_deletes WHERE id = ?1",
+                [key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        attempts
+            .map(|attempts| checked_db_u64(attempts, 0).map_err(Into::into))
+            .unwrap_or(Ok(0))
+    }
+
+    /// Record one failed vector delete and its next attempt time.
+    pub(crate) fn record_vector_delete_failure(
+        &self,
+        key: &str,
+        namespace: &str,
+        next_attempt_at: DateTime<Utc>,
+        error: &str,
+    ) -> Result<(), MemoryError> {
+        self.connection()?.execute(
+            "INSERT INTO memory_vector_pending_deletes
+             (id, namespace, attempts, next_attempt_at, last_error) VALUES (?1, ?2, 1, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET attempts = attempts + 1, namespace = excluded.namespace,
+             next_attempt_at = excluded.next_attempt_at, last_error = excluded.last_error",
+            params![key, namespace, next_attempt_at.timestamp(), sanitize_vector_error(error)],
+        )?;
+        Ok(())
+    }
+
+    /// Forget a pending vector delete after it was applied.
+    pub(crate) fn clear_vector_delete(&self, key: &str) -> Result<(), MemoryError> {
+        self.connection()?
+            .execute("DELETE FROM memory_vector_pending_deletes WHERE id = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Pending vector deletes due at `as_of`, oldest deadline first, at most `limit`.
+    pub(crate) fn list_due_vector_deletes(
+        &self,
+        as_of: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<PendingVectorDelete>, MemoryError> {
+        let limit = i64::try_from(limit).map_err(store_external_error)?;
+        let conn = self.connection()?;
+        let mut statement = conn.prepare(
+            "SELECT id, namespace, attempts FROM memory_vector_pending_deletes
+             WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at ASC, id ASC LIMIT ?2",
+        )?;
+        let deletes = statement
+            .query_map(params![as_of.timestamp(), limit], |row| {
+                Ok(PendingVectorDelete {
+                    key: row.get(0)?,
+                    namespace: row.get(1)?,
+                    attempts: checked_db_u64(row.get(2)?, 2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(deletes)
     }
 
     pub fn mark_vector_retry(
@@ -1340,10 +1535,14 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         })
     }
 
+    /// Active entries whose indexing is due at `as_of`, earliest deadline
+    /// first, at most `limit`. Superseded rows are never retried.
     pub fn list_pending_vector_retries(
         &self,
         as_of: DateTime<Utc>,
+        limit: usize,
     ) -> Result<Vec<VectorRetryCandidate>, MemoryError> {
+        let limit = i64::try_from(limit).map_err(store_external_error)?;
         let conn = self.connection()?;
         let mut statement = conn.prepare(
         "SELECT id, namespace, content, memory_type, relevance_score,
@@ -1353,10 +1552,12 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         FROM memories
         WHERE vector_index_status IN ('pending', 'retry')
         AND (vector_next_retry_at IS NULL OR vector_next_retry_at <= ?1)
-        ORDER BY coalesce(vector_next_retry_at, 0) ASC, id ASC",
+        AND superseded_by IS NULL
+        ORDER BY coalesce(vector_next_retry_at, 0) ASC, id ASC
+        LIMIT ?2",
     )?;
     let candidates = statement
-        .query_map([as_of.timestamp()], |row| {
+        .query_map(params![as_of.timestamp(), limit], |row| {
             Ok(VectorRetryCandidate {
                 entry: memory_entry_from_row(row)?,
                 retry_count: checked_db_u64(row.get(11)?, 11)?,
@@ -1481,6 +1682,8 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 ON memories(vector_index_status, vector_next_retry_at, id);
             CREATE INDEX IF NOT EXISTS idx_memories_namespace_content_hash
                 ON memories(namespace, content_hash);
+            CREATE INDEX IF NOT EXISTS idx_memory_vector_pending_deletes_due
+                ON memory_vector_pending_deletes(next_attempt_at, id);
             INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');",
         )?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -2414,13 +2617,140 @@ WHERE id = ?1",
         .unwrap();
         drop(conn);
 
-        let retries = store.list_pending_vector_retries(at(150)).unwrap();
+        let retries = store.list_pending_vector_retries(at(150), 50).unwrap();
         assert_eq!(retries.len(), 1);
         assert_eq!(retries[0].entry.id, Uuid::from_u128(2));
         assert_eq!(retries[0].retry_count, 2);
         assert_eq!(retries[0].last_attempt_at, Some(at(90)));
         assert_eq!(retries[0].next_retry_at, Some(at(100)));
         assert_eq!(retries[0].last_error.as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn pending_vector_retry_listing_is_bounded_and_skips_superseded_rows() {
+        let store = in_memory_store();
+        for id in 1_u128..=4 {
+            store
+                .store_entry(entry(id, "user::bounded", &format!("bounded retry content {id}")), None)
+                .unwrap();
+        }
+        store
+            .connection()
+            .unwrap()
+            .execute("UPDATE memories SET vector_index_status = 'pending'", [])
+            .unwrap();
+        store
+            .mark_superseded(&[Uuid::from_u128(1)], Uuid::from_u128(4))
+            .unwrap();
+
+        let ids = |retries: Vec<VectorRetryCandidate>| {
+            retries.into_iter().map(|retry| retry.entry.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(store.list_pending_vector_retries(at(150), 50).unwrap()),
+            vec![Uuid::from_u128(2), Uuid::from_u128(3), Uuid::from_u128(4)]
+        );
+        assert_eq!(
+            ids(store.list_pending_vector_retries(at(150), 2).unwrap()),
+            vec![Uuid::from_u128(2), Uuid::from_u128(3)]
+        );
+    }
+
+    #[test]
+    fn mark_vector_pending_keeps_an_existing_retry_deadline() {
+        let store = in_memory_store();
+        for id in [1_u128, 2, 3] {
+            store
+                .store_entry(entry(id, "user::deadline", &format!("deadline content {id}")), None)
+                .unwrap();
+        }
+        store
+            .mark_vector_retry(Uuid::from_u128(1), at(100), at(400), "offline")
+            .unwrap();
+        store
+            .mark_vector_indexed_if_current(
+                Uuid::from_u128(2),
+                Some(&content_hash("deadline content 2")),
+                at(100),
+            )
+            .unwrap();
+        let state = |id: u128| {
+            store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT vector_index_status, vector_next_retry_at, vector_retry_count
+                     FROM memories WHERE id = ?1",
+                    [Uuid::from_u128(id).to_string()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, i64>(2)?)),
+                )
+                .unwrap()
+        };
+
+        assert!(!store.mark_vector_pending(Uuid::from_u128(1)).unwrap());
+        assert_eq!(state(1), ("retry".to_owned(), Some(400), 1));
+        assert!(store.mark_vector_pending(Uuid::from_u128(2)).unwrap());
+        assert_eq!(state(2).0, "pending");
+        assert!(store.mark_vector_pending(Uuid::from_u128(3)).unwrap());
+        assert_eq!(state(3).0, "pending");
+        // Already pending: unchanged.
+        assert!(!store.mark_vector_pending(Uuid::from_u128(3)).unwrap());
+    }
+
+    #[test]
+    fn edits_requeue_indexed_rows_and_stale_index_marks_are_refused() {
+        let store = in_memory_store();
+        let id = Uuid::from_u128(7);
+        store
+            .store_entry(entry(7, "user::edit-vector", "original vector content"), None)
+            .unwrap();
+        let original_hash = content_hash("original vector content");
+        assert!(store
+            .mark_vector_indexed_if_current(id, Some(&original_hash), at(100))
+            .unwrap());
+        assert_eq!(store.vector_status(id).unwrap().unwrap().0, "indexed");
+
+        store
+            .update_entry(id, "edited vector content now", "fact")
+            .unwrap()
+            .unwrap();
+        let target = store.vector_index_target(id).unwrap().unwrap();
+        assert_eq!(target.status, "pending");
+        assert_eq!(target.content_hash, Some(content_hash("edited vector content now")));
+        // An index job that upserted the old content cannot mark the row indexed.
+        assert!(!store
+            .mark_vector_indexed_if_current(id, Some(&original_hash), at(200))
+            .unwrap());
+        assert_eq!(store.vector_status(id).unwrap().unwrap().0, "pending");
+    }
+
+    #[test]
+    fn pending_vector_deletes_keep_attempts_and_back_off() {
+        let store = in_memory_store();
+        let key = Uuid::from_u128(9).to_string();
+        store.queue_vector_delete(&key, "user::gone", at(100)).unwrap();
+        // Queueing again keeps the row as it is.
+        store.queue_vector_delete(&key, "user::gone", at(500)).unwrap();
+        assert_eq!(store.vector_delete_attempts(&key).unwrap(), 0);
+        assert_eq!(
+            store.list_due_vector_deletes(at(100), 50).unwrap(),
+            vec![PendingVectorDelete {
+                key: key.clone(),
+                namespace: "user::gone".to_owned(),
+                attempts: 0,
+            }]
+        );
+
+        store
+            .record_vector_delete_failure(&key, "user::gone", at(300), "qdrant offline")
+            .unwrap();
+        assert_eq!(store.vector_delete_attempts(&key).unwrap(), 1);
+        assert!(store.list_due_vector_deletes(at(299), 50).unwrap().is_empty());
+        assert_eq!(store.list_due_vector_deletes(at(300), 50).unwrap().len(), 1);
+
+        store.clear_vector_delete(&key).unwrap();
+        assert!(store.list_due_vector_deletes(at(10_000), 50).unwrap().is_empty());
+        assert_eq!(store.vector_delete_attempts(&key).unwrap(), 0);
     }
 
     #[test]

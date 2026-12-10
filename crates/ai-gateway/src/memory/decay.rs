@@ -11,15 +11,14 @@ use tokio::time::{self, Instant};
 use tracing::{debug, error, info};
 
 use super::metrics::MemoryMetrics;
-use super::store::{DecayCycleResult, MemoryStore};
+use super::store::{DecayCycleResult, EvictedEntry, MemoryStore};
 use super::MemoryError;
 
 const MIN_SCHEDULE_HOURS: u32 = 1;
 
-#[async_trait]
-pub trait VectorRetryCallback: Send + Sync {
-    async fn retry_pending(&self) -> Result<u64, MemoryError>;
-}
+/// Receives the rows each decay cycle evicted (the memory system queues
+/// their vector point deletes).
+pub type EvictionSink = Arc<dyn Fn(&[EvictedEntry]) + Send + Sync>;
 
 pub trait EvictionEventPublisher: Send + Sync {
     fn publish_eviction(&self, namespace: &str, count: u64);
@@ -48,7 +47,7 @@ pub struct DecayScheduler {
     /// Decay period from `decay_schedule_hours`; decay runs at most once
     /// per period and lowers only entries unused for a whole period.
     period: Duration,
-    vector_retry: Option<Arc<dyn VectorRetryCallback>>,
+    eviction_sink: Option<EvictionSink>,
     eviction_publisher: Option<Arc<dyn EvictionEventPublisher>>,
     consolidation_hook: Arc<dyn ConsolidationHook>,
     cancel: Option<watch::Sender<bool>>,
@@ -81,15 +80,19 @@ impl DecayScheduler {
             max_memories_per_namespace,
             metrics,
             Arc::new(DisabledConsolidationHook),
+            None,
         )
     }
 
+    /// `eviction_sink` is set before the first task starts, so the first
+    /// cycle already reports its evictions.
     pub(crate) fn with_parts(
         store: MemoryStore,
         schedule_hours: u32,
         max_memories_per_namespace: usize,
         metrics: Arc<MemoryMetrics>,
         consolidation_hook: Arc<dyn ConsolidationHook>,
+        eviction_sink: Option<EvictionSink>,
     ) -> Result<Self, MemoryError> {
         validate_cap(max_memories_per_namespace)?;
         let mut scheduler = Self {
@@ -97,7 +100,7 @@ impl DecayScheduler {
             metrics,
             max_memories_per_namespace,
             period: decay_period(schedule_hours),
-            vector_retry: None,
+            eviction_sink,
             eviction_publisher: None,
             consolidation_hook,
             cancel: None,
@@ -105,9 +108,6 @@ impl DecayScheduler {
         };
         scheduler.restart_decay_scheduler(schedule_hours, max_memories_per_namespace)?;
         Ok(scheduler)
-    }
-    pub fn set_vector_retry_callback(&mut self, callback: Arc<dyn VectorRetryCallback>) {
-        self.vector_retry = Some(callback);
     }
 
     pub fn set_eviction_publisher(&mut self, publisher: Arc<dyn EvictionEventPublisher>) {
@@ -130,17 +130,17 @@ impl DecayScheduler {
         self.max_memories_per_namespace = max_memories_per_namespace;
         let period = decay_period(schedule_hours);
         self.period = period;
-        let (cancel, vector_retry_receiver) = watch::channel(false);
+        let (cancel, cancel_receiver) = watch::channel(false);
         self.cancel = Some(cancel);
         self.handle = Some(spawn_scheduler(
             self.store.clone(),
             self.metrics.clone(),
             period,
             max_memories_per_namespace,
-            self.vector_retry.clone(),
+            self.eviction_sink.clone(),
             self.eviction_publisher.clone(),
             self.consolidation_hook.clone(),
-            vector_retry_receiver,
+            cancel_receiver,
         ));
 
         Ok(())
@@ -161,6 +161,7 @@ impl DecayScheduler {
         )
         .await?;
         self.metrics.record_decay_evictions(result.evicted_count);
+        sink_evictions(self.eviction_sink.as_ref(), &result);
         publish_evictions(self.eviction_publisher.as_deref(), &result);
         // Requirement 3.6: one consolidation pass per completed decay cycle,
         // off the request-serving path. Isolated in its own task so a panic or
@@ -199,7 +200,7 @@ fn spawn_scheduler(
     metrics: Arc<MemoryMetrics>,
     period: Duration,
     max_memories_per_namespace: usize,
-    vector_retry: Option<Arc<dyn VectorRetryCallback>>,
+    eviction_sink: Option<EvictionSink>,
     eviction_publisher: Option<Arc<dyn EvictionEventPublisher>>,
     consolidation_hook: Arc<dyn ConsolidationHook>,
     mut cancel: watch::Receiver<bool>,
@@ -224,17 +225,14 @@ fn spawn_scheduler(
                             // or clock drift): keep the evictions, wait for the
                             // stored due time, skip the post-decay work.
                             metrics.record_decay_evictions(result.evicted_count);
+                            sink_evictions(eviction_sink.as_ref(), &result);
                             publish_evictions(eviction_publisher.as_deref(), &result);
                             debug!("memory decay cycle not due yet");
                             deadline = Instant::now() + next_cycle_delay(&store, period).await;
                         }
                         Ok(result) => {
                             metrics.record_decay_evictions(result.evicted_count);
-                            if let Some(callback) = &vector_retry {
-                                if let Err(error) = callback.retry_pending().await {
-                                    error!(error = %error, "memory vector retry cycle failed");
-                                }
-                            }
+                            sink_evictions(eviction_sink.as_ref(), &result);
                             publish_evictions(eviction_publisher.as_deref(), &result);
                             for eviction in &result.namespace_evictions {
                                 info!(
@@ -256,6 +254,14 @@ fn spawn_scheduler(
             }
         }
     })
+}
+
+fn sink_evictions(sink: Option<&EvictionSink>, result: &DecayCycleResult) {
+    if let Some(sink) = sink {
+        if !result.evicted.is_empty() {
+            sink(&result.evicted);
+        }
+    }
 }
 
 fn publish_evictions(publisher: Option<&dyn EvictionEventPublisher>, result: &DecayCycleResult) {
@@ -343,7 +349,7 @@ mod tests {
             metrics: Arc::new(MemoryMetrics::new()),
             max_memories_per_namespace: 10,
             period: decay_period(24),
-            vector_retry: None,
+            eviction_sink: None,
             eviction_publisher: None,
             consolidation_hook: Arc::new(DisabledConsolidationHook),
             cancel: None,
@@ -491,6 +497,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decay_evictions_reach_the_eviction_sink() {
+        let store = MemoryStore::new(Path::new(":memory:")).unwrap();
+        for id in 1_u128..=3 {
+            store
+                .store_entry(
+                    crate::memory::NewMemoryEntry {
+                        namespace: "user::decay-sink".to_owned(),
+                        content: format!("Decay sink candidate entry {id}"),
+                        memory_type: crate::memory::MemoryType::Context,
+                        source_request_id: None,
+                    },
+                    Some(10),
+                )
+                .unwrap();
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_seen = Arc::clone(&seen);
+        let sink: EvictionSink = Arc::new(move |evicted: &[EvictedEntry]| {
+            sink_seen.lock().unwrap().extend_from_slice(evicted);
+        });
+        let scheduler = DecayScheduler::with_parts(
+            store.clone(),
+            24,
+            1,
+            Arc::new(MemoryMetrics::new()),
+            Arc::new(DisabledConsolidationHook),
+            Some(sink),
+        )
+        .unwrap();
+
+        let result = scheduler.run_once().await.unwrap();
+        assert_eq!(result.evicted.len(), 2);
+        assert_eq!(*seen.lock().unwrap(), result.evicted);
+        assert!(result
+            .evicted
+            .iter()
+            .all(|entry| entry.namespace == "user::decay-sink"
+                && store.get_entry_by_id(entry.id).unwrap().is_none()));
+    }
+
+    #[tokio::test]
     async fn decay_cycle_completion_triggers_consolidation_when_enabled() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -510,6 +557,7 @@ mod tests {
             10,
             Arc::new(MemoryMetrics::new()),
             hook.clone(),
+            None,
         )
         .unwrap();
 
@@ -566,6 +614,7 @@ mod tests {
             10,
             Arc::new(MemoryMetrics::new()),
             hook,
+            None,
         )
         .unwrap();
 

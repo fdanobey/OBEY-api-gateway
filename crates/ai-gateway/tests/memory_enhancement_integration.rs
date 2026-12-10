@@ -204,11 +204,29 @@ async fn memory_system_with(provider: Arc<FakeExtractionProvider>) -> MemoryFixt
     }
 }
 
+/// Create one entry and wait until the vector worker indexed it, so later
+/// lifecycle steps never race its index job.
 async fn create_entry(system: &MemorySystem, namespace: &str, content: &str) -> MemoryEntry {
-    system
+    let entry = system
         .admin_create(namespace.to_owned(), content.to_owned(), MemoryType::Fact)
         .await
-        .expect("entry creation should succeed")
+        .expect("entry creation should succeed");
+    if system.vector_status().state != ai_gateway::memory::VectorTierState::Ready {
+        return entry;
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while system
+            .store
+            .vector_status(entry.id)
+            .unwrap()
+            .is_none_or(|status| status.0 != "indexed")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the vector worker indexes the new entry");
+    entry
 }
 
 /// Trigger a manual consolidation background job and poll the registry
@@ -469,10 +487,10 @@ async fn admin_edit_updates_content_type_and_reindexes() {
         "edit must record updated_at as RFC 3339"
     );
 
-    // Reindex path: the stale point is deleted (awaited inline by
-    // admin_edit) and the edited entry is re-indexed by a spawned task.
-    assert_eq!(tier.count(&format!("delete:{}", entry.id)), 1);
+    // Reindex path: the vector worker upserts the edited content over the
+    // entry's point (point id = entry id); no delete leaves it pointless.
     wait_for_events(&tier, &format!("index:{}", entry.id), 2).await;
+    assert_eq!(tier.count(&format!("delete:{}", entry.id)), 0);
     let stored = system.store.get_entry_by_id(entry.id).unwrap().unwrap();
     assert!(stored.updated_at.is_some());
     assert_eq!(stored.memory_type, MemoryType::Context);
@@ -612,6 +630,8 @@ async fn deleting_superseded_entry_still_removes_vector_point() {
         .expect("deleting a superseded entry must succeed (Req 2.5)");
 
     assert!(system.store.get_entry_by_id(old.id).unwrap().is_none());
+    // The vector worker applies the point delete asynchronously.
+    wait_for_events(&tier, &format!("delete:{}", old.id), 1).await;
     assert_eq!(tier.count(&format!("delete:{}", old.id)), 1);
     assert!(system.store.get_entry_by_id(new.id).unwrap().is_some());
 }
@@ -634,6 +654,7 @@ async fn admin_delete_endpoint_issues_vector_point_delete() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     assert!(system.store.get_entry_by_id(entry.id).unwrap().is_none());
+    wait_for_events(&tier, &format!("delete:{}", entry.id), 1).await;
     assert_eq!(
         tier.count(&format!("delete:{}", entry.id)),
         1,
@@ -787,7 +808,10 @@ async fn consolidation_merges_near_duplicates_and_supersedes_sources() {
     let last_pass = system.metrics.last_consolidation_pass().unwrap();
     assert_eq!(last_pass.counts, counts);
 
-    // Vector tier: both source points deleted, merged entry indexed.
+    // Vector tier: both source points deleted, merged entry indexed (all
+    // through the vector worker queue).
+    wait_for_events(&tier, &format!("delete:{}", a.id), 1).await;
+    wait_for_events(&tier, &format!("delete:{}", b.id), 1).await;
     assert_eq!(tier.count(&format!("delete:{}", a.id)), 1);
     assert_eq!(tier.count(&format!("delete:{}", b.id)), 1);
     wait_for_events(&tier, &format!("index:{merged_id}"), 1).await;

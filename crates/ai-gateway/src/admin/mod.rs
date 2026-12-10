@@ -5726,8 +5726,23 @@ updates: Default::default(),
             .header("Authorization", basic_auth_header("admin", "secret"))
             .body(axum::body::Body::empty())
             .unwrap();
-        let response = tower::ServiceExt::oneshot(app, authorized).await.unwrap();
+        let response = tower::ServiceExt::oneshot(app.clone(), authorized).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        // The vector reconcile route sits behind the same authentication.
+        let unauthorized = axum::http::Request::post("/admin/memory/qdrant/reconcile")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app.clone(), unauthorized)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let authorized = axum::http::Request::post("/admin/memory/qdrant/reconcile")
+            .header("Authorization", basic_auth_header("admin", "secret"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app, authorized).await.unwrap();
+        // No Qdrant configured: the tier is not ready.
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         std::env::remove_var(user_env);
         std::env::remove_var(pass_env);
     }

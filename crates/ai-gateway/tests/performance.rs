@@ -2385,7 +2385,7 @@ async fn guard_consolidation_context(
         store: store.clone(),
         provider: provider as Arc<dyn MemoryExtractionProvider>,
         scanner,
-        vector_tier: None,
+        vector_jobs: None,
         allow_sensitive_storage: false,
         provider_name: "internal-provider".to_owned(),
         model: "consolidator-model".to_owned(),

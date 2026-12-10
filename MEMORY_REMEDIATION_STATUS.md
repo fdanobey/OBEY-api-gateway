@@ -31,6 +31,7 @@ Parent entries (F1–F25) roll up their children: a parent closes only when ever
 | 2026-12-10 | FEAT-005 (new-turn extraction, routing, bounded queue) | F3.1–F3.3, F3.5–F3.7, F6.1–F6.8, F13.3, F14.1, F14.8 Fixed and verified; F3 and F6 parents Implemented; verification incomplete until FEAT-010 documents the extraction semantics, routing and queue (D10/D12); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008, F14.6 → FEAT-006, F14.7 → FEAT-007). |
 | 2026-12-10 | FEAT-006 (retrieval bounds, relevance, aging, decay) | F9.1–F9.5, F10, F10.1–F10.4, F11.1–F11.4, F11.6, F14.6 Fixed and verified; F11.5 In progress (code comments done, wiki → FEAT-010); F9 and F11 parents Implemented; verification incomplete until FEAT-010 documents the query-limit precedence and the ranking/decay/capacity policies (D07/D12); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008, F14.7 → FEAT-007). |
 | 2026-12-10 | FEAT-007 (namespace-filtered, authenticated Qdrant, URL handling) | F7.1–F7.3, F7.5, F17, F17.1–F17.5, F23.1, F23.3, F2.7, F4.6, F14.7 Fixed and verified; F2 parent Fixed and verified; F7.4 Implemented; verification incomplete (live `#[ignore]` Qdrant test not run: no Qdrant, Docker daemon down); F7 parent Implemented; verification incomplete (F7.4); F23.2 and F23 parent Implemented; verification incomplete until the wiki documents endpoint/port behavior (D07, FEAT-010); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008). |
+| 2026-12-10 | FEAT-008 (vector lifecycle sync, recovery, bounded retries) | F14.2, F14.3, F14.5, F16.1–F16.5, F16.7, F16.8, F18.1–F18.5, F19.1–F19.6 Fixed and verified; F14 parent Fixed and verified; F16.6 Implemented; verification incomplete (live `#[ignore]` Qdrant scroll not run: no Qdrant, Docker daemon down); F16, F18, F19 parents Implemented; verification incomplete until F16.6 runs live and FEAT-010 documents retry, recovery and reconciliation (D07/D12). |
 
 ## Summary counts (Wave 1)
 
@@ -977,10 +978,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Several paths lock `Mutex<Connection>` inline.
 - Assessment: Confirmed; more paths than reported. Children F14.1–F14.8.
 - Files/symbols: `memory/mod.rs` `spawn_store_task`.
-- Decision: §3.10 (SQLite authoritative), TASK F14 · Depends on: — · Assigned: FEAT-001/005/006/007/008 (per child) · Status: In progress
+- Decision: §3.10 (SQLite authoritative), TASK F14 · Depends on: — · Assigned: FEAT-001/005/006/007/008 (per child) · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F14 criteria.
-- Changes: FEAT-001: F14.4 fixed. FEAT-005: F14.1, F14.8 fixed. FEAT-006: F14.6 fixed. FEAT-007: F14.7 fixed. · Tests: see children. · Verification: see children. · Blockers: F14.2, F14.3, F14.5 (FEAT-008).
+- Changes: FEAT-001: F14.4 fixed. FEAT-005: F14.1, F14.8 fixed. FEAT-006: F14.6 fixed. FEAT-007: F14.7 fixed. FEAT-008: F14.2, F14.3, F14.5 fixed (vector retries, indexing and the response-path requeue now run in `memory/vector_worker.rs` through `spawn_store_task`). · Tests: see children. · Verification: see children. · Blockers: —
 
 ### F14.1 · Medium · Extractor `store_candidates`
 - Assessment: Confirmed (`find_duplicate`, `store_entry` inline).
@@ -993,18 +994,18 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F14.2 · Medium · `MemoryVectorRetryCallback::retry_pending`
 - Assessment: Confirmed.
 - Files/symbols: `memory/mod.rs` `MemoryVectorRetryCallback`.
-- Reported: mod.rs:616. · Decision: — · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Reported: mod.rs:616. · Decision: — · Depends on: F19 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Replaced by the vector index worker using `spawn_store_task`.
 - Acceptance: No inline store call remains (review) + tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemoryVectorRetryCallback`, the decay `VectorRetryCallback` trait and `DecayScheduler::set_vector_retry_callback` are deleted. Retries belong to the new `VectorIndexWorker` (`memory/vector_worker.rs`), owned by `MemorySystem` and aborted on drop, which scans due rows every 60 s. Every store call the worker makes runs inside `spawn_store_task`: `vector_index_target`, `mark_vector_indexed_if_current`, `mark_vector_retry`, `list_pending_vector_retries`, `list_due_vector_deletes`, the pending-delete bookkeeping and the reconciliation lookups. The queue-full fallback uses `spawn_blocking`. No lock is held across a tier call. Review: no synchronous `MemoryStore` call remains in `vector_worker.rs` outside a blocking task. · Tests: `memory::vector_worker::tests::failed_index_attempts_back_off_and_recover`, `concurrent_enqueues_of_one_id_index_it_once`; `memory::tests::admin_insert_survives_vector_failure_and_retry_transitions_to_indexed` (the worker's due scan now does the retry). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F14.3 · Medium · `schedule_vector_index_task`
 - Assessment: Confirmed (`mark_vector_pending/indexed/retry` inline).
 - Files/symbols: `memory/mod.rs` `schedule_vector_index_task`, `mark_vector_retry`.
-- Reported: mod.rs:1336. · Decision: — · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Reported: mod.rs:1336. · Decision: — · Depends on: F19 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: As F14.2.
 - Acceptance: As F14.2.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Deleted `schedule_vector_index_task`, the fixed-delay `mark_vector_retry` helper, `schedule_vector_delete_task`, `schedule_vector_delete_namespace_task`, `run_vector_delete`, `vector_index_semaphore`, the `MemorySystem::schedule_vector_index` / `schedule_vector_delete` / `schedule_vector_delete_namespace` / `retry_pending_vector_indexes` methods, and the now-unused `MemoryStore::mark_vector_indexed` (replaced by `mark_vector_indexed_if_current`). Index, delete and namespace-delete jobs run in the worker as in F14.2 (at most 4 concurrent tier calls). · Tests: as F14.2, plus `memory::vector_worker::tests::deleting_during_a_slow_index_leaves_no_point`. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F14.4 · Medium · `admin_create` store write inline (new)
 - Assessment: Confirmed (`self.store.store_entry` in async fn).
@@ -1017,10 +1018,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F14.5 · Medium · `schedule_unindexed_entries` on the response path (new)
 - Assessment: Confirmed (inline `mark_unconfigured…`, `list_pending_vector_retries`).
 - Files/symbols: `memory/mod.rs` `schedule_unindexed_entries`.
-- Reported: (Wave 1). · Decision: — · Depends on: F19.1 · Assigned: FEAT-008 · Status: Pending
+- Reported: (Wave 1). · Decision: — · Depends on: F19.1 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Removed from the response path (F19.1).
 - Acceptance: Function gone or blocking-pool only.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `schedule_unindexed_entries` is deleted. `extract_explicit_response` no longer touches vector state: extracted entries are queued by the extractor's stored-entry callback (`VectorJob::Index`), and `not_configured` rows are marked pending once per successful tier connect (reconciliation). · Tests: `memory::tests::responses_during_an_indexing_outage_add_no_index_attempts`. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F14.6 · Medium · Access-metadata update inline in `process_request` (new)
 - Assessment: Confirmed (`inject_candidates` → `update_access_metadata`).
@@ -1099,74 +1100,74 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Eviction does not delete vectors.
 - Assessment: Confirmed, plus supersede and stale-task gaps. Children F16.1–F16.8.
 - Files/symbols: `memory/store.rs` `store_entry`, `run_decay_cycle`; `memory/admin.rs` `supersede_entry`; `memory/mod.rs` `schedule_vector_index_task`.
-- Decision: §3.10 · Depends on: FEAT-001, FEAT-007 · Assigned: FEAT-008 coder · Status: Pending
+- Decision: §3.10 · Depends on: FEAT-001, FEAT-007 · Assigned: FEAT-008 coder · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F16 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: All vector lifecycle work goes through the per-system `VectorIndexWorker` (`memory/vector_worker.rs`); see children. · Tests: see children. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored; `cargo test -p ai-gateway --test suite memory_` 60 passed. · Blockers: F16.6, because the Qdrant `scroll` implementation has not run against a live Qdrant (nothing listens on 127.0.0.1:6334 and the Docker daemon is not running). FEAT-010 must also document the lifecycle sync and reconciliation (D07 "Reconciliation or reindexing", D12 "Deleted-memory behavior", "Supersession").
 
 ### F16.1 · Medium · Capacity eviction in `store_entry`
 - Assessment: Confirmed (DELETE inside insert transaction, ids not returned).
 - Files/symbols: `store.rs` `store_entry`.
-- Reported: Eviction leaves vectors. · Decision: §3.10 · Depends on: FEAT-001 evicted-id API · Assigned: FEAT-008 · Status: Pending
+- Reported: Eviction leaves vectors. · Decision: §3.10 · Depends on: FEAT-001 evicted-id API · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Enqueue vector deletes for returned evicted ids.
 - Acceptance: Recording tier sees delete for evicted id.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemorySystem::admin_create_with_evictions` and the extractor's evicted-entries callback queue one `VectorJob::Delete{id, namespace}` per evicted row (`enqueue_evicted_deletes` in `memory/mod.rs`), next to the existing dashboard publish. · Tests: `memory::tests::capacity_and_decay_evictions_delete_vector_points` (capacity part). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F16.2 · Medium · Decay-cycle eviction
 - Assessment: Confirmed.
 - Files/symbols: `store.rs` `run_decay_cycle`; `decay.rs`.
-- Reported: As above. · Decision: §3.10 · Depends on: FEAT-001 · Assigned: FEAT-008 · Status: Pending
+- Reported: As above. · Decision: §3.10 · Depends on: FEAT-001 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Return evicted ids from the cycle; enqueue deletes.
 - Acceptance: Test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `DecayScheduler::with_parts` takes an `EvictionSink` (`Arc<dyn Fn(&[EvictedEntry]) + Send + Sync>`, exported from `memory`), set before the first task starts. `run_once` and the scheduled loop pass `DecayCycleResult.evicted` to it; this includes "not due" cycles, which still evict for capacity. `MemorySystem`'s sink queues the point deletes. · Tests: `memory::decay::tests::decay_evictions_reach_the_eviction_sink`; `memory::tests::capacity_and_decay_evictions_delete_vector_points` (decay part). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F16.3 · Medium · Admin supersede keeps the vector (new)
 - Assessment: Confirmed (`supersede_entry` only marks).
 - Files/symbols: `memory/admin.rs` `supersede_entry`.
-- Reported: (Wave 1). · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: (Wave 1). · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Superseded entries are not vector-eligible; enqueue delete.
 - Acceptance: Test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: After a successful mark, `supersede_entry` queues `VectorJob::Delete` for the superseded id. Consolidation supersede decisions do the same (F16.8). Superseded rows are never retried or reconciled as active. · Tests: `memory::admin::tests::supersede_removes_the_superseded_point`. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F16.4 · Medium · Deletes lost during outages
 - Assessment: Confirmed (best-effort, no retry).
 - Files/symbols: `memory/mod.rs` `schedule_vector_delete_task`.
-- Reported: Survive outages. · Decision: §3.10 · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Reported: Survive outages. · Decision: §3.10 · Depends on: F19 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Pending-delete queue retried by the vector worker; reconciliation catches the rest.
 - Acceptance: Delete during outage applied after recovery.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Deletes are durable in `memory_vector_pending_deletes` (key = entry id, or `namespace:<namespace>` for a namespace clear). When the tier is configured but not connected (`connecting`/`failed`), the delete is recorded as due now. A tier failure or timeout calls `record_vector_delete_failure`, which sets the next attempt to `min(30 s × 2^attempts, 1 h) × jitter(0.9–1.1)`. A full queue also persists the job. The 60 s due scan re-queues due rows, and a successful delete clears its row. With no Qdrant configured (state `disabled`) nothing is recorded; the reconciliation after the next connect removes points whose rows are gone. New store helpers: `queue_vector_delete`, `record_vector_delete_failure`, `vector_delete_attempts`, `clear_vector_delete`, `list_due_vector_deletes`, and the index `idx_memory_vector_pending_deletes_due`. · Tests: `memory::vector_worker::tests::deletes_issued_during_an_outage_are_applied_after_recovery`, `deletes_without_a_connected_tier_wait_for_it`; `memory::tests::admin_delete_survives_vector_delete_failure_and_keeps_it_pending`; `memory::store::tests::pending_vector_deletes_keep_attempts_and_back_off`. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F16.5 · Medium · Stale index job resurrects a deleted point
 - Assessment: Confirmed (no re-check after embed/upsert).
 - Files/symbols: `memory/mod.rs` `schedule_vector_index_task`.
-- Reported: Stale indexing. · Decision: §3.10 · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Reported: Stale indexing. · Decision: §3.10 · Depends on: F19 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: After upsert, re-read the row; if missing, superseded or content hash changed, delete or re-enqueue.
 - Acceptance: Delete during slow index → no point remains.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: An index job carries only the id. It reads the row with `vector_index_target` and skips rows that are missing, superseded, already `indexed`, or still before their retry deadline. It upserts under `VECTOR_INDEX_TIMEOUT`, then calls `mark_vector_indexed_if_current(id, content_hash)`, which marks the row only if it is still active with the same `content_hash` and resets the retry counter. If the mark is refused, the job reads the row again: a missing or superseded row loses the point the job just wrote, and a changed row is indexed again (at most 3 passes, then the row is left pending for the due scan). `update_entry` sets `indexed` back to `pending` in its own transaction. Admin edits no longer delete the point first: the upsert replaces it (point id = entry id), so an edit never leaves the entry without a point. · Tests: `memory::vector_worker::tests::deleting_during_a_slow_index_leaves_no_point`, `an_edit_during_indexing_is_indexed_with_the_new_content`; `memory::store::tests::edits_requeue_indexed_rows_and_stale_index_marks_are_refused`; `memory::tests::admin_edit_updates_store_and_tier_observes_a_reindex` (renamed from `..._delete_then_reindex`; it now expects index, index). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F16.6 · Medium · No reconciliation for stale vectors
 - Assessment: Confirmed.
 - Files/symbols: `memory/vector.rs` (new scroll), `memory/admin.rs` (new route).
-- Reported: Bounded repair. · Decision: §3.10 · Depends on: F7.4 · Assigned: FEAT-008 · Status: Pending
+- Reported: Bounded repair. · Decision: §3.10 · Depends on: F7.4 · Assigned: FEAT-008 · Status: Implemented; verification incomplete
 - Remediation: Bounded reconciliation pass (paged scroll, max pages per run) after tier init and via `POST /admin/memory/qdrant/reconcile`; deletes points whose id is not an active row; never touches other collections.
 - Acceptance: Fake-tier test; admin route auth test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: New trait method `MemoryVectorTier::scroll_point_ids(offset, limit) -> VectorPointPage{points: Vec<VectorPoint{id, namespace}>, next_offset}`, with a default empty page. The Qdrant implementation scrolls the configured collection with payload `memory_id` and `namespace` and without vectors. A `reconcile` pass reads at most 20 pages of 256 points; it marks `not_configured` rows pending, deletes points whose id is not an active (not superseded) row of this store, and marks pending the rows whose point has no `namespace` payload or the wrong one (FEAT-007 handoff), so they are re-indexed. The pass runs once after every successful connect and through `POST /admin/memory/qdrant/reconcile`, which answers 200 `{scanned, deleted, requeued}` or 503 `vector_tier_unavailable` and inherits admin auth. It only touches the configured collection. · Tests: `memory::vector_worker::tests::reconcile_deletes_only_orphans_and_requeues_stale_payloads`; `memory::admin::tests::reconcile_route_reports_counts_and_needs_a_ready_tier`; `admin::tests::memory_admin_routes_share_parent_authentication` (reconcile returns 401 without credentials and 503 with them when no Qdrant is configured). `memory::vector::tests::live_qdrant_filters_by_namespace_and_indexes_the_payload` gained paged-scroll and namespace-delete assertions; it is `#[ignore]` and was not run. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored; `cargo test -p ai-gateway --lib admin::tests::memory_` 3 passed. · Blockers: The live Qdrant run is still owed (no Qdrant on 127.0.0.1:6334; Docker daemon not running). Command: `$env:QDRANT_TEST_URL="http://localhost:6334"; cargo test -p ai-gateway --lib memory::vector::tests::live_qdrant -- --ignored`.
 
 ### F16.7 · Low · Namespace clear scope
 - Assessment: `delete_namespace` filters by exact `namespace` payload; correct but untested for neighbours.
 - Files/symbols: `vector.rs` `delete_namespace`.
-- Reported: Never remove unrelated vectors. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: Never remove unrelated vectors. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Test that the filter is an exact match.
 - Acceptance: Test passes.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: The new `namespace_delete_filter(namespace)` is a single `must` condition with an explicit `MatchValue::Keyword`. It replaces `Condition::matches("namespace", String)`, which qdrant-client turns into a Text match for values that contain whitespace. After a namespace delete, the worker re-queues rows written to that namespace since the clear. · Tests: `memory::vector::tests::namespace_delete_filter_is_one_exact_keyword_match`; `memory::vector_worker::tests::namespace_deletes_keep_neighbouring_namespaces_and_requeue_new_entries` (`user::team::child` keeps its point and is never re-indexed). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F16.8 · Low · Consolidation vector bookkeeping
 - Assessment: Merge indexes the merged entry and deletes sources best-effort, without status bookkeeping.
 - Files/symbols: `memory/consolidation.rs` `apply_merge`, `schedule_vector_index`.
-- Reported: Lifecycle consistency. · Decision: §3.10 · Depends on: F19 · Assigned: FEAT-008 · Status: Pending
+- Reported: Lifecycle consistency. · Decision: §3.10 · Depends on: F19 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Route through the vector worker (status tracked, retried).
 - Acceptance: Consolidation tests still pass; status `indexed`.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `ConsolidationContext.vector_tier` is replaced by `vector_jobs: Option<VectorJobSender>`. A merge queues `Index(merged)` plus `Delete` for each source, and a supersede decision queues `Delete`. The direct tier calls (`schedule_vector_index`, `schedule_vector_delete` in consolidation.rs) are deleted. Status bookkeeping and retries come from the worker. · Tests: `memory::consolidation::tests::happy_path_merges_duplicates_and_supersedes_sources` (asserts the exact queued jobs); `memory_enhancement_integration::consolidation_merges_near_duplicates_and_supersedes_sources` (merged entry indexed, both source points deleted); `tests/performance.rs` context literal updated. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored; `cargo test -p ai-gateway --test suite memory_` 60 passed. · Blockers: —
 
 ---
 
@@ -1229,50 +1230,50 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Vector search disabled until restart; misleading recreate message.
 - Assessment: Confirmed. Children F18.1–F18.5.
 - Files/symbols: `gateway/mod.rs` `build_memory_vector_tier`, `apply_runtime_config_update`; `memory/admin.rs` `recreate_qdrant_collection`.
-- Decision: §3.10 · Depends on: FEAT-007 · Assigned: FEAT-008 coder · Status: Pending
+- Decision: §3.10 · Depends on: FEAT-007 · Assigned: FEAT-008 coder · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F18 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: A connection supervisor in `memory/vector_worker.rs`; see children (all Fixed and verified). · Tests: see children. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored; `cargo test -p ai-gateway --lib gateway::tests::gateway_qdrant` 2 passed. · Blockers: FEAT-010 must document the recovery behavior, the `vector_status` states and error classes, and the recreate behavior (D07, D12 "Degraded operation and recovery").
 
 ### F18.1 · Medium · Startup failure is permanent
 - Assessment: Confirmed (tier `None`, never retried).
 - Files/symbols: `gateway/mod.rs` `build_memory_vector_tier`.
-- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Vector tier supervisor owned by `MemorySystem` retrying with bounded exponential backoff and jitter.
 - Acceptance: Fake connector fails twice then succeeds → tier installed without restart.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: New `VectorTierConnector` trait (`connect() -> Result<Arc<dyn MemoryVectorTier>, (VectorErrorClass, String)>`, plus `delete_collection()`) and the production `QdrantConnector{qdrant config, embedding provider entry}`. `MemorySystem::configure_vector_tier(Option<Arc<dyn VectorTierConnector>>)` stops the previous supervisor, clears the tier and, given a connector, starts one supervisor in the background. The supervisor retries `Unavailable`/`NotFound`/`Other` with `min(5 s × 2^(n-1), 10 min) × jitter(0.9–1.1)`, bounds each attempt to 60 s, installs the tier on success and then runs one reconciliation (F16.6). `build_memory_runtime` builds the system without a tier and calls `configure_vector_tier`, so startup never waits for Qdrant; the client's blocking health check runs on the blocking pool. `build_memory_vector_tier` is deleted; `MemorySystem::set_vector_tier` stays for tests and installs a tier directly. · Tests: `memory::vector_worker::tests::connector_failing_twice_then_succeeding_becomes_ready_without_restart` (paused clock: ready after 3 attempts; the entry written during the outage gets indexed); `gateway::tests::gateway_qdrant_startup_failure_preserves_fts_memory` (still passes, and `GET /admin/memory/stats` now reports `vector_status.state = "connecting"`). Browser check (debug build, Qdrant unreachable): the stats line showed "Connecting ... · N attempts" with N rising from 1 to 5 over about 3 minutes, and lexical memory stayed enabled. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored; `cargo test -p ai-gateway --lib gateway::tests::gateway_qdrant` 2 passed. · Blockers: —
 
 ### F18.2 · Medium · Reload only rebuilds on Qdrant config change
 - Assessment: Confirmed.
 - Files/symbols: `gateway/mod.rs` `apply_runtime_config_update` (`qdrant_config_changed`).
-- Reported: — · Decision: §3.10 · Depends on: F18.1 · Assigned: FEAT-008 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: F18.1 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Supervisor recovers independently; reload restarts it only on config change.
 - Acceptance: Test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: The supervisor recovers on its own. On reload, `memory_vector_inputs` (the `memory.qdrant` section plus the matching `providers` entry) is compared between the live and the new config, and only a change calls `configure_vector_tier` (after a successful `system.reload`). The `qdrant_config_changed` / `rebuilt_memory_vector` plumbing is deleted, and `MemorySystem::reload` no longer clears the tier. · Tests: `gateway::tests::gateway_qdrant_reload_reconnects_only_when_vector_inputs_change`: adding Qdrant starts the supervisor (an unknown embedding provider ends `failed` after 1 attempt); an unrelated memory change leaves the status untouched; removing Qdrant sets `disabled`; the same `MemorySystem` Arc is kept throughout. · Verification: `cargo test -p ai-gateway --lib gateway::tests::gateway_qdrant` 2 passed. · Blockers: —
 
 ### F18.3 · Low · Recreate message is wrong
 - Assessment: Confirmed ("Reload config or restart gateway to reinitialize").
 - Files/symbols: `memory/admin.rs` `recreate_qdrant_collection`.
-- Reported: — · Decision: §3.11 · Depends on: F18.1 · Assigned: FEAT-008 · Status: Pending
+- Reported: — · Decision: §3.11 · Depends on: F18.1 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Trigger supervisor reinit; message states actual behavior.
 - Acceptance: Response text test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `DELETE /admin/memory/qdrant/collection` calls `MemorySystem::recreate_vector_collection`. That stops the supervisor, deletes the collection through the connector (the same authenticated client as the tier, built on the blocking pool), runs `mark_all_vector_entries_pending` (which now also resets retry counters and deadlines) and restarts the supervisor, which recreates the collection on connect. The response is 200 with "Qdrant collection '<name>' deleted; the vector tier is reinitializing and every entry is queued for re-indexing. Lexical retrieval stays available." Without Qdrant or a connector it answers 400 `not_configured`. A failed delete answers 500 `qdrant_delete_error`, and the supervisor reconnects anyway. The admin UI shows the server message and refreshes the stats. · Tests: `memory::admin::tests::recreate_reports_what_it_actually_does`; `memory::vector_worker::tests::recreate_queues_every_entry_and_restarts_the_supervisor`. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F18.4 · Medium · No error classification or status
 - Assessment: Confirmed.
 - Files/symbols: `vector.rs`.
-- Reported: Distinguish connectivity/auth/missing collection/dimension/config. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: Distinguish connectivity/auth/missing collection/dimension/config. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Error classes; persistent classes stop retrying; status in `GET /admin/memory/stats` `vector_status`.
 - Acceptance: Unit tests per class.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `QdrantMemoryVectorTier::connect` returns the class with the content-safe message (`VectorFailure`). The collection dimension check now produces `DimensionMismatch`. Embedding HTTP 401/403 is `AuthFailed`, 408/429/5xx is `Unavailable`, and a transport error is `Unavailable`. qdrant-client reports a refused connect as gRPC `Internal` with the message "Failed to connect to …"; that is now `Unavailable` (the browser check found it reported as `Other` before this fix). OAuth or Bedrock embedding providers, a provider without a base URL, and a missing provider are `InvalidConfig`. `VectorErrorClass::is_persistent` (`AuthFailed`, `DimensionMismatch`, `InvalidConfig`) stops the supervisor in state `failed`. `VectorErrorClass` serializes as snake_case. `VectorTierStatus{state: disabled|connecting|ready|failed, error_class, attempts, next_attempt_at}` is returned as `vector_status` by `GET /admin/memory/stats` and rendered in the admin stats panel (`#mem-vector-status`). · Tests: `memory::vector::tests::connect_failures_are_classified_for_the_supervisor`, `unusable_embedding_providers_fail_as_invalid_config_without_network`; `memory::vector_worker::tests::persistent_connect_failures_stop_retrying` (one attempt each over 2 h of virtual time); `memory::admin::tests::reconcile_route_reports_counts_and_needs_a_ready_tier` (the stats shape). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F18.5 · Low · No duplicate workers
 - Assessment: New requirement for the supervisor.
 - Files/symbols: new supervisor.
-- Reported: — · Decision: §3.10 · Depends on: F18.1 · Assigned: FEAT-008 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: F18.1 · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: One supervisor task per system; replaced (aborted) on reconfigure and on drop.
 - Acceptance: Repeated reload test: one task.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Each `MemorySystem` owns one `VectorIndexWorker`: one worker task whose running jobs live in its `JoinSet`, plus at most one supervisor. Configure, install and recreate abort the previous supervisor under a mutex and bump a generation counter, so a supervisor from an older generation can no longer install a tier or report status. Drop aborts the worker, its jobs and the supervisor. · Tests: `memory::vector_worker::tests::repeated_configuration_keeps_exactly_one_supervisor` (4 configures leave exactly 1 live `connect` future each time; `configure(None)` leaves 0 and state `disabled`). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ---
 
@@ -1282,58 +1283,58 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Each response requeues every pending entry; ~5-minute delay reset.
 - Assessment: Confirmed. Children F19.1–F19.6.
 - Files/symbols: `memory/mod.rs` `schedule_unindexed_entries`, `schedule_vector_index_task`, `mark_vector_retry`; `memory/store.rs` `mark_vector_pending`, `list_pending_vector_retries`.
-- Decision: §3.10 · Depends on: FEAT-001 · Assigned: FEAT-008 coder · Status: Pending
+- Decision: §3.10 · Depends on: FEAT-001 · Assigned: FEAT-008 coder · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F19 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Retries are deduplicated and bounded in the vector worker. Durable state uses the existing `memories.vector_*` columns (status, retry count, last attempt, next retry, last error) plus `memory_vector_pending_deletes`; the in-flight set lives in memory (interpretation 8). See children (all Fixed and verified). · Tests: see children. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: FEAT-010 must document the retry schedule (30 s doubling to 1 h, ±10 % jitter), the 60 s due scan and the pending deletes (D07 "Retry behavior", D12 "Background indexing").
 
 ### F19.1 · Medium · Response path requeues all pending
 - Assessment: Confirmed (`extract_explicit_response` → `schedule_unindexed_entries`).
 - Files/symbols: `memory/mod.rs`.
-- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Remove; the vector worker owns retries.
 - Acceptance: Two responses during an outage → zero extra index attempts.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `schedule_unindexed_entries` is gone from `extract_explicit_response` (F14.5). · Tests: `memory::tests::responses_during_an_indexing_outage_add_no_index_attempts`: two `process_response` calls during an outage leave the index call count at 1, and `vector_next_retry_at` and `vector_retry_count` (1) unchanged. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F19.2 · Medium · `mark_vector_pending` resets the deadline
 - Assessment: Confirmed (`vector_next_retry_at = NULL`).
 - Files/symbols: `store.rs` `mark_vector_pending`.
-- Reported: Delay reset. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: Delay reset. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: New-entry enqueue only for `not_configured`/new rows; retries keep their deadline.
 - Acceptance: Deadline preserved test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `mark_vector_pending` changes only `not_configured` and `indexed` rows; `pending`/`retry` rows keep their state and deadline. `update_entry` keeps retry deadlines too, and index jobs skip rows whose deadline has not passed. · Tests: `memory::store::tests::mark_vector_pending_keeps_an_existing_retry_deadline`. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F19.3 · Medium · Fixed 5-minute delay
 - Assessment: Confirmed.
 - Files/symbols: `memory/mod.rs` `mark_vector_retry`.
-- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Exponential backoff (30 s base, ×2, cap 1 h) with ±10 % deterministic-seedable jitter, from `vector_retry_count`.
 - Acceptance: Schedule unit test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `index_retry_delay(failures, jitter) = min(30 s × 2^vector_retry_count, 1 h) × clamp(jitter, 0.9, 1.1)` replaces the fixed 5 minutes. `VectorSchedule` injects the clock and the jitter source (production: `Utc::now` and `rand::rng()`). A successful index resets `vector_retry_count`. · Tests: `memory::vector_worker::tests::backoff_schedules_double_and_cap_with_bounded_jitter` (30, 60, 120, 240, 480, 960, 1920, 3600, 3600 s; connect 5, 10, 20, 40, 80, 160, 320, 600 s; jitter bounds); `failed_index_attempts_back_off_and_recover` (fixed clock: deadlines start+30 s, then +60 s; a scan before the deadline makes no call; count reset after success). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F19.4 · Medium · No in-flight dedupe
 - Assessment: Confirmed.
 - Files/symbols: `memory/mod.rs`.
-- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: In-flight id set in the worker; bounded queue.
 - Acceptance: Concurrent enqueue of one id → one index call.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: A claims map (job key → rerun flag) coalesces queued and running jobs per entry id or namespace. An index enqueue for an id that is already running sets one rerun, so the newest content is indexed. The queue is a bounded `mpsc` (256) with at most 4 concurrent jobs; a full queue falls back to durable state (F16.4) instead of waiting. · Tests: `memory::vector_worker::tests::concurrent_enqueues_of_one_id_index_it_once` (24 enqueues, including 8 during the call, give 1 index call). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F19.5 · Medium · Periodic retry only every decay cycle
 - Assessment: Confirmed (`VectorRetryCallback` invoked after decay).
 - Files/symbols: `memory/decay.rs`.
-- Reported: Resume after recovery. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: Resume after recovery. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Worker scans due rows every 60 s in bounded batches.
 - Acceptance: Recovery test with paused clock.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: The worker runs a due scan every 60 s: `list_pending_vector_retries(now, 50)` plus `list_due_vector_deletes(now, 50)`, only while a tier is installed. A full batch triggers another scan once the in-flight set drains (at most 20 scans per interval). Installing a tier and reconciliation also trigger a scan. The decay cycle no longer drives retries. · Tests: `memory::vector_worker::tests::connector_failing_twice_then_succeeding_becomes_ready_without_restart` (paused clock; the entry written during the outage is indexed after recovery); `failed_index_attempts_back_off_and_recover`. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F19.6 · Medium · Retries for superseded entries
 - Assessment: Confirmed (`list_pending_vector_retries` has no `superseded_by` filter).
 - Files/symbols: `store.rs` `list_pending_vector_retries`.
-- Reported: No stale retries. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Pending
+- Reported: No stale retries. · Decision: §3.10 · Depends on: — · Assigned: FEAT-008 · Status: Fixed and verified
 - Remediation: Filter superseded; re-check before upsert (F16.5).
 - Acceptance: Test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `list_pending_vector_retries(as_of, limit)` adds `superseded_by IS NULL` and `LIMIT`. `mark_unconfigured_vector_entries_pending` skips superseded rows. Index jobs re-check the row before and after the upsert (F16.5). · Tests: `memory::store::tests::pending_vector_retry_listing_is_bounded_and_skips_superseded_rows`; `pending_vector_retry_listing_is_due_and_deterministic` (updated call). · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: —
 
 ---
 

@@ -2858,7 +2858,11 @@ body.sec-banner-active{padding-top:3.2rem}
 <div style="font-size:1.2rem;font-weight:700" id="mem-stat-consolidation">—</div>
 </div>
 </div>
-<button class="btn btn-secondary btn-sm" id="mem-refresh-stats" style="margin-top:.75rem">Refresh Stats</button>
+<div id="mem-vector-status-line" aria-live="polite" style="font-size:.85rem;margin-top:.75rem"><strong>Vector tier:</strong> <span id="mem-vector-status">—</span></div>
+<div style="display:flex;gap:.5rem;align-items:center;margin-top:.75rem;flex-wrap:wrap">
+<button class="btn btn-secondary btn-sm" id="mem-refresh-stats">Refresh Stats</button>
+<button class="btn btn-secondary btn-sm" id="mem-reconcile-vectors" type="button" title="Delete Qdrant points no memory owns and queue unindexed memories">Reconcile vectors</button>
+</div>
 </div>
 </fieldset>
 
@@ -8937,6 +8941,48 @@ document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retriev
     status.textContent = p.allow_sensitive_storage ? 'OFF: sensitive storage is allowed, nothing is checked' : provider;
     detail.textContent = 'Built-in categories: ' + (p.builtin_categories || []).join(', ') + ' · Custom patterns: ' + (p.custom_pattern_count != null ? p.custom_pattern_count : 0);
   }
+  // Content-free vector tier status from GET /admin/memory/stats.
+  function memRenderVectorStatus(v) {
+    var el = document.getElementById('mem-vector-status');
+    var reconcile = document.getElementById('mem-reconcile-vectors');
+    el.style.color = '';
+    reconcile.disabled = !(v && v.state === 'ready');
+    if (!v) { el.textContent = '—'; return; }
+    var attempts = v.attempts === 1 ? '1 attempt' : (v.attempts || 0) + ' attempts';
+    var errorClass = v.error_class ? String(v.error_class).replace(/_/g, ' ') : '';
+    if (v.state === 'ready') {
+      el.textContent = 'Ready (connected after ' + attempts + ')';
+      el.style.color = 'var(--success)';
+    } else if (v.state === 'connecting') {
+      el.textContent = 'Connecting' + (errorClass ? ': last attempt failed (' + errorClass + ')' : '') +
+        (v.next_attempt_at ? '; next attempt ' + new Date(v.next_attempt_at).toLocaleString() : '') +
+        ' · ' + attempts + '. Lexical retrieval stays available.';
+      el.style.color = 'var(--text-muted)';
+    } else if (v.state === 'failed') {
+      el.textContent = 'Failed (' + (errorClass || 'error') + ') after ' + attempts + '; retrying stopped. Fix the Qdrant settings and save. Lexical retrieval stays available.';
+      el.style.color = 'var(--danger)';
+    } else {
+      el.textContent = 'Disabled (Qdrant is not configured)';
+    }
+  }
+  document.getElementById('mem-reconcile-vectors').addEventListener('click', function() {
+    var btn = this;
+    btn.disabled = true;
+    btn.textContent = 'Reconciling...';
+    fetch(memApiUrl('qdrant/reconcile'), { method: 'POST' })
+      .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error((d.error && d.error.message) || 'HTTP ' + r.status); return d; }); })
+      .then(function(d) {
+        btn.textContent = 'Reconcile vectors';
+        setStatus('Vector reconciliation: scanned ' + d.scanned + ', deleted ' + d.deleted + ', queued for indexing ' + d.requeued);
+        memLoadStats();
+      })
+      .catch(function(err) {
+        btn.textContent = 'Reconcile vectors';
+        setStatus('Vector reconciliation failed: ' + err.message);
+        showToast('Vector reconciliation failed: ' + err.message, true);
+        memLoadStats();
+      });
+  });
   document.getElementById('mem-allow-sensitive').addEventListener('change', function() {
     if (this.checked && !window.confirm('Allow sensitive storage? Built-in detection, custom patterns and the PII provider will stop checking memory writes, so API keys, credentials and personal data can be stored. The setting applies when you save.')) {
       this.checked = false;
@@ -8968,9 +9014,11 @@ document.getElementById('mem-stat-consolidation').title = lastPass
 + ', provider errors ' + passCount('provider_errors')
 : 'No consolidation pass since the gateway started';
 memRenderProtection(s.sensitive_protection);
+memRenderVectorStatus(s.vector_status);
 })
 .catch(function() {
 memRenderProtection(null);
+memRenderVectorStatus(null);
 document.getElementById('mem-stat-total').textContent = '—';
 document.getElementById('mem-stat-ns').textContent = '—';
 document.getElementById('mem-stat-relevance').textContent = '—';
@@ -9578,7 +9626,8 @@ document.getElementById('mem-qdrant-recreate').addEventListener('click', functio
     .then(function(d) {
       btn.disabled = false;
       btn.textContent = 'Recreate Collection';
-      setStatus('Qdrant collection recreated: ' + (d.message || 'OK'));
+      setStatus(d.message || 'Qdrant collection deleted; the vector tier is reinitializing');
+      memLoadStats();
     })
     .catch(function(err) {
       btn.disabled = false;

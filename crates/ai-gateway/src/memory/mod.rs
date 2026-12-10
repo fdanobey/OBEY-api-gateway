@@ -18,6 +18,7 @@ pub mod sensitive;
 pub mod store;
 pub(crate) mod validation;
 pub mod vector;
+pub mod vector_worker;
 
 pub use config::{
     select_pii_provider, AnonymousMemoryAccess, ConsolidationRoute, EffectiveMemoryConfig,
@@ -31,7 +32,7 @@ pub use consolidation::{
     Decision,
 };
 pub use context_detector::{sanitize_label, ContextDetector, DetectedContext};
-pub use decay::{ConsolidationHook, DecayScheduler, EvictionEventPublisher, VectorRetryCallback};
+pub use decay::{ConsolidationHook, DecayScheduler, EvictionEventPublisher, EvictionSink};
 pub use extraction_adapter::GatewayExtractionAdapter;
 pub use extractor::{
     conversation_turns, extraction_context, new_turn_start, new_user_messages,
@@ -62,7 +63,14 @@ pub use store::{
     EvictedEntry, MemoryEntryInput, MemoryEntryPage, MemoryNamespace, MemorySort,
     MemorySortField, MemoryStats, MemoryStore, NewMemoryEntry, StoreOptions, StoreOutcome,
 };
-pub use vector::{MemoryVectorTier, QdrantMemoryVectorTier, VectorMatch};
+pub use vector::{
+    MemoryVectorTier, QdrantConnector, QdrantMemoryVectorTier, VectorErrorClass, VectorMatch,
+    VectorPoint, VectorPointPage, VectorTierConnector,
+};
+pub use vector_worker::{
+    VectorJob, VectorJobSender, VectorReconcileError, VectorReconcileReport, VectorRecreateError,
+    VectorTierState, VectorTierStatus,
+};
 
 #[cfg(test)]
 mod property_tests;
@@ -84,6 +92,7 @@ use crate::models::openai::OpenAIRequest;
 
 use decay::DisabledConsolidationHook;
 use validation::validate_memory_content;
+use vector_worker::{VectorIndexWorker, VectorSchedule, VectorTierSlot};
 
 /// Errors produced by memory configuration, persistence, and processing.
 #[derive(Debug, thiserror::Error)]
@@ -477,7 +486,7 @@ struct MemoryConsolidationRunner {
     store: Arc<MemoryStore>,
     provider: Arc<dyn MemoryExtractionProvider>,
     scanner: Arc<SensitiveContentScanner>,
-    vector_tier: Arc<RwLock<Option<Arc<dyn MemoryVectorTier>>>>,
+    vector_jobs: VectorJobSender,
     config: Arc<RwLock<MemoryConfig>>,
     metrics: Arc<MemoryMetrics>,
     /// Serializes passes: the post-decay hook and the manual admin trigger
@@ -497,7 +506,7 @@ impl MemoryConsolidationRunner {
         store: Arc<MemoryStore>,
         provider: Arc<dyn MemoryExtractionProvider>,
         scanner: Arc<SensitiveContentScanner>,
-        vector_tier: Arc<RwLock<Option<Arc<dyn MemoryVectorTier>>>>,
+        vector_jobs: VectorJobSender,
         config: Arc<RwLock<MemoryConfig>>,
         metrics: Arc<MemoryMetrics>,
         pass_gate: Arc<tokio::sync::Mutex<()>>,
@@ -507,7 +516,7 @@ impl MemoryConsolidationRunner {
             store,
             provider,
             scanner,
-            vector_tier,
+            vector_jobs,
             config,
             metrics,
             pass_gate,
@@ -527,7 +536,7 @@ impl MemoryConsolidationRunner {
             Arc::clone(&system.store),
             Arc::clone(&system.extraction_provider),
             Arc::clone(&system.sensitive_scanner),
-            Arc::clone(&system.vector_tier),
+            system.vector.sender(),
             Arc::clone(&system.config),
             Arc::clone(&system.metrics),
             pass_gate,
@@ -556,12 +565,11 @@ impl MemoryConsolidationRunner {
             return None;
         }
         let (provider_name, model) = config.resolve_consolidation_route()?.request_target();
-        let vector_tier = self.vector_tier.read().await.clone();
         Some(ConsolidationContext {
             store: Arc::clone(&self.store),
             provider: Arc::clone(&self.provider),
             scanner: Arc::clone(&self.scanner),
-            vector_tier,
+            vector_jobs: Some(self.vector_jobs.clone()),
             allow_sensitive_storage: config.allow_sensitive_storage,
             provider_name,
             model,
@@ -681,48 +689,6 @@ impl ConsolidationHook for MemoryConsolidationRunner {
     }
 }
 
-struct MemoryVectorRetryCallback {
-    store: Arc<MemoryStore>,
-    vector_tier: Arc<RwLock<Option<Arc<dyn MemoryVectorTier>>>>,
-}
-
-#[async_trait]
-impl VectorRetryCallback for MemoryVectorRetryCallback {
-    async fn retry_pending(&self) -> Result<u64, MemoryError> {
-        let Some(tier) = self.vector_tier.read().await.clone() else {
-            return Ok(0);
-        };
-        let _ = self.store.mark_unconfigured_vector_entries_pending()?;
-        let candidates = self.store.list_pending_vector_retries(Utc::now())?;
-        let mut indexed = 0_u64;
-        for candidate in candidates {
-            let attempted_at = Utc::now();
-            match tokio::time::timeout(vector::VECTOR_INDEX_TIMEOUT, tier.index(&candidate.entry))
-                .await
-            {
-                Ok(Ok(())) => {
-                    self.store
-                        .mark_vector_indexed(candidate.entry.id, attempted_at)?;
-                    indexed = indexed.saturating_add(1);
-                }
-                Ok(Err(error)) => mark_vector_retry(
-                    &self.store,
-                    candidate.entry.id,
-                    attempted_at,
-                    &error.to_string(),
-                ),
-                Err(_) => mark_vector_retry(
-                    &self.store,
-                    candidate.entry.id,
-                    attempted_at,
-                    "vector indexing timed out",
-                ),
-            }
-        }
-        Ok(indexed)
-    }
-}
-
 type EvictionPublisherSlot = Arc<std::sync::RwLock<Option<Arc<dyn EvictionEventPublisher>>>>;
 
 /// Coordinates persistent storage, context detection, injection, extraction, and decay.
@@ -733,8 +699,10 @@ pub struct MemorySystem {
     pub extractor: Arc<MemoryExtractor>,
     pub metrics: Arc<MemoryMetrics>,
     pub config: Arc<RwLock<MemoryConfig>>,
-    vector_tier: Arc<RwLock<Option<Arc<dyn MemoryVectorTier>>>>,
-    vector_index_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Installed vector tier (read by retrieval); written only by `vector`.
+    vector_tier: VectorTierSlot,
+    /// Sole owner of vector writes, retries and the connection supervisor.
+    vector: VectorIndexWorker,
     sensitive_scanner: Arc<SensitiveContentScanner>,
     decay_scheduler: Mutex<DecayScheduler>,
     /// Dashboard eviction sink shared with the decay scheduler; also receives
@@ -798,13 +766,18 @@ impl MemorySystem {
         );
         let extraction_provider_available = extraction_provider.is_some();
         let provider = extraction_provider.unwrap_or_else(|| Arc::new(DisabledExtractionProvider));
-        let vector_tier = Arc::new(RwLock::new(vector_tier));
-        let vector_index_semaphore = Arc::new(tokio::sync::Semaphore::new(4));
-        let callback_store = store.clone();
-        let callback_tier = vector_tier.clone();
-        let callback_semaphore = vector_index_semaphore.clone();
+        let vector_ready = vector_tier.is_some();
+        let vector_tier: VectorTierSlot = Arc::new(RwLock::new(vector_tier));
+        let vector = VectorIndexWorker::start(
+            Arc::clone(&store),
+            Arc::clone(&vector_tier),
+            vector_ready,
+            VectorSchedule::default(),
+        );
         let eviction_publisher: EvictionPublisherSlot = Arc::new(std::sync::RwLock::new(None));
         let extraction_evictions = Arc::clone(&eviction_publisher);
+        let stored_jobs = vector.sender();
+        let evicted_jobs = vector.sender();
         let extractor = MemoryExtractor::with_metrics(
             store.clone(),
             scanner.clone(),
@@ -814,15 +787,11 @@ impl MemorySystem {
             metrics.clone(),
         )?
         .with_stored_entry_callback(Arc::new(move |entry| {
-            schedule_vector_index_task(
-                callback_store.clone(),
-                callback_tier.clone(),
-                callback_semaphore.clone(),
-                entry,
-            );
+            stored_jobs.enqueue(VectorJob::Index(entry.id));
         }))
         .with_evicted_entries_callback(Arc::new(move |evicted| {
             publish_capacity_evictions(&extraction_evictions, evicted);
+            enqueue_evicted_deletes(&evicted_jobs, evicted);
         }));
         extractor.configure_queue(
             config.auto_extract_queue_capacity as usize,
@@ -838,7 +807,7 @@ impl MemorySystem {
                 Arc::clone(&store),
                 Arc::clone(&provider),
                 Arc::clone(&scanner),
-                Arc::clone(&vector_tier),
+                vector.sender(),
                 Arc::clone(&config),
                 Arc::clone(&metrics),
                 Arc::clone(&consolidation_pass_gate),
@@ -847,17 +816,17 @@ impl MemorySystem {
         } else {
             Arc::new(DisabledConsolidationHook)
         };
-        let mut decay_scheduler = DecayScheduler::with_parts(
+        let decay_jobs = vector.sender();
+        let decay_scheduler = DecayScheduler::with_parts(
             (*store).clone(),
             config.read().await.decay_schedule_hours,
             config.read().await.max_memories_per_namespace as usize,
             metrics.clone(),
             consolidation_hook,
+            Some(Arc::new(move |evicted: &[EvictedEntry]| {
+                enqueue_evicted_deletes(&decay_jobs, evicted)
+            })),
         )?;
-        decay_scheduler.set_vector_retry_callback(Arc::new(MemoryVectorRetryCallback {
-            store: store.clone(),
-            vector_tier: vector_tier.clone(),
-        }));
 
         Ok(Self {
             store,
@@ -867,7 +836,7 @@ impl MemorySystem {
             metrics,
             config,
             vector_tier,
-            vector_index_semaphore,
+            vector,
             sensitive_scanner: scanner.clone(),
             decay_scheduler: Mutex::new(decay_scheduler),
             eviction_publisher,
@@ -945,7 +914,8 @@ impl MemorySystem {
             )));
         };
         publish_capacity_evictions(&self.eviction_publisher, &evicted);
-        self.schedule_vector_index(entry.clone()).await;
+        enqueue_evicted_deletes(&self.vector.sender(), &evicted);
+        self.vector.enqueue(VectorJob::Index(entry.id));
         Ok((entry, evicted))
     }
 
@@ -953,11 +923,11 @@ impl MemorySystem {
     ///
     /// The same length and sensitive-content screening applied to
     /// [`MemorySystem::admin_create`] runs before any write; on success the
-    /// old vector point is removed and the updated content is re-indexed.
-    /// Returns `Ok(None)` when `id` does not match a stored entry; editing an
-    /// entry that a consolidation merge already superseded is rejected with a
-    /// conflict error (the entry is dead weight and must not be re-indexed);
-    /// vector work is best-effort and never fails the store commit.
+    /// entry is queued for re-indexing (the upsert replaces its point, which
+    /// has the entry id). Returns `Ok(None)` when `id` does not match a
+    /// stored entry; editing an entry that a consolidation merge already
+    /// superseded is rejected with a conflict error (the entry is dead weight
+    /// and must not be re-indexed); vector work never fails the store commit.
     pub async fn admin_edit(
         &self,
         id: Uuid,
@@ -1010,27 +980,35 @@ impl MemorySystem {
         match updated {
             None => Ok(None),
             Some(entry) => {
-                self.schedule_vector_delete(entry.id).await;
-                self.schedule_vector_index(entry.clone()).await;
+                self.vector.enqueue(VectorJob::Index(entry.id));
                 Ok(Some(entry))
             }
         }
     }
 
-    /// Deletes one entry, then removes its vector point best-effort.
+    /// Deletes one entry, then queues the removal of its vector point
+    /// (retried until applied, also across Qdrant outages).
     ///
     /// Returns `Ok(false)` when `id` does not match a stored entry; vector
     /// work never fails the store commit.
     pub async fn admin_delete(&self, id: Uuid) -> Result<bool, MemoryError> {
         let store = Arc::clone(&self.store);
-        let deleted = spawn_store_task(move || store.delete_entry(id)).await?;
-        if deleted {
-            self.schedule_vector_delete(id).await;
-        }
-        Ok(deleted)
+        let deleted = spawn_store_task(move || {
+            let Some(entry) = store.get_entry_by_id(id)? else {
+                return Ok(None);
+            };
+            Ok(store.delete_entry(id)?.then_some(entry.namespace))
+        })
+        .await?;
+        let Some(namespace) = deleted else {
+            return Ok(false);
+        };
+        self.vector.enqueue(VectorJob::Delete { id, namespace });
+        Ok(true)
     }
 
-    /// Clears a namespace, then removes its vector points best-effort.
+    /// Clears a namespace, then queues the removal of its vector points
+    /// (exact `namespace` payload match).
     ///
     /// Vector work never fails the store commit.
     pub async fn admin_clear(&self, namespace: &str) -> Result<u64, MemoryError> {
@@ -1038,8 +1016,8 @@ impl MemorySystem {
         let namespace_for_store = namespace.to_owned();
         let deleted =
             spawn_store_task(move || store.delete_namespace(&namespace_for_store)).await?;
-        self.schedule_vector_delete_namespace(namespace.to_owned())
-            .await;
+        self.vector
+            .enqueue(VectorJob::DeleteNamespace(namespace.to_owned()));
         Ok(deleted)
     }
 
@@ -1332,7 +1310,8 @@ impl MemorySystem {
                 extraction_policy(&config),
             )
             .await?;
-        self.schedule_unindexed_entries().await?;
+        // Stored entries were queued for indexing by the extractor; pending
+        // retries belong to the vector worker's due scan, not to responses.
         Ok(extraction)
     }
 
@@ -1403,47 +1382,44 @@ impl MemorySystem {
         })
     }
 
-    async fn schedule_unindexed_entries(&self) -> Result<(), MemoryError> {
-        if self.vector_tier.read().await.is_none() {
-            return Ok(());
-        }
-        let _ = self.store.mark_unconfigured_vector_entries_pending()?;
-        for candidate in self.store.list_pending_vector_retries(Utc::now())? {
-            self.schedule_vector_index(candidate.entry).await;
-        }
-        Ok(())
-    }
-
+    /// Install a tier directly (tests and embedders without a connector):
+    /// stops any connection supervisor; `None` disables the vector tier.
     pub async fn set_vector_tier(&self, tier: Option<Arc<dyn MemoryVectorTier>>) {
-        *self.vector_tier.write().await = tier;
+        self.vector.install(tier).await;
     }
 
-    pub async fn schedule_vector_index(&self, entry: MemoryEntry) {
-        schedule_vector_index_task(
-            self.store.clone(),
-            self.vector_tier.clone(),
-            self.vector_index_semaphore.clone(),
-            entry,
-        );
+    /// (Re)connect the vector tier through `connector` in the background,
+    /// with bounded retries; `None` disables it. The previous supervisor is
+    /// stopped and the current tier cleared, so exactly one supervisor runs.
+    pub async fn configure_vector_tier(&self, connector: Option<Arc<dyn VectorTierConnector>>) {
+        self.vector.configure(connector).await;
     }
 
-    /// Best-effort removal of one entry's vector point; never fails callers.
-    pub async fn schedule_vector_delete(&self, id: Uuid) {
-        schedule_vector_delete_task(self.vector_tier.clone(), id).await;
+    /// Content-free connection status of the vector tier.
+    pub fn vector_status(&self) -> VectorTierStatus {
+        self.vector.status()
     }
 
-    /// Best-effort removal of a namespace's vector points; never fails callers.
-    pub async fn schedule_vector_delete_namespace(&self, namespace: String) {
-        schedule_vector_delete_namespace_task(self.vector_tier.clone(), namespace).await;
+    /// Queue one vector job (never waits).
+    pub fn enqueue_vector_job(&self, job: VectorJob) {
+        self.vector.enqueue(job);
     }
 
-    pub async fn retry_pending_vector_indexes(&self) -> Result<u64, MemoryError> {
-        MemoryVectorRetryCallback {
-            store: self.store.clone(),
-            vector_tier: self.vector_tier.clone(),
-        }
-        .retry_pending()
-        .await
+    /// One bounded reconciliation pass over the collection.
+    pub async fn reconcile_vectors(&self) -> Result<VectorReconcileReport, VectorReconcileError> {
+        self.vector.reconcile().await
+    }
+
+    /// Delete the Qdrant collection, queue every entry for re-indexing and
+    /// restart the connection supervisor (which recreates the collection).
+    pub async fn recreate_vector_collection(&self) -> Result<(), VectorRecreateError> {
+        self.vector.recreate_collection().await
+    }
+
+    /// Run the vector due scan now instead of at the next 60 s tick.
+    #[cfg(test)]
+    pub(crate) fn request_vector_scan(&self) {
+        self.vector.request_scan();
     }
 
     /// The settings checks [`MemorySystem::reload`] runs before mutating
@@ -1479,7 +1455,9 @@ impl MemorySystem {
             .map_err(|error| MemoryError::Config(error.to_string()))?;
         warn_sensitive_storage_once(&new_config);
 
-        let previous_qdrant = self.config.read().await.qdrant.clone();
+        // The vector tier is not touched here: the gateway reconfigures it
+        // (`configure_vector_tier`) only when the Qdrant settings or the
+        // embedding provider changed.
         self.extractor
             .set_provider_timeout(Duration::from_secs(new_config.auto_extract_timeout_seconds));
         self.extractor.configure_queue(
@@ -1509,10 +1487,17 @@ impl MemorySystem {
                 new_config.max_memories_per_namespace as usize,
             )?;
         }
-        if previous_qdrant != new_config.qdrant {
-            *self.vector_tier.write().await = None;
-        }
         Ok(())
+    }
+}
+
+/// Queue the point delete of every evicted row (capacity and decay).
+fn enqueue_evicted_deletes(jobs: &VectorJobSender, evicted: &[EvictedEntry]) {
+    for entry in evicted {
+        jobs.enqueue(VectorJob::Delete {
+            id: entry.id,
+            namespace: entry.namespace.clone(),
+        });
     }
 }
 
@@ -1536,93 +1521,6 @@ fn publish_capacity_evictions(slot: &EvictionPublisherSlot, evicted: &[EvictedEn
     }
     for (namespace, count) in counts {
         publisher.publish_eviction(namespace, count);
-    }
-}
-
-fn schedule_vector_index_task(
-    store: Arc<MemoryStore>,
-    vector_tier: Arc<RwLock<Option<Arc<dyn MemoryVectorTier>>>>,
-    semaphore: Arc<tokio::sync::Semaphore>,
-    entry: MemoryEntry,
-) {
-    tokio::spawn(async move {
-        let Some(tier) = vector_tier.read().await.clone() else {
-            return;
-        };
-        if let Err(error) = store.mark_vector_pending(entry.id) {
-            tracing::warn!(entry_id = %entry.id, error = %error, "failed to mark memory vector pending");
-            return;
-        }
-        let permit = match semaphore.acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => return,
-        };
-        let attempted_at = Utc::now();
-        let result = tokio::time::timeout(vector::VECTOR_INDEX_TIMEOUT, tier.index(&entry)).await;
-        drop(permit);
-        match result {
-            Ok(Ok(())) => {
-                if let Err(error) = store.mark_vector_indexed(entry.id, attempted_at) {
-                    tracing::warn!(entry_id = %entry.id, error = %error, "failed to mark memory vector indexed");
-                }
-            }
-            Ok(Err(error)) => {
-                mark_vector_retry(&store, entry.id, attempted_at, &error.to_string());
-            }
-            Err(_) => {
-                mark_vector_retry(&store, entry.id, attempted_at, "vector indexing timed out");
-            }
-        }
-    });
-}
-
-fn mark_vector_retry(store: &MemoryStore, id: Uuid, attempted_at: DateTime<Utc>, error: &str) {
-    let next_retry_at = attempted_at + chrono::Duration::minutes(5);
-    if let Err(store_error) = store.mark_vector_retry(id, attempted_at, next_retry_at, error) {
-        tracing::warn!(entry_id = %id, error = %store_error, "failed to mark memory vector retry");
-    } else {
-        tracing::warn!(entry_id = %id, error = %error, "memory vector indexing failed; retry scheduled");
-    }
-}
-
-/// Await one best-effort tier delete, logging sanitized failures inline.
-async fn run_vector_delete(result: Result<(), MemoryError>, key: impl std::fmt::Display) {
-    if let Err(error) = result {
-        tracing::warn!(key = %key, error = %error, "memory vector delete failed");
-    }
-}
-
-async fn schedule_vector_delete_task(
-    vector_tier: Arc<RwLock<Option<Arc<dyn MemoryVectorTier>>>>,
-    id: Uuid,
-) {
-    let Some(tier) = vector_tier.read().await.clone() else {
-        return;
-    };
-    let result = tokio::time::timeout(vector::VECTOR_INDEX_TIMEOUT, tier.delete_entry(id)).await;
-    match result {
-        Ok(result) => run_vector_delete(result, id).await,
-        Err(_) => tracing::warn!(entry_id = %id, "memory vector delete timed out"),
-    }
-}
-
-async fn schedule_vector_delete_namespace_task(
-    vector_tier: Arc<RwLock<Option<Arc<dyn MemoryVectorTier>>>>,
-    namespace: String,
-) {
-    let Some(tier) = vector_tier.read().await.clone() else {
-        return;
-    };
-    let result = tokio::time::timeout(
-        vector::VECTOR_INDEX_TIMEOUT,
-        tier.delete_namespace(&namespace),
-    )
-    .await;
-    match result {
-        Ok(result) => run_vector_delete(result, namespace).await,
-        Err(_) => {
-            tracing::warn!(namespace = %namespace, "memory vector namespace delete timed out")
-        }
     }
 }
 
@@ -2117,6 +2015,191 @@ mod tests {
         assert_eq!(system.store.stats().unwrap().total_count, 0);
     }
 
+    /// Counts index calls and fails every one (an indexing outage).
+    #[derive(Default)]
+    struct OutageVectorTier {
+        index_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MemoryVectorTier for OutageVectorTier {
+        async fn index(&self, _entry: &MemoryEntry) -> Result<(), MemoryError> {
+            self.index_calls.fetch_add(1, Ordering::SeqCst);
+            Err(MemoryError::Qdrant("Qdrant upsert failed: unavailable".to_owned()))
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _namespaces: &[String],
+            _limit: usize,
+        ) -> Result<Vec<VectorMatch>, MemoryError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn retry_deadline(system: &MemorySystem, id: Uuid) -> Option<i64> {
+        system
+            .store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT vector_next_retry_at FROM memories WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn responses_during_an_indexing_outage_add_no_index_attempts() {
+        let tier = Arc::new(OutageVectorTier::default());
+        let system = MemorySystem::new_with_vector(
+            vector_config(),
+            None,
+            None,
+            Some(tier.clone() as Arc<dyn MemoryVectorTier>),
+        )
+        .await
+        .unwrap();
+        let entry = system
+            .admin_create(
+                "user::outage".to_owned(),
+                "Indexed once while Qdrant is down.".to_owned(),
+                MemoryType::Fact,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while system.store.vector_status(entry.id).unwrap().unwrap().0 != "retry" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed index is scheduled for a retry");
+        let deadline = retry_deadline(&system, entry.id);
+        assert!(deadline.is_some());
+
+        let namespace = ResolvedNamespace {
+            user_scope: "user::outage".to_owned(),
+            context_scope: None,
+        };
+        for _ in 0..2 {
+            system
+                .process_response(
+                    &[ExtractionMessage::caller(
+                        ExtractionRole::User,
+                        "What does the deploy pipeline look like?",
+                    )],
+                    0,
+                    "It uses canaries.",
+                    &namespace,
+                    NamespaceGenerations::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tier.index_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(retry_deadline(&system, entry.id), deadline);
+        assert_eq!(system.store.vector_status(entry.id).unwrap().unwrap().1, 1);
+    }
+
+    #[tokio::test]
+    async fn capacity_and_decay_evictions_delete_vector_points() {
+        let tier = Arc::new(RecordingVectorTier::new());
+        let mut config = vector_config();
+        config.max_memories_per_namespace = 2;
+        let system = MemorySystem::new_with_vector(
+            config,
+            None,
+            None,
+            Some(tier.clone() as Arc<dyn MemoryVectorTier>),
+        )
+        .await
+        .unwrap();
+        let mut created = Vec::new();
+        for content in [
+            "First capacity eviction candidate.",
+            "Second capacity eviction candidate.",
+            "Third capacity eviction candidate.",
+        ] {
+            let (entry, evicted) = system
+                .admin_create_with_evictions(
+                    "user::capacity".to_owned(),
+                    content.to_owned(),
+                    MemoryType::Fact,
+                )
+                .await
+                .unwrap();
+            created.push((entry, evicted));
+        }
+        let evicted = created[2].1.clone();
+        assert_eq!(evicted.len(), 1);
+        wait_for_event(&tier, &format!("delete:{}", evicted[0].id)).await;
+
+        // Decay: rows written past the cap are evicted by the next cycle.
+        for content in [
+            "Decay eviction candidate one.",
+            "Decay eviction candidate two.",
+            "Decay eviction candidate three.",
+        ] {
+            system
+                .store
+                .store_entry(
+                    NewMemoryEntry {
+                        namespace: "user::decay-evict".to_owned(),
+                        content: content.to_owned(),
+                        memory_type: MemoryType::Context,
+                        source_request_id: None,
+                    },
+                    Some(10),
+                )
+                .unwrap();
+        }
+        let result = {
+            let scheduler = system.decay_scheduler.lock().unwrap();
+            scheduler.run_once().await.unwrap()
+        };
+        let decay_evicted = result
+            .evicted
+            .iter()
+            .filter(|entry| entry.namespace == "user::decay-evict")
+            .collect::<Vec<_>>();
+        assert_eq!(decay_evicted.len(), 1);
+        wait_for_event(&tier, &format!("delete:{}", decay_evicted[0].id)).await;
+    }
+
+    /// Waits until the vector worker marked `id` indexed, so later
+    /// lifecycle steps never race its index job.
+    async fn wait_for_indexed(system: &MemorySystem, id: Uuid) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while system
+                .store
+                .vector_status(id)
+                .unwrap()
+                .is_none_or(|status| status.0 != "indexed")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the vector worker indexes the entry");
+    }
+
+    async fn wait_for_event(tier: &RecordingVectorTier, event: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !tier.events().iter().any(|seen| seen == event) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected tier event {event}: {:?}", tier.events()));
+    }
+
     #[tokio::test]
     async fn admin_insert_survives_vector_failure_and_retry_transitions_to_indexed() {
         let config = MemoryConfig {
@@ -2175,11 +2258,15 @@ mod tests {
                 [entry.id.to_string()],
             )
             .unwrap();
-        assert_eq!(system.retry_pending_vector_indexes().await.unwrap(), 1);
-        assert_eq!(
-            system.store.vector_status(entry.id).unwrap().unwrap().0,
-            "indexed"
-        );
+        // The worker's due scan retries it (normally every 60 s).
+        system.request_vector_scan();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while system.store.vector_status(entry.id).unwrap().unwrap().0 != "indexed" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the due retry indexes the entry");
     }
 
     fn vector_config() -> MemoryConfig {
@@ -2247,7 +2334,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_edit_updates_store_and_tier_observes_delete_then_reindex() {
+    async fn admin_edit_updates_store_and_tier_observes_a_reindex() {
         let tier = Arc::new(RecordingVectorTier::new());
         let system = MemorySystem::new_with_vector(
             vector_config(),
@@ -2267,6 +2354,7 @@ mod tests {
             .unwrap();
         let create_events = wait_for_events(&tier, 1).await;
         assert_eq!(create_events[0], format!("index:{}", entry.id));
+        wait_for_indexed(&system, entry.id).await;
 
         let updated = system
             .admin_edit(entry.id, "Edited content stays safe.", "decision")
@@ -2277,13 +2365,24 @@ mod tests {
         assert_eq!(updated.memory_type, MemoryType::Decision);
         assert!(updated.updated_at.is_some());
 
-        let events = wait_for_events(&tier, 3).await;
-        assert_eq!(events[1], format!("delete:{}", entry.id));
-        assert_eq!(events[2], format!("index:{}", entry.id));
+        // The upsert replaces the point (point id = entry id), so the edit
+        // needs no delete and never leaves the entry without a point.
+        let events = wait_for_events(&tier, 2).await;
+        assert_eq!(
+            events,
+            vec![format!("index:{}", entry.id), format!("index:{}", entry.id)]
+        );
         assert_eq!(
             system.store.get_entry_by_id(entry.id).unwrap().unwrap(),
             updated
         );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while system.store.vector_status(entry.id).unwrap().unwrap().0 != "indexed" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the edited content is indexed");
     }
 
     #[tokio::test]
@@ -2328,6 +2427,8 @@ mod tests {
             )
             .await
             .unwrap();
+        wait_for_indexed(&system, source.id).await;
+        wait_for_indexed(&system, survivor.id).await;
         let marked = system
             .store
             .mark_superseded(&[source.id], survivor.id)
@@ -2571,7 +2672,7 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
 }
 
     #[tokio::test]
-    async fn admin_edit_survives_vector_delete_failure() {
+    async fn admin_delete_survives_vector_delete_failure_and_keeps_it_pending() {
         let tier = Arc::new(RecordingVectorTier {
             fail_deletes: true,
             ..RecordingVectorTier::new()
@@ -2593,16 +2694,24 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
             .await
             .unwrap();
         wait_for_events(&tier, 1).await;
+        wait_for_indexed(&system, entry.id).await;
 
-        let updated = system
-            .admin_edit(entry.id, "Edited content stays safe.", "fact")
+        assert!(system
+            .admin_delete(entry.id)
             .await
-            .unwrap()
-            .expect("edit must succeed despite tier delete failure");
-        assert_eq!(updated.content, "Edited content stays safe.");
-        let events = wait_for_events(&tier, 3).await;
+            .expect("delete must succeed despite tier delete failure"));
+        let events = wait_for_events(&tier, 2).await;
         assert_eq!(events[1], format!("delete:{}", entry.id));
-        assert!(system.store.get_entry_by_id(entry.id).unwrap().is_some());
+        assert!(system.store.get_entry_by_id(entry.id).unwrap().is_none());
+        // The failed point delete is kept for a retry with backoff.
+        let key = entry.id.to_string();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while system.store.vector_delete_attempts(&key).unwrap() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed delete is recorded");
     }
 
     #[tokio::test]
@@ -2655,6 +2764,8 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
             .await
             .unwrap();
         wait_for_events(&tier, 2).await;
+        wait_for_indexed(&system, first.id).await;
+        wait_for_indexed(&system, second.id).await;
 
         assert!(system.admin_delete(first.id).await.unwrap());
         assert!(!system.admin_delete(first.id).await.unwrap());
@@ -2665,9 +2776,19 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
             "second entry must be cleared with the namespace"
         );
 
+        // Jobs run concurrently, so the two deletes may land in either order.
         let events = wait_for_events(&tier, 4).await;
-        assert_eq!(events[2], format!("delete:{}", first.id));
-        assert_eq!(events[3], "delete_namespace:user::purge");
+        let mut deletes = events[2..].to_vec();
+        deletes.sort();
+        assert_eq!(
+            deletes,
+            vec![
+                format!("delete:{}", first.id),
+                "delete_namespace:user::purge".to_owned()
+            ]
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(tier.events().len(), 4, "a missing id issues no second delete");
     }
 
     #[tokio::test]

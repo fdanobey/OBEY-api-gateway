@@ -1839,25 +1839,37 @@ pub(crate) fn cors_lan_warning(cors: &crate::config::CorsConfig, host: &str) -> 
     ))
 }
 
-async fn build_memory_vector_tier(
+/// The Qdrant settings and embedding provider entry the vector tier is
+/// built from; a reload reconnects the tier only when these change.
+fn memory_vector_inputs<'a>(
+    memory: Option<&'a crate::memory::MemoryConfig>,
+    config: &'a Config,
+) -> (
+    Option<&'a crate::memory::MemoryQdrantConfig>,
+    Option<&'a crate::config::Provider>,
+) {
+    let qdrant = memory.and_then(|memory| memory.qdrant.as_ref());
+    let provider = qdrant.and_then(|qdrant| {
+        config
+            .providers
+            .iter()
+            .find(|provider| provider.name == qdrant.embedding_provider)
+    });
+    (qdrant, provider)
+}
+
+/// Connector for the configured Qdrant tier; `None` without `memory.qdrant`.
+/// A missing embedding provider is reported by the supervisor as invalid
+/// configuration (`vector_status.state = failed`).
+fn memory_vector_connector(
     config: &Config,
-) -> Option<Arc<dyn crate::memory::MemoryVectorTier>> {
-    let qdrant = config.memory.as_ref()?.qdrant.as_ref()?;
-    let Some(provider) = config
-        .providers
-        .iter()
-        .find(|provider| provider.name == qdrant.embedding_provider)
-    else {
-        tracing::warn!(provider = %qdrant.embedding_provider, "Memory vector tier disabled: embedding provider not found");
-        return None;
-    };
-    match crate::memory::QdrantMemoryVectorTier::new(qdrant, provider).await {
-        Ok(tier) => Some(Arc::new(tier)),
-        Err(error) => {
-            tracing::warn!(error = %error, "Memory vector tier unavailable; FTS5 remains enabled");
-            None
-        }
-    }
+) -> Option<Arc<dyn crate::memory::VectorTierConnector>> {
+    let (qdrant, provider) = memory_vector_inputs(config.memory.as_ref(), config);
+    let qdrant = qdrant?.clone();
+    Some(Arc::new(crate::memory::QdrantConnector::new(
+        qdrant,
+        provider.cloned(),
+    )))
 }
 
 /// Shared handles every memory runtime is wired to, at startup and on reload.
@@ -1885,14 +1897,19 @@ pub(crate) async fn build_memory_runtime(
     let protection = resolve_memory_pii_provider(config).map_err(|message| {
         crate::memory::MemoryError::Config(format!("memory.pii_provider: {message}"))
     })?;
-    let vector_tier = build_memory_vector_tier(config).await;
     let extraction_provider: Arc<dyn MemoryExtractionProvider> =
         Arc::new(memory_dispatch::RoutedMemoryAdapter::new(deps.dispatch.clone()));
     let system =
-        MemorySystem::new_with_vector(memory_config, None, Some(extraction_provider), vector_tier)
+        MemorySystem::new_with_vector(memory_config, None, Some(extraction_provider), None)
             .await?;
     install_memory_pii_protection(&system, protection);
     system.set_eviction_publisher(deps.memory_events.clone())?;
+    // Connects in the background: an unreachable Qdrant never blocks
+    // startup, lexical retrieval works meanwhile and the tier is installed
+    // once Qdrant answers.
+    system
+        .configure_vector_tier(memory_vector_connector(config))
+        .await;
     Ok(Some(Arc::new(system)))
 }
 
@@ -2311,19 +2328,17 @@ async fn apply_checked_runtime_config_update(
         Some(system) => Some(system.config.read().await.clone()),
         None => None,
     };
-    let qdrant_config_changed = current_memory_config
-        .as_ref()
-        .and_then(|config| config.qdrant.as_ref())
-        != requested_memory
-            .as_ref()
-            .and_then(|config| config.qdrant.as_ref());
-    // Only a running system swaps its tier here; enabling memory builds
-    // its own tier inside `build_memory_runtime`.
-    let rebuilt_memory_vector = if qdrant_config_changed && current_memory_snapshot.is_some() {
-        Some(build_memory_vector_tier(&new_config).await)
-    } else {
-        None
+    // A running system reconnects its vector tier only when the Qdrant
+    // settings or the embedding provider entry changed; enabling memory
+    // configures the tier inside `build_memory_runtime`.
+    let vector_inputs_changed = {
+        let live = state.config.read().await;
+        memory_vector_inputs(current_memory_config.as_ref(), &live)
+            != memory_vector_inputs(requested_memory.as_ref(), &new_config)
     };
+    let replacement_vector_connector =
+        (vector_inputs_changed && current_memory_snapshot.is_some())
+            .then(|| memory_vector_connector(&new_config));
     let precompressed_manager = build_precompressed_manager(&new_config, Some(&state.config_path));
 
     // Build the replacement snapshot before publishing the validated config. The
@@ -2522,8 +2537,8 @@ state.router.clear_deprecations_for_reload(&provider_names);
                 if let Some(protection) = memory_protection.take() {
                     install_memory_pii_protection(&system, protection);
                 }
-                if let Some(tier) = rebuilt_memory_vector.clone() {
-                    system.set_vector_tier(tier).await;
+                if let Some(connector) = replacement_vector_connector.clone() {
+                    system.configure_vector_tier(connector).await;
                 }
                 Some(Some(system))
             }
@@ -3324,6 +3339,78 @@ assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
             )
             .unwrap();
         assert_eq!(memory.store.namespace_count("user::fallback").unwrap(), 1);
+        // The tier keeps connecting in the background instead of staying
+        // off until a restart, and the stats endpoint reports it.
+        assert_eq!(
+            memory.vector_status().state,
+            crate::memory::VectorTierState::Connecting
+        );
+        let response = tower::ServiceExt::oneshot(
+            server.build_router(),
+            axum::http::Request::get("/admin/memory/stats")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stats["vector_status"]["state"], "connecting");
+    }
+
+    #[tokio::test]
+    async fn gateway_qdrant_reload_reconnects_only_when_vector_inputs_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = minimal_config();
+        config.providers[0].base_url = Some("http://127.0.0.1:9".to_owned());
+        config.memory = Some(crate::memory::MemoryConfig {
+            enabled: true,
+            database_path: directory.path().join("memory.db").to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let server = GatewayServer::new(config.clone(), None).await.unwrap();
+        let memory = server.state.memory_system.read().await.clone().unwrap();
+        assert_eq!(
+            memory.vector_status().state,
+            crate::memory::VectorTierState::Disabled
+        );
+
+        // Adding Qdrant on a running system starts the supervisor.
+        config.memory.as_mut().unwrap().qdrant = Some(crate::memory::MemoryQdrantConfig {
+            qdrant_url: "http://127.0.0.1:9".to_owned(),
+            embedding_provider: "missing-embedding-provider".to_owned(),
+            embedding_model: "text-embedding-3-small".to_owned(),
+            ..Default::default()
+        });
+        server.reload_config(config.clone()).await.unwrap();
+        let reloaded = server.state.memory_system.read().await.clone().unwrap();
+        assert!(Arc::ptr_eq(&memory, &reloaded));
+        // An unknown embedding provider is a persistent configuration error.
+        for _ in 0..200 {
+            if reloaded.vector_status().state == crate::memory::VectorTierState::Failed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let failed = reloaded.vector_status();
+        assert_eq!(failed.state, crate::memory::VectorTierState::Failed);
+        assert_eq!(failed.attempts, 1);
+
+        // An unrelated memory change keeps the supervisor result as it is.
+        config.memory.as_mut().unwrap().max_injection_tokens = 777;
+        server.reload_config(config.clone()).await.unwrap();
+        assert_eq!(reloaded.vector_status(), failed);
+
+        // Removing Qdrant disables the tier.
+        config.memory.as_mut().unwrap().qdrant = None;
+        server.reload_config(config).await.unwrap();
+        assert_eq!(
+            reloaded.vector_status().state,
+            crate::memory::VectorTierState::Disabled
+        );
     }
 
     #[tokio::test]

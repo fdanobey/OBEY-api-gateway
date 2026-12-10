@@ -20,11 +20,10 @@ use super::extractor::{
 };
 use super::sensitive::{SensitiveContentScanner, SensitiveScanOptions};
 use super::store::MemoryStore;
-use super::vector::VECTOR_INDEX_TIMEOUT;
 use super::validation::{validate_memory_content, MemoryContentError};
+use super::vector_worker::{VectorJob, VectorJobSender};
 use super::{
-    spawn_store_task, MemoryEntry, MemoryError, MemoryType, MemoryVectorTier,
-    MEMORY_EXTRACTION_INTERNAL_TAG,
+    spawn_store_task, MemoryEntry, MemoryError, MemoryType, MEMORY_EXTRACTION_INTERNAL_TAG,
 };
 
 /// Maximum entries sent to the provider in one consolidation batch.
@@ -343,7 +342,9 @@ pub struct ConsolidationContext {
     pub store: Arc<MemoryStore>,
     pub provider: Arc<dyn MemoryExtractionProvider>,
     pub scanner: Arc<SensitiveContentScanner>,
-    pub vector_tier: Option<Arc<dyn MemoryVectorTier>>,
+    /// Vector worker queue: the merged entry is indexed and superseded
+    /// sources lose their points through it (tracked and retried).
+    pub vector_jobs: Option<VectorJobSender>,
     pub allow_sensitive_storage: bool,
     pub provider_name: String,
     pub model: String,
@@ -696,7 +697,9 @@ async fn apply_decision(
             };
             applied.superseded += marked;
             if marked != 0 {
-                schedule_vector_delete(context, superseded_id).await;
+                if let Some(source) = group.iter().find(|entry| entry.id == superseded_id) {
+                    enqueue_vector_delete(context, source);
+                }
             }
         }
         Decision::Keep { id } => {
@@ -805,41 +808,25 @@ async fn apply_merge(
             }
         }
     };
-    schedule_vector_index(context, merged).await;
+    if let Some(jobs) = context.vector_jobs.as_ref() {
+        jobs.enqueue(VectorJob::Index(merged.id));
+    }
     for id in source_ids {
-        schedule_vector_delete(context, *id).await;
+        if let Some(source) = group.iter().find(|entry| entry.id == *id) {
+            enqueue_vector_delete(context, source);
+        }
     }
     Some(source_ids.len())
 }
 
-/// Best-effort vector index of a merged entry; sanitized logging only.
-async fn schedule_vector_index(context: &ConsolidationContext, entry: MemoryEntry) {
-    let Some(tier) = context.vector_tier.as_ref() else {
-        return;
-    };
-    let id = entry.id;
-    let result = tokio::time::timeout(VECTOR_INDEX_TIMEOUT, tier.index(&entry)).await;
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(entry_id = %id, error = %error, "memory consolidation vector index failed")
-        }
-        Err(_) => tracing::warn!(entry_id = %id, "memory consolidation vector index timed out"),
-    }
-}
-
-/// Best-effort vector delete of a superseded entry; sanitized logging only.
-async fn schedule_vector_delete(context: &ConsolidationContext, id: Uuid) {
-    let Some(tier) = context.vector_tier.as_ref() else {
-        return;
-    };
-    let result = tokio::time::timeout(VECTOR_INDEX_TIMEOUT, tier.delete_entry(id)).await;
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(entry_id = %id, error = %error, "memory consolidation vector delete failed")
-        }
-        Err(_) => tracing::warn!(entry_id = %id, "memory consolidation vector delete timed out"),
+/// Queue the point delete of a superseded source (superseded entries are
+/// not vector-eligible).
+fn enqueue_vector_delete(context: &ConsolidationContext, source: &MemoryEntry) {
+    if let Some(jobs) = context.vector_jobs.as_ref() {
+        jobs.enqueue(VectorJob::Delete {
+            id: source.id,
+            namespace: source.namespace.clone(),
+        });
     }
 }
 
@@ -876,7 +863,7 @@ mod tests {
 
     use crate::memory::extractor::MemoryExtractionProviderError;
     use crate::memory::store::NewMemoryEntry;
-    use crate::memory::{StructuredMemoryCandidate, VectorMatch};
+    use crate::memory::StructuredMemoryCandidate;
 
     fn entry(id: u128, namespace: &str, memory_type: MemoryType, content: &str) -> MemoryEntry {
         let now = chrono::Utc::now();
@@ -1156,45 +1143,16 @@ mod tests {
         }
     }
 
-    /// Recording vector tier observing index and delete operations.
-    #[derive(Default)]
-    struct RecordingTier {
-        indexed: std::sync::Mutex<Vec<Uuid>>,
-        deleted: std::sync::Mutex<Vec<Uuid>>,
-    }
-
-    #[async_trait]
-    impl MemoryVectorTier for RecordingTier {
-        async fn index(&self, entry: &MemoryEntry) -> Result<(), MemoryError> {
-            self.indexed.lock().unwrap().push(entry.id);
-            Ok(())
-        }
-
-        async fn search(
-            &self,
-            _query: &str,
-            _namespaces: &[String],
-            _limit: usize,
-        ) -> Result<Vec<VectorMatch>, MemoryError> {
-            Ok(Vec::new())
-        }
-
-        async fn delete_entry(&self, id: Uuid) -> Result<(), MemoryError> {
-            self.deleted.lock().unwrap().push(id);
-            Ok(())
-        }
-    }
-
     async fn test_context(
         provider: Arc<FakeConsolidationProvider>,
-        tier: Option<Arc<RecordingTier>>,
+        vector_jobs: Option<VectorJobSender>,
     ) -> (ConsolidationContext, Arc<MemoryStore>) {
-        test_context_with_concurrency(provider, tier, 1).await
+        test_context_with_concurrency(provider, vector_jobs, 1).await
     }
 
     async fn test_context_with_concurrency(
         provider: Arc<dyn MemoryExtractionProvider>,
-        tier: Option<Arc<RecordingTier>>,
+        vector_jobs: Option<VectorJobSender>,
         max_concurrent_batches: usize,
     ) -> (ConsolidationContext, Arc<MemoryStore>) {
         let store = Arc::new(MemoryStore::new(std::path::Path::new(":memory:")).unwrap());
@@ -1203,7 +1161,7 @@ mod tests {
             store: store.clone(),
             provider: provider as Arc<dyn MemoryExtractionProvider>,
             scanner,
-            vector_tier: tier.map(|tier| tier as Arc<dyn MemoryVectorTier>),
+            vector_jobs,
             allow_sensitive_storage: false,
             provider_name: "internal-provider".to_owned(),
             model: "consolidator-model".to_owned(),
@@ -1255,8 +1213,8 @@ mod tests {
     #[tokio::test]
     async fn happy_path_merges_duplicates_and_supersedes_sources() {
         let provider = Arc::new(FakeConsolidationProvider::decisions(String::new()));
-        let tier = Arc::new(RecordingTier::default());
-        let (mut context, store) = test_context(provider.clone(), Some(tier.clone())).await;
+        let (jobs, mut queued) = VectorJobSender::detached();
+        let (mut context, store) = test_context(provider.clone(), Some(jobs)).await;
         let (first, second) = seed_near_duplicates(&store).await;
 
         // The provider sees the batch and answers with a merge decision.
@@ -1284,11 +1242,23 @@ mod tests {
             assert_eq!(entry.superseded_by, Some(active.entries[0].id));
         }
 
-        // Vector tier observed the merged index plus both source deletes.
-        let indexed = tier.indexed.lock().unwrap().clone();
-        let deleted = tier.deleted.lock().unwrap().clone();
-        assert_eq!(indexed, vec![active.entries[0].id]);
-        assert!(deleted.contains(&first) && deleted.contains(&second));
+        // The vector worker queue got the merged index plus both source deletes.
+        let mut jobs = Vec::new();
+        while let Ok(job) = queued.try_recv() {
+            jobs.push(job);
+        }
+        let delete = |id: Uuid| VectorJob::Delete {
+            id,
+            namespace: "user::test".to_owned(),
+        };
+        assert_eq!(
+            jobs,
+            vec![
+                VectorJob::Index(active.entries[0].id),
+                delete(first),
+                delete(second)
+            ]
+        );
 
         context.provider = Arc::new(FakeConsolidationProvider::failing());
     }
