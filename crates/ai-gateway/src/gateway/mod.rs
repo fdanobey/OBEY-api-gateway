@@ -109,6 +109,12 @@ pub struct AppState {
 /// successful build. Exposed through the admin API so operators can tell
 /// the active policy from the attempted-but-rejected one.
 pub guardrail_reload_error: Arc<RwLock<Option<String>>>,
+    /// Last rejected memory-related config update applied through
+    /// [`apply_runtime_config_update`] (for example a file edit plus reload
+    /// that changes `memory.database_path`). `Some` while the live memory
+    /// settings differ from the attempted ones; cleared by the next
+    /// successful update. Exposed by `GET /admin/config`.
+    pub memory_reload_error: Arc<RwLock<Option<String>>>,
     /// Structured-output engine snapshot.
     ///
     /// `None` (inner) when no top-level `structured_output` section is configured.
@@ -378,14 +384,19 @@ true,
         // Filled right after AppState exists: the routed consolidation
         // adapter needs the router, which is built after the memory system.
         let memory_dispatch_cell = Arc::new(std::sync::OnceLock::new());
+        let memory_deps = MemoryRuntimeDeps {
+            config_arc: config_arc.clone(),
+            memory_events: memory_events.clone(),
+            dispatch: memory_dispatch_cell.clone(),
+        };
         let memory_system = Arc::new(RwLock::new(
-            build_memory_system(
-                &config,
-                config_arc.clone(),
-                memory_events.clone(),
-                memory_dispatch_cell.clone(),
-            )
-            .await,
+            match build_memory_runtime(&config, &memory_deps).await {
+                Ok(system) => system,
+                Err(error) => {
+                    tracing::error!(error = %error, "Memory system initialization failed; gateway will continue without memory");
+                    None
+                }
+            },
         ));
         // Prompt-library snapshot (prompt-library-versioning, Req 6.4 / 7.3):
         // open-or-create the store at startup; a failure degrades the feature
@@ -980,6 +991,7 @@ anchor,
             active_runs: Arc::new(DashMap::new()),
             guardrail_engine: Arc::new(RwLock::new(guardrail_engine)),
             guardrail_reload_error: Arc::new(RwLock::new(None)),
+            memory_reload_error: Arc::new(RwLock::new(None)),
             structured_output_engine: Arc::new(RwLock::new(structured_output_engine)),
             memory_system,
             prompt_library,
@@ -1689,8 +1701,9 @@ self.state
     /// Reload configuration from disk (Req 26.1-26.7).
     #[allow(dead_code)]
     pub async fn reload_config(&self, new_config: Config) -> Result<(), GatewayError> {
-        apply_runtime_config_update(&self.state, new_config).await;
-        Ok(())
+        apply_runtime_config_update(&self.state, new_config)
+            .await
+            .map_err(|rejection| GatewayError::Configuration(rejection.to_string()))
     }
 
     // -- private helpers --
@@ -1844,35 +1857,35 @@ async fn build_memory_vector_tier(
     }
 }
 
-async fn build_memory_system(
+/// Shared handles every memory runtime is wired to, at startup and on reload.
+pub(crate) struct MemoryRuntimeDeps {
+    pub(crate) config_arc: Arc<RwLock<Config>>,
+    pub(crate) memory_events: Arc<crate::dashboard::MemoryEventHub>,
+    pub(crate) dispatch: Arc<std::sync::OnceLock<memory_dispatch::InternalDispatchContext>>,
+}
+
+/// The single construction path for the memory runtime, used by
+/// `GatewayServer::new` and by hot reload when memory is enabled. Returns
+/// `Ok(None)` when memory is absent or disabled. The system always gets the
+/// routed extraction adapter (so `auto_extract` can be toggled by reload)
+/// and the dashboard eviction publisher.
+pub(crate) async fn build_memory_runtime(
     config: &Config,
-    config_arc: Arc<RwLock<Config>>,
-    memory_events: Arc<crate::dashboard::MemoryEventHub>,
-    dispatch: Arc<std::sync::OnceLock<memory_dispatch::InternalDispatchContext>>,
-) -> Option<Arc<MemorySystem>> {
-    let memory_config = config.memory.as_ref()?.clone();
-    if !memory_config.enabled {
-        return None;
-    }
+    deps: &MemoryRuntimeDeps,
+) -> Result<Option<Arc<MemorySystem>>, crate::memory::MemoryError> {
+    let Some(memory_config) = config.memory.as_ref().filter(|memory| memory.enabled).cloned()
+    else {
+        return Ok(None);
+    };
     let vector_tier = build_memory_vector_tier(config).await;
-    // Always supply the extraction adapter so auto_extract can be toggled
-    // via hot-reload without requiring a gateway restart.
-    let extraction_provider: Arc<dyn MemoryExtractionProvider> =
-        Arc::new(memory_dispatch::RoutedMemoryAdapter::new(config_arc, dispatch));
-    match MemorySystem::new_with_vector(memory_config, None, Some(extraction_provider), vector_tier)
-        .await
-    {
-        Ok(system) => {
-            if let Err(error) = system.set_eviction_publisher(memory_events) {
-                tracing::warn!(error = %error, "Memory eviction event publisher unavailable");
-            }
-            Some(Arc::new(system))
-        }
-        Err(error) => {
-            tracing::error!(error = %error, "Memory system initialization failed; gateway will continue without memory");
-            None
-        }
-    }
+    let extraction_provider: Arc<dyn MemoryExtractionProvider> = Arc::new(
+        memory_dispatch::RoutedMemoryAdapter::new(deps.config_arc.clone(), deps.dispatch.clone()),
+    );
+    let system =
+        MemorySystem::new_with_vector(memory_config, None, Some(extraction_provider), vector_tier)
+            .await?;
+    system.set_eviction_publisher(deps.memory_events.clone())?;
+    Ok(Some(Arc::new(system)))
 }
 
 /// Resolve the `budgets.db` path as a sibling of the logs database, the
@@ -2054,7 +2067,136 @@ async fn warn_prompt_library_reload_failure(
     }
 }
 
-pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
+/// Why a configuration update was not applied (hot-reload policy: reject
+/// clearly, keep the last valid configuration, name the setting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigApplyRejectionKind {
+    /// The change needs a gateway restart. HTTP 409 `restart_required`.
+    RestartRequired,
+    /// A component rejected its new settings. HTTP 400 `invalid_configuration`.
+    InvalidComponent,
+    /// Applying the update failed. HTTP 500 `reload_failed`.
+    ReloadFailed,
+}
+
+/// A rejected configuration update. Unless `message` says otherwise, no part
+/// of the update was applied and the previous configuration stays active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigApplyRejection {
+    pub kind: ConfigApplyRejectionKind,
+    /// Dotted config path of the offending setting, e.g. `memory.database_path`.
+    pub field: Option<String>,
+    pub message: String,
+}
+
+impl ConfigApplyRejection {
+    fn new(kind: ConfigApplyRejectionKind, field: &str, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            field: Some(field.to_owned()),
+            message: message.into(),
+        }
+    }
+
+    fn concerns_memory(&self) -> bool {
+        self.field
+            .as_deref()
+            .is_some_and(|field| field == "memory" || field.starts_with("memory."))
+    }
+}
+
+impl std::fmt::Display for ConfigApplyRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.field {
+            Some(field) => write!(formatter, "{field}: {}", self.message),
+            None => formatter.write_str(&self.message),
+        }
+    }
+}
+
+impl axum::response::IntoResponse for ConfigApplyRejection {
+    fn into_response(self) -> axum::response::Response {
+        let (status, error_type) = match self.kind {
+            ConfigApplyRejectionKind::RestartRequired => {
+                (axum::http::StatusCode::CONFLICT, "restart_required")
+            }
+            ConfigApplyRejectionKind::InvalidComponent => {
+                (axum::http::StatusCode::BAD_REQUEST, "invalid_configuration")
+            }
+            ConfigApplyRejectionKind::ReloadFailed => {
+                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "reload_failed")
+            }
+        };
+        (
+            status,
+            axum::Json(serde_json::json!({
+                "error": {
+                    "type": error_type,
+                    "field": self.field,
+                    "message": self.message,
+                }
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// Checks, without changing any state, whether `new_config` can be applied
+/// by hot reload. Save paths call it before writing the YAML file so a
+/// rejected update leaves the file untouched; [`apply_runtime_config_update`]
+/// repeats it before mutating anything.
+pub async fn precheck_runtime_config_update(
+    state: &AppState,
+    new_config: &Config,
+) -> Result<(), ConfigApplyRejection> {
+    let Some(requested) = new_config.memory.as_ref().filter(|memory| memory.enabled) else {
+        return Ok(());
+    };
+    let active = state.memory_system.read().await.clone();
+    if let Some(system) = active {
+        let current_path = system.config.read().await.database_path.clone();
+        if requested.database_path != current_path {
+            return Err(ConfigApplyRejection::new(
+                ConfigApplyRejectionKind::RestartRequired,
+                "memory.database_path",
+                "changing memory.database_path requires a gateway restart; no part of this update was applied",
+            ));
+        }
+    }
+    MemorySystem::validate_reload(requested).map_err(|error| {
+        ConfigApplyRejection::new(
+            ConfigApplyRejectionKind::InvalidComponent,
+            "memory",
+            format!("{error}; no part of this update was applied"),
+        )
+    })
+}
+
+/// Applies a validated config to the running gateway.
+///
+/// Runs [`precheck_runtime_config_update`] first: a rejection changes no
+/// state. Memory-related rejections are recorded in
+/// `AppState::memory_reload_error`; a successful update clears it.
+pub async fn apply_runtime_config_update(
+    state: &AppState,
+    new_config: Config,
+) -> Result<(), ConfigApplyRejection> {
+    let result = apply_checked_runtime_config_update(state, new_config).await;
+    match &result {
+        Ok(()) => *state.memory_reload_error.write().await = None,
+        Err(rejection) if rejection.concerns_memory() => {
+            *state.memory_reload_error.write().await = Some(rejection.to_string());
+        }
+        Err(_) => {}
+    }
+    result
+}
+
+async fn apply_checked_runtime_config_update(
+    state: &AppState,
+    new_config: Config,
+) -> Result<(), ConfigApplyRejection> {
+    precheck_runtime_config_update(state, &new_config).await?;
     let loop_detection = new_config.loop_detection.clone();
     let compression = new_config.compression.clone();
     let smart_routing = new_config.smart_routing.clone();
@@ -2078,7 +2220,9 @@ pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
         != requested_memory
             .as_ref()
             .and_then(|config| config.qdrant.as_ref());
-    let rebuilt_memory_vector = if qdrant_config_changed {
+    // Only a running system swaps its tier here; enabling memory builds
+    // its own tier inside `build_memory_runtime`.
+    let rebuilt_memory_vector = if qdrant_config_changed && current_memory_snapshot.is_some() {
         Some(build_memory_vector_tier(&new_config).await)
     } else {
         None
@@ -2093,9 +2237,39 @@ pub async fn apply_runtime_config_update(state: &AppState, new_config: Config) {
         state.metrics.structured_output_metrics(),
     )
     .map(Arc::new);
+    // Enabling memory: build the system before anything is published so a
+    // construction failure rejects the whole update. A later rejection
+    // drops it, which cancels its decay scheduler.
+    let enabled_memory = match (&current_memory_snapshot, requested_memory.as_ref()) {
+        (None, Some(memory)) if memory.enabled => {
+            let deps = MemoryRuntimeDeps {
+                config_arc: state.config.clone(),
+                memory_events: state.memory_events.clone(),
+                dispatch: Arc::new(std::sync::OnceLock::from(
+                    memory_dispatch::InternalDispatchContext::from_state(state),
+                )),
+            };
+            match build_memory_runtime(&new_config, &deps).await {
+                Ok(system) => system,
+                Err(error) => {
+                    tracing::error!(error = %error, "Failed to enable memory on hot-reload; previous configuration remains active");
+                    return Err(ConfigApplyRejection::new(
+                        ConfigApplyRejectionKind::InvalidComponent,
+                        "memory",
+                        format!("memory could not be enabled: {error}; no part of this update was applied"),
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
     if let Err(error) = state.router.reload_smart_router(smart_routing) {
         tracing::error!(error = %error, "Smart Router hot-reload failed; preserving current configuration and runtime snapshot");
-        return;
+        return Err(ConfigApplyRejection::new(
+            ConfigApplyRejectionKind::ReloadFailed,
+            "smart_routing",
+            format!("Smart Router reload failed: {error}; no part of this update was applied"),
+        ));
     }
 
 // Config-history safety net (config-change-safety-net, Task 4):
@@ -2238,57 +2412,31 @@ state.router.clear_deprecations_for_reload(&provider_names);
             .reset_on_reload(&cfg.tool_compression);
     }
 
+    // The precheck already rejected path changes and invalid settings, so a
+    // reload error here is unexpected; it is reported, never swallowed.
+    let mut memory_failure: Option<ConfigApplyRejection> = None;
     let current_memory = current_memory_snapshot;
     let replacement_memory = match (current_memory, requested_memory) {
         (_, None) => Some(None),
         (_, Some(config)) if !config.enabled => Some(None),
-        (Some(system), Some(config)) => {
-            let current_path = system.config.read().await.database_path.clone();
-            if config.database_path != current_path {
-                tracing::warn!(
-                    requested_path = %config.database_path,
-                    current_path = %current_path,
-                    "Ignoring memory database_path hot-reload change; restart required"
-                );
-                None
-            } else {
-                match system.reload(config).await {
-                    Ok(()) => {
-                        if let Some(tier) = rebuilt_memory_vector.clone() {
-                            system.set_vector_tier(tier).await;
-                        }
-                        Some(Some(system))
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = %error, "Failed to reload memory system; retaining previous snapshot");
-                        None
-                    }
+        (Some(system), Some(config)) => match system.reload(config).await {
+            Ok(()) => {
+                if let Some(tier) = rebuilt_memory_vector.clone() {
+                    system.set_vector_tier(tier).await;
                 }
+                Some(Some(system))
             }
-        }
-        (None, Some(config)) => {
-            let extraction_provider: Arc<dyn MemoryExtractionProvider> =
-                Arc::new(memory_dispatch::RoutedMemoryAdapter::new(
-                    state.config.clone(),
-                    Arc::new(std::sync::OnceLock::from(
-                        memory_dispatch::InternalDispatchContext::from_state(state),
-                    )),
+            Err(error) => {
+                tracing::error!(error = %error, "Failed to reload memory system; retaining previous memory settings");
+                memory_failure = Some(ConfigApplyRejection::new(
+                    ConfigApplyRejectionKind::ReloadFailed,
+                    "memory",
+                    format!("memory settings were not applied: {error}; the other settings of this update were applied"),
                 ));
-            match MemorySystem::new_with_vector(
-                config,
-                None,
-                Some(extraction_provider),
-                rebuilt_memory_vector.clone().unwrap_or(None),
-            )
-            .await
-            {
-                Ok(system) => Some(Some(Arc::new(system))),
-                Err(error) => {
-                    tracing::error!(error = %error, "Failed to enable memory on hot-reload; memory remains disabled");
-                    None
-                }
+                None
             }
-        }
+        },
+        (None, Some(_)) => Some(enabled_memory),
     };
     if let Some(replacement) = replacement_memory {
         *state.memory_system.write().await = replacement;
@@ -2378,6 +2526,7 @@ state.router.clear_deprecations_for_reload(&provider_names);
     } else if let Some(error) = rebuild_error {
         *state.guardrail_reload_error.write().await = Some(error);
     }
+    memory_failure.map_or(Ok(()), Err)
 }
 
 /// Install the post-persist provider evaluation funnel on the metrics
@@ -2946,15 +3095,21 @@ assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
             std::time::Duration::from_secs(90)
         );
 
-        // Out-of-range consolidation concurrency is rejected by the memory
-        // system's reload validation; the previous snapshot (and its config
-        // value) is retained without activation (Req 4.4).
+        // Out-of-range consolidation concurrency is rejected by the reload
+        // precheck before anything is published; the previous snapshot and
+        // the live config keep their values (Req 4.4).
+        let accepted_config = server.state.config.read().await.clone();
         config
             .memory
             .as_mut()
             .unwrap()
             .consolidation_max_concurrent_batches = 9;
-        server.reload_config(config.clone()).await.unwrap();
+        let rejection = apply_runtime_config_update(&server.state, config.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.kind, ConfigApplyRejectionKind::InvalidComponent);
+        assert_eq!(rejection.field.as_deref(), Some("memory"));
+        assert_eq!(*server.state.config.read().await, accepted_config);
         let rejected = server.state.memory_system.read().await.clone().unwrap();
         assert!(Arc::ptr_eq(&memory, &rejected));
         assert_eq!(
@@ -2982,15 +3137,51 @@ assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
             1
         );
 
+        // A database_path change rejects the whole update, including the
+        // other memory settings it carries: nothing is applied.
+        let accepted_config = server.state.config.read().await.clone();
         config.memory.as_mut().unwrap().database_path = directory
             .path()
             .join("other.db")
             .to_string_lossy()
             .into_owned();
-        server.reload_config(config).await.unwrap();
+        config.memory.as_mut().unwrap().max_injection_tokens = 321;
+        let rejection = apply_runtime_config_update(&server.state, config)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.kind, ConfigApplyRejectionKind::RestartRequired);
+        assert_eq!(rejection.field.as_deref(), Some("memory.database_path"));
+        assert_eq!(*server.state.config.read().await, accepted_config);
+        assert!(server.state.memory_reload_error.read().await.is_some());
         let retained = server.state.memory_system.read().await.clone().unwrap();
         assert!(Arc::ptr_eq(&memory, &retained));
         assert!(retained.store.get_entry_by_id(entry.id).unwrap().is_some());
+        let retained_config = retained.config.read().await;
+        assert_eq!(retained_config.max_injection_tokens, 123);
+        assert_eq!(
+            retained_config.database_path,
+            database_path.to_string_lossy()
+        );
+    }
+
+    #[tokio::test]
+    async fn smart_router_reload_failure_rejects_the_whole_update() {
+        let server = GatewayServer::new(minimal_config(), None).await.unwrap();
+        let before = server.state.config.read().await.clone();
+        let mut attempted = minimal_config();
+        attempted.server.request_timeout_seconds += 7;
+        // A Jev classifier without a key fails SmartRouter construction.
+        attempted.smart_routing.enabled = true;
+        attempted.smart_routing.classifier = crate::smart_routing::config::ClassifierMode::Jev;
+        attempted.smart_routing.jev = None;
+
+        let rejection = apply_runtime_config_update(&server.state, attempted)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.kind, ConfigApplyRejectionKind::ReloadFailed);
+        assert_eq!(rejection.field.as_deref(), Some("smart_routing"));
+        assert_eq!(*server.state.config.read().await, before);
+        assert!(server.state.memory_reload_error.read().await.is_none());
     }
 
     #[tokio::test]

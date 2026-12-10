@@ -330,7 +330,9 @@ async fn hot_reload_new_requests_see_new_config_inflight_keeps_old_snapshot() {
 
     // (b) Hot-reload to config B: no guardrails section.
     let cfg_b = config_with_guardrails(&mock.uri(), "");
-    apply_runtime_config_update(&server.state, cfg_b).await;
+    apply_runtime_config_update(&server.state, cfg_b)
+        .await
+        .expect("reload applies");
 
     // (c) A NEW request now reflects config B: the swapped-in engine is None, so
     // the same matching content reaches the provider and returns 200.

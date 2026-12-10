@@ -236,7 +236,9 @@ async fn reload_swaps_structured_output_snapshots_and_rejects_invalid_candidate(
 
     let mut without_section = config_b;
     without_section.structured_output = None;
-    apply_runtime_config_update(&server.state, without_section).await;
+    apply_runtime_config_update(&server.state, without_section)
+        .await
+        .expect("reload applies");
     assert!(server.state.structured_output_engine.read().await.is_none());
     assert_eq!(effective(&engine_a), effective_a);
     assert_eq!(effective(&engine_b), effective_b);
@@ -283,7 +285,9 @@ async fn in_flight_request_keeps_config_a_while_subsequent_request_uses_passthro
         .expect("provider observes request before config swap");
 
     let config_b = config_with_structured_output(&provider.uri(), &temp, 5, 1.5, true);
-    apply_runtime_config_update(&server.state, config_b).await;
+    apply_runtime_config_update(&server.state, config_b)
+        .await
+        .expect("reload applies");
     let current = server
         .state
         .structured_output_engine

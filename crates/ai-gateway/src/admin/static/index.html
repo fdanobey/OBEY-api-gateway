@@ -2581,6 +2581,7 @@ body.sec-banner-active{padding-top:3.2rem}
   <section class="page" id="page-memory" role="tabpanel" aria-labelledby="tab-memory">
     <h2>Persistent Memory</h2>
     <p class="hint" style="margin-bottom:1.5rem">Cross-session memory system that extracts facts, preferences, and decisions from conversations and injects them into future requests.</p>
+    <div id="mem-reload-error" role="alert" style="display:none;margin-bottom:1rem;padding:.6rem .75rem;border:1px solid var(--danger);border-radius:var(--radius);color:var(--danger);font-size:.85rem"></div>
 
     <fieldset><legend>General</legend>
       <div class="form-row">
@@ -2628,6 +2629,18 @@ body.sec-banner-active{padding-top:3.2rem}
         <div class="form-group">
           <div class="form-check"><input type="checkbox" id="mem-show-feedback" checked><label for="mem-show-feedback">Show Feedback</label></div>
           <div class="hint">Include memory metadata in response headers</div>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label for="mem-custom-patterns">Custom Sensitive Patterns</label>
+          <textarea id="mem-custom-patterns" rows="3" spellcheck="false" autocomplete="off" placeholder="One regular expression per line"></textarea>
+          <div class="hint">Content matching any pattern is never stored (one regular expression per line)</div>
+        </div>
+        <div class="form-group">
+          <label for="mem-default-prompts">Default System Prompts</label>
+          <textarea id="mem-default-prompts" rows="3" spellcheck="false" autocomplete="off" placeholder="One prompt per line"></textarea>
+          <div class="hint">System prompts that do not identify a separate agent context (one per line)</div>
         </div>
       </div>
     </fieldset>
@@ -2714,7 +2727,24 @@ body.sec-banner-active{padding-top:3.2rem}
 </div>
 <div class="form-group">
 <label for="mem-qdrant-vector-weight">Vector Weight</label>
-<input type="number" id="mem-qdrant-vector-weight" value="0.5" step="0.1" min="0" max="1">
+<input type="number" id="mem-qdrant-vector-weight" value="0.6" step="0.1" min="0" max="1">
+</div>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label for="mem-qdrant-similarity">Similarity Threshold</label>
+<input type="number" id="mem-qdrant-similarity" value="0.7" step="0.05" min="0" max="1">
+<div class="hint">Minimum vector similarity for a recalled memory (0–1)</div>
+</div>
+<div class="form-group">
+<label for="mem-qdrant-retrieval-timeout">Retrieval Timeout (seconds)</label>
+<input type="number" id="mem-qdrant-retrieval-timeout" value="5" min="1" max="120">
+<div class="hint">Embedding plus search ceiling per request; on timeout lexical results are used (1–120)</div>
+</div>
+<div class="form-group">
+<label for="mem-qdrant-query-max-chars">Retrieval Query Max Characters</label>
+<input type="number" id="mem-qdrant-query-max-chars" value="4096" min="0">
+<div class="hint">Most recent conversation characters embedded for retrieval; 0 disables the cap</div>
 </div>
 </div>
 <div class="form-row">
@@ -5865,9 +5895,13 @@ if(!validateAllPages()){setStatus('Validation failed — fix highlighted errors'
     var controller=new AbortController();
     var timeoutId=setTimeout(function(){controller.abort();},15000);
     setStatus('Saving…');
-    fetch(apiUrl('config'),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg),signal:controller.signal})
+    // The memory revision the form was loaded from: a stale one with a
+    // changed memory section is rejected (409) instead of overwriting.
+    var putHeaders={'Content-Type':'application/json'};
+    if(config&&config.memory_revision){putHeaders['X-Obey-Memory-Revision']=config.memory_revision;}
+    fetch(apiUrl('config'),{method:'PUT',headers:putHeaders,body:JSON.stringify(cfg),signal:controller.signal})
       .then(function(r){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}if(!r.ok)throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));return data;});})
-      .then(function(){config=cfg;populateFromConfig(cfg);setStatus('Configuration saved');showToast('Configuration saved to file');refreshWebSearchReadiness();})
+      .then(function(data){if(data&&data.memory_revision){cfg.memory_revision=data.memory_revision;}delete cfg.memory_reload_error;config=cfg;populateFromConfig(cfg);setStatus('Configuration saved');showToast('Configuration saved to file');refreshWebSearchReadiness();})
       .catch(function(err){var message=err.name==='AbortError'?'request timed out after 15 seconds':err.message;setStatus('Save failed: '+message);showToast('Save failed: '+message,true);})
       .finally(function(){clearTimeout(timeoutId);});
   }
@@ -8614,14 +8648,81 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
   });
 
   // --- Persistent Memory Admin ---
+  // memBaseline is a deep copy of the memory section the form was populated
+  // from; the tab Save sends only the keys that differ from it (PATCH
+  // config/memory, merge-patch semantics, null = reset to default).
+  var memBaseline = null;
+  function memValue(v, fallback) { return v != null ? v : fallback; }
+  function memDisplayFloat(v, fallback) {
+    var n = Number(memValue(v, fallback));
+    return Number.isFinite(n) ? Number(n.toPrecision(6)) : fallback;
+  }
+  // Empty or non-numeric input falls back to the backend default; 0 is kept.
+  function memParsed(id, fallback, parse) {
+    var raw = (document.getElementById(id).value || '').trim();
+    if (raw === '') return fallback;
+    var v = parse(raw);
+    return Number.isFinite(v) ? v : fallback;
+  }
+  function memInt(id, fallback) { return memParsed(id, fallback, function(raw) { return parseInt(raw, 10); }); }
+  function memFloat(id, fallback) { return memParsed(id, fallback, parseFloat); }
+  function memListText(list) { return (list || []).join('\n'); }
+  // An untouched textarea keeps the stored list exactly; an edited one is
+  // split into one trimmed, non-empty item per line.
+  function memCollectList(id, stored) {
+    var text = document.getElementById(id).value;
+    if (text === memListText(stored)) return (stored || []).slice();
+    return text.split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
+  }
+  function memIsObject(v) { return v != null && typeof v === 'object' && !Array.isArray(v); }
+  function memSame(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') {
+      return Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(a), Math.abs(b));
+    }
+    if (a == null || b == null) return a == null && b == null;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (var i = 0; i < a.length; i++) { if (!memSame(a[i], b[i])) return false; }
+      return true;
+    }
+    if (memIsObject(a) && memIsObject(b)) {
+      var keys = Object.keys(a).concat(Object.keys(b));
+      return keys.every(function(k) { return memSame(a[k], b[k]); });
+    }
+    return a === b;
+  }
+  function memChanges(baseline, current) {
+    var changes = {};
+    var keys = Object.keys(baseline).concat(Object.keys(current)).filter(function(k, i, all) { return all.indexOf(k) === i; });
+    keys.forEach(function(k) {
+      if (current[k] === undefined) { if (baseline[k] != null) changes[k] = null; return; }
+      if (memSame(baseline[k], current[k])) return;
+      changes[k] = (memIsObject(baseline[k]) && memIsObject(current[k])) ? memChanges(baseline[k], current[k]) : current[k];
+    });
+    return changes;
+  }
+  function memRenderReloadError(text) {
+    var el = document.getElementById('mem-reload-error');
+    if (text) {
+      el.textContent = 'The last memory configuration change was rejected and the settings shown are still active: ' + text;
+      el.style.display = '';
+    } else {
+      el.textContent = '';
+      el.style.display = 'none';
+    }
+  }
   function populateMemory(mem) {
     if (!mem) mem = {};
+    memBaseline = JSON.parse(JSON.stringify(mem));
+    memRenderReloadError(config && config.memory_reload_error);
     document.getElementById('mem-enabled').checked = !!mem.enabled;
     document.getElementById('mem-db-path').value = mem.database_path || './memory.db';
     document.getElementById('mem-injection-strategy').value = mem.injection_strategy || 'system_prompt_prefix';
-    document.getElementById('mem-max-injection-tokens').value = mem.max_injection_tokens != null ? mem.max_injection_tokens : 500;
-    document.getElementById('mem-decay-hours').value = mem.decay_schedule_hours || 24;
-    document.getElementById('mem-max-per-ns').value = mem.max_memories_per_namespace || 1000;
+    document.getElementById('mem-max-injection-tokens').value = memValue(mem.max_injection_tokens, 500);
+    document.getElementById('mem-decay-hours').value = memValue(mem.decay_schedule_hours, 24);
+    document.getElementById('mem-max-per-ns').value = memValue(mem.max_memories_per_namespace, 1000);
+    document.getElementById('mem-custom-patterns').value = memListText(mem.custom_sensitive_patterns);
+    document.getElementById('mem-default-prompts').value = memListText(mem.default_prompts);
     document.getElementById('mem-allow-sensitive').checked = !!mem.allow_sensitive_storage;
     document.getElementById('mem-show-feedback').checked = mem.show_feedback !== false;
     document.getElementById('mem-auto-extract').checked = !!mem.auto_extract_enabled;
@@ -8631,8 +8732,8 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
     } else {
       setSelectOptions(document.getElementById('mem-extract-model'), '-- select provider first --', [], '');
     }
-    document.getElementById('mem-extract-min-turns').value = mem.auto_extract_min_turns || 4;
-document.getElementById('mem-extract-timeout').value = mem.auto_extract_timeout_seconds || 30;
+    document.getElementById('mem-extract-min-turns').value = memValue(mem.auto_extract_min_turns, 4);
+document.getElementById('mem-extract-timeout').value = memValue(mem.auto_extract_timeout_seconds, 30);
 document.getElementById('mem-consolidation-enabled').checked = !!mem.consolidation_enabled;
 document.getElementById('mem-consolidation-max-concurrent').value = mem.consolidation_max_concurrent_batches != null ? mem.consolidation_max_concurrent_batches : 2;
 document.getElementById('mem-consolidation-provider').value = mem.consolidation_provider || '';
@@ -8655,8 +8756,11 @@ setSelectOptions(document.getElementById('mem-consolidation-model'), '-- select 
     } else {
       setSelectOptions(document.getElementById('mem-qdrant-embed-model'), '-- select provider first --', [], '');
     }
-document.getElementById('mem-qdrant-fts-weight').value = q.fts_weight != null ? q.fts_weight : 0.4;
-document.getElementById('mem-qdrant-vector-weight').value = q.vector_weight != null ? q.vector_weight : 0.5;
+document.getElementById('mem-qdrant-fts-weight').value = memDisplayFloat(q.fts_weight, 0.4);
+document.getElementById('mem-qdrant-vector-weight').value = memDisplayFloat(q.vector_weight, 0.6);
+document.getElementById('mem-qdrant-similarity').value = memDisplayFloat(q.similarity_threshold, 0.7);
+document.getElementById('mem-qdrant-retrieval-timeout').value = memValue(q.retrieval_timeout_seconds, 5);
+document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retrieval_query_max_chars, 4096);
     var vdEl = document.getElementById('mem-qdrant-vector-dimension');
     vdEl.value = q.vector_dimension != null ? q.vector_dimension : '';
     memLoadStats();
@@ -8664,44 +8768,47 @@ document.getElementById('mem-qdrant-vector-weight').value = q.vector_weight != n
     memLoadConsolidationStatus();
 }
 
+  // Overlays the form onto a deep copy of the loaded memory section, so
+  // settings without a control (and newer fields) survive a save.
   function collectMemory() {
-    var mem = {
-      enabled: document.getElementById('mem-enabled').checked,
-      database_path: document.getElementById('mem-db-path').value.trim() || './memory.db',
-      injection_strategy: document.getElementById('mem-injection-strategy').value,
-      max_injection_tokens: parseInt(document.getElementById('mem-max-injection-tokens').value, 10) || 500,
-      auto_extract_enabled: document.getElementById('mem-auto-extract').checked,
-      auto_extract_provider: document.getElementById('mem-extract-provider').value.trim(),
-      auto_extract_model: document.getElementById('mem-extract-model').value.trim(),
-      auto_extract_min_turns: parseInt(document.getElementById('mem-extract-min-turns').value, 10) || 4,
-auto_extract_timeout_seconds: parseInt(document.getElementById('mem-extract-timeout').value, 10) || 30,
-consolidation_enabled: document.getElementById('mem-consolidation-enabled').checked,
-consolidation_provider: document.getElementById('mem-consolidation-provider').value.trim(),
-consolidation_model: document.getElementById('mem-consolidation-model').value.trim(),
-consolidation_model_group: document.getElementById('mem-consolidation-model-group').value.trim(),
-consolidation_max_concurrent_batches: parseInt(document.getElementById('mem-consolidation-max-concurrent').value, 10) || 2,
-      decay_schedule_hours: parseInt(document.getElementById('mem-decay-hours').value, 10) || 24,
-      max_memories_per_namespace: parseInt(document.getElementById('mem-max-per-ns').value, 10) || 1000,
-      allow_sensitive_storage: document.getElementById('mem-allow-sensitive').checked,
-      show_feedback: document.getElementById('mem-show-feedback').checked
-    };
+    var mem = (config && config.memory) ? JSON.parse(JSON.stringify(config.memory)) : {};
+    mem.enabled = document.getElementById('mem-enabled').checked;
+    mem.database_path = document.getElementById('mem-db-path').value.trim() || mem.database_path || './memory.db';
+    mem.injection_strategy = document.getElementById('mem-injection-strategy').value;
+    mem.max_injection_tokens = memInt('mem-max-injection-tokens', 500);
+    mem.auto_extract_enabled = document.getElementById('mem-auto-extract').checked;
+    mem.auto_extract_provider = document.getElementById('mem-extract-provider').value.trim();
+    mem.auto_extract_model = document.getElementById('mem-extract-model').value.trim();
+    mem.auto_extract_min_turns = memInt('mem-extract-min-turns', 4);
+    mem.auto_extract_timeout_seconds = memInt('mem-extract-timeout', 30);
+    mem.consolidation_enabled = document.getElementById('mem-consolidation-enabled').checked;
+    mem.consolidation_provider = document.getElementById('mem-consolidation-provider').value.trim();
+    mem.consolidation_model = document.getElementById('mem-consolidation-model').value.trim();
+    mem.consolidation_model_group = document.getElementById('mem-consolidation-model-group').value.trim();
+    mem.consolidation_max_concurrent_batches = memInt('mem-consolidation-max-concurrent', 2);
+    mem.decay_schedule_hours = memInt('mem-decay-hours', 24);
+    mem.max_memories_per_namespace = memInt('mem-max-per-ns', 1000);
+    mem.allow_sensitive_storage = document.getElementById('mem-allow-sensitive').checked;
+    mem.show_feedback = document.getElementById('mem-show-feedback').checked;
+    mem.custom_sensitive_patterns = memCollectList('mem-custom-patterns', mem.custom_sensitive_patterns);
+    mem.default_prompts = memCollectList('mem-default-prompts', mem.default_prompts);
     var qUrl = document.getElementById('mem-qdrant-url').value.trim();
-    var qEmbedProv = document.getElementById('mem-qdrant-embed-provider').value.trim();
-    var qEmbedModel = document.getElementById('mem-qdrant-embed-model').value.trim();
-    if (qUrl && qEmbedProv && qEmbedModel) {
-mem.qdrant = {
-qdrant_url: qUrl,
-qdrant_collection: document.getElementById('mem-qdrant-collection').value.trim() || 'obey_memories',
-embedding_provider: qEmbedProv,
-embedding_model: qEmbedModel,
-fts_weight: parseFloat(document.getElementById('mem-qdrant-fts-weight').value) || 0.4,
-vector_weight: parseFloat(document.getElementById('mem-qdrant-vector-weight').value) || 0.5
-};
-var vdVal = document.getElementById('mem-qdrant-vector-dimension').value.trim();
-if (vdVal) {
-mem.qdrant.vector_dimension = parseInt(vdVal, 10) || null;
-}
+    if (!qUrl) {
+      delete mem.qdrant;
+      return mem;
     }
+    var q = memIsObject(mem.qdrant) ? mem.qdrant : {};
+    q.qdrant_url = qUrl;
+    q.qdrant_collection = document.getElementById('mem-qdrant-collection').value.trim() || q.qdrant_collection || 'obey_memories';
+    q.embedding_provider = document.getElementById('mem-qdrant-embed-provider').value.trim();
+    q.embedding_model = document.getElementById('mem-qdrant-embed-model').value.trim();
+    q.similarity_threshold = memFloat('mem-qdrant-similarity', 0.7);
+    q.fts_weight = memFloat('mem-qdrant-fts-weight', 0.4);
+    q.vector_weight = memFloat('mem-qdrant-vector-weight', 0.6);
+    q.retrieval_timeout_seconds = memInt('mem-qdrant-retrieval-timeout', 5);
+    q.retrieval_query_max_chars = memInt('mem-qdrant-query-max-chars', 4096);
+    q.vector_dimension = memInt('mem-qdrant-vector-dimension', null);
+    mem.qdrant = q;
     return mem;
   }
 
@@ -9381,19 +9488,47 @@ document.getElementById('mem-qdrant-recreate').addEventListener('click', functio
     else if (memVal && !cacheVal) { cacheQdrantEl.value = memVal; }
   };
 
+  // Replace the memory part of the cached config with the server's current
+  // memory section, revision and rejection state, then repopulate the tab.
+  function memApplyServerState(cfg) {
+    if (!config) config = {};
+    config.memory = cfg.memory;
+    config.memory_revision = cfg.memory_revision;
+    if (cfg.memory_reload_error) config.memory_reload_error = cfg.memory_reload_error;
+    else delete config.memory_reload_error;
+    populateMemory(cfg.memory);
+  }
+  function memReloadFromServer(message) {
+    fetch(apiUrl('config'))
+      .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function(cfg) { memApplyServerState(cfg); setStatus(message); showToast(message, true); })
+      .catch(function(err) { setStatus('Failed to reload memory settings: ' + err.message); showToast('Failed to reload memory settings: ' + err.message, true); });
+  }
+  // The tab Save sends only the changed keys (null = reset to default) with
+  // the revision the form was loaded from; hidden settings are never sent.
   document.getElementById('mem-save-btn').addEventListener('click', function() {
-    var memCfg = collectMemory();
+    var changes = memChanges(memBaseline || {}, collectMemory());
+    if (!Object.keys(changes).length) { setStatus('No memory changes to save'); showToast('No memory changes to save'); return; }
     setStatus('Saving memory config…');
-    // Merge memory config into the full config and PUT
-    var fullCfg = config ? JSON.parse(JSON.stringify(config)) : {};
-    fullCfg.memory = memCfg;
-    fetch(apiUrl('config'), {
-      method: 'PUT',
+    fetch(apiUrl('config/memory'), {
+      method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(fullCfg)
+      body: JSON.stringify({ base_revision: (config && config.memory_revision) || '', changes: changes })
     })
-      .then(function(r) { if (!r.ok) return r.text().then(function(t) { throw new Error(t || 'HTTP ' + r.status); }); return r.text(); })
-      .then(function() { setStatus('Memory config saved'); showToast('Memory settings saved'); if (config) config.memory = memCfg; })
+      .then(function(r) { return r.text().then(function(text) { var data = null; try { data = text ? JSON.parse(text) : null; } catch (_) {} return { ok: r.ok, status: r.status, data: data, text: text }; }); })
+      .then(function(res) {
+        var err = (res.data && res.data.error) || {};
+        if (res.ok) {
+          memApplyServerState({ memory: res.data.memory, memory_revision: res.data.memory_revision });
+          setStatus('Memory config saved'); showToast('Memory settings saved');
+          return;
+        }
+        if (res.status === 409 && err.type === 'revision_conflict') {
+          memReloadFromServer('Memory settings changed elsewhere; the latest values were loaded');
+          return;
+        }
+        throw new Error(((err.details || []).join(' ') || err.message) || res.text || ('HTTP ' + res.status));
+      })
       .catch(function(err) { setStatus('Failed: ' + err.message); showToast('Save failed: ' + err.message, true); });
   });
   document.getElementById('mem-reset-btn').addEventListener('click', function() {

@@ -152,64 +152,64 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Memory tab rebuilds config from visible fields, dropping `custom_sensitive_patterns`, `default_prompts`, and resetting Qdrant threshold/timeout/query-chars.
 - Assessment: Confirmed. Children F2.1–F2.9.
 - Files/symbols: `admin/static/index.html` `collectMemory`, `populateMemory`, `mem-save-btn` handler, `collectConfig`; `admin/mod.rs` `update_config`, `get_config`.
-- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 coder · Status: Pending
+- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 coder · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F2 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-002 closed F2.1–F2.6, F2.8, F2.9 (see children). · Tests: see children. · Verification: see children. · Blockers: F2.7 (Qdrant credential preservation) is assigned to FEAT-007.
 
 ### F2.1 · High · Memory tab drops patterns and prompt overrides
 - Reported: Saving removes `custom_sensitive_patterns`, `default_prompts`.
 - Assessment: Confirmed. `collectMemory` builds a fresh object; the tab handler sets `fullCfg.memory = memCfg`.
 - Files/symbols: `index.html` `collectMemory`, `mem-save-btn` listener.
-- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Tab save sends only changed fields through `PATCH /admin/config/memory`.
 - Acceptance: Persisted YAML keeps both lists after an unrelated tab save (regression test on the backend merge + browser check).
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `index.html`: `populateMemory` stores a deep copy in `memBaseline`; the `mem-save-btn` handler sends `PATCH config/memory` with `base_revision` and only the keys `memChanges(memBaseline, collectMemory())` reports (`null` for cleared keys); `collectMemory` overlays the form onto a deep copy of `config.memory`; an untouched list textarea keeps the stored array (`memCollectList`). · Tests: `memory_remediation::patch_one_field_keeps_hidden_memory_settings_live_and_on_disk`, `memory_remediation::patch_running_memory_applies_to_the_live_system_and_keeps_lists`. · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed / 0 failed. chrome-devtools (local debug build, temp config): changing Decay Schedule sent `{"changes":{"decay_schedule_hours":48}}`; the saved YAML still had `custom_sensitive_patterns` and `default_prompts`. · Blockers: —
 
 ### F2.2 · High · Qdrant hidden fields reset
 - Reported: `similarity_threshold`, `retrieval_timeout_seconds`, `retrieval_query_max_chars` reset.
 - Assessment: Confirmed. Omitted from `mem.qdrant`; serde defaults apply.
 - Files/symbols: `index.html` `collectMemory`; `memory/config.rs` `MemoryQdrantConfig::default`.
-- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Merge semantics preserve them; add UI controls (F2.9).
 - Acceptance: Before/after comparison test keeps explicit values.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `collectMemory` overlays the Qdrant form fields onto the existing `qdrant` object (clearing the URL deletes `qdrant`); the PATCH merge recurses into `qdrant`, so absent keys keep their values; controls added for the three fields (F2.9). · Tests: `memory_remediation::patch_one_field_keeps_hidden_memory_settings_live_and_on_disk` (live and saved YAML keep `similarity_threshold` 0.55, `retrieval_timeout_seconds` 9, `retrieval_query_max_chars` 777), `memory_remediation::patch_null_resets_to_defaults_and_absent_keys_stay`. · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. chrome-devtools: after the tab save and after the global save the YAML kept 0.55 / 9 / 777. · Blockers: —
 
 ### F2.3 · High · Global Save has the same loss
 - Reported: (Wave 1 extension).
 - Assessment: Confirmed. `collectConfig` sets `cfg.memory = collectMemory()`.
 - Files/symbols: `index.html` `collectConfig`, `saveConfig`.
-- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: `collectMemory` overlays form values onto a deep copy of the loaded `config.memory`.
 - Acceptance: Global save keeps hidden memory fields.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `collectConfig` uses the overlaying `collectMemory`; `saveConfig` sends `X-Obey-Memory-Revision` (the loaded `config.memory_revision`) and stores the `memory_revision` returned by the PUT. · Tests: `memory_remediation::put_with_stale_memory_revision_conflicts_only_when_memory_changes` (backend side of the global save). · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. chrome-devtools: the global Save PUT carried the header and a memory section with the patterns, prompts, Qdrant 0.55 / 9 / 777 and the zero values; response 200 with `memory_revision`. · Blockers: —
 
 ### F2.4 · Medium · Falsy-zero coercion and default drift in the form
 - Reported: (Wave 1).
 - Assessment: Confirmed. `parseInt(...)||500` turns `max_injection_tokens: 0` into 500; `parseFloat(...)||0.4` turns weight 0 into 0.4; UI vector weight default 0.5 vs backend 0.6.
 - Files/symbols: `index.html` `collectMemory`, `populateMemory`.
-- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Parse with explicit empty/NaN checks; align displayed defaults with `MemoryConfig::default`/`MemoryQdrantConfig::default`.
 - Acceptance: Zero values round-trip; defaults match backend.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memInt`/`memFloat` fall back to the backend default only for empty or non-numeric input (0 is kept); `populateMemory` uses `!= null` checks; vector weight default 0.6 in the input and in `populateMemory`; Qdrant floats are displayed with 6 significant digits and `memSame` compares numbers with a 1e-6 relative tolerance, so f32 display rounding never counts as a change. · Tests: `memory_remediation::patch_one_field_keeps_hidden_memory_settings_live_and_on_disk` (`max_injection_tokens: 0` round-trips live and on disk). · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. chrome-devtools: `max_injection_tokens` 0 and `fts_weight` 0 populated as "0", were not sent by the tab save, and were sent back as 0 by the global save. · Blockers: —
 
 ### F2.5 · High · No backend partial update
 - Reported: Prefer backend field-aware merge.
 - Assessment: Confirmed. Only `PUT /admin/config` (full replace).
 - Files/symbols: `admin/mod.rs` `admin_routes` config_api, `update_config`.
-- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: `PATCH /admin/config/memory` applying JSON merge-patch (RFC 7386) onto the live memory section, validated, prechecked, saved, applied.
 - Acceptance: Unit/integration tests: absent keys unchanged, nested merge, arrays replace only when present, unknown keys 400, invalid values 400 with no partial apply.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `admin/mod.rs` `patch_memory_config` on `PATCH /admin/config/memory` (config_api router, behind the admin auth layer). Body `{"base_revision","changes"}`; 400 unless `changes` is an object and `base_revision` a string; `apply_merge_patch` (RFC 7386) onto `serde_json::to_value(live memory or MemoryConfig::default())`; `MemoryConfig` deserialization (`deny_unknown_fields`) → 400 with the serde message; then `normalize_config_for_storage` → `Config::validate` (400 with details) → security-mode stamp → `precheck_runtime_config_update` → `capture_before_overwrite` → `save_config` → `apply_runtime_config_update` → `record_applied_hash_for_current`; 200 `{status:"ok", memory:<redacted section>, memory_revision}`. · Tests: `memory_remediation::patch_null_resets_to_defaults_and_absent_keys_stay`, `patch_rejects_unknown_keys_and_malformed_bodies` (top-level and nested unknown keys, non-object changes, missing base_revision; YAML unchanged), `patch_invalid_value_changes_neither_file_nor_live_config` (YAML byte-identical, live config and revision unchanged), `patch_memory_config_requires_admin_auth`. · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. · Blockers: —
 
 ### F2.6 · High · Stale read-modify-write overwrites concurrent changes
 - Reported: Avoid silent overwrite of concurrent admin changes.
 - Assessment: Confirmed. No revision mechanism exists for config.
 - Files/symbols: `admin/mod.rs` `get_config`, `update_config`.
-- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: `memory_revision` (SHA-256 of the canonical stored memory section) in GET responses; PATCH requires `base_revision`; PUT rejects a changed memory section when the echoed `memory_revision` is stale. Conflict → 409 with current revision.
 - Acceptance: Two-writer test: second stale write gets 409 and the first change survives.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `admin/mod.rs` `memory_revision(&Option<MemoryConfig>)` = lowercase hex SHA-256 of `serde_json::to_vec(&config.memory)`, returned by `GET /admin/config`, the PATCH and the PUT responses; PATCH compares `base_revision`; `update_config` takes `HeaderMap` and, when `X-Obey-Memory-Revision` is present, the memory section changed and the header is stale, returns 409 `{"error":{"type":"revision_conflict","message","current_revision"}}` before any write; a process-wide `MEMORY_CONFIG_WRITE_LOCK` (tokio mutex) makes the check and the save one step for PUT and PATCH. UI: on 409 `revision_conflict` the tab reloads the memory section and shows "Memory settings changed elsewhere; the latest values were loaded". · Tests: `memory_remediation::patch_with_stale_base_revision_conflicts_and_keeps_first_change`, `memory_remediation::put_with_stale_memory_revision_conflicts_only_when_memory_changes`. · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. chrome-devtools: an out-of-band PATCH, then a tab Save with the old revision → 409 → form reloaded with the other writer's `max_memories_per_namespace` 777 and the message in the status bar. · Blockers: —
 
 ### F2.7 · High · Credentials survive saves
 - Reported: Masked or omitted credentials must not be replaced with blanks.
@@ -224,19 +224,19 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Explicit reset must differ from omitted field.
 - Assessment: Not possible with full-replace PUT.
 - Files/symbols: new PATCH handler in `admin/mod.rs`.
-- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Merge-patch `null` resets a field to its default (or removes `qdrant`); absent leaves it unchanged.
 - Acceptance: Tests for null reset vs absent.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `apply_merge_patch` removes keys patched with `null`, so serde defaults apply (`qdrant: null` removes the section); absent keys are untouched. The UI sends `null` for keys whose form value was cleared. · Tests: `memory_remediation::patch_null_resets_to_defaults_and_absent_keys_stay` (top-level and nested null reset, explicit zero kept when absent from the next patch, `qdrant: null` removes the section live and on disk). · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. · Blockers: —
 
 ### F2.9 · Medium · YAML-only memory fields lack admin controls (new)
 - Reported: (Wave 1, AGENTS.md admin-panel parity).
 - Assessment: Confirmed. No UI controls for `default_prompts`, `custom_sensitive_patterns`, `qdrant.similarity_threshold`, `qdrant.retrieval_timeout_seconds`, `qdrant.retrieval_query_max_chars`.
 - Files/symbols: `index.html` memory section (`mem-*` controls near line 2588–2730).
-- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Pending
+- Decision: §3.4 · Depends on: F2.5 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Add the controls; later FEATs add controls for their new fields.
 - Acceptance: chrome-devtools check: controls render, populate, and save via PATCH.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `index.html` controls `mem-custom-patterns` and `mem-default-prompts` (textareas, one item per line, General fieldset), `mem-qdrant-similarity`, `mem-qdrant-retrieval-timeout`, `mem-qdrant-query-max-chars` (Vector Search fieldset); `mem-reload-error` alert (F20.6). All DOM writes use `value`/`textContent`. · Tests: `cargo test -p ai-gateway --test suite xss_lint::` 6 passed. · Verification: chrome-devtools: the controls rendered and populated from config (`PROJECT-[0-9]{4}`, the prompt, 0.55, 9, 777) and the tab saved through `PATCH /admin/config/memory`. Only console errors: the expected 409 of the conflict check and a pre-existing 400 from `POST /admin/providers/models` (outbound fetch policy rejects the dummy `http://127.0.0.1:9` provider). · Blockers: —
 
 ---
 
@@ -1291,58 +1291,58 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Path change drops the other memory settings of the save.
 - Assessment: Confirmed. Children F20.1–F20.6.
 - Files/symbols: `gateway/mod.rs` `apply_runtime_config_update`; `admin/mod.rs` `update_config`, `reload_config`; `gateway/handlers.rs` `reload_config`; `config_history/admin.rs` restore; `prompt_library/admin.rs`; `webhooks/admin.rs`.
-- Decision: §3.11 · Depends on: — · Assigned: FEAT-002 coder · Status: Pending
+- Decision: §3.11 · Depends on: — · Assigned: FEAT-002 coder · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F20 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F20.1–F20.6 closed by FEAT-002 (see children). · Tests: see children. · Verification: see children. · Blockers: the TASK §7 F20 criterion "Required restart behavior is documented" needs the wiki/README text (FEAT-010, D05/D12): `memory.database_path` changes require a restart and are rejected with 409 `restart_required`; `GET /admin/config` shows the active config plus `memory_reload_error`.
 
 ### F20.1 · Medium · Memory changes dropped while live config shows them
 - Assessment: Confirmed. Old system kept; `state.config` already holds the new config.
 - Files/symbols: `gateway/mod.rs` `apply_runtime_config_update` (memory match arm).
-- Reported: — · Decision: §3.11 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Reported: — · Decision: §3.11 · Depends on: — · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Precheck before any mutation; reject the whole update.
 - Acceptance: Reload with path change leaves every live setting unchanged.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `gateway/mod.rs`: `ConfigApplyRejectionKind {RestartRequired, InvalidComponent, ReloadFailed}`, `ConfigApplyRejection {kind, field, message}` (`Display`, `IntoResponse`); `pub async fn precheck_runtime_config_update(&AppState, &Config)` (active memory + enabled new memory + different `database_path` → `RestartRequired` field `memory.database_path`; `MemorySystem::validate_reload` failure → `InvalidComponent` field `memory`); `apply_runtime_config_update` now returns `Result<(), ConfigApplyRejection>` and runs the precheck before any state mutation; enabling memory builds the system before the config is published. · Tests: `gateway::tests::gateway_memory_reload_preserves_store_and_rejects_path_change` (Err `RestartRequired`, live config equal to the last accepted one, running system keeps `max_injection_tokens` 123 and its path although the rejected update also changed it to 321), `memory_remediation::reload_with_database_path_change_is_rejected_and_reported`. · Verification: `cargo test -p ai-gateway --lib gateway::` 205 passed; `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. · Blockers: —
 
 ### F20.2 · Medium · Success reported
 - Assessment: Confirmed (200 "Configuration updated/reloaded successfully").
 - Files/symbols: `admin/mod.rs` `update_config`, `reload_config`.
-- Reported: — · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Reported: — · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: 409 `restart_required` naming `memory.database_path`.
 - Acceptance: Integration test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `ConfigApplyRejection::into_response` → 409 `{"error":{"type":"restart_required","field","message"}}`, 400 `invalid_configuration`, 500 `reload_failed`. Every caller returns it instead of success: `admin/mod.rs` `update_config`, `patch_memory_config`, `update_smart_routing_config`, `reload_config`; `gateway/handlers.rs` `reload_config`; `config_history/admin.rs` `restore_snapshot`; `prompt_library/admin.rs` `update_config`; `webhooks/admin.rs` `update_webhooks`; `GatewayServer::reload_config` maps it to `GatewayError::Configuration`. Test call sites now `.expect("reload applies")`. · Tests: `memory_remediation::put_database_path_change_is_rejected_before_any_write` (PUT and PATCH), `memory_remediation::reload_with_database_path_change_is_rejected_and_reported`. · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed; `config_history_safety_net::` 29, `prompt_library_admin::` 11, `webhooks_admin::` 10, `webhooks_reload::` 4 passed; changed call-site modules `decisions_front_door:: guardrail_e2e:: loop_detection_integration:: loop_detection_reload:: output_caps:: streaming_resume:: structured_output_reload:: web_search_injection::` 92 passed / 1 ignored. · Blockers: —
 
 ### F20.3 · Medium · `MemorySystem::reload` errors swallowed (new)
 - Assessment: Confirmed (warn only).
 - Files/symbols: `gateway/mod.rs`.
-- Reported: (Wave 1). · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Reported: (Wave 1). · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Precheck builds the memory components; failures reject with the field.
 - Acceptance: Test with invalid memory component config.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/mod.rs` `pub fn MemorySystem::validate_reload(&MemoryConfig)` (the settings checks `reload` runs before mutating; `reload` calls it) runs in the precheck; enabling memory on reload builds the system before publishing and a construction error rejects the update (`InvalidComponent`, field `memory`); a `system.reload` error after the precheck (not expected) returns `ReloadFailed` field `memory` instead of a warn-only log. · Tests: `gateway::tests::gateway_memory_reload_preserves_store_and_rejects_path_change` (`consolidation_max_concurrent_batches = 9` → Err `InvalidComponent` field `memory`, live config unchanged, running system keeps 2). · Verification: `cargo test -p ai-gateway --lib gateway::` 205 passed; `cargo test -p ai-gateway --lib memory` 288 passed / 2 ignored. · Blockers: —
 
 ### F20.4 · Low · Smart-router reload failure is a silent early return (new)
 - Assessment: Confirmed (`reload_smart_router` error → `return`, callers report success).
 - Files/symbols: `gateway/mod.rs` `apply_runtime_config_update`.
-- Reported: (Wave 1, §3.11 "do not report success"). · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Reported: (Wave 1, §3.11 "do not report success"). · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Return it as a rejection through the new result type.
 - Acceptance: Callers surface the error.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: the `reload_smart_router` early `return` is now `Err(ReloadFailed, field "smart_routing")`; it happens before the config is published, so nothing is applied; callers answer 500 `reload_failed` (F20.2). · Tests: `gateway::tests::smart_router_reload_failure_rejects_the_whole_update` (Jev classifier without a key; Err `ReloadFailed` field `smart_routing`, live config unchanged, `memory_reload_error` stays empty). · Verification: `cargo test -p ai-gateway --lib gateway::` 205 passed. · Blockers: —
 
 ### F20.5 · Medium · YAML saved before rejection
 - Assessment: Confirmed (`save_config` precedes apply in `update_config` and config-history restore).
 - Files/symbols: `admin/mod.rs` `update_config`; `config_history/admin.rs`.
-- Reported: — · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Reported: — · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Precheck before save.
 - Acceptance: Rejected PUT leaves the file byte-identical.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `precheck_runtime_config_update` runs before `capture_before_overwrite`/`save_config` in every save path: `update_config`, `patch_memory_config`, `update_smart_routing_config`, config-history `restore_snapshot`, prompt-library `update_config`, `update_webhooks`. Reload-from-disk paths have no save; a rejected reload skips `record_applied_hash_for_current`, so the edited file stays visible as drift. · Tests: `memory_remediation::put_database_path_change_is_rejected_before_any_write` (YAML byte-identical after the rejected PUT and PATCH). · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed; `config_history_safety_net::` 29 passed. · Blockers: —
 
 ### F20.6 · Low · Active vs attempted not distinguishable
 - Assessment: Confirmed.
 - Files/symbols: `admin/mod.rs` `get_config`.
-- Reported: — · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Pending
+- Reported: — · Decision: §3.11 · Depends on: F20.1 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: GET returns active config plus `memory_reload_error` (last rejection) like `guardrail_reload_error`; UI shows rejection text.
 - Acceptance: Test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `AppState.memory_reload_error: Arc<RwLock<Option<String>>>` (initialized next to `guardrail_reload_error`); `apply_runtime_config_update` sets it for rejections whose field is `memory` or `memory.*` and clears it on success. `GET /admin/config` returns the active config, `memory_revision` and, when set, `memory_reload_error`. UI: `mem-reload-error` alert (`role="alert"`, `textContent`). Save-path prechecks that reject before writing do not set it (the file and live config still agree). · Tests: `memory_remediation::reload_with_database_path_change_is_rejected_and_reported` (GET shows the error and the active `max_injection_tokens` 500; a later valid reload clears it), `gateway::tests::gateway_memory_reload_preserves_store_and_rejects_path_change`. · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. chrome-devtools: after a file edit + 409 reload, the memory tab showed the alert naming `memory.database_path` and the active path in the form. · Blockers: —
 
 ---
 
@@ -1352,42 +1352,42 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Startup and reload wiring differ.
 - Assessment: Confirmed. Children F21.1–F21.4.
 - Files/symbols: `gateway/mod.rs` `build_memory_system`, `apply_runtime_config_update`; `memory/mod.rs` `set_eviction_publisher`.
-- Decision: §3.11 · Depends on: FEAT-001 · Assigned: FEAT-002 coder · Status: Pending
+- Decision: §3.11 · Depends on: FEAT-001 · Assigned: FEAT-002 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F21 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F21.1–F21.4 closed by FEAT-002 (see children). · Tests: see children. · Verification: see children. · Blockers: — (FEAT-005/FEAT-008 workers must follow the F21.4 pattern).
 
 ### F21.1 · Medium · Publisher not set on reload enable
 - Assessment: Confirmed.
 - Files/symbols: `gateway/mod.rs` `(None, Some(config))` arm.
-- Reported: — · Decision: §3.11 · Depends on: F21.2 · Assigned: FEAT-002 · Status: Pending
+- Reported: — · Decision: §3.11 · Depends on: F21.2 · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Single build function used by both paths.
 - Acceptance: Reload-enable then forced eviction → dashboard event.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: the reload enable arm now uses `build_memory_runtime` with `MemoryRuntimeDeps { config_arc: state.config, memory_events: state.memory_events, dispatch: OnceLock::from(InternalDispatchContext::from_state(state)) }`, which always calls `set_eviction_publisher`. · Tests: `memory_remediation::reload_enabled_memory_publishes_capacity_evictions` (memory off at startup, enabled by file edit + `POST /admin/config/reload`, three admin creates at capacity 2 → exactly one `Eviction` event, count 1, for the hashed namespace). · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. · Blockers: —
 
 ### F21.2 · Medium · Duplicated construction drifts
 - Assessment: Confirmed (two `MemorySystem::new_with_vector` call sites).
 - Files/symbols: `gateway/mod.rs`.
-- Reported: — · Decision: §3.11 · Depends on: — · Assigned: FEAT-002 · Status: Pending
+- Reported: — · Decision: §3.11 · Depends on: — · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: `build_memory_runtime` helper.
 - Acceptance: One construction site.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `build_memory_system` replaced by `pub(crate) async fn build_memory_runtime(&Config, &MemoryRuntimeDeps) -> Result<Option<Arc<MemorySystem>>, MemoryError>` (vector tier, routed extraction adapter, eviction publisher); `GatewayServer::new` (keeps the "continue without memory" error log) and the reload enable arm both call it. `MemorySystem::new_with_vector` now has one gateway call site. The Qdrant tier rebuild for a running system is unchanged except that it is skipped when no system is running (the enable path builds its own tier). · Tests: `memory_remediation::reload_enabled_memory_publishes_capacity_evictions`, `memory_remediation::repeated_enable_disable_reloads_publish_each_eviction_once`; startup path: `gateway::tests::gateway_qdrant_startup_failure_preserves_fts_memory`. · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed; `cargo test -p ai-gateway --lib gateway::` 205 passed. · Blockers: —
 
 ### F21.3 · Medium · Capacity evictions never reach the dashboard (new)
 - Assessment: Confirmed (only decay-cycle evictions publish).
 - Files/symbols: `store.rs` `store_entry`; `memory/mod.rs`.
-- Reported: (Wave 1). · Decision: §3.11 · Depends on: FEAT-001 evicted ids · Assigned: FEAT-002 · Status: Pending
+- Reported: (Wave 1). · Decision: §3.11 · Depends on: FEAT-001 evicted ids · Assigned: FEAT-002 · Status: Fixed and verified
 - Remediation: Publish eviction events for capacity evictions.
 - Acceptance: Test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemorySystem` keeps `eviction_publisher: std::sync::RwLock<Option<Arc<dyn EvictionEventPublisher>>>`; `set_eviction_publisher` stores it and forwards it to the decay scheduler; `admin_create_with_evictions` calls `publish_capacity_evictions`, one `publish_eviction(namespace, count)` per namespace of `StoreOutcome::Stored{evicted}`. Extraction-path capacity evictions still go through `store_entry` and are not published (FEAT-005 switches extraction to `store_entry_checked`). · Tests: `memory_remediation::reload_enabled_memory_publishes_capacity_evictions`, `memory_remediation::repeated_enable_disable_reloads_publish_each_eviction_once`. · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed; `cargo test -p ai-gateway --lib memory` 288 passed / 2 ignored. · Blockers: —
 
 ### F21.4 · Low · Disable stops workers; no duplicates on repeated reloads
 - Assessment: Decay scheduler cancels on drop; new workers (extraction queue, vector supervisor) must follow.
 - Files/symbols: `memory/decay.rs` `Drop`; new workers.
-- Reported: — · Decision: §3.11 · Depends on: F21.2 · Assigned: FEAT-002 (pattern) · Status: Pending
+- Reported: — · Decision: §3.11 · Depends on: F21.2 · Assigned: FEAT-002 (pattern) · Status: Fixed and verified
 - Remediation: `MemorySystem` owns worker handles and aborts them on drop; repeated reload does not duplicate subscriptions.
 - Acceptance: Test with repeated reloads.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: the publisher is a single slot on `MemorySystem` and on `DecayScheduler`, so setting it again replaces it; disabling memory drops the system and `DecayScheduler::drop` cancels its task (existing); a rejected enable drops the half-built system before anything is published. Pattern for FEAT-005/FEAT-008: new workers are owned by `MemorySystem` and stopped in `Drop`. · Tests: `memory_remediation::repeated_enable_disable_reloads_publish_each_eviction_once` (enable → disable → enable → enable; a `Weak` to the first system no longer upgrades after disable; two over-capacity creates publish `[1, 1]`). · Verification: `cargo test -p ai-gateway --test suite memory_remediation::` 12 passed. · Blockers: —
 
 ---
 

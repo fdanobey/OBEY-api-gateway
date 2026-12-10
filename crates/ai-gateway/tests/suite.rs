@@ -70,6 +70,7 @@ mod loop_detection_signals;
 mod loop_detection_simhash;
 mod loop_detection_vk_overrides;
 mod memory_enhancement_integration;
+mod memory_remediation;
 mod mock_providers;
 mod models_context_metadata;
 mod output_caps;

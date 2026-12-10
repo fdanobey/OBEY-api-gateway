@@ -18887,8 +18887,12 @@ pub async fn reload_config(State(state): State<AppState>) -> Response {
  )
  .await;
 
- // Apply new config (Req 26.4)
- apply_runtime_config_update(&state, new_config).await;
+ // Apply new config (Req 26.4). A rejection keeps the previous config
+ // active and is reported instead of success.
+ if let Err(rejection) = apply_runtime_config_update(&state, new_config).await {
+ tracing::warn!(error = %rejection, "Configuration reload rejected; previous configuration remains active");
+ return rejection.into_response();
+ }
 
  crate::config_history::record_applied_hash_for_current(&state).await;
 

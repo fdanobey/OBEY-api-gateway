@@ -837,7 +837,9 @@ async fn hot_reload_disable_mid_round_still_strips_on_exit() {
     {
         let mut current = server.state.config.read().await.clone();
         current.web_search = None;
-        ai_gateway::gateway::apply_runtime_config_update(&server.state, current).await;
+        ai_gateway::gateway::apply_runtime_config_update(&server.state, current)
+            .await
+            .expect("reload applies");
     }
     release.notify_waiters();
     let (status, body) = in_flight.await.unwrap();

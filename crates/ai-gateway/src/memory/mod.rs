@@ -673,6 +673,10 @@ pub struct MemorySystem {
     vector_index_semaphore: Arc<tokio::sync::Semaphore>,
     sensitive_scanner: Arc<SensitiveContentScanner>,
     decay_scheduler: Mutex<DecayScheduler>,
+    /// Dashboard eviction sink shared with the decay scheduler; also receives
+    /// capacity evictions from admin creates. One slot, so setting it again
+    /// replaces it instead of adding a second subscriber.
+    eviction_publisher: std::sync::RwLock<Option<Arc<dyn EvictionEventPublisher>>>,
     extraction_provider: Arc<dyn MemoryExtractionProvider>,
     extraction_provider_available: bool,
     /// Shared consolidation pass gate: one holder at a time across the
@@ -792,6 +796,7 @@ impl MemorySystem {
             vector_index_semaphore,
             sensitive_scanner: scanner.clone(),
             decay_scheduler: Mutex::new(decay_scheduler),
+            eviction_publisher: std::sync::RwLock::new(None),
         extraction_provider: provider,
         extraction_provider_available,
         consolidation_pass_gate,
@@ -866,8 +871,32 @@ impl MemorySystem {
                 "memory store rejected the entry",
             )));
         };
+        self.publish_capacity_evictions(&evicted);
         self.schedule_vector_index(entry.clone()).await;
         Ok((entry, evicted))
+    }
+
+    /// Reports capacity evictions to the dashboard publisher, one event per
+    /// namespace (the same shape as decay-cycle evictions).
+    fn publish_capacity_evictions(&self, evicted: &[EvictedEntry]) {
+        if evicted.is_empty() {
+            return;
+        }
+        let publisher = self
+            .eviction_publisher
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(publisher) = publisher else {
+            return;
+        };
+        let mut counts: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+        for entry in evicted {
+            *counts.entry(entry.namespace.as_str()).or_default() += 1;
+        }
+        for (namespace, count) in counts {
+            publisher.publish_eviction(namespace, count);
+        }
     }
 
     /// Validates and synchronously edits one stored entry, then re-indexes it.
@@ -1043,6 +1072,8 @@ impl MemorySystem {
         })
     }
 
+    /// Sets the dashboard eviction publisher for decay-cycle and capacity
+    /// evictions. Replaces any previous publisher.
     pub fn set_eviction_publisher(
         &self,
         publisher: Arc<dyn EvictionEventPublisher>,
@@ -1052,7 +1083,11 @@ impl MemorySystem {
             .map_err(|_| {
                 MemoryError::Config("memory decay scheduler mutex was poisoned".to_owned())
             })?
-            .set_eviction_publisher(publisher);
+            .set_eviction_publisher(Arc::clone(&publisher));
+        *self
+            .eviction_publisher
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(publisher);
         Ok(())
     }
 
@@ -1295,12 +1330,20 @@ impl MemorySystem {
         .await
     }
 
+    /// The settings checks [`MemorySystem::reload`] runs before mutating
+    /// anything, without needing a running system. The gateway precheck calls
+    /// it before saving or publishing a config; `database_path` changes are
+    /// checked separately against the running system.
+    pub fn validate_reload(config: &MemoryConfig) -> Result<(), MemoryError> {
+        validate_config(config)
+    }
+
     /// Applies a validated hot reload while preserving the open store.
     ///
     /// Changing the SQLite path requires a process restart. Every successful
     /// reload replaces the config snapshot and restarts the scheduler once.
     pub async fn reload(&self, new_config: MemoryConfig) -> Result<(), MemoryError> {
-        validate_config(&new_config)?;
+        Self::validate_reload(&new_config)?;
         if new_config.auto_extract_enabled && !self.extraction_provider_available {
             return Err(MemoryError::Config(
                 "auto_extract_enabled requires a memory extraction provider adapter".to_owned(),

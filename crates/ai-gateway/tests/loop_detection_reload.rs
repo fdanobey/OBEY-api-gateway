@@ -24,7 +24,9 @@ async fn successful_reload_swaps_detector_snapshot_and_clears_sessions() {
     updated.loop_detection.enabled = true;
     updated.loop_detection.throttle_delay_seconds = 7;
 
-    apply_runtime_config_update(&server.state, updated).await;
+    apply_runtime_config_update(&server.state, updated)
+        .await
+        .expect("reload applies");
 
     assert!(server
         .state

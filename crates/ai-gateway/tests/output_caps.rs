@@ -773,7 +773,9 @@ async fn group_cap_hot_reload_applies_without_restart() {
     // Reload with a group cap of 111.
     let mut reloaded = server.state.config.read().await.clone();
     reloaded.model_groups[0].max_output_tokens = Some(111);
-    apply_runtime_config_update(&server.state, reloaded).await;
+    apply_runtime_config_update(&server.state, reloaded)
+        .await
+        .expect("reload applies");
 
     // Next request: clamped to the reloaded cap, same server, no restart.
     let (status, body) = send(

@@ -1,9 +1,9 @@
 use axum::{
-    extract::{Json, Path, Query, RawQuery, Request, State},
-    http::{header, StatusCode},
+    extract::{rejection::JsonRejection, Json, Path, Query, RawQuery, Request, State},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
     Router,
 };
 use base64::Engine;
@@ -21,8 +21,9 @@ use crate::cost_reporting::query::{fetch_reconciliation_async, fetch_report_asyn
 use crate::cost_reporting::{
     CostReport, CostReportParams, CostReportValidationError, ReconcileParams, ReportFormat,
 };
-use crate::gateway::apply_runtime_config_update;
 use crate::gateway::AppState;
+use crate::gateway::{apply_runtime_config_update, precheck_runtime_config_update};
+use crate::memory::MemoryConfig;
 use crate::models::openai::{Message, OpenAIRequest};
 use crate::oauth::github_copilot::catalog::CopilotCatalogSync;
 use crate::oauth::github_copilot::manager::{
@@ -55,6 +56,7 @@ struct AdminAssets;
 /// Config API endpoints (Req 13.11-13.15, 32.1-32.7):
 ///   GET    /config          — return current configuration
 ///   PUT    /config          — update configuration (validate, write YAML, apply)
+///   PATCH  /config/memory   — merge-patch the memory section (RFC 7386)
 ///   POST   /config/validate — validate configuration without applying
 ///   POST   /config/reload   — hot-reload from disk
 ///   GET    /config/export   — download YAML
@@ -72,6 +74,7 @@ struct AdminAssets;
 pub fn admin_routes(state: AppState) -> Router<AppState> {
     let config_api = Router::new()
         .route("/", get(get_config).put(update_config))
+        .route("/memory", patch(patch_memory_config))
         .route("/validate", post(validate_config))
         .route("/reload", post(reload_config))
         .route("/export", get(export_config))
@@ -1094,6 +1097,9 @@ async fn update_smart_routing_config(
  // Stamp the resolved security mode (Req 1.10): every save path persists
  // the migrated marker so the on-disk YAML no longer reads as legacy.
  candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
+ if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
+ return rejection.into_response();
+ }
  // Config-history safety net (config-change-safety-net, Task 4): snapshot
  // the on-disk bytes BEFORE the overwrite, then record the applied hash
  // AFTER save+apply. Best-effort — capture never fails this save.
@@ -1110,7 +1116,9 @@ async fn update_smart_routing_config(
  )
  .into_response();
  }
- apply_runtime_config_update(&state, candidate).await;
+ if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
+ return rejection.into_response();
+ }
  crate::config_history::record_applied_hash_for_current(&state).await;
  (StatusCode::OK, Json(json!({"status":"ok"}))).into_response()
 }
@@ -1456,16 +1464,28 @@ async fn stop_smart_routing_ab_test() -> Response {
 async fn get_config(State(state): State<AppState>) -> Response {
     let config = state.config.read().await;
     let body = redact_config_for_response(&config);
+    let revision = memory_revision(&config.memory);
     // Surface the last guardrail engine rebuild failure (if any) so the
     // operator can tell the active policy from the attempted-but-rejected
-    // configuration (guardrail reload visibility).
+    // configuration (guardrail reload visibility). `memory_reload_error`
+    // does the same for a rejected memory change.
     let reload_error = state.guardrail_reload_error.read().await.clone();
-    let response = match (reload_error, serde_json::to_value(&body)) {
-        (Some(error), Ok(serde_json::Value::Object(mut map))) => {
-            map.insert(
-                "guardrail_reload_error".to_string(),
-                serde_json::Value::String(error),
-            );
+    let memory_reload_error = state.memory_reload_error.read().await.clone();
+    let response = match serde_json::to_value(&body) {
+        Ok(serde_json::Value::Object(mut map)) => {
+            if let Some(error) = reload_error {
+                map.insert(
+                    "guardrail_reload_error".to_string(),
+                    serde_json::Value::String(error),
+                );
+            }
+            if let Some(error) = memory_reload_error {
+                map.insert(
+                    "memory_reload_error".to_string(),
+                    serde_json::Value::String(error),
+                );
+            }
+            map.insert("memory_revision".to_string(), serde_json::Value::String(revision));
             serde_json::Value::Object(map)
         }
         _ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
@@ -1473,11 +1493,209 @@ async fn get_config(State(state): State<AppState>) -> Response {
     (StatusCode::OK, Json(response)).into_response()
 }
 
+/// Header carrying the `memory_revision` a full-config PUT was based on.
+const MEMORY_REVISION_HEADER: &str = "x-obey-memory-revision";
+
+/// Serializes memory-section writes (PUT with a memory change, PATCH) so the
+/// revision check and the save happen as one step.
+static MEMORY_CONFIG_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Revision of a memory section: lowercase hex SHA-256 of its JSON form.
+pub(crate) fn memory_revision(memory: &Option<MemoryConfig>) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let bytes = serde_json::to_vec(memory).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut revision = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut revision, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    revision
+}
+
+fn revision_conflict_response(current_revision: String) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": {
+                "type": "revision_conflict",
+                "message": "Memory settings changed since they were loaded; reload them and apply your change again",
+                "current_revision": current_revision
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// RFC 7386 JSON merge patch: `null` removes a key, objects merge
+/// recursively, every other value replaces the target.
+fn apply_merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    let serde_json::Value::Object(patch_map) = patch else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let serde_json::Value::Object(target_map) = target else {
+        return;
+    };
+    for (key, value) in patch_map {
+        if value.is_null() {
+            target_map.remove(key);
+        } else {
+            apply_merge_patch(
+                target_map.entry(key.clone()).or_insert(serde_json::Value::Null),
+                value,
+            );
+        }
+    }
+}
+
+fn memory_patch_bad_request(message: String) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": message.clone(),
+                "type": "validation_error",
+                "details": [message]
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// PATCH /admin/config/memory — non-destructive memory settings update.
+///
+/// Body: `{"base_revision": "<memory_revision>", "changes": {...}}`. The
+/// changes are an RFC 7386 merge patch onto the live memory section: absent
+/// keys stay unchanged, `null` resets a key to its default (or removes
+/// `qdrant`), arrays replace. The result is validated, prechecked, saved and
+/// applied as one update; any failure leaves the file and live config
+/// unchanged.
+async fn patch_memory_config(
+    State(state): State<AppState>,
+    payload: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let Json(payload) = match payload {
+        Ok(payload) => payload,
+        Err(error) => return memory_patch_bad_request(error.body_text()),
+    };
+    let Some(base_revision) = payload.get("base_revision").and_then(|v| v.as_str()) else {
+        return memory_patch_bad_request("base_revision must be a string".to_string());
+    };
+    let Some(changes) = payload.get("changes").filter(|v| v.is_object()) else {
+        return memory_patch_bad_request("changes must be a JSON object".to_string());
+    };
+
+    let _write_guard = MEMORY_CONFIG_WRITE_LOCK.lock().await;
+    let current_config = state.config.read().await.clone();
+    let current_revision = memory_revision(&current_config.memory);
+    if base_revision != current_revision {
+        return revision_conflict_response(current_revision);
+    }
+
+    let mut merged = match serde_json::to_value(current_config.memory.clone().unwrap_or_default()) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":{"type":"api_error","message":error.to_string()}})),
+            )
+                .into_response()
+        }
+    };
+    apply_merge_patch(&mut merged, changes);
+    let memory: MemoryConfig = match serde_json::from_value(merged) {
+        Ok(memory) => memory,
+        Err(error) => {
+            return memory_patch_bad_request(format!("Invalid memory configuration: {error}"))
+        }
+    };
+    let mut candidate = current_config.clone();
+    candidate.memory = Some(memory);
+    let mut candidate = match normalize_config_for_storage(candidate, Some(&current_config)) {
+        Ok(config) => config,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"type":"encryption_error","message":error}})),
+            )
+                .into_response()
+        }
+    };
+    if let Err(errors) = candidate.validate() {
+        let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": "Configuration validation failed",
+                    "type": "validation_error",
+                    "details": msgs
+                }
+            })),
+        )
+            .into_response();
+    }
+    candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
+    if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
+        return rejection.into_response();
+    }
+    crate::config_history::capture_before_overwrite(
+        &state,
+        crate::config_history::SnapshotSource::ApiSave,
+        &candidate,
+    )
+    .await;
+    if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+        tracing::error!("Failed to write config file: {}", error);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": {
+                    "message": "Failed to write configuration file",
+                    "type": "io_error"
+                }
+            })),
+        )
+            .into_response();
+    }
+    if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
+        return rejection.into_response();
+    }
+    crate::config_history::record_applied_hash_for_current(&state).await;
+
+    let live = state.config.read().await;
+    let memory = redact_config_for_response(&live)
+        .get("memory")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "memory": memory,
+            "memory_revision": memory_revision(&live.memory)
+        })),
+    )
+        .into_response()
+}
+
 /// PUT /admin/config — validate, persist to YAML, and apply (Req 13.11)
 ///
 /// Accepts a full Config JSON body. On success the new config is written to
-/// the YAML file and swapped into the live state.
-async fn update_config(State(state): State<AppState>, Json(new_config): Json<Config>) -> Response {
+/// the YAML file and swapped into the live state. When the
+/// `X-Obey-Memory-Revision` header is present and the memory section
+/// changes, the header must match the live `memory_revision` (409
+/// `revision_conflict` otherwise).
+async fn update_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(new_config): Json<Config>,
+) -> Response {
+    let _write_guard = MEMORY_CONFIG_WRITE_LOCK.lock().await;
     let current_config = state.config.read().await.clone();
 
     let mut normalized_config =
@@ -1496,6 +1714,18 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
                     .into_response();
             }
         };
+
+    // Stale read-modify-write guard for the memory section: a client that
+    // echoes the revision it loaded cannot overwrite a newer memory change.
+    if let Some(sent_revision) = headers
+        .get(MEMORY_REVISION_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        let current_revision = memory_revision(&current_config.memory);
+        if normalized_config.memory != current_config.memory && sent_revision != current_revision {
+            return revision_conflict_response(current_revision);
+        }
+    }
 
     // Validate first
     if let Err(errors) = normalized_config.validate() {
@@ -1517,6 +1747,12 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
  // the migrated marker so the on-disk YAML no longer reads as legacy.
  normalized_config.admin.security_mode =
  Some(auth_policy::resolve_admin_security_mode(&normalized_config));
+
+ // Reject restart-required or invalid component changes before the file is
+ // touched, so a rejected update leaves the YAML byte-identical.
+ if let Err(rejection) = precheck_runtime_config_update(&state, &normalized_config).await {
+ return rejection.into_response();
+ }
 
  // Config-history safety net (config-change-safety-net, Task 4): snapshot
  // the on-disk bytes BEFORE the overwrite, then record the applied hash
@@ -1543,7 +1779,9 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
  }
 
  // Apply to live state
- apply_runtime_config_update(&state, normalized_config.clone()).await;
+ if let Err(rejection) = apply_runtime_config_update(&state, normalized_config.clone()).await {
+ return rejection.into_response();
+ }
  crate::config_history::record_applied_hash_for_current(&state).await;
 
     tracing::info!(
@@ -1582,12 +1820,14 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
         }
     }
 
+    let revision = memory_revision(&state.config.read().await.memory);
     (
         StatusCode::OK,
         Json(json!({
             "status": "ok",
             "message": "Configuration updated successfully",
-            "warnings": warnings
+            "warnings": warnings,
+            "memory_revision": revision
         })),
     )
         .into_response()
@@ -1679,7 +1919,12 @@ async fn reload_config(State(state): State<AppState>) -> Response {
  &new_config,
  )
  .await;
- apply_runtime_config_update(&state, new_config).await;
+ // A rejection leaves the previous config active and the applied hash
+ // unrecorded, so the edited file stays visible as drift.
+ if let Err(rejection) = apply_runtime_config_update(&state, new_config).await {
+ tracing::warn!(error = %rejection, "Configuration reload rejected; previous configuration remains active");
+ return rejection.into_response();
+ }
  crate::config_history::record_applied_hash_for_current(&state).await;
 
  tracing::info!("Configuration reloaded from {}", config_path.display());
