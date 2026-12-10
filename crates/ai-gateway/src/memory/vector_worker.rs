@@ -15,7 +15,7 @@
 //! down, the tier is installed when Qdrant comes back, and persistent errors
 //! (credentials, dimension, configuration) stop the retries.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -1013,9 +1013,11 @@ async fn supervise(
 }
 
 /// One bounded pass: queue `not_configured` rows, read at most
-/// `RECONCILE_MAX_PAGES` pages of points, delete points no active entry of
-/// this store owns and re-index entries whose point lacks the right
-/// `namespace` payload.
+/// `RECONCILE_MAX_PAGES` pages of points, delete points of a namespace this
+/// store knows that no active entry owns, and re-index entries whose point
+/// lacks the right `namespace` payload. Points of any other namespace, or
+/// without one, are left alone: they may belong to another memory database
+/// writing to the same collection.
 async fn reconcile(
     shared: &Arc<VectorShared>,
 ) -> Result<VectorReconcileReport, VectorReconcileError> {
@@ -1039,16 +1041,33 @@ async fn reconcile(
         .map_err(|_| MemoryError::Qdrant("Qdrant scroll timed out".to_owned()))??;
         report.scanned = report.scanned.saturating_add(page.points.len() as u64);
         let ids = page.points.iter().map(|point| point.id).collect::<Vec<_>>();
+        let namespaces = page
+            .points
+            .iter()
+            .filter_map(|point| point.namespace.clone())
+            .collect::<BTreeSet<_>>();
         let store = Arc::clone(&shared.store);
-        let active = spawn_store_task(move || store.active_entry_namespaces(&ids)).await?;
+        let (active, known) = spawn_store_task(move || {
+            Ok((
+                store.active_entry_namespaces(&ids)?,
+                store.known_namespaces(&namespaces)?,
+            ))
+        })
+        .await?;
         let mut stale_payload = Vec::new();
         for point in &page.points {
             match active.get(&point.id) {
                 None => {
+                    let Some(namespace) = point
+                        .namespace
+                        .as_deref()
+                        .filter(|namespace| known.contains(*namespace))
+                    else {
+                        continue;
+                    };
                     let key = JobKey::Delete(point.id);
                     if shared.claim(&key, false) {
-                        let namespace = point.namespace.clone().unwrap_or_default();
-                        if apply_delete(shared, DeleteTarget::Entry(point.id), &namespace).await {
+                        if apply_delete(shared, DeleteTarget::Entry(point.id), namespace).await {
                             report.deleted = report.deleted.saturating_add(1);
                         }
                         shared.release(&key);
@@ -1707,6 +1726,8 @@ mod tests {
                 .unwrap();
         }
         let orphan = Uuid::new_v4();
+        // The orphan's namespace was cleared, so this store knows it.
+        store.delete_namespace("user::gone").unwrap();
         {
             let mut points = tier.points.lock().unwrap();
             points.insert(active.id, "user::keep".to_owned());
@@ -1737,6 +1758,47 @@ mod tests {
         })
         .await;
         assert_eq!(tier.point_ids(), HashSet::from([active.id, mislabelled.id]));
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_points_of_namespaces_this_store_never_held() {
+        let store = store();
+        let clock = TestClock::new();
+        let tier = Arc::new(FakeTier::default());
+        let mine = insert(&store, "user::mine", "Entry of this memory database");
+        store
+            .mark_vector_indexed_if_current(
+                mine.id,
+                Some(&crate::memory::store::content_hash(&mine.content)),
+                clock.now(),
+            )
+            .unwrap();
+        let deleted = insert(&store, "user::mine", "Entry deleted while Qdrant was down");
+        assert!(store.delete_entry(deleted.id).unwrap());
+        // Another gateway with its own memory database shares the collection.
+        let foreign = Uuid::new_v4();
+        let unlabelled = Uuid::new_v4();
+        {
+            let mut points = tier.points.lock().unwrap();
+            points.insert(mine.id, "user::mine".to_owned());
+            points.insert(deleted.id, "user::mine".to_owned());
+            points.insert(foreign, "user::other-gateway".to_owned());
+            points.insert(unlabelled, String::new());
+        }
+        let worker = worker_with(&store, None, &clock);
+        worker
+            .install(Some(Arc::clone(&tier) as Arc<dyn MemoryVectorTier>))
+            .await;
+
+        let report = worker.reconcile().await.unwrap();
+
+        assert_eq!(report.scanned, 4);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(
+            tier.point_ids(),
+            HashSet::from([mine.id, foreign, unlabelled]),
+            "only the orphan of a known namespace is deleted"
+        );
     }
 
     #[tokio::test]

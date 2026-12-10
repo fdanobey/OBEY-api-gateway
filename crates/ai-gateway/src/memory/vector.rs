@@ -1217,6 +1217,28 @@ mod tests {
             ..MemoryQdrantConfig::default()
         };
         let tier = QdrantMemoryVectorTier::new(&config, &provider).await.unwrap();
+        // Emulate a collection from before the payload index: drop the index
+        // the tier just created. Filtering still works without it, and
+        // re-initialising below must add it back.
+        tier.qdrant
+            .delete_field_index(
+                qdrant_client::qdrant::DeleteFieldIndexCollectionBuilder::new(
+                    &collection,
+                    "namespace",
+                )
+                .wait(true),
+            )
+            .await
+            .unwrap();
+        let legacy = tier
+            .qdrant
+            .collection_info(&collection)
+            .await
+            .unwrap()
+            .result
+            .expect("collection info")
+            .payload_schema;
+        assert!(!legacy.contains_key("namespace"), "{legacy:?}");
         let entry = |namespace: &str| MemoryEntry {
             id: Uuid::new_v4(),
             namespace: namespace.to_owned(),
@@ -1268,7 +1290,8 @@ mod tests {
         let remaining = tier.scroll_point_ids(None, 256).await.unwrap().points;
         assert_eq!(remaining.iter().map(|point| point.id).collect::<Vec<_>>(), vec![mine.id]);
 
-        // Re-initialising on the existing collection keeps the data and the index.
+        // Re-initialising on the existing collection keeps the data and
+        // creates the missing index.
         let again = QdrantMemoryVectorTier::new(&config, &provider).await.unwrap();
         // (`mine` is the only point left after the namespace delete above.)
         let info = again.qdrant.collection_info(&collection).await.unwrap();
@@ -1278,6 +1301,9 @@ mod tests {
             again.search("anything", &["user::vk-live-mine".to_owned()], 3).await.unwrap().len(),
             1
         );
+        // Once the index exists, initialising again takes the
+        // "already exists" path.
+        QdrantMemoryVectorTier::new(&config, &provider).await.unwrap();
         again.qdrant.delete_collection(&collection).await.unwrap();
     }
 

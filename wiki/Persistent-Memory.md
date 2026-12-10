@@ -434,7 +434,7 @@ model_groups:
 
 ## Consolidation
 
-Consolidation groups similar active entries within a namespace (token-set similarity at least 0.6, up to 1000 entries per namespace per pass, up to 40 entries per provider call) and asks the consolidation model to merge, supersede or keep them. A merge creates a new entry and supersedes its sources. A failed or invalid batch is skipped before any write; merged content goes through the same validation and sensitive scan.
+Consolidation groups similar active entries within a namespace (token-set similarity at least 0.6, up to 1000 entries per namespace per pass, up to 40 entries per provider call) and asks the consolidation model to merge, supersede or keep them. A merge creates a new entry and supersedes its sources. A failed or invalid batch is skipped before any write; merged content goes through the same validation and sensitive scan. A merge or supersede decision whose entries were edited, deleted or superseded while the model was answering is not written and is counted in `stale_decisions`, so a pass never undoes an admin change.
 
 - With `consolidation_enabled: true`, a pass runs after each decay cycle.
 - `POST /admin/memory/consolidate` starts a pass on demand, even when `consolidation_enabled` is false. Only one pass runs at a time.
@@ -566,7 +566,7 @@ memory:
 
 ### Namespace filtering
 
-Every point carries a `namespace` payload with a keyword index, created at startup on new and existing collections. Every search is filtered to the request's namespaces; there is no unfiltered search. Points without a `namespace` payload never match; reconciliation re-indexes them.
+Every point carries a `namespace` payload with a keyword index, created at startup on new and existing collections. Every search is filtered to the request's namespaces; there is no unfiltered search. Points without a `namespace` payload never match; reconciliation re-indexes the ones whose entry is still active.
 
 ### Background indexing, retries and recovery
 
@@ -587,7 +587,10 @@ Every point carries a `namespace` payload with a keyword index, created at start
 
 ### Reconciliation and collection management
 
-- Reconciliation runs after every successful connect and on `POST /admin/memory/qdrant/reconcile`. One pass reads up to 20 pages of 256 points, deletes points that no active entry owns, and queues entries whose point is missing or has the wrong namespace.
+- Reconciliation runs after every successful connect and on `POST /admin/memory/qdrant/reconcile`. One pass queues the entries that were never handed to Qdrant, reads up to 20 pages of 256 points, deletes points whose entry was deleted or superseded, and re-indexes active entries whose point has a missing or wrong `namespace` payload.
+- Reconciliation deletes points only in namespaces this memory database has held (it has, or had, entries or lifecycle changes there). Points of other namespaces, and points without a `namespace` payload and without an entry, are left alone.
+- Reconciliation does not check that every indexed entry still has its point. An entry whose point was removed outside the gateway is indexed again only when it is edited or the collection is recreated.
+- One memory database owns a collection. Give every gateway with its own `database_path` its own `qdrant_collection`: gateways that share a collection and a namespace (for example `user::default` with shared anonymous access) delete each other's points.
 - `DELETE /admin/memory/qdrant/collection` deletes the collection, queues every entry for re-indexing and restarts the supervisor. Use it after changing the embedding model or dimension.
 
 ---
@@ -629,7 +632,7 @@ memory:
 | Anthropic Messages (`/v1/messages`), buffered, streaming and native passthrough | yes | yes |
 | Gemini (`:generateContent`, `:streamGenerateContent`), including native passthrough | yes | yes |
 
-Limitation: the exact-match response cache (on by default) is checked before memory. When an identical request from the same caller was answered earlier without recalled memories, the cached answer is served and that turn skips retrieval and extraction. Disable `exact_cache` if every turn must reach memory.
+Limitation: the exact-match response cache (on by default) is checked before memory. The cache is shared across callers unless a guardrail engine is configured, which scopes it per virtual key. When an identical request was answered earlier without recalled memories, by any caller sharing the cache, the cached answer is served and the current caller's turn skips memory retrieval and extraction. Responses produced with recalled memories are cached under the request that carried them, so recalled content does not reach other callers this way. Disable `exact_cache` if every turn must reach memory.
 
 ---
 
@@ -788,7 +791,7 @@ curl -u "$ADMIN_USER:$ADMIN_PASS" http://localhost:8080/admin/memory/stats
 ### Consolidation
 
 - `POST /admin/memory/consolidate`: 202 `{"job_id": "...", "status_url": "/admin/memory/consolidation/status"}`; 409 `consolidation_in_progress`; 503 `consolidation_unavailable` when no consolidation route resolves.
-- `GET /admin/memory/consolidation/status`: `{"job": null}` before the first job, else `job_id`, `state` (`running`, `completed`, `failed`), `started_at`, `finished_at`, `namespaces_total`/`namespaces_done`, `batches_total`/`batches_done`, and when present `counts` (`merged`, `superseded`, `kept`, `skipped_batches`, `provider_errors`), `error_summary`, `provider_error_classes` and `last_error_trace_id`. It never contains memory content.
+- `GET /admin/memory/consolidation/status`: `{"job": null}` before the first job, else `job_id`, `state` (`running`, `completed`, `failed`), `started_at`, `finished_at`, `namespaces_total`/`namespaces_done`, `batches_total`/`batches_done`, and when present `counts` (`merged`, `superseded`, `kept`, `skipped_batches`, `provider_errors`, `stale_decisions`), `error_summary`, `provider_error_classes` and `last_error_trace_id`. It never contains memory content.
 
 ```bash
 curl -u "$ADMIN_USER:$ADMIN_PASS" -X POST http://localhost:8080/admin/memory/consolidate
@@ -863,7 +866,11 @@ Prometheus metrics include `obey_memory_retrievals_total`, `obey_memory_stores_t
 
 ## Storage
 
-Memories live in a SQLite database with an FTS5 index (schema version 5). Older databases are migrated automatically at startup with their rows preserved. The file at `database_path` must persist across container restarts:
+Memories live in a SQLite database with an FTS5 index (schema version 5). Older databases are migrated automatically at startup with their rows preserved.
+
+Downgrade and re-upgrade: an older gateway version opens a version 5 database, sets the schema version back to its own and ignores what it does not know. It does not maintain content hashes, namespace generations or pending vector deletes, so while it runs, removed memories can be recreated and Qdrant deletes are not retried. When a version 5 gateway opens the database again, it recomputes every content hash, so duplicate detection covers rows the older version added or edited. Back up the file before downgrading.
+
+The file at `database_path` must persist across container restarts:
 
 ```yaml
 # docker-compose.yml

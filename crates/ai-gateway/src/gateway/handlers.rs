@@ -2020,6 +2020,23 @@ async fn preprocess_responses_memory(
         .await
 }
 
+/// Retake the extraction snapshot from `request` as the pre-call pass left
+/// it, without the recalled block. `/v1/responses` recalls before its single
+/// pre-call pass, so the snapshot `preprocess_memory_request` took holds the
+/// unredacted client text; Chat, Anthropic and Gemini take it after their
+/// first pass.
+fn retake_extraction_snapshot(memory: &mut MemoryRequestContext, request: &OpenAIRequest) {
+    let messages = if memory.injected_block.is_some() {
+        let mut client_view = request.clone();
+        crate::memory::remove_injected_block(&mut client_view);
+        extraction_messages(&client_view)
+    } else {
+        extraction_messages(request)
+    };
+    memory.new_turn_start = crate::memory::new_turn_start(&messages);
+    memory.extraction_messages = messages;
+}
+
 use super::AppState;
 
 /// Finalize a guardrail-produced [`GatewayError`] into an HTTP response,
@@ -20029,7 +20046,7 @@ StatusCode::BAD_REQUEST,
 };
 // Memory (TASK §7 F5): recall is injected into the translation BEFORE
 // pre-call, so recalled content passes the provider-bound guardrail.
-let memory_context = preprocess_responses_memory(
+let mut memory_context = preprocess_responses_memory(
 &state,
 &mut chat_translation,
 &headers,
@@ -20055,6 +20072,10 @@ PreCallOutcome::Proceed => {}
 terminal => {
 return responses_guardrail_pre_call_error(&mut request_guard, terminal);
 }
+}
+// Extraction stores and sends the redacted text.
+if let Some(memory) = memory_context.as_mut() {
+retake_extraction_snapshot(memory, &chat_translation);
 }
 }
 // The recalled block (as pre-call left it) reaches Codex through the
@@ -20309,7 +20330,7 @@ serde_json::json!({
 // BEFORE pre-call, so recalled content passes the provider-bound
 // guardrail. Stored responses keep the client's own input items, so the
 // recalled block never enters `previous_response_id` history.
-let memory_context = preprocess_responses_memory(
+let mut memory_context = preprocess_responses_memory(
 &state,
 &mut chat_request,
 &headers,
@@ -20334,6 +20355,10 @@ PreCallOutcome::Proceed => {}
 terminal => {
 return responses_guardrail_pre_call_error(&mut request_guard, terminal);
 }
+}
+// Extraction stores and sends the redacted text.
+if let Some(memory) = memory_context.as_mut() {
+retake_extraction_snapshot(memory, &chat_request);
 }
 }
 

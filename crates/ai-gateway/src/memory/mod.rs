@@ -596,6 +596,7 @@ impl MemoryConsolidationRunner {
             kept = counts.kept,
             skipped_batches = counts.skipped_batches,
             provider_errors = counts.provider_errors,
+            stale_decisions = counts.stale_decisions,
             "memory consolidation pass completed"
         );
         self.metrics.record_consolidation_pass(counts);

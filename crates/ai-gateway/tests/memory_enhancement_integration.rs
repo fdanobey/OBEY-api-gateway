@@ -776,6 +776,7 @@ async fn consolidation_merges_near_duplicates_and_supersedes_sources() {
             kept: 0,
             skipped_batches: 0,
             provider_errors: 0,
+            stale_decisions: 0,
         }
     );
 

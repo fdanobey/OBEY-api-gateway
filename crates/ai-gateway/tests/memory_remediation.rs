@@ -2337,6 +2337,66 @@ async fn responses_recalled_memory_is_inspected_by_the_pre_call_guardrail() {
 }
 
 #[tokio::test]
+async fn responses_extraction_stores_and_sends_the_pre_call_redacted_text() {
+    let upstream = sse_chat_upstream().await;
+    // Redacts a contact name that no memory detector recognizes.
+    let guardrails: GuardrailConfig = serde_yaml::from_str(
+        "providers:\n  - name: name-regex\n    type: regex\n    failure_policy: fail_close\n    patterns:\n      - name: contact-name\n        regex: 'Jordan Placeholder'\n        entity: PERSON\n        mode: deny\npipelines:\n  - name: redact-names\n    stages:\n      - name: redact\n        provider: name-regex\n        phase: pre_call\n        action: redact\nglobal_default_pipeline: redact-names\n",
+    )
+    .expect("guardrail config");
+    let (fixture, key) = keyed_memory_gateway(&upstream, false, move |config| {
+        config.guardrails = Some(guardrails);
+        let memory = config.memory.as_mut().expect("memory section");
+        memory.auto_extract_enabled = true;
+        memory.auto_extract_model_group = "budget-group".to_owned();
+        memory.auto_extract_min_turns = 1;
+    })
+    .await;
+    let namespace = format!("user::{}", key.id);
+    let memory = live_memory(&fixture).await;
+
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/responses",
+        &[("authorization", &bearer(&key))],
+        json!({
+            "model": "budget-group",
+            "input": "Remember this: the escalation contact is Jordan Placeholder in accounting."
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The explicit trigger is stored with the pre-call placeholder.
+    let entries = memory.store.list_entries(&namespace, 10, 0).unwrap().entries;
+    let trigger = entries
+        .iter()
+        .find(|entry| entry.content.contains("escalation contact"))
+        .unwrap_or_else(|| panic!("trigger not stored: {entries:?}"));
+    assert!(!trigger.content.contains("Jordan Placeholder"), "{trigger:?}");
+    assert!(trigger.content.contains("<<PII_"), "{trigger:?}");
+
+    // Automatic extraction sends the extraction model the redacted turn.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let payload = loop {
+        let extraction = upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .find(|body| body.contains("memory extraction assistant"));
+        if let Some(payload) = extraction {
+            break payload;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no extraction call");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert!(payload.contains("escalation contact"), "{payload}");
+    assert!(!payload.contains("Jordan Placeholder"), "{payload}");
+}
+
+#[tokio::test]
 async fn anthropic_and_gemini_front_doors_store_explicit_triggers() {
     let upstream = sse_chat_upstream().await;
     let (fixture, key) = keyed_memory_gateway(&upstream, false, |_| {}).await;

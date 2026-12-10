@@ -531,31 +531,31 @@ impl MemoryStore {
     pub fn mark_superseded(&self, ids: &[Uuid], superseded_by: Uuid) -> Result<usize, MemoryError> {
         let mut conn = self.connection()?;
         let transaction = conn.transaction()?;
-        let mut marked = 0_usize;
-        let mut namespaces = BTreeSet::new();
-        {
-            let mut statement = transaction.prepare(
-                "UPDATE memories SET superseded_by = ?2
-                WHERE id = ?1 AND superseded_by IS NULL AND id <> ?2",
-            )?;
-            let mut namespace_statement =
-                transaction.prepare("SELECT namespace FROM memories WHERE id = ?1")?;
-            for id in ids {
-                let changed = statement.execute(params![id.to_string(), superseded_by.to_string()])?;
-                if changed != 0 {
-                    marked += changed;
-                    namespaces.insert(
-                        namespace_statement
-                            .query_row([id.to_string()], |row| row.get::<_, String>(0))?,
-                    );
-                }
-            }
-        }
-        for namespace in &namespaces {
-            bump_generation(&transaction, namespace)?;
-        }
+        let marked = mark_superseded_in(&transaction, ids, superseded_by)?;
         transaction.commit()?;
         Ok(marked)
+    }
+
+    /// [`Self::mark_superseded`] for one decision computed from snapshots
+    /// read before a provider call. `Ok(None)`, with nothing written, when
+    /// `superseded` is no longer active or either entry was edited or
+    /// deleted since, so a stale consolidation decision cannot reverse an
+    /// administrative change.
+    pub fn mark_superseded_if_unchanged(
+        &self,
+        superseded: &MemoryEntry,
+        superseded_by: &MemoryEntry,
+    ) -> Result<Option<usize>, MemoryError> {
+        let mut conn = self.connection()?;
+        let transaction = conn.transaction()?;
+        if !entry_unchanged(&transaction, superseded, true)?
+            || !entry_unchanged(&transaction, superseded_by, false)?
+        {
+            return Ok(None);
+        }
+        let marked = mark_superseded_in(&transaction, &[superseded.id], superseded_by.id)?;
+        transaction.commit()?;
+        Ok(Some(marked))
     }
 
     /// Create one merged entry and mark its sources superseded by it atomically.
@@ -573,6 +573,38 @@ impl MemoryStore {
         memory_type: MemoryType,
         source_ids: &[Uuid],
     ) -> Result<MemoryEntry, MemoryError> {
+        self.create_merged_entry(namespace, content, memory_type, source_ids, None)?
+            .ok_or_else(|| {
+                MemoryError::Config("merge source is missing or already superseded".to_owned())
+            })
+    }
+
+    /// [`Self::create_merged_entry_with_supersession`] for a merge computed
+    /// from `sources` (snapshots read before a provider call). `Ok(None)`,
+    /// with nothing written, when any source was edited, deleted or
+    /// superseded since, so a stale consolidation decision cannot reverse an
+    /// administrative change.
+    pub fn create_merged_entry_if_sources_unchanged(
+        &self,
+        namespace: &str,
+        content: &str,
+        memory_type: MemoryType,
+        sources: &[MemoryEntry],
+    ) -> Result<Option<MemoryEntry>, MemoryError> {
+        let source_ids = sources.iter().map(|source| source.id).collect::<Vec<_>>();
+        self.create_merged_entry(namespace, content, memory_type, &source_ids, Some(sources))
+    }
+
+    /// Shared merge transaction; `expected` sources are checked first and
+    /// `Ok(None)` is returned when one of them changed.
+    fn create_merged_entry(
+        &self,
+        namespace: &str,
+        content: &str,
+        memory_type: MemoryType,
+        source_ids: &[Uuid],
+        expected: Option<&[MemoryEntry]>,
+    ) -> Result<Option<MemoryEntry>, MemoryError> {
         validate_namespace(namespace)?;
         validate_content(content)?;
         let now = Utc::now();
@@ -591,6 +623,11 @@ impl MemoryStore {
         };
         let mut conn = self.connection()?;
         let transaction = conn.transaction()?;
+        for source in expected.unwrap_or_default() {
+            if !entry_unchanged(&transaction, source, true)? {
+                return Ok(None);
+            }
+        }
         insert_entry(&transaction, &entry)?;
         {
             let mut statement = transaction.prepare(
@@ -609,7 +646,7 @@ impl MemoryStore {
         }
         bump_generation(&transaction, namespace)?;
         transaction.commit()?;
-        Ok(entry)
+        Ok(Some(entry))
     }
 
     pub fn list_entries(
@@ -1012,6 +1049,29 @@ WHERE vector_index_status = 'not_configured' AND superseded_by IS NULL",
             }
         }
         Ok(active)
+    }
+
+    /// The namespaces among `namespaces` this store has held: a row in
+    /// `memories` (active or superseded), a registered context namespace, or
+    /// a lifecycle generation (kept after a clear). Reconciliation deletes
+    /// orphan points of these namespaces only.
+    pub(crate) fn known_namespaces(
+        &self,
+        namespaces: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>, MemoryError> {
+        let conn = self.connection()?;
+        let mut statement = conn.prepare(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE namespace = ?1)
+                 OR EXISTS(SELECT 1 FROM memory_namespaces WHERE namespace = ?1)
+                 OR EXISTS(SELECT 1 FROM memory_namespace_generations WHERE namespace = ?1)",
+        )?;
+        let mut known = BTreeSet::new();
+        for namespace in namespaces {
+            if statement.query_row([namespace], |row| row.get::<_, bool>(0))? {
+                known.insert(namespace.clone());
+            }
+        }
+        Ok(known)
     }
 
     /// Record a vector delete that could not run yet (no tier, full queue);
@@ -1606,6 +1666,11 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 
     fn initialize_schema(conn: &mut Connection) -> Result<(), MemoryError> {
         let transaction = conn.transaction()?;
+        // Below v5 (a pre-v5 database, or a v5 database an older binary
+        // opened and set back to its version) content may have changed
+        // without its hash, so every hash is recomputed.
+        let opened_version =
+            transaction.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
         transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS memories (
             id TEXT PRIMARY KEY,
@@ -1652,7 +1717,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         );",
         )?;
         Self::migrate_schema(&transaction)?;
-        Self::backfill_content_hashes(&transaction)?;
+        Self::backfill_content_hashes(&transaction, opened_version < SCHEMA_VERSION)?;
         transaction.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                 content, content='memories', content_rowid='rowid'
@@ -1707,26 +1772,30 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         Ok(())
     }
 
-    /// Fill `content_hash` for rows written before schema v5, in batches so
-    /// memory use stays bounded on large stores. A no-op once every row has
-    /// a hash.
-    fn backfill_content_hashes(conn: &Connection) -> Result<(), MemoryError> {
+    /// Fill `content_hash` for rows without one (`recompute_all`: for every
+    /// row), in rowid-ordered batches so memory use stays bounded on large
+    /// stores. A no-op once every row has a hash and `recompute_all` is off.
+    fn backfill_content_hashes(conn: &Connection, recompute_all: bool) -> Result<(), MemoryError> {
         let mut select = conn.prepare(
-            "SELECT rowid, content FROM memories WHERE content_hash IS NULL LIMIT ?1",
+            "SELECT rowid, content FROM memories
+             WHERE rowid > ?1 AND (?2 OR content_hash IS NULL)
+             ORDER BY rowid LIMIT ?3",
         )?;
         let mut update = conn.prepare("UPDATE memories SET content_hash = ?2 WHERE rowid = ?1")?;
+        let mut after = i64::MIN;
         loop {
             let batch = select
-                .query_map([CONTENT_HASH_BACKFILL_BATCH], |row| {
+                .query_map(params![after, recompute_all, CONTENT_HASH_BACKFILL_BATCH], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            if batch.is_empty() {
+            let Some(&(last, _)) = batch.last() else {
                 return Ok(());
-            }
+            };
             for (rowid, content) in batch {
                 update.execute(params![rowid, content_hash(&content)])?;
             }
+            after = last;
         }
     }
 
@@ -1929,6 +1998,65 @@ fn namespace_generation_in(conn: &Connection, namespace: &str) -> Result<u64, Me
     generation.map_or(Ok(0), |generation| {
         u64::try_from(generation).map_err(store_external_error)
     })
+}
+
+/// Body of [`MemoryStore::mark_superseded`] inside `transaction`.
+fn mark_superseded_in(
+    transaction: &Transaction<'_>,
+    ids: &[Uuid],
+    superseded_by: Uuid,
+) -> Result<usize, MemoryError> {
+    let mut marked = 0_usize;
+    let mut namespaces = BTreeSet::new();
+    {
+        let mut statement = transaction.prepare(
+            "UPDATE memories SET superseded_by = ?2
+            WHERE id = ?1 AND superseded_by IS NULL AND id <> ?2",
+        )?;
+        let mut namespace_statement =
+            transaction.prepare("SELECT namespace FROM memories WHERE id = ?1")?;
+        for id in ids {
+            let changed = statement.execute(params![id.to_string(), superseded_by.to_string()])?;
+            if changed != 0 {
+                marked += changed;
+                namespaces.insert(
+                    namespace_statement.query_row([id.to_string()], |row| row.get::<_, String>(0))?,
+                );
+            }
+        }
+    }
+    for namespace in &namespaces {
+        bump_generation(transaction, namespace)?;
+    }
+    Ok(marked)
+}
+
+/// Whether the stored row of `entry` still has the snapshot's content and
+/// type (and, with `require_active`, is not superseded). A missing row is
+/// changed.
+fn entry_unchanged(
+    conn: &Connection,
+    entry: &MemoryEntry,
+    require_active: bool,
+) -> Result<bool, MemoryError> {
+    let row = conn
+        .query_row(
+            "SELECT content, memory_type, superseded_by IS NULL FROM memories WHERE id = ?1",
+            [entry.id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(row.is_some_and(|(content, memory_type, active)| {
+        content == entry.content
+            && memory_type == memory_type_as_str(entry.memory_type)
+            && (active || !require_active)
+    }))
 }
 
 fn bump_generation(transaction: &Transaction<'_>, namespace: &str) -> Result<(), MemoryError> {
@@ -4263,6 +4391,66 @@ fn rerunning_initialize_schema_is_a_no_op() {
     MemoryStore::initialize_schema(&mut store.connection().unwrap()).unwrap();
 
     assert_eq!(snapshot(&store), before);
+    assert_eq!(
+        store
+            .connection()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+}
+
+#[test]
+fn reupgrade_after_an_older_binary_recomputes_stale_hashes() {
+    let store = in_memory_store();
+    let edited = store
+        .store_entry(entry(1, "user::downgrade", "wording before the downgrade"), None)
+        .unwrap();
+    store
+        .store_entry(entry(2, "user::downgrade", "wording nobody changed"), None)
+        .unwrap();
+    // An older binary edits content without touching the hash and sets the
+    // schema version back to its own.
+    {
+        let conn = store.connection().unwrap();
+        conn.execute(
+            "UPDATE memories SET content = ?2 WHERE id = ?1",
+            params![edited.id.to_string(), "wording after the downgrade"],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
+    }
+    assert_eq!(
+        store
+            .find_duplicate("user::downgrade", "wording after the downgrade")
+            .unwrap(),
+        None,
+        "the stale hash hides the edited row"
+    );
+
+    MemoryStore::initialize_schema(&mut store.connection().unwrap()).unwrap();
+
+    assert_eq!(
+        stored_hashes(&store),
+        vec![
+            (
+                Uuid::from_u128(1).to_string(),
+                Some(content_hash("wording after the downgrade"))
+            ),
+            (
+                Uuid::from_u128(2).to_string(),
+                Some(content_hash("wording nobody changed"))
+            ),
+        ]
+    );
+    assert_eq!(
+        store
+            .find_duplicate("user::downgrade", "wording after the downgrade")
+            .unwrap()
+            .map(|entry| entry.id),
+        Some(edited.id)
+    );
     assert_eq!(
         store
             .connection()

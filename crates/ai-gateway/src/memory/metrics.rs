@@ -540,6 +540,7 @@ fn consolidation_passes_accumulate_counters_and_last_pass_summary() {
         kept: 5,
         skipped_batches: 1,
         provider_errors: 0,
+        stale_decisions: 0,
     });
     metrics.record_consolidation_pass(ConsolidationCounts {
         merged: 1,
@@ -547,6 +548,7 @@ fn consolidation_passes_accumulate_counters_and_last_pass_summary() {
         kept: 7,
         skipped_batches: 0,
         provider_errors: 4,
+        stale_decisions: 0,
     });
 
     let output = metrics.gather();
@@ -565,6 +567,7 @@ fn consolidation_passes_accumulate_counters_and_last_pass_summary() {
             kept: 7,
             skipped_batches: 0,
             provider_errors: 4,
+            stale_decisions: 0,
         }
     );
     assert!(last.completed_at <= Utc::now());
