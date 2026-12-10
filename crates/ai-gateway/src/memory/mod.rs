@@ -16,6 +16,7 @@ pub mod namespace;
 pub mod scoring;
 pub mod sensitive;
 pub mod store;
+pub(crate) mod validation;
 pub mod vector;
 
 pub use config::{
@@ -50,8 +51,8 @@ pub use sensitive::{
     SensitiveScanError, SensitiveScanOptions, SensitiveScanResult,
 };
 pub use store::{
-    MemoryEntryInput, MemoryEntryPage, MemoryNamespace, MemorySort, MemorySortField, MemoryStats,
-    MemoryStore, NewMemoryEntry,
+    EvictedEntry, MemoryEntryInput, MemoryEntryPage, MemoryNamespace, MemorySort,
+    MemorySortField, MemoryStats, MemoryStore, NewMemoryEntry, StoreOptions, StoreOutcome,
 };
 pub use vector::{MemoryVectorTier, QdrantMemoryVectorTier, VectorMatch};
 
@@ -75,6 +76,7 @@ use crate::guardrail::provider::GuardrailProvider;
 use crate::models::openai::OpenAIRequest;
 
 use decay::DisabledConsolidationHook;
+use validation::validate_memory_content;
 
 /// Errors produced by memory configuration, persistence, and processing.
 #[derive(Debug, thiserror::Error)]
@@ -153,24 +155,6 @@ pub enum AdminCreateError {
     Memory(#[from] MemoryError),
 }
 
-/// Minimum whitespace-separated words for admin-edited and
-/// consolidation-merged content, mirroring the extraction-grade rule in
-/// `extractor.rs` (`MIN_MEMORY_WORDS`, private there). Single words and bare
-/// paths carry no reusable meaning on their own.
-pub(crate) const MIN_MEMORY_WORD_COUNT: usize = 3;
-
-/// Shared extraction-grade word-count check for admin-edited and
-/// consolidation-merged content; character limits are enforced separately by
-/// each caller.
-pub(crate) fn validate_memory_content_words(content: &str) -> Result<(), AdminCreateError> {
-    if content.split_whitespace().count() < MIN_MEMORY_WORD_COUNT {
-        return Err(AdminCreateError::InvalidContent(
-            "content must be at least 3 words".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 /// Memory classification used for namespace assignment and decay behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,11 +178,45 @@ pub struct MemoryEntry {
     pub access_count: u64,
     pub source_request_id: Option<Uuid>,
     /// When the entry content was last edited; `None` for never-edited entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
+    ///
+    /// Serialized as RFC 3339 like the other timestamps. Deserialization also
+    /// accepts integer epoch seconds, the format emitted before schema v5.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_timestamp"
+    )]
+    pub updated_at: Option<DateTime<Utc>>,
     /// Entry that superseded this one; `None` while the entry is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<Uuid>,
+}
+
+/// Accept `null`, an RFC 3339 string, or integer epoch seconds.
+fn deserialize_optional_timestamp<'de, D>(
+    deserializer: D,
+) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum TimestampRepr {
+        EpochSeconds(i64),
+        Rfc3339(String),
+    }
+
+    match Option::<TimestampRepr>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(TimestampRepr::EpochSeconds(seconds)) => DateTime::<Utc>::from_timestamp(seconds, 0)
+            .map(Some)
+            .ok_or_else(|| D::Error::custom("timestamp is outside the supported range")),
+        Some(TimestampRepr::Rfc3339(text)) => DateTime::parse_from_rfc3339(&text)
+            .map(|timestamp| Some(timestamp.with_timezone(&Utc)))
+            .map_err(D::Error::custom),
+    }
 }
 
 /// Context classification produced by automatic context detection.
@@ -781,27 +799,31 @@ impl MemorySystem {
     })
 }
 
-    /// Validates and synchronously stores one administrator-created entry.
+    /// Validates and stores one administrator-created entry.
     pub async fn admin_create(
         &self,
         namespace: String,
         content: String,
         memory_type: MemoryType,
     ) -> Result<MemoryEntry, AdminCreateError> {
+        self.admin_create_with_evictions(namespace, content, memory_type)
+            .await
+            .map(|(entry, _evicted)| entry)
+    }
+
+    /// [`MemorySystem::admin_create`] plus the entries the namespace capacity
+    /// limit evicted in the same transaction.
+    async fn admin_create_with_evictions(
+        &self,
+        namespace: String,
+        content: String,
+        memory_type: MemoryType,
+    ) -> Result<(MemoryEntry, Vec<EvictedEntry>), AdminCreateError> {
         if !validate_namespace(&namespace) {
             return Err(AdminCreateError::InvalidNamespace);
         }
-        let content_length = content.chars().count();
-        if content_length < 5 {
-            return Err(AdminCreateError::InvalidContent(
-                "content must be at least 5 characters".to_owned(),
-            ));
-        }
-        if content_length > 4096 {
-            return Err(AdminCreateError::InvalidContent(
-                "content must be at most 4096 characters".to_owned(),
-            ));
-        }
+        validate_memory_content(&content)
+            .map_err(|error| AdminCreateError::InvalidContent(error.to_string()))?;
 
         let config = self.config.read().await.clone();
         let scan = self
@@ -819,20 +841,33 @@ impl MemorySystem {
             return Err(AdminCreateError::SensitiveContent);
         }
 
-        let entry = self
-            .store
-            .store_entry(
+        let store = Arc::clone(&self.store);
+        let options = StoreOptions {
+            max_memories_per_namespace: config.max_memories_per_namespace as usize,
+            expected_generation: None,
+            skip_duplicates: false,
+        };
+        let outcome = spawn_store_task(move || {
+            store.store_entry_checked(
                 NewMemoryEntry {
                     namespace,
                     content,
                     memory_type,
                     source_request_id: None,
                 },
-                Some(config.max_memories_per_namespace as usize),
+                options,
             )
-            .map_err(AdminCreateError::Memory)?;
+        })
+        .await
+        .map_err(AdminCreateError::Memory)?;
+        let StoreOutcome::Stored { entry, evicted } = outcome else {
+            // Unreachable with these options: no duplicate or generation check ran.
+            return Err(AdminCreateError::Memory(MemoryError::Conflict(
+                "memory store rejected the entry",
+            )));
+        };
         self.schedule_vector_index(entry.clone()).await;
-        Ok(entry)
+        Ok((entry, evicted))
     }
 
     /// Validates and synchronously edits one stored entry, then re-indexes it.
@@ -850,18 +885,8 @@ impl MemorySystem {
         content: &str,
         memory_type: &str,
     ) -> Result<Option<MemoryEntry>, AdminCreateError> {
-        let content_length = content.chars().count();
-        if content_length < 5 {
-            return Err(AdminCreateError::InvalidContent(
-                "content must be at least 5 characters".to_owned(),
-            ));
-        }
-        if content_length > 4096 {
-            return Err(AdminCreateError::InvalidContent(
-                "content must be at most 4096 characters".to_owned(),
-            ));
-        }
-        validate_memory_content_words(content)?;
+        validate_memory_content(content)
+            .map_err(|error| AdminCreateError::InvalidContent(error.to_string()))?;
 
         let config = self.config.read().await.clone();
         let scan = self
@@ -2774,5 +2799,132 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
             error,
             MemoryError::Store(rusqlite::Error::InvalidQuery)
         ));
+    }
+
+    #[test]
+    fn updated_at_serializes_as_rfc3339_and_accepts_integer_input() {
+        let mut entry = sample_entry();
+        let edited_at = DateTime::<Utc>::from_timestamp(1_700_000_500, 0).unwrap();
+        entry.updated_at = Some(edited_at);
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["updated_at"], "2023-11-14T22:21:40Z");
+        assert_eq!(value["created_at"], "2023-11-14T22:13:20Z", "same format as siblings");
+        assert_eq!(serde_json::from_value::<MemoryEntry>(value.clone()).unwrap(), entry);
+
+        let mut integer_input = value.clone();
+        integer_input["updated_at"] = json!(1_700_000_500_i64);
+        assert_eq!(
+            serde_json::from_value::<MemoryEntry>(integer_input).unwrap().updated_at,
+            Some(edited_at)
+        );
+        let mut offset_input = value.clone();
+        offset_input["updated_at"] = json!("2023-11-15T00:21:40+02:00");
+        assert_eq!(
+            serde_json::from_value::<MemoryEntry>(offset_input).unwrap().updated_at,
+            Some(edited_at)
+        );
+        let mut null_input = value.clone();
+        null_input["updated_at"] = serde_json::Value::Null;
+        assert_eq!(
+            serde_json::from_value::<MemoryEntry>(null_input).unwrap().updated_at,
+            None
+        );
+        for invalid in [json!("not a timestamp"), json!(true), json!(i64::MAX)] {
+            let mut invalid_input = value.clone();
+            invalid_input["updated_at"] = invalid;
+            assert!(serde_json::from_value::<MemoryEntry>(invalid_input).is_err());
+        }
+
+        let never_edited = serde_json::to_value(sample_entry()).unwrap();
+        assert!(never_edited.get("updated_at").is_none(), "None is omitted");
+        let mut absent = never_edited.clone();
+        absent.as_object_mut().unwrap().remove("updated_at");
+        assert_eq!(
+            serde_json::from_value::<MemoryEntry>(absent).unwrap().updated_at,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_create_applies_the_shared_content_rules() {
+        let system = system(MemoryConfig {
+            enabled: true,
+            database_path: ":memory:".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        for (content, message) in [
+            ("Hello", "content must be at least 3 words"),
+            ("two words", "content must be at least 3 words"),
+            ("tiny", "content must be at least 5 characters"),
+        ] {
+            match system
+                .admin_create("user::create".to_owned(), content.to_owned(), MemoryType::Fact)
+                .await
+            {
+                Err(AdminCreateError::InvalidContent(actual)) => assert_eq!(actual, message),
+                other => panic!("{content:?} must be rejected, got {other:?}"),
+            }
+        }
+        let too_long = format!("{} b c", "a".repeat(4_094));
+        assert!(matches!(
+            system
+                .admin_create("user::create".to_owned(), too_long, MemoryType::Fact)
+                .await,
+            Err(AdminCreateError::InvalidContent(message))
+                if message == "content must be at most 4096 characters"
+        ));
+        assert_eq!(system.store.namespace_count("user::create").unwrap(), 0);
+        assert!(system
+            .admin_create("user::create".to_owned(), "three whole words".to_owned(), MemoryType::Fact)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn admin_create_reports_capacity_evictions() {
+        let system = system(MemoryConfig {
+            enabled: true,
+            database_path: ":memory:".to_owned(),
+            max_memories_per_namespace: 1,
+            ..Default::default()
+        })
+        .await;
+        let (first, evicted) = system
+            .admin_create_with_evictions(
+                "user::evict".to_owned(),
+                "first capacity bound entry".to_owned(),
+                MemoryType::Fact,
+            )
+            .await
+            .unwrap();
+        assert!(evicted.is_empty());
+        // Lower the survivor's score so the new entry outranks it.
+        system
+            .store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE memories SET relevance_score = 0.1 WHERE id = ?1",
+                [first.id.to_string()],
+            )
+            .unwrap();
+        let (second, evicted) = system
+            .admin_create_with_evictions(
+                "user::evict".to_owned(),
+                "second capacity bound entry".to_owned(),
+                MemoryType::Fact,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            evicted,
+            vec![EvictedEntry {
+                id: first.id,
+                namespace: "user::evict".to_owned()
+            }]
+        );
+        assert!(system.store.get_entry_by_id(second.id).unwrap().is_some());
+        assert_eq!(system.store.namespace_count("user::evict").unwrap(), 1);
     }
 }

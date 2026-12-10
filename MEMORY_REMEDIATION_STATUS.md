@@ -246,10 +246,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Historical messages re-extracted each turn; read-only messages extracted later.
 - Assessment: Confirmed, plus a compression-heuristic path (F3.7). Children F3.1–F3.7.
 - Files/symbols: `memory/extractor.rs` `extract_explicit`, `spawn_after_delivery`, `store_candidates`; `memory/store.rs` `find_duplicate`; `gateway/handlers.rs` `extraction_messages`; `router/router.rs` `run_memory_compression_hook`.
-- Decision: §3.5 · Depends on: FEAT-001, FEAT-004 · Assigned: FEAT-001 (store) + FEAT-005 (extraction) · Status: Pending
+- Decision: §3.5 · Depends on: FEAT-001, FEAT-004 · Assigned: FEAT-001 (store) + FEAT-005 (extraction) · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F3 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-001 store part done (F3.4 fixed; F3.5/F3.6 store APIs). · Tests: see children. · Verification: see children. · Blockers: F3.1–F3.3, F3.5 wiring, F3.6 capture/check and F3.7 belong to FEAT-005.
 
 ### F3.1 · High · Explicit triggers scan every historical user message
 - Assessment: Confirmed. `extract_explicit` filters all caller user messages.
@@ -278,26 +278,26 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F3.4 · High · Duplicate detection excludes superseded entries
 - Assessment: Confirmed. `find_duplicate` filters `superseded_by IS NULL`; existing test `find_duplicate_ignores_superseded_rows` asserts this and must be inverted.
 - Files/symbols: `memory/store.rs` `find_duplicate`.
-- Reported: Merged entries recreated. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Pending
+- Reported: Merged entries recreated. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: Indexed lookup includes superseded rows.
 - Acceptance: Content equal to a superseded entry is skipped as duplicate.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `store.rs` `find_duplicate` (and the shared `find_duplicate_in` used by `store_entry_checked`) queries `WHERE namespace = ?1 AND content_hash = ?2` with no `superseded_by` filter, then confirms the trimmed content; the extractor's `store_candidates` duplicate check goes through it. · Tests: `memory::store::tests::find_duplicate_includes_superseded_rows` (inverted from `find_duplicate_ignores_superseded_rows`), `checked_insert_reports_superseded_content_as_duplicate`, `migrates_v4_schema_to_v5_preserving_rows_and_backfilling_hashes` (migrated superseded row found). · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --test suite memory_enhancement_integration::` 21 passed; `$env:RUSTFLAGS="-D warnings"; cargo check -p ai-gateway --all-targets` 0 warnings. · Blockers: —
 
 ### F3.5 · High · Duplicate jobs/retries can write duplicates
 - Assessment: Confirmed. `find_duplicate` and `store_entry` are separate lock acquisitions.
 - Files/symbols: `memory/extractor.rs` `store_candidates`; `memory/store.rs`.
-- Reported: Retries cause duplicate writes. · Decision: §3.5 · Depends on: F13.3 · Assigned: FEAT-001 · Status: Pending
+- Reported: Retries cause duplicate writes. · Decision: §3.5 · Depends on: F13.3 · Assigned: FEAT-001 · Status: Implemented; verification incomplete
 - Remediation: Single-transaction check-and-insert store API.
 - Acceptance: Concurrent identical inserts produce one row.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemoryStore::store_entry_checked(input, StoreOptions{max_memories_per_namespace, expected_generation, skip_duplicates})` runs generation check, indexed duplicate check, insert and capacity eviction in one `BEGIN IMMEDIATE` transaction under the connection mutex; returns `StoreOutcome::{Stored{entry, evicted}, Duplicate{existing_id}, StaleGeneration}`. · Tests: `memory::store::tests::concurrent_checked_inserts_store_exactly_one_row` (8 threads, same content, `skip_duplicates` → 1 `Stored`, 7 `Duplicate`, 1 row). · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: extraction still calls `find_duplicate` then `store_entry` as two lock acquisitions; FEAT-005 (F14.1) switches `store_candidates` to `store_entry_checked(skip_duplicates: true)` and closes this item.
 
 ### F3.6 · High · Stale in-flight jobs undo admin lifecycle operations
 - Assessment: Confirmed. No generation or version check.
 - Files/symbols: `memory/store.rs` (new namespace generation table), `memory/mod.rs` admin ops, `memory/extractor.rs`.
-- Reported: Resurrection after delete/edit/merge/supersede. · Decision: §3.5 · Depends on: — · Assigned: FEAT-001 (store API) + FEAT-005 (capture/check) · Status: Pending
+- Reported: Resurrection after delete/edit/merge/supersede. · Decision: §3.5 · Depends on: — · Assigned: FEAT-001 (store API) + FEAT-005 (capture/check) · Status: In progress
 - Remediation: Per-namespace lifecycle generation bumped by delete/edit/supersede/merge/clear; extraction captures it at request preprocessing and the insert transaction skips candidates when it changed. No content tombstones.
 - Acceptance: Delete during an in-flight job → candidate skipped, `stale_generation` counted.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: (FEAT-001, store part) table `memory_namespace_generations`; `MemoryStore::namespace_generation(&str) -> Result<u64>` (0 when absent); private `bump_generation` in the same transaction as `delete_entry` (now transactional, bumps only when a row was deleted), `delete_namespace` (always bumps, also for an empty namespace), `update_entry` (only when a row changed), `mark_superseded` (each distinct namespace of newly marked rows), `create_merged_entry_with_supersession`; `StoreOptions.expected_generation` mismatch → `StoreOutcome::StaleGeneration`, nothing written. Admin delete/edit/supersede/clear and consolidation merge/supersede all reach these store methods. · Tests: `memory::store::tests::lifecycle_operations_bump_namespace_generation`, `stale_expected_generation_stores_nothing`, `memory::admin::tests::legacy_one_word_rows_remain_manageable` (edit + supersede + delete via HTTP → generation 3). · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: FEAT-005 captures generations at preprocessing, passes `expected_generation`, and counts `stale_generation`.
 
 ### F3.7 · High · Compression heuristic extracts history and ignores memory mode (new)
 - Assessment: Confirmed. `run_memory_compression_hook` extracts from every compressed (historical) message on every turn and runs for `read-only`/`off` requests because the router has no mode information.
@@ -872,50 +872,50 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: `find_duplicate` loads every active row.
 - Assessment: Confirmed. Children F13.1–F13.5.
 - Files/symbols: `memory/store.rs` `find_duplicate`, `initialize_schema`, `migrate_schema`, `SCHEMA_VERSION`.
-- Decision: §3.5, §11 · Depends on: — · Assigned: FEAT-001 coder · Status: Pending
+- Decision: §3.5, §11 · Depends on: — · Assigned: FEAT-001 coder · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F13 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-001: F13.1, F13.2, F13.4, F13.5 fixed; F13.3 store API done. · Tests: see children. · Verification: see children. · Blockers: F13.3 closes when FEAT-005 moves extraction onto `store_entry_checked`.
 
 ### F13.1 · Medium · Namespace-wide scan
 - Assessment: Confirmed.
 - Files/symbols: `store.rs` `find_duplicate`.
-- Reported: Full scan. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Pending
+- Reported: Full scan. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: Lookup by `(namespace, content_hash)` then compare trimmed content.
 - Acceptance: Query plan uses the index.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `store.rs` `FIND_DUPLICATE_SQL` (`WHERE namespace = ?1 AND content_hash = ?2 ORDER BY created_at ASC, id ASC`) shared by `find_duplicate` and `store_entry_checked`; trimmed content is compared after the hash match, so a collision never reports a false duplicate. · Tests: `memory::store::tests::duplicate_lookup_query_plan_uses_content_hash_index`, `hash_lookup_confirms_trimmed_content`, `finds_trimmed_duplicate_only_in_exact_namespace`. · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F13.2 · Medium · Schema v5 with hash column, index, backfill
 - Assessment: Schema is v4 with additive `add_column_if_missing` migrations.
 - Files/symbols: `store.rs` `migrate_schema`, `initialize_schema`.
-- Reported: Migration + backfill. · Decision: §11 · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Reported: Migration + backfill. · Decision: §11 · Depends on: — · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: Add `content_hash TEXT` (SHA-256 hex of trimmed content), index `idx_memories_namespace_content_hash`, batched backfill, `memory_namespace_generations` table; `user_version` 5; idempotent.
 - Acceptance: v3→v5 and v4→v5 migration tests preserve ids, FTS, supersession; rerun is a no-op.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `SCHEMA_VERSION = 5`; `content_hash TEXT` in the fresh `CREATE TABLE` and in `migrate_schema`; tables `memory_namespace_generations` and `memory_vector_pending_deletes` (for FEAT-008) in the first batch; `backfill_content_hashes` hashes `content_hash IS NULL` rows in batches of 500 inside `initialize_schema`'s transaction before the index is built; `CREATE INDEX IF NOT EXISTS idx_memories_namespace_content_hash ON memories(namespace, content_hash)`; `pub(crate) fn content_hash` (lowercase hex SHA-256 of `trim()`) set by every insert (`insert_entry`) and by `update_entry`. FTS table, triggers and rebuild unchanged. · Tests: `memory::store::tests::migrates_v4_schema_to_v5_preserving_rows_and_backfilling_hashes`, `migrates_v3_schema_to_v5_preserving_rows` (renamed from `…_to_v4_…`, now also checks the backfilled hash), `rerunning_initialize_schema_is_a_no_op`, `fresh_database_is_at_schema_v5` (renamed from `…_v4`), `every_write_path_sets_content_hash`, `schema_migration_is_idempotent`; integration `memory_enhancement_integration::v3_database_migrates_to_v5_preserving_rows` (renamed, asserts `user_version` 5). · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --test suite memory_enhancement_integration::` 21 passed. · Blockers: —
 
 ### F13.3 · Medium · Concurrent duplicate inserts
 - Assessment: Confirmed (see F3.5).
 - Files/symbols: `store.rs` (new checked insert).
-- Reported: Transactional safety. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Pending
+- Reported: Transactional safety. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Implemented; verification incomplete
 - Remediation: Check and insert in one transaction under the connection mutex.
 - Acceptance: Parallel inserts test → one row.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `store_entry_checked` (see F3.5); `store_entry` is now a thin wrapper over it (no checks). · Tests: `memory::store::tests::concurrent_checked_inserts_store_exactly_one_row`. · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: extraction adopts the checked insert in FEAT-005 (F14.1); close together with F3.5.
 
 ### F13.4 · Medium · Include superseded entries
 - Assessment: = F3.4.
 - Files/symbols: `store.rs` `find_duplicate`.
-- Reported: Superseded included. · Decision: §3.5 · Depends on: F13.1 · Assigned: FEAT-001 · Status: Pending
+- Reported: Superseded included. · Decision: §3.5 · Depends on: F13.1 · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: See F3.4.
 - Acceptance: See F3.4.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: See F3.4. · Tests: See F3.4. · Verification: See F3.4. · Blockers: —
 
 ### F13.5 · Medium · Scaling evidence
 - Assessment: None.
 - Files/symbols: `store.rs` tests.
-- Reported: Query plan / benchmark. · Decision: §12.5 · Depends on: F13.1 · Assigned: FEAT-001 · Status: Pending
+- Reported: Query plan / benchmark. · Decision: §12.5 · Depends on: F13.1 · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: `EXPLAIN QUERY PLAN` test (default run) and a 100k-row `#[ignore]` timing test.
 - Acceptance: Plan names the index; timings recorded in FEAT findings.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: tests only. · Tests: `memory::store::tests::duplicate_lookup_query_plan_uses_content_hash_index` (default run); `#[ignore]` `memory::store::tests::duplicate_lookup_timing_100k`. · Verification: `cargo test -p ai-gateway --lib memory::store::tests::duplicate_lookup_timing_100k -- --ignored --nocapture` 1 passed: 100,000 rows in one namespace (in-memory DB, test profile) → indexed hit 26.4 µs, indexed miss 22.3 µs (avg of 200), pre-v5 namespace scan miss 168.3 ms (avg of 10). Numbers also in FEAT-001 findings. · Blockers: —
 
 ---
 
@@ -925,10 +925,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Several paths lock `Mutex<Connection>` inline.
 - Assessment: Confirmed; more paths than reported. Children F14.1–F14.8.
 - Files/symbols: `memory/mod.rs` `spawn_store_task`.
-- Decision: §3.10 (SQLite authoritative), TASK F14 · Depends on: — · Assigned: FEAT-001/005/006/007/008 (per child) · Status: Pending
+- Decision: §3.10 (SQLite authoritative), TASK F14 · Depends on: — · Assigned: FEAT-001/005/006/007/008 (per child) · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F14 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-001: F14.4 fixed. · Tests: see children. · Verification: see children. · Blockers: remaining children belong to FEAT-005/006/007/008.
 
 ### F14.1 · Medium · Extractor `store_candidates`
 - Assessment: Confirmed (`find_duplicate`, `store_entry` inline).
@@ -957,10 +957,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F14.4 · Medium · `admin_create` store write inline (new)
 - Assessment: Confirmed (`self.store.store_entry` in async fn).
 - Files/symbols: `memory/mod.rs` `admin_create`.
-- Reported: (Wave 1). · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Reported: (Wave 1). · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: `spawn_store_task`.
 - Acceptance: Review + existing admin tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemorySystem::admin_create` delegates to private `admin_create_with_evictions`, which runs `store.store_entry_checked(…, StoreOptions{skip_duplicates: false, expected_generation: None})` inside `spawn_store_task` and returns `(entry, Vec<EvictedEntry>)`; `admin_create` keeps returning the entry (evictions are for FEAT-002 F21.3 / FEAT-008). No store call remains inline in `admin_create` (review). · Tests: existing admin tests in `memory::admin::tests` and `memory::tests` (all pass), new `memory::tests::admin_create_reports_capacity_evictions`. · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --test suite memory_enhancement_integration::` 21 passed. · Blockers: —
 
 ### F14.5 · Medium · `schedule_unindexed_entries` on the response path (new)
 - Assessment: Confirmed (inline `mark_unconfigured…`, `list_pending_vector_retries`).
@@ -1002,42 +1002,42 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Create accepts `Hello`; edit rejects it.
 - Assessment: Confirmed. Children F15.1–F15.4.
 - Files/symbols: `memory/mod.rs` `admin_create`, `admin_edit`, `validate_memory_content_words`; `memory/consolidation.rs` `validate_merge`; `memory/extractor.rs` constants.
-- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: Pending
+- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F15 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-001: F15.1–F15.3 fixed, F15.4 UI text done. · Tests: see children. · Verification: see children. · Blockers: F15.4 wiki text belongs to FEAT-010.
 
 ### F15.1 · Medium · Create lacks the 3-word rule
 - Assessment: Confirmed.
 - Files/symbols: `memory/mod.rs` `admin_create`.
-- Reported: Create/edit inconsistent. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 · Status: Pending
+- Reported: Create/edit inconsistent. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: Shared validator on create.
 - Acceptance: `Hello` → 400 on create.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `admin_create` calls `validation::validate_memory_content` (adds the 3-word rule). · Tests: `memory::admin::tests::create_rejects_content_under_three_words` (`Hello`, `two words` → 400 `invalid_request`, message "content must be at least 3 words", nothing stored), `memory::tests::admin_create_applies_the_shared_content_rules`. `memory::admin::tests::sensitive_content_is_rejected_before_storage` input changed from 2 to 4 words so it still reaches the sensitive scan (assertions unchanged). · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F15.2 · Medium · Validation duplicated in four places
 - Assessment: Confirmed (`store::validate_content`, `admin_create`, `admin_edit`, `consolidation::validate_merge`, extractor constants).
 - Files/symbols: as above.
-- Reported: Centralize. · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Reported: Centralize. · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: One `validate_memory_content` (5–4096 chars after trim, ≥3 whitespace words) used by create, edit, merge, extraction; store keeps char bounds only so legacy rows load.
 - Acceptance: Boundary tests (4/5 chars, 4096/4097, 2/3 words, mixed whitespace).
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: new `memory/validation.rs` (`MIN_MEMORY_CHARS` 5, `MAX_MEMORY_CHARS` 4096, `MIN_MEMORY_WORDS` 3, `MemoryContentError::{TooShort, TooLong, TooFewWords}` with the existing client messages, `validate_memory_content`: `chars()` then `split_whitespace()`, length checked before words). Used by `admin_create`, `admin_edit`, `consolidation::validate_merge` (keeps its two distinct content-free warnings) and `extractor::store_candidates` (keeps the single aggregated per-batch word-count warning); `push_ranked_candidate` and `store::validate_content` use the shared constants. Removed `validate_memory_content_words`, `MIN_MEMORY_WORD_COUNT` (mod.rs) and the extractor's private constants. Trimming is unchanged per caller: admin create/edit validate the submitted text as before (the admin UI trims before sending), extraction and merge validate trimmed text. · Tests: `memory::validation::tests::{character_bounds_are_inclusive, characters_are_counted_as_unicode_scalars, word_count_boundary_and_mixed_whitespace, length_is_checked_before_words, display_strings_are_the_client_messages}`; existing `memory::extractor` word-count tests (incl. `word_count_rejections_emit_one_aggregated_warning_line_per_batch`) and consolidation merge tests pass unchanged. · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored; `-D warnings` check clean. · Blockers: —
 
 ### F15.3 · Low · Legacy short entries manageable
 - Assessment: Delete/supersede do not validate content; edit requires valid new content (repair path).
 - Files/symbols: `memory/admin.rs`.
-- Reported: Allow repair. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 · Status: Pending
+- Reported: Allow repair. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: Test that a legacy 1-word row can be listed, edited to valid content, superseded, deleted.
 - Acceptance: Test passes.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: none needed beyond F15.2 (store keeps character bounds only). · Tests: `memory::admin::tests::legacy_one_word_rows_remain_manageable` (three one-word rows inserted via `MemoryEntryInput::Entry`; GET lists 3, PATCH to valid content 200, supersede 200, DELETE 204). · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F15.4 · Low · Admin form/doc text disagree
 - Assessment: Confirmed (placeholder "5–4096 characters").
 - Files/symbols: `index.html` `mem-create-content`.
-- Reported: Forms agree with backend. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 (UI) + FEAT-010 (docs) · Status: Pending
+- Reported: Forms agree with backend. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 (UI) + FEAT-010 (docs) · Status: In progress
 - Remediation: Text "5–4096 characters, at least 3 words".
 - Acceptance: UI text updated.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: (FEAT-001, UI) `index.html` `mem-create-content` placeholder is "Memory content (5–4096 characters, at least 3 words)". · Tests: — (static text; no DOM-write change). · Verification: chrome-devtools against a local `target\debug\ai-gateway.exe` (loopback, temp config and data dir): placeholder attribute reads "Memory content (5–4096 characters, at least 3 words)"; `POST /admin/memory/entries` with `Hello` → 400 "content must be at least 3 words"; a 4-word create → 201 with `updated_at` absent. Only console error was a 400 from `POST /admin/providers/models` for the unreachable dummy provider in the temp config (unrelated). · Blockers: wiki wording belongs to FEAT-010.
 
 ---
 
@@ -1511,26 +1511,26 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: `updated_at` epoch integer vs RFC 3339 siblings.
 - Assessment: Confirmed. Children F24.1–F24.2.
 - Files/symbols: `memory/mod.rs` `MemoryEntry.updated_at`; `memory/store.rs` `memory_entry_from_row`, inserts.
-- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: Pending
+- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F24 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: see F24.1, F24.2. · Tests: see children. · Verification: see children. · Blockers: —
 
 ### F24.1 · Low · Field type
 - Assessment: Confirmed (`Option<i64>`).
 - Files/symbols: `MemoryEntry`.
-- Reported: — · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Reported: — · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: `Option<DateTime<Utc>>` serialized RFC 3339; SQLite stays epoch seconds.
 - Acceptance: Serialization tests incl. null.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemoryEntry.updated_at: Option<DateTime<Utc>>` (`skip_serializing_if = "Option::is_none"`); `memory_entry_from_row` reads column 9 with `optional_timestamp_from_db`; inserts bind `updated_at.map(|t| t.timestamp())`, `update_entry` binds `Utc::now().timestamp()`. Test asserts switched from integer to RFC 3339: `memory::store::tests::update_entry_round_trips_and_reindexes_fts`, `memory::admin::tests::edit_updates_entry_and_reports_errors` (`updated_at` parses as RFC 3339), `memory_enhancement_integration::admin_edit_updates_content_type_and_reindexes` (RFC 3339 string). · Tests: `memory::tests::updated_at_serializes_as_rfc3339_and_accepts_integer_input` (`Some` → `"2023-11-14T22:21:40Z"`, same format as `created_at`; `None` omitted). · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --test suite memory_enhancement_integration::` 21 passed; chrome-devtools create response omits `updated_at`. · Blockers: —
 
 ### F24.2 · Low · Compatibility
 - Assessment: Admin UI `memFmtTs` already accepts both forms; no documented contract for the integer.
 - Files/symbols: `index.html` `memFmtTs`; `MemoryEntry` Deserialize.
-- Reported: — · Decision: — · Depends on: F24.1 · Assigned: FEAT-001 · Status: Pending
+- Reported: — · Decision: — · Depends on: F24.1 · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: Deserializer accepts integer or string; document the change.
 - Acceptance: Round-trip tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/mod.rs` `deserialize_optional_timestamp` accepts `null`, an RFC 3339 string (any offset, normalized to UTC) or integer epoch seconds; out-of-range integers and other types are errors. Documented on the `MemoryEntry.updated_at` doc comment (the wiki does not mention `updated_at`; admin API wording is D05, FEAT-010). `memFmtTs` in the admin UI already handles both forms. · Tests: `memory::tests::updated_at_serializes_as_rfc3339_and_accepts_integer_input` (string, `+02:00` offset, integer, `null`, absent, invalid string/bool/`i64::MAX`), `memory::tests::memory_entry_serde_round_trip_preserves_fields`. · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: —
 
 ---
 
@@ -1540,26 +1540,26 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Only the main file is measured.
 - Assessment: Confirmed. Children F25.1–F25.2.
 - Files/symbols: `memory/store.rs` `stats`.
-- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: Pending
+- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F25 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-001: F25.1 fixed, F25.2 doc comment done. · Tests: see children. · Verification: see children. · Blockers: F25.2 wiki text belongs to FEAT-010.
 
 ### F25.1 · Low · Sidecars excluded
 - Assessment: Confirmed.
 - Files/symbols: `store.rs` `stats`.
-- Reported: — · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Pending
+- Reported: — · Decision: — · Depends on: — · Assigned: FEAT-001 · Status: Fixed and verified
 - Remediation: Sum main + `-wal` + `-shm`; missing sidecars count 0; metadata errors on sidecars ignored.
 - Acceptance: WAL-mode test shows size grows with uncheckpointed writes.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `store.rs` `stats()` = main-file length (errors still propagate) + `sidecar_size_bytes(path, "-wal")` + `sidecar_size_bytes(path, "-shm")` (suffix appended to the path's `OsString`; NotFound → 0; any other metadata error → 0 plus a `debug!` carrying only the suffix and error kind). · Tests: `memory::store::tests::storage_size_includes_wal_and_shm_sidecars` (temp dir, 20 uncheckpointed writes: `-wal` > 0 and reported = main + wal + shm; after `journal_mode=DELETE` reported = files present; absent sidecars → 0; `:memory:` → `None`), `stats_and_projects_include_decay_and_file_size`. · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F25.2 · Low · Metric scope documented
 - Assessment: Undocumented.
 - Files/symbols: `store.rs` `MemoryStats`; wiki.
-- Reported: — · Decision: — · Depends on: F25.1 · Assigned: FEAT-001 (doc comment) + FEAT-010 · Status: Pending
+- Reported: — · Decision: — · Depends on: F25.1 · Assigned: FEAT-001 (doc comment) + FEAT-010 · Status: In progress
 - Remediation: Doc comment and wiki: bytes, files included, no checkpoint.
 - Acceptance: Docs.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: (FEAT-001) doc comment on `MemoryStats.storage_size_bytes`: bytes on disk of the SQLite main file plus `-wal`/`-shm` when present, no checkpoint forced, `None` for `:memory:`. · Tests: — (doc). · Verification: review. · Blockers: wiki text belongs to FEAT-010.
 
 ---
 

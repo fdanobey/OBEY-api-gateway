@@ -5,21 +5,33 @@
 //! a later Qdrant integration can retry failed work without losing entries.
 //! Timestamps are stored as UTC epoch seconds (`INTEGER`), matching `KeyStore`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::metrics::{MemoryMetrics, NamespaceType};
 use super::namespace::validate_namespace as is_valid_namespace;
+use super::validation::{MAX_MEMORY_CHARS, MIN_MEMORY_CHARS};
 use super::{MemoryEntry, MemoryError, MemoryType, ScoredMemory};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+/// Rows hashed per statement batch when backfilling `content_hash`.
+const CONTENT_HASH_BACKFILL_BATCH: i64 = 500;
+/// Duplicate lookup by content hash; ties resolve to the oldest row.
+///
+/// Superseded rows are included so merged-away content is not recreated.
+const FIND_DUPLICATE_SQL: &str = "SELECT id, namespace, content, memory_type, relevance_score,
+    created_at, last_accessed_at, access_count, source_request_id,
+    updated_at, superseded_by
+    FROM memories WHERE namespace = ?1 AND content_hash = ?2
+    ORDER BY created_at ASC, id ASC";
 pub const DEFAULT_MAX_MEMORIES_PER_NAMESPACE: usize = 1_000;
 /// Maximum rows one public listing page may return; internal callers that
 /// need complete listings (consolidation) paginate with this page size.
@@ -138,6 +150,9 @@ pub struct MemoryStats {
     pub total_count: u64,
     pub memories_per_namespace: BTreeMap<String, u64>,
     pub average_relevance_score: f64,
+    /// Bytes on disk: the SQLite main file plus its `-wal` and `-shm`
+    /// sidecars when present. No checkpoint is forced, so uncheckpointed WAL
+    /// frames count. `None` for an in-memory (`:memory:`) database.
     pub storage_size_bytes: Option<u64>,
     pub last_decay_cycle: Option<DateTime<Utc>>,
 }
@@ -166,6 +181,42 @@ pub struct DecayCycleResult {
     pub evicted_count: u64,
     pub vector_retry_pending_count: u64,
     pub namespace_evictions: Vec<NamespaceEviction>,
+    /// Every row the cycle deleted for capacity, in eviction order.
+    pub evicted: Vec<EvictedEntry>,
+}
+
+/// A row deleted by capacity eviction, kept so its vector point can be removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedEntry {
+    pub id: Uuid,
+    pub namespace: String,
+}
+
+/// Checks [`MemoryStore::store_entry_checked`] runs inside its insert transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreOptions {
+    /// Capacity of the target namespace; lowest-ranked rows beyond it are evicted.
+    pub max_memories_per_namespace: usize,
+    /// Store nothing unless the namespace lifecycle generation still equals this.
+    pub expected_generation: Option<u64>,
+    /// Report [`StoreOutcome::Duplicate`] when the trimmed content already
+    /// exists in the namespace, superseded rows included.
+    pub skip_duplicates: bool,
+}
+
+/// Result of [`MemoryStore::store_entry_checked`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoreOutcome {
+    /// The entry was inserted; `evicted` lists rows removed for capacity.
+    Stored {
+        entry: MemoryEntry,
+        evicted: Vec<EvictedEntry>,
+    },
+    /// Equal trimmed content already exists; nothing was written.
+    Duplicate { existing_id: Uuid },
+    /// The namespace generation changed since the caller captured it; nothing
+    /// was written.
+    StaleGeneration,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,11 +287,43 @@ impl MemoryStore {
         })
     }
 
+    /// Insert one entry without duplicate or generation checks.
+    ///
+    /// Thin wrapper over [`MemoryStore::store_entry_checked`]; capacity
+    /// evictions still happen but their ids are not returned.
     pub fn store_entry(
         &self,
         input: impl Into<MemoryEntryInput>,
         max_memories_per_namespace: Option<usize>,
     ) -> Result<MemoryEntry, MemoryError> {
+        let options = StoreOptions {
+            max_memories_per_namespace: max_memories_per_namespace
+                .unwrap_or(DEFAULT_MAX_MEMORIES_PER_NAMESPACE),
+            expected_generation: None,
+            skip_duplicates: false,
+        };
+        match self.store_entry_checked(input, options)? {
+            StoreOutcome::Stored { entry, .. } => Ok(entry),
+            // Unreachable: neither check is enabled above.
+            StoreOutcome::Duplicate { .. } | StoreOutcome::StaleGeneration => Err(
+                MemoryError::Conflict("memory store rejected an unchecked insert"),
+            ),
+        }
+    }
+
+    /// Insert one entry after the requested checks, all in one
+    /// `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Order: lifecycle generation check, indexed duplicate check (superseded
+    /// rows included), insert, then capacity eviction of the lowest-ranked
+    /// rows of the namespace. A rejected check writes nothing. Concurrent
+    /// callers serialize on the connection, so identical concurrent inserts
+    /// with `skip_duplicates` store exactly one row.
+    pub fn store_entry_checked(
+        &self,
+        input: impl Into<MemoryEntryInput>,
+        options: StoreOptions,
+    ) -> Result<StoreOutcome, MemoryError> {
         let entry = match input.into() {
             MemoryEntryInput::Entry(entry) => entry,
             MemoryEntryInput::New(input) => {
@@ -261,52 +344,42 @@ impl MemoryStore {
             }
         };
         validate_entry(&entry)?;
-        let cap = max_memories_per_namespace.unwrap_or(DEFAULT_MAX_MEMORIES_PER_NAMESPACE);
-        if cap == 0 {
+        if options.max_memories_per_namespace == 0 {
             return Err(MemoryError::Config(
                 "max_memories_per_namespace must be at least 1".to_string(),
             ));
         }
-        let cap = i64::try_from(cap).map_err(store_external_error)?;
+        let cap = i64::try_from(options.max_memories_per_namespace).map_err(store_external_error)?;
         let mut conn = self.connection()?;
-        let transaction = conn.transaction()?;
-        transaction.execute(
-            "INSERT INTO memories (
-                id, namespace, content, memory_type, relevance_score,
-                created_at, last_accessed_at, access_count, source_request_id,
-                updated_at, superseded_by
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                entry.id.to_string(),
-                entry.namespace,
-                entry.content,
-                memory_type_as_str(entry.memory_type),
-                entry.relevance_score,
-                entry.created_at.timestamp(),
-                entry.last_accessed_at.timestamp(),
-                i64::try_from(entry.access_count).map_err(store_external_error)?,
-                entry.source_request_id.map(|id| id.to_string()),
-                entry.updated_at,
-                entry.superseded_by.map(|id| id.to_string()),
-            ],
-        )?;
-        transaction.execute(
-            "DELETE FROM memories
-             WHERE id IN (
-                SELECT id FROM memories
-                WHERE namespace = ?1
-                ORDER BY relevance_score ASC, last_accessed_at ASC,
-                         created_at ASC, id ASC
-                LIMIT CASE
-                    WHEN (SELECT count(*) FROM memories WHERE namespace = ?1) > ?2
-                    THEN (SELECT count(*) FROM memories WHERE namespace = ?1) - ?2
-                    ELSE 0
-                END
-             )",
-            params![entry.namespace, cap],
-        )?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = options.expected_generation {
+            if namespace_generation_in(&transaction, &entry.namespace)? != expected {
+                return Ok(StoreOutcome::StaleGeneration);
+            }
+        }
+        if options.skip_duplicates {
+            if let Some(existing) =
+                find_duplicate_in(&transaction, &entry.namespace, &entry.content)?
+            {
+                return Ok(StoreOutcome::Duplicate {
+                    existing_id: existing.id,
+                });
+            }
+        }
+        insert_entry(&transaction, &entry)?;
+        let evicted = evict_over_capacity(&transaction, &entry.namespace, cap)?;
         transaction.commit()?;
-        Ok(entry)
+        Ok(StoreOutcome::Stored { entry, evicted })
+    }
+
+    /// Lifecycle generation of `namespace`; `0` before any lifecycle change.
+    ///
+    /// Admin delete, edit, supersede, merge and namespace clear increment it
+    /// in the same transaction as their write.
+    pub fn namespace_generation(&self, namespace: &str) -> Result<u64, MemoryError> {
+        validate_namespace(namespace)?;
+        let conn = self.connection()?;
+        namespace_generation_in(&conn, namespace)
     }
 
     pub fn get_entry_by_id(&self, id: Uuid) -> Result<Option<MemoryEntry>, MemoryError> {
@@ -323,18 +396,37 @@ impl MemoryStore {
         .map_err(Into::into)
     }
 
+    /// Delete one entry and bump its namespace generation atomically.
     pub fn delete_entry(&self, id: Uuid) -> Result<bool, MemoryError> {
-        Ok(self
-            .connection()?
-            .execute("DELETE FROM memories WHERE id = ?1", [id.to_string()])?
-            != 0)
+        let mut conn = self.connection()?;
+        let transaction = conn.transaction()?;
+        let namespace = transaction
+            .query_row(
+                "SELECT namespace FROM memories WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(namespace) = namespace else {
+            return Ok(false);
+        };
+        transaction.execute("DELETE FROM memories WHERE id = ?1", [id.to_string()])?;
+        bump_generation(&transaction, &namespace)?;
+        transaction.commit()?;
+        Ok(true)
     }
 
+    /// Delete every entry of `namespace` and bump its generation atomically.
+    ///
+    /// The generation is bumped even when the namespace was already empty, so
+    /// work captured before the clear never writes after it.
     pub fn delete_namespace(&self, namespace: &str) -> Result<u64, MemoryError> {
         validate_namespace(namespace)?;
-        let deleted = self
-            .connection()?
-            .execute("DELETE FROM memories WHERE namespace = ?1", [namespace])?;
+        let mut conn = self.connection()?;
+        let transaction = conn.transaction()?;
+        let deleted = transaction.execute("DELETE FROM memories WHERE namespace = ?1", [namespace])?;
+        bump_generation(&transaction, namespace)?;
+        transaction.commit()?;
         u64::try_from(deleted).map_err(store_external_error)
     }
 
@@ -360,29 +452,34 @@ impl MemoryStore {
                 ))
             }
         };
-        let conn = self.connection()?;
-        let updated = conn.execute(
-            "UPDATE memories SET content = ?2, memory_type = ?3, updated_at = ?4 WHERE id = ?1",
+        let mut conn = self.connection()?;
+        let transaction = conn.transaction()?;
+        let updated = transaction.execute(
+            "UPDATE memories
+             SET content = ?2, memory_type = ?3, updated_at = ?4, content_hash = ?5
+             WHERE id = ?1",
             params![
                 id.to_string(),
                 content,
                 memory_type_as_str(memory_type),
-                Utc::now().timestamp()
+                Utc::now().timestamp(),
+                content_hash(content),
             ],
         )?;
         if updated == 0 {
             return Ok(None);
         }
-        conn.query_row(
+        let entry = transaction.query_row(
             "SELECT id, namespace, content, memory_type, relevance_score,
             created_at, last_accessed_at, access_count, source_request_id,
             updated_at, superseded_by
             FROM memories WHERE id = ?1",
             [id.to_string()],
             memory_entry_from_row,
-        )
-        .optional()
-        .map_err(Into::into)
+        )?;
+        bump_generation(&transaction, &entry.namespace)?;
+        transaction.commit()?;
+        Ok(Some(entry))
     }
 
     /// Mark the given entries as superseded by `superseded_by` in one transaction.
@@ -390,18 +487,33 @@ impl MemoryStore {
     /// Rows that are already superseded, ids that do not exist, and the
     /// `superseded_by` id itself (no self-supersede) are skipped; the returned
     /// count covers only rows newly marked, so re-marking is idempotent.
+    /// The namespace generation of every newly marked row is bumped in the
+    /// same transaction.
     pub fn mark_superseded(&self, ids: &[Uuid], superseded_by: Uuid) -> Result<usize, MemoryError> {
         let mut conn = self.connection()?;
         let transaction = conn.transaction()?;
         let mut marked = 0_usize;
+        let mut namespaces = BTreeSet::new();
         {
             let mut statement = transaction.prepare(
                 "UPDATE memories SET superseded_by = ?2
                 WHERE id = ?1 AND superseded_by IS NULL AND id <> ?2",
             )?;
+            let mut namespace_statement =
+                transaction.prepare("SELECT namespace FROM memories WHERE id = ?1")?;
             for id in ids {
-                marked += statement.execute(params![id.to_string(), superseded_by.to_string()])?;
+                let changed = statement.execute(params![id.to_string(), superseded_by.to_string()])?;
+                if changed != 0 {
+                    marked += changed;
+                    namespaces.insert(
+                        namespace_statement
+                            .query_row([id.to_string()], |row| row.get::<_, String>(0))?,
+                    );
+                }
             }
+        }
+        for namespace in &namespaces {
+            bump_generation(&transaction, namespace)?;
         }
         transaction.commit()?;
         Ok(marked)
@@ -414,6 +526,7 @@ impl MemoryStore {
     /// transaction, so a crash can never leave a merged entry without its
     /// supersession links or vice versa. Every source must be distinct, present,
     /// active, and in the same namespace or the transaction is rolled back.
+    /// The namespace generation is bumped in the same transaction.
     pub fn create_merged_entry_with_supersession(
         &self,
         namespace: &str,
@@ -439,26 +552,7 @@ impl MemoryStore {
         };
         let mut conn = self.connection()?;
         let transaction = conn.transaction()?;
-        transaction.execute(
-            "INSERT INTO memories (
-                id, namespace, content, memory_type, relevance_score,
-                created_at, last_accessed_at, access_count, source_request_id,
-                updated_at, superseded_by
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                entry.id.to_string(),
-                entry.namespace,
-                entry.content,
-                memory_type_as_str(entry.memory_type),
-                entry.relevance_score,
-                entry.created_at.timestamp(),
-                entry.last_accessed_at.timestamp(),
-                i64::try_from(entry.access_count).map_err(store_external_error)?,
-                entry.source_request_id.map(|id| id.to_string()),
-                entry.updated_at,
-                entry.superseded_by.map(|id| id.to_string()),
-            ],
-        )?;
+        insert_entry(&transaction, &entry)?;
         {
             let mut statement = transaction.prepare(
                 "UPDATE memories SET superseded_by = ?2
@@ -474,6 +568,7 @@ impl MemoryStore {
                 }
             }
         }
+        bump_generation(&transaction, namespace)?;
         transaction.commit()?;
         Ok(entry)
     }
@@ -951,29 +1046,19 @@ WHERE vector_index_status = 'not_configured'",
         Ok(deduplicated)
     }
 
+    /// Oldest entry of `namespace` whose trimmed content equals the trimmed
+    /// `content`, superseded entries included.
+    ///
+    /// Uses the `(namespace, content_hash)` index, then confirms the content
+    /// so a hash collision can never report a false duplicate.
     pub fn find_duplicate(
         &self,
         namespace: &str,
         content: &str,
     ) -> Result<Option<MemoryEntry>, MemoryError> {
         validate_namespace(namespace)?;
-        let needle = content.trim();
         let conn = self.connection()?;
-    let mut statement = conn.prepare(
-        "SELECT id, namespace, content, memory_type, relevance_score,
-        created_at, last_accessed_at, access_count, source_request_id,
-        updated_at, superseded_by
-        FROM memories WHERE namespace = ?1 AND superseded_by IS NULL
-        ORDER BY created_at ASC, id ASC",
-    )?;
-        let mut rows = statement.query([namespace])?;
-        while let Some(row) = rows.next()? {
-            let entry = memory_entry_from_row(row)?;
-            if entry.content.trim() == needle {
-                return Ok(Some(entry));
-            }
-        }
-        Ok(None)
+        find_duplicate_in(&conn, namespace, content)
     }
 
     pub fn update_access_metadata(
@@ -1024,13 +1109,16 @@ WHERE vector_index_status = 'not_configured'",
         let last_decay_cycle = metadata_timestamp(&conn, "last_decay_cycle")?;
         drop(statement);
         drop(conn);
-        let storage_size_bytes = self
-            .db_path
-            .as_ref()
-            .map(std::fs::metadata)
-            .transpose()
-            .map_err(store_external_error)?
-            .map(|metadata| metadata.len());
+        let storage_size_bytes = match self.db_path.as_deref() {
+            None => None,
+            Some(path) => {
+                let main = std::fs::metadata(path).map_err(store_external_error)?.len();
+                Some(
+                    main.saturating_add(sidecar_size_bytes(path, "-wal"))
+                        .saturating_add(sidecar_size_bytes(path, "-shm")),
+                )
+            }
+        };
         Ok(MemoryStats {
             total_count: u64::try_from(total_count).map_err(store_external_error)?,
             memories_per_namespace,
@@ -1115,6 +1203,7 @@ END)",
         )?)
         .map_err(store_external_error)?;
         let mut namespace_evictions = Vec::new();
+        let mut evicted = Vec::new();
         {
             let mut statement = transaction.prepare(
                 "SELECT namespace, count(*) - ?1 AS excess
@@ -1130,25 +1219,29 @@ ORDER BY namespace ASC",
                 .collect::<Result<Vec<_>, _>>()?;
             drop(statement);
             let mut eviction_statement = transaction.prepare(
-                "SELECT relevance_score FROM memories
+                "SELECT id, relevance_score FROM memories
 WHERE namespace = ?1
 ORDER BY relevance_score ASC, last_accessed_at ASC, created_at ASC, id ASC
 LIMIT ?2",
             )?;
-            let mut delete_statement = transaction.prepare(
-                "DELETE FROM memories WHERE id IN (
-SELECT id FROM memories
-WHERE namespace = ?1
-ORDER BY relevance_score ASC, last_accessed_at ASC, created_at ASC, id ASC
-LIMIT ?2
-)",
-            )?;
+            let mut delete_statement =
+                transaction.prepare("DELETE FROM memories WHERE id = ?1")?;
             for (namespace, excess) in over_cap {
-                let lowest_evicted_score =
-                    eviction_statement.query_row(params![namespace, excess], |row| row.get(0))?;
-                let evicted_count =
-                    u64::try_from(delete_statement.execute(params![namespace, excess])?)
-                        .map_err(store_external_error)?;
+                let rows = eviction_statement
+                    .query_map(params![namespace, excess], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let Some(&(_, lowest_evicted_score)) = rows.first() else {
+                    continue;
+                };
+                let mut evicted_count = 0_u64;
+                for (id, _) in rows {
+                    if delete_statement.execute([&id])? != 0 {
+                        evicted_count = evicted_count.saturating_add(1);
+                        push_evicted(&mut evicted, &id, &namespace);
+                    }
+                }
                 namespace_evictions.push(NamespaceEviction {
                     namespace,
                     evicted_count,
@@ -1182,6 +1275,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             evicted_count,
             vector_retry_pending_count,
             namespace_evictions,
+            evicted,
         })
     }
 
@@ -1253,7 +1347,8 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             vector_retry_count INTEGER NOT NULL DEFAULT 0 CHECK(vector_retry_count >= 0),
             vector_last_attempt_at INTEGER,
             vector_next_retry_at INTEGER,
-            vector_last_error TEXT
+            vector_last_error TEXT,
+            content_hash TEXT
         );
         CREATE TABLE IF NOT EXISTS memory_metadata (
             key TEXT PRIMARY KEY,
@@ -1264,9 +1359,21 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             context_kind TEXT NOT NULL CHECK(context_kind IN ('project', 'agent', 'user')),
             display_name TEXT CHECK(display_name IS NULL OR length(display_name) BETWEEN 1 AND 64),
             client_name TEXT CHECK(client_name IS NULL OR length(client_name) BETWEEN 1 AND 64)
+        );
+        CREATE TABLE IF NOT EXISTS memory_namespace_generations (
+            namespace TEXT PRIMARY KEY,
+            generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0)
+        );
+        CREATE TABLE IF NOT EXISTS memory_vector_pending_deletes (
+            id TEXT PRIMARY KEY,
+            namespace TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at INTEGER NOT NULL,
+            last_error TEXT
         );",
         )?;
         Self::migrate_schema(&transaction)?;
+        Self::backfill_content_hashes(&transaction)?;
         transaction.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                 content, content='memories', content_rowid='rowid'
@@ -1294,6 +1401,8 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type, id);
             CREATE INDEX IF NOT EXISTS idx_memories_vector_retry
                 ON memories(vector_index_status, vector_next_retry_at, id);
+            CREATE INDEX IF NOT EXISTS idx_memories_namespace_content_hash
+                ON memories(namespace, content_hash);
             INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');",
         )?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1310,10 +1419,34 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         ("vector_last_error", "ALTER TABLE memories ADD COLUMN vector_last_error TEXT"),
         ("updated_at", "ALTER TABLE memories ADD COLUMN updated_at INTEGER"),
         ("superseded_by", "ALTER TABLE memories ADD COLUMN superseded_by TEXT"),
+        ("content_hash", "ALTER TABLE memories ADD COLUMN content_hash TEXT"),
     ] {
             Self::add_column_if_missing(conn, column_name, alter_sql)?;
         }
         Ok(())
+    }
+
+    /// Fill `content_hash` for rows written before schema v5, in batches so
+    /// memory use stays bounded on large stores. A no-op once every row has
+    /// a hash.
+    fn backfill_content_hashes(conn: &Connection) -> Result<(), MemoryError> {
+        let mut select = conn.prepare(
+            "SELECT rowid, content FROM memories WHERE content_hash IS NULL LIMIT ?1",
+        )?;
+        let mut update = conn.prepare("UPDATE memories SET content_hash = ?2 WHERE rowid = ?1")?;
+        loop {
+            let batch = select
+                .query_map([CONTENT_HASH_BACKFILL_BATCH], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if batch.is_empty() {
+                return Ok(());
+            }
+            for (rowid, content) in batch {
+                update.execute(params![rowid, content_hash(&content)])?;
+            }
+        }
     }
 
     fn add_column_if_missing(
@@ -1371,13 +1504,161 @@ fn normalize_fts_rank(raw_rank: f64) -> f64 {
     positive_rank / (positive_rank + 1.0e-6)
 }
 
+/// Lowercase hex SHA-256 of the trimmed content, stored as `content_hash`.
+pub(crate) fn content_hash(content: &str) -> String {
+    use std::fmt::Write;
+
+    let digest = Sha256::digest(content.trim().as_bytes());
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut hash, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hash
+}
+
+fn find_duplicate_in(
+    conn: &Connection,
+    namespace: &str,
+    content: &str,
+) -> Result<Option<MemoryEntry>, MemoryError> {
+    let needle = content.trim();
+    let mut statement = conn.prepare_cached(FIND_DUPLICATE_SQL)?;
+    let mut rows = statement.query(params![namespace, content_hash(content)])?;
+    while let Some(row) = rows.next()? {
+        let entry = memory_entry_from_row(row)?;
+        if entry.content.trim() == needle {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
+}
+
+fn namespace_generation_in(conn: &Connection, namespace: &str) -> Result<u64, MemoryError> {
+    let generation = conn
+        .query_row(
+            "SELECT generation FROM memory_namespace_generations WHERE namespace = ?1",
+            [namespace],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    generation.map_or(Ok(0), |generation| {
+        u64::try_from(generation).map_err(store_external_error)
+    })
+}
+
+fn bump_generation(transaction: &Transaction<'_>, namespace: &str) -> Result<(), MemoryError> {
+    transaction.execute(
+        "INSERT INTO memory_namespace_generations(namespace, generation) VALUES (?1, 1)
+         ON CONFLICT(namespace) DO UPDATE SET generation = generation + 1",
+        [namespace],
+    )?;
+    Ok(())
+}
+
+fn insert_entry(transaction: &Transaction<'_>, entry: &MemoryEntry) -> Result<(), MemoryError> {
+    transaction.execute(
+        "INSERT INTO memories (
+            id, namespace, content, memory_type, relevance_score,
+            created_at, last_accessed_at, access_count, source_request_id,
+            updated_at, superseded_by, content_hash
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            entry.id.to_string(),
+            entry.namespace,
+            entry.content,
+            memory_type_as_str(entry.memory_type),
+            entry.relevance_score,
+            entry.created_at.timestamp(),
+            entry.last_accessed_at.timestamp(),
+            i64::try_from(entry.access_count).map_err(store_external_error)?,
+            entry.source_request_id.map(|id| id.to_string()),
+            entry.updated_at.map(|timestamp| timestamp.timestamp()),
+            entry.superseded_by.map(|id| id.to_string()),
+            content_hash(&entry.content),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Delete the lowest-ranked rows of `namespace` beyond `cap` and return them.
+fn evict_over_capacity(
+    transaction: &Transaction<'_>,
+    namespace: &str,
+    cap: i64,
+) -> Result<Vec<EvictedEntry>, MemoryError> {
+    let ids = {
+        let mut statement = transaction.prepare(
+            "SELECT id FROM memories
+             WHERE namespace = ?1
+             ORDER BY relevance_score ASC, last_accessed_at ASC,
+                      created_at ASC, id ASC
+             LIMIT CASE
+                WHEN (SELECT count(*) FROM memories WHERE namespace = ?1) > ?2
+                THEN (SELECT count(*) FROM memories WHERE namespace = ?1) - ?2
+                ELSE 0
+             END",
+        )?;
+        let ids = statement
+            .query_map(params![namespace, cap], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        ids
+    };
+    let mut evicted = Vec::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(evicted);
+    }
+    let mut delete = transaction.prepare("DELETE FROM memories WHERE id = ?1")?;
+    for id in ids {
+        if delete.execute([&id])? != 0 {
+            push_evicted(&mut evicted, &id, namespace);
+        }
+    }
+    Ok(evicted)
+}
+
+/// Record an evicted row. A stored id that is not a UUID cannot have a
+/// vector point, so it is deleted without being reported.
+fn push_evicted(evicted: &mut Vec<EvictedEntry>, id: &str, namespace: &str) {
+    if let Ok(id) = Uuid::parse_str(id) {
+        evicted.push(EvictedEntry {
+            id,
+            namespace: namespace.to_owned(),
+        });
+    }
+}
+
+/// Size of the `-wal` or `-shm` sidecar of `db_path`; `0` when it is absent
+/// or unreadable, so statistics never fail on a sidecar.
+fn sidecar_size_bytes(db_path: &Path, suffix: &str) -> u64 {
+    let mut sidecar = db_path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    match std::fs::metadata(&sidecar) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            tracing::debug!(
+                sidecar = suffix,
+                error_kind = ?error.kind(),
+                "memory store sidecar size unavailable; counting 0 bytes"
+            );
+            0
+        }
+    }
+}
+
 fn validate_content(content: &str) -> Result<(), MemoryError> {
     let length = content.chars().count();
-    if length < 5 {
-        return Err(MemoryError::ContentTooShort { length, min: 5 });
+    if length < MIN_MEMORY_CHARS {
+        return Err(MemoryError::ContentTooShort {
+            length,
+            min: MIN_MEMORY_CHARS,
+        });
     }
-    if length > 4_096 {
-        return Err(MemoryError::ContentTooLong { length, max: 4_096 });
+    if length > MAX_MEMORY_CHARS {
+        return Err(MemoryError::ContentTooLong {
+            length,
+            max: MAX_MEMORY_CHARS,
+        });
     }
     Ok(())
 }
@@ -1428,7 +1709,7 @@ fn memory_entry_from_row(row: &Row<'_>) -> rusqlite::Result<MemoryEntry> {
         last_accessed_at: timestamp_from_db(row.get(6)?, 6)?,
         access_count: checked_db_u64(row.get(7)?, 7)?,
         source_request_id,
-        updated_at: row.get(9)?,
+        updated_at: optional_timestamp_from_db(row.get(9)?, 9)?,
         superseded_by,
     })
 }
@@ -1593,6 +1874,111 @@ mod tests {
             .query_map([object_type], |row| row.get(0))
             .unwrap()
             .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// `(id, content_hash)` of every row, ordered by id.
+    fn stored_hashes(store: &MemoryStore) -> Vec<(String, Option<String>)> {
+        let conn = store.connection().unwrap();
+        let mut statement = conn
+            .prepare("SELECT id, content_hash FROM memories ORDER BY id ASC")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn store_from_connection(conn: Connection) -> MemoryStore {
+        MemoryStore {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path: None,
+            metrics: Arc::new(MemoryMetrics::new()),
+        }
+    }
+
+    fn checked(cap: usize, expected_generation: Option<u64>, skip_duplicates: bool) -> StoreOptions {
+        StoreOptions {
+            max_memories_per_namespace: cap,
+            expected_generation,
+            skip_duplicates,
+        }
+    }
+
+    fn new_entry(namespace: &str, content: &str) -> NewMemoryEntry {
+        NewMemoryEntry {
+            namespace: namespace.to_owned(),
+            content: content.to_owned(),
+            memory_type: MemoryType::Fact,
+            source_request_id: None,
+        }
+    }
+
+    /// A v4 database: the tables and columns `initialize_schema` created
+    /// before v5, with the FTS table, its insert trigger and two indexes.
+    const V4_SCHEMA_FIXTURE: &str = "CREATE TABLE memories (
+            id TEXT PRIMARY KEY,
+            namespace TEXT NOT NULL CHECK(length(namespace) BETWEEN 1 AND 256),
+            content TEXT NOT NULL CHECK(length(content) BETWEEN 1 AND 4096),
+            memory_type TEXT NOT NULL
+            CHECK(memory_type IN ('preference', 'fact', 'context', 'decision')),
+            relevance_score REAL NOT NULL DEFAULT 1.0
+            CHECK(relevance_score >= 0.0 AND relevance_score <= 1.0),
+            created_at INTEGER NOT NULL,
+            last_accessed_at INTEGER NOT NULL,
+            access_count INTEGER NOT NULL DEFAULT 0 CHECK(access_count >= 0),
+            source_request_id TEXT,
+            updated_at INTEGER,
+            superseded_by TEXT,
+            vector_index_status TEXT NOT NULL DEFAULT 'not_configured'
+            CHECK(vector_index_status IN ('not_configured', 'pending', 'indexed', 'retry')),
+            vector_retry_count INTEGER NOT NULL DEFAULT 0 CHECK(vector_retry_count >= 0),
+            vector_last_attempt_at INTEGER,
+            vector_next_retry_at INTEGER,
+            vector_last_error TEXT
+        );
+        CREATE TABLE memory_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE memory_namespaces (
+            namespace TEXT PRIMARY KEY,
+            context_kind TEXT NOT NULL CHECK(context_kind IN ('project', 'agent', 'user')),
+            display_name TEXT CHECK(display_name IS NULL OR length(display_name) BETWEEN 1 AND 64),
+            client_name TEXT CHECK(client_name IS NULL OR length(client_name) BETWEEN 1 AND 64)
+        );
+        CREATE VIRTUAL TABLE memories_fts USING fts5(
+            content, content='memories', content_rowid='rowid'
+        );
+        CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+            INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+        END;
+        CREATE INDEX idx_memories_namespace ON memories(namespace);
+        CREATE INDEX idx_memories_namespace_score
+            ON memories(namespace, relevance_score DESC, id);
+        INSERT INTO memories (
+            id, namespace, content, memory_type, relevance_score,
+            created_at, last_accessed_at, access_count, source_request_id,
+            updated_at, superseded_by
+        ) VALUES
+            ('00000000-0000-0000-0000-000000000001', 'user::v4',
+             'active legacy wording', 'fact', 1.0, 1700000000, 1700000000, 0, NULL,
+             1700000500, NULL),
+            ('00000000-0000-0000-0000-000000000002', 'user::v4',
+             '  superseded legacy wording  ', 'fact', 0.5, 1700000001, 1700000001, 2, NULL,
+             NULL, '00000000-0000-0000-0000-000000000001'),
+            ('00000000-0000-0000-0000-000000000003', 'user::v4::project::abc',
+             'project legacy wording', 'decision', 0.7, 1700000002, 1700000002, 0, NULL,
+             NULL, NULL);
+        PRAGMA user_version = 4;";
+
+    fn fts_count(store: &MemoryStore, query: &str) -> i64 {
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH ?1",
+                [query],
+                |row| row.get(0),
+            )
             .unwrap()
     }
 
@@ -1794,6 +2180,13 @@ mod tests {
                 namespace: "user::one".to_string(),
                 evicted_count: 1,
                 lowest_evicted_score: 0.51,
+            }]
+        );
+        assert_eq!(
+            result.evicted,
+            vec![EvictedEntry {
+                id: Uuid::from_u128(3),
+                namespace: "user::one".to_string(),
             }]
         );
         assert_eq!(store.get_entry_by_id(Uuid::from_u128(3)).unwrap(), None);
@@ -2110,13 +2503,17 @@ fn fts_trigger_reindexes_on_content_edit() {
 }
 
 #[test]
-fn fresh_database_is_at_schema_v4() {
+fn fresh_database_is_at_schema_v5() {
     let store = in_memory_store();
+    let tables = schema_objects(&store, "table");
+    assert!(tables.contains("memory_namespace_generations"));
+    assert!(tables.contains("memory_vector_pending_deletes"));
+    assert!(schema_objects(&store, "index").contains("idx_memories_namespace_content_hash"));
     let conn = store.connection().unwrap();
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     let mut columns = conn
         .prepare("PRAGMA table_info(memories)")
@@ -2128,6 +2525,7 @@ fn fresh_database_is_at_schema_v4() {
     columns.sort_unstable();
     assert!(columns.contains(&"updated_at".to_string()));
     assert!(columns.contains(&"superseded_by".to_string()));
+    assert!(columns.contains(&"content_hash".to_string()));
     let trigger_sql: String = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'memories_au'",
@@ -2139,7 +2537,7 @@ fn fresh_database_is_at_schema_v4() {
 }
 
 #[test]
-fn migrates_v3_schema_to_v4_preserving_rows() {
+fn migrates_v3_schema_to_v5_preserving_rows() {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE memories (
@@ -2184,6 +2582,20 @@ fn migrates_v3_schema_to_v4_preserving_rows() {
     assert_eq!(migrated.content, "legacy searchable content");
     assert_eq!(migrated.updated_at, None);
     assert_eq!(migrated.superseded_by, None);
+    assert_eq!(
+        stored_hashes(&store),
+        vec![(
+            "00000000-0000-0000-0000-000000000001".to_owned(),
+            Some(content_hash("legacy searchable content"))
+        )]
+    );
+    assert_eq!(
+        store
+            .find_duplicate("user::v3", "legacy searchable content")
+            .unwrap()
+            .map(|entry| entry.id),
+        Some(migrated.id)
+    );
     assert_eq!(
         store
             .connection()
@@ -2471,7 +2883,7 @@ fn update_entry_round_trips_and_reindexes_fts() {
     assert_eq!(updated.namespace, saved.namespace);
     assert_eq!(updated.created_at, saved.created_at);
     let updated_at = updated.updated_at.expect("edit must stamp updated_at");
-    assert!(updated_at >= saved.created_at.timestamp());
+    assert!(updated_at >= saved.created_at);
 
     let reloaded = store.get_entry_by_id(saved.id).unwrap().unwrap();
     assert_eq!(reloaded, updated);
@@ -2548,7 +2960,7 @@ fn mark_superseded_is_transactional_counts_and_idempotent() {
 }
 
 #[test]
-fn find_duplicate_ignores_superseded_rows() {
+fn find_duplicate_includes_superseded_rows() {
     let store = in_memory_store();
     let original = store
         .store_entry(entry(1, "user::dup", "duplicate phrasing target"), None)
@@ -2563,10 +2975,12 @@ fn find_duplicate_ignores_superseded_rows() {
         Some(original.clone())
     );
     store.mark_superseded(&[original.id], replacement.id).unwrap();
-    assert_eq!(
-        store.find_duplicate("user::dup", "duplicate phrasing target").unwrap(),
-        None
-    );
+    let found = store
+        .find_duplicate("user::dup", "duplicate phrasing target")
+        .unwrap()
+        .expect("superseded content must still count as a duplicate");
+    assert_eq!(found.id, original.id);
+    assert_eq!(found.superseded_by, Some(replacement.id));
 }
 
 #[test]
@@ -2820,5 +3234,560 @@ fn export_all_returns_every_entry_with_annotations() {
     assert!(exported
         .iter()
         .all(|entry| entry.superseded_by.is_none() || entry.id == first.id));
+}
+
+#[test]
+fn migrates_v4_schema_to_v5_preserving_rows_and_backfilling_hashes() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(V4_SCHEMA_FIXTURE).unwrap();
+    MemoryStore::verify_fts5(&conn).unwrap();
+    MemoryStore::initialize_schema(&mut conn).unwrap();
+    let store = store_from_connection(conn);
+
+    assert_eq!(
+        store
+            .connection()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    let active_id = Uuid::from_u128(1);
+    let active = store.get_entry_by_id(active_id).unwrap().unwrap();
+    assert_eq!(active.content, "active legacy wording");
+    assert_eq!(active.updated_at, Some(at(1_700_000_500)));
+    let superseded = store.get_entry_by_id(Uuid::from_u128(2)).unwrap().unwrap();
+    assert_eq!(superseded.content, "  superseded legacy wording  ");
+    assert_eq!(superseded.superseded_by, Some(active_id));
+    assert_eq!(superseded.access_count, 2);
+    let project = store.get_entry_by_id(Uuid::from_u128(3)).unwrap().unwrap();
+    assert_eq!(project.memory_type, MemoryType::Decision);
+
+    assert_eq!(
+        stored_hashes(&store),
+        vec![
+            (
+                Uuid::from_u128(1).to_string(),
+                Some(content_hash("active legacy wording"))
+            ),
+            (
+                Uuid::from_u128(2).to_string(),
+                Some(content_hash("superseded legacy wording"))
+            ),
+            (
+                Uuid::from_u128(3).to_string(),
+                Some(content_hash("project legacy wording"))
+            ),
+        ],
+        "backfill hashes the trimmed content of every row"
+    );
+    assert_eq!(fts_count(&store, "legacy"), 3);
+    assert_eq!(fts_count(&store, "superseded"), 1);
+    assert_eq!(
+        store
+            .find_duplicate("user::v4", "superseded legacy wording")
+            .unwrap()
+            .map(|entry| entry.id),
+        Some(Uuid::from_u128(2)),
+        "migrated superseded rows are found by the indexed lookup"
+    );
+    assert_eq!(store.namespace_generation("user::v4").unwrap(), 0);
+    let tables = schema_objects(&store, "table");
+    assert!(tables.contains("memory_namespace_generations"));
+    assert!(tables.contains("memory_vector_pending_deletes"));
+}
+
+#[test]
+fn rerunning_initialize_schema_is_a_no_op() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(V4_SCHEMA_FIXTURE).unwrap();
+    MemoryStore::initialize_schema(&mut conn).unwrap();
+    let store = store_from_connection(conn);
+    store
+        .store_entry(entry(9, "user::v4", "fresh post migration content"), None)
+        .unwrap();
+    store.delete_entry(Uuid::from_u128(3)).unwrap();
+    let snapshot = |store: &MemoryStore| {
+        let conn = store.connection().unwrap();
+        let mut statement = conn
+            .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+            .unwrap();
+        let objects = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let generations = conn
+            .query_row(
+                "SELECT group_concat(namespace || '=' || generation, ',')
+                 FROM memory_namespace_generations",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap();
+        drop(statement);
+        drop(conn);
+        (objects, stored_hashes(store), generations, fts_count(store, "wording"))
+    };
+    let before = snapshot(&store);
+
+    MemoryStore::initialize_schema(&mut store.connection().unwrap()).unwrap();
+
+    assert_eq!(snapshot(&store), before);
+    assert_eq!(
+        store
+            .connection()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+}
+
+#[test]
+fn duplicate_lookup_query_plan_uses_content_hash_index() {
+    let store = in_memory_store();
+    for id in 1..=20 {
+        store
+            .store_entry(entry(id, "user::plan", &format!("query plan content {id}")), None)
+            .unwrap();
+    }
+    let conn = store.connection().unwrap();
+    let mut statement = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {FIND_DUPLICATE_SQL}"))
+        .unwrap();
+    let details = statement
+        .query_map(params!["user::plan", content_hash("query plan content 3")], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.contains("idx_memories_namespace_content_hash")),
+        "duplicate lookup must use the content hash index; plan: {details:?}"
+    );
+}
+
+#[test]
+fn hash_lookup_confirms_trimmed_content() {
+    let store = in_memory_store();
+    let saved = store
+        .store_entry(entry(1, "user::hash", "  hashed lookup content \n"), None)
+        .unwrap();
+    assert_eq!(content_hash("hashed lookup content"), content_hash(" hashed lookup content\t"));
+    assert_eq!(content_hash("abc").len(), 64);
+    assert!(content_hash("abc").chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert_eq!(
+        store.find_duplicate("user::hash", "hashed lookup content").unwrap(),
+        Some(saved)
+    );
+    // A row whose stored hash matches but whose content differs is not a duplicate.
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE memories SET content_hash = ?1 WHERE id = ?2",
+            params![content_hash("other content entirely"), Uuid::from_u128(1).to_string()],
+        )
+        .unwrap();
+    assert_eq!(
+        store.find_duplicate("user::hash", "other content entirely").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn every_write_path_sets_content_hash() {
+    let store = in_memory_store();
+    let first = store
+        .store_entry(entry(1, "user::writes", "first written content"), None)
+        .unwrap();
+    let second = store
+        .store_entry(entry(2, "user::writes", "second written content"), None)
+        .unwrap();
+    store
+        .update_entry(first.id, "first edited content here", "fact")
+        .unwrap()
+        .unwrap();
+    let merged = store
+        .create_merged_entry_with_supersession(
+            "user::writes",
+            "merged written content",
+            MemoryType::Fact,
+            &[second.id],
+        )
+        .unwrap();
+    let hashes = stored_hashes(&store)
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        hashes[&first.id.to_string()],
+        Some(content_hash("first edited content here"))
+    );
+    assert_eq!(
+        hashes[&second.id.to_string()],
+        Some(content_hash("second written content"))
+    );
+    assert_eq!(
+        hashes[&merged.id.to_string()],
+        Some(content_hash("merged written content"))
+    );
+}
+
+#[test]
+fn concurrent_checked_inserts_store_exactly_one_row() {
+    let temp = tempdir().unwrap();
+    let store = MemoryStore::new(&temp.path().join("memory.db")).unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles = (0..8)
+        .map(|_| {
+            let store = store.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                store
+                    .store_entry_checked(
+                        new_entry("user::race", "racing duplicate content"),
+                        checked(100, None, true),
+                    )
+                    .unwrap()
+            })
+        })
+        .collect::<Vec<_>>();
+    let outcomes = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect::<Vec<_>>();
+    let stored = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            StoreOutcome::Stored { entry, .. } => Some(entry.id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(stored.len(), 1, "exactly one insert wins: {outcomes:?}");
+    assert!(outcomes.iter().all(|outcome| match outcome {
+        StoreOutcome::Stored { .. } => true,
+        StoreOutcome::Duplicate { existing_id } => *existing_id == stored[0],
+        StoreOutcome::StaleGeneration => false,
+    }));
+    assert_eq!(store.namespace_count("user::race").unwrap(), 1);
+}
+
+#[test]
+fn checked_insert_reports_superseded_content_as_duplicate() {
+    let store = in_memory_store();
+    let original = store
+        .store_entry(entry(1, "user::checked", "merged away wording"), None)
+        .unwrap();
+    let replacement = store
+        .store_entry(entry(2, "user::checked", "replacement wording here"), None)
+        .unwrap();
+    store.mark_superseded(&[original.id], replacement.id).unwrap();
+
+    assert_eq!(
+        store
+            .store_entry_checked(
+                new_entry("user::checked", "\tmerged away wording "),
+                checked(100, None, true)
+            )
+            .unwrap(),
+        StoreOutcome::Duplicate {
+            existing_id: original.id
+        }
+    );
+    assert_eq!(store.namespace_count("user::checked").unwrap(), 2);
+    // Another namespace is not a duplicate.
+    assert!(matches!(
+        store
+            .store_entry_checked(
+                new_entry("user::elsewhere", "merged away wording"),
+                checked(100, None, true)
+            )
+            .unwrap(),
+        StoreOutcome::Stored { .. }
+    ));
+    // Without skip_duplicates the insert proceeds.
+    assert!(matches!(
+        store
+            .store_entry_checked(
+                new_entry("user::checked", "merged away wording"),
+                checked(100, None, false)
+            )
+            .unwrap(),
+        StoreOutcome::Stored { .. }
+    ));
+    assert_eq!(store.namespace_count("user::checked").unwrap(), 3);
+}
+
+#[test]
+fn lifecycle_operations_bump_namespace_generation() {
+    let store = in_memory_store();
+    let generation = |namespace: &str| store.namespace_generation(namespace).unwrap();
+    let first = store
+        .store_entry(entry(1, "user::gen", "first generation content"), None)
+        .unwrap();
+    let second = store
+        .store_entry(entry(2, "user::gen", "second generation content"), None)
+        .unwrap();
+    let third = store
+        .store_entry(entry(3, "user::gen", "third generation content"), None)
+        .unwrap();
+    let fourth = store
+        .store_entry(entry(4, "user::gen", "fourth generation content"), None)
+        .unwrap();
+    store
+        .store_entry(entry(5, "user::other", "untouched namespace content"), None)
+        .unwrap();
+    assert_eq!(generation("user::gen"), 0, "inserts are not lifecycle changes");
+
+    store
+        .update_entry(first.id, "first edited generation content", "fact")
+        .unwrap()
+        .unwrap();
+    assert_eq!(generation("user::gen"), 1, "edit");
+    assert_eq!(
+        store
+            .update_entry(Uuid::from_u128(99), "missing entry content", "fact")
+            .unwrap(),
+        None
+    );
+    assert_eq!(generation("user::gen"), 1, "edit of a missing id changes nothing");
+
+    assert_eq!(store.mark_superseded(&[second.id], first.id).unwrap(), 1);
+    assert_eq!(generation("user::gen"), 2, "supersede");
+    assert_eq!(store.mark_superseded(&[second.id], first.id).unwrap(), 0);
+    assert_eq!(generation("user::gen"), 2, "re-marking changes nothing");
+
+    store
+        .create_merged_entry_with_supersession(
+            "user::gen",
+            "merged generation content",
+            MemoryType::Fact,
+            &[third.id],
+        )
+        .unwrap();
+    assert_eq!(generation("user::gen"), 3, "merge");
+    assert!(store
+        .create_merged_entry_with_supersession(
+            "user::gen",
+            "rejected merge content",
+            MemoryType::Fact,
+            &[third.id],
+        )
+        .is_err());
+    assert_eq!(generation("user::gen"), 3, "a rolled-back merge changes nothing");
+
+    assert!(store.delete_entry(fourth.id).unwrap());
+    assert_eq!(generation("user::gen"), 4, "delete");
+    assert!(!store.delete_entry(fourth.id).unwrap());
+    assert_eq!(generation("user::gen"), 4, "deleting a missing id changes nothing");
+
+    store.delete_namespace("user::gen").unwrap();
+    assert_eq!(generation("user::gen"), 5, "clear");
+    store.delete_namespace("user::gen").unwrap();
+    assert_eq!(generation("user::gen"), 6, "clearing an empty namespace still bumps");
+
+    assert_eq!(generation("user::other"), 0);
+    assert_eq!(generation("user::never-seen"), 0);
+}
+
+#[test]
+fn stale_expected_generation_stores_nothing() {
+    let store = in_memory_store();
+    let existing = store
+        .store_entry(entry(1, "user::stale", "about to be deleted"), None)
+        .unwrap();
+    let captured = store.namespace_generation("user::stale").unwrap();
+    store.delete_entry(existing.id).unwrap();
+
+    assert_eq!(
+        store
+            .store_entry_checked(
+                new_entry("user::stale", "candidate from an older request"),
+                checked(100, Some(captured), true)
+            )
+            .unwrap(),
+        StoreOutcome::StaleGeneration
+    );
+    assert_eq!(store.namespace_count("user::stale").unwrap(), 0);
+
+    let current = store.namespace_generation("user::stale").unwrap();
+    assert!(matches!(
+        store
+            .store_entry_checked(
+                new_entry("user::stale", "candidate from a newer request"),
+                checked(100, Some(current), true)
+            )
+            .unwrap(),
+        StoreOutcome::Stored { .. }
+    ));
+    assert_eq!(store.namespace_count("user::stale").unwrap(), 1);
+}
+
+#[test]
+fn checked_insert_returns_capacity_evictions() {
+    let store = in_memory_store();
+    for (id, score) in [(1_u128, 0.9), (2, 0.2), (3, 0.6)] {
+        let mut saved = entry(id, "user::cap", &format!("capacity content {id}"));
+        saved.relevance_score = score;
+        store.store_entry(saved, Some(10)).unwrap();
+    }
+    let StoreOutcome::Stored { entry: stored, evicted } = store
+        .store_entry_checked(new_entry("user::cap", "newest capacity content"), checked(2, None, false))
+        .unwrap()
+    else {
+        panic!("insert must succeed");
+    };
+    assert_eq!(
+        evicted,
+        vec![
+            EvictedEntry {
+                id: Uuid::from_u128(2),
+                namespace: "user::cap".to_owned()
+            },
+            EvictedEntry {
+                id: Uuid::from_u128(3),
+                namespace: "user::cap".to_owned()
+            },
+        ],
+        "lowest relevance first"
+    );
+    assert_eq!(store.namespace_count("user::cap").unwrap(), 2);
+    assert!(store.get_entry_by_id(stored.id).unwrap().is_some());
+    assert!(store.get_entry_by_id(Uuid::from_u128(1)).unwrap().is_some());
+
+    let StoreOutcome::Stored { evicted, .. } = store
+        .store_entry_checked(new_entry("user::roomy", "plenty of room here"), checked(2, None, false))
+        .unwrap()
+    else {
+        panic!("insert must succeed");
+    };
+    assert!(evicted.is_empty());
+    assert!(matches!(
+        store.store_entry_checked(new_entry("user::cap", "zero capacity content"), checked(0, None, false)),
+        Err(MemoryError::Config(_))
+    ));
+}
+
+#[test]
+fn storage_size_includes_wal_and_shm_sidecars() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("memory.db");
+    let store = MemoryStore::new(&path).unwrap();
+    for id in 1..=20 {
+        store
+            .store_entry(entry(id, "user::wal", &format!("write ahead log content {id}")), None)
+            .unwrap();
+    }
+    let sidecar = |suffix: &str| {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        PathBuf::from(sidecar)
+    };
+    let size_or_zero = |path: &Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let main = std::fs::metadata(&path).unwrap().len();
+    let wal = std::fs::metadata(sidecar("-wal")).unwrap().len();
+    assert!(wal > 0, "uncheckpointed writes must leave WAL frames");
+    let shm = size_or_zero(&sidecar("-shm"));
+    let reported = store.stats().unwrap().storage_size_bytes.unwrap();
+    assert!(reported >= main + wal);
+    assert_eq!(reported, main + wal + shm);
+
+    // Leaving WAL mode checkpoints the log; whatever sidecars remain are
+    // counted and missing ones count 0 without an error.
+    store
+        .connection()
+        .unwrap()
+        .pragma_update(None, "journal_mode", "DELETE")
+        .unwrap();
+    let reported = store.stats().unwrap().storage_size_bytes.unwrap();
+    assert_eq!(
+        reported,
+        size_or_zero(&path) + size_or_zero(&sidecar("-wal")) + size_or_zero(&sidecar("-shm"))
+    );
+    assert_eq!(sidecar_size_bytes(&temp.path().join("absent.db"), "-wal"), 0);
+    assert_eq!(sidecar_size_bytes(&temp.path().join("absent.db"), "-shm"), 0);
+    assert_eq!(in_memory_store().stats().unwrap().storage_size_bytes, None);
+}
+
+/// Wall-clock comparison of the indexed duplicate lookup with the pre-v5
+/// namespace scan over 100k rows. Run with
+/// `cargo test -p ai-gateway --lib duplicate_lookup_timing_100k -- --ignored --nocapture`.
+#[test]
+#[ignore = "wall-clock benchmark; run with --ignored --nocapture"]
+fn duplicate_lookup_timing_100k() {
+    const ROWS: u128 = 100_000;
+    const LOOKUPS: u128 = 200;
+    let store = in_memory_store();
+    {
+        let mut conn = store.connection().unwrap();
+        let transaction = conn.transaction().unwrap();
+        for id in 1..=ROWS {
+            insert_entry(
+                &transaction,
+                &entry(id, "user::bench", &format!("benchmark memory content number {id}")),
+            )
+            .unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+    let hits = (0..LOOKUPS)
+        .map(|index| format!("benchmark memory content number {}", 1 + index * (ROWS / LOOKUPS)))
+        .collect::<Vec<_>>();
+    let misses = (0..LOOKUPS)
+        .map(|index| format!("candidate that was never stored {index}"))
+        .collect::<Vec<_>>();
+
+    let started = std::time::Instant::now();
+    for probe in &hits {
+        assert!(store.find_duplicate("user::bench", probe).unwrap().is_some());
+    }
+    let indexed_hit = started.elapsed() / LOOKUPS as u32;
+    let started = std::time::Instant::now();
+    for probe in &misses {
+        assert!(store.find_duplicate("user::bench", probe).unwrap().is_none());
+    }
+    let indexed_miss = started.elapsed() / LOOKUPS as u32;
+
+    // The pre-v5 lookup: every active row of the namespace, compared in Rust.
+    // A miss (the usual case for a new candidate) reads the whole namespace.
+    const SCANS: u32 = 10;
+    let started = std::time::Instant::now();
+    {
+        let conn = store.connection().unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT id, namespace, content, memory_type, relevance_score,
+                 created_at, last_accessed_at, access_count, source_request_id,
+                 updated_at, superseded_by
+                 FROM memories WHERE namespace = ?1 AND superseded_by IS NULL
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .unwrap();
+        for probe in misses.iter().take(SCANS as usize) {
+            let mut rows = statement.query(["user::bench"]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                assert_ne!(memory_entry_from_row(row).unwrap().content.trim(), probe.trim());
+            }
+        }
+    }
+    let scan_miss = started.elapsed() / SCANS;
+    println!(
+        "duplicate lookup over {ROWS} rows in one namespace: indexed hit {indexed_hit:?}, \
+         indexed miss {indexed_miss:?} (avg of {LOOKUPS}); namespace scan miss {scan_miss:?} \
+         (avg of {SCANS})"
+    );
+    assert!(indexed_miss < scan_miss);
+    assert!(indexed_hit < scan_miss);
 }
 }

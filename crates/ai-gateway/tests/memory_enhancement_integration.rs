@@ -9,7 +9,7 @@
 //! `include_superseded`; deleting a superseded entry still works and
 //! removes its vector point; the admin DELETE endpoint routes through
 //! `admin_delete` and issues the vector point delete; a v3-shaped
-//! database migrates to v4 with rows and FTS content preserved.
+//! database migrates to v5 with rows and FTS content preserved.
 //! * Req 3 (consolidation): end-to-end merge through a fake extraction
 //!   provider (merged entry created, both sources superseded, counts and
 //!   last-pass metrics correct, vector deletes/index observed); malformed
@@ -452,8 +452,10 @@ async fn admin_edit_updates_content_type_and_reindexes() {
     assert_eq!(updated["content"], "Edited useful content for the entry.");
     assert_eq!(updated["memory_type"], "context");
     assert!(
-        updated["updated_at"].is_i64(),
-        "edit must record updated_at"
+        updated["updated_at"]
+            .as_str()
+            .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok()),
+        "edit must record updated_at as RFC 3339"
     );
 
     // Reindex path: the stale point is deleted (awaited inline by
@@ -638,7 +640,7 @@ async fn admin_delete_endpoint_issues_vector_point_delete() {
 }
 
 #[tokio::test]
-async fn v3_database_migrates_to_v4_preserving_rows() {
+async fn v3_database_migrates_to_v5_preserving_rows() {
     use rusqlite::Connection;
 
     let dir = tempfile::tempdir().expect("create temp dir for v3 database");
@@ -689,13 +691,13 @@ PRAGMA user_version = 3;",
     assert_eq!(migrated.updated_at, None);
     assert_eq!(migrated.superseded_by, None);
 
-    // Schema reached v4 (WAL mode permits a second reader connection while
+    // Schema reached v5 (WAL mode permits a second reader connection while
     // the store keeps its handle open).
     let reader = Connection::open(&db_path).unwrap();
     let version: i64 = reader
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     // The migrated row is searchable through the rebuilt FTS index. The
     // 2023 fixture timestamps decay the recency boost below the retrieval

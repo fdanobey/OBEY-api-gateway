@@ -1037,7 +1037,7 @@ mod tests {
             "/entries",
             Some(entry(
                 "user::secure",
-                "secret sk-abcdefghijklmnopqrstuvwxyz123456",
+                "my api secret sk-abcdefghijklmnopqrstuvwxyz123456",
                 "fact",
             )),
         )
@@ -1098,7 +1098,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(updated["content"], "revised useful fact");
         assert_eq!(updated["memory_type"], "decision");
-        assert!(updated["updated_at"].is_i64());
+        let updated_at = updated["updated_at"]
+            .as_str()
+            .expect("updated_at must be an RFC 3339 string");
+        assert!(chrono::DateTime::parse_from_rfc3339(updated_at).is_ok());
 
         let (status, body) = request(
             app.clone(),
@@ -1689,6 +1692,94 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["type"], "already_superseded");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_content_under_three_words() {
+        let app = routes(system().await);
+        for content in ["Hello", "two words"] {
+            let (status, body) = request(
+                app.clone(),
+                "POST",
+                "/entries",
+                Some(entry("user::create-words", content, "fact")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["type"], "invalid_request");
+            assert_eq!(body["error"]["message"], "content must be at least 3 words");
+        }
+        let (_, page) = request(
+            app,
+            "GET",
+            "/entries?namespace=user%3A%3Acreate-words",
+            None,
+        )
+        .await;
+        assert_eq!(page["total_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_one_word_rows_remain_manageable() {
+        let system = system().await;
+        let legacy = |id: u128, content: &str| crate::memory::MemoryEntry {
+            id: Uuid::from_u128(id),
+            namespace: "user::legacy".to_owned(),
+            content: content.to_owned(),
+            memory_type: MemoryType::Fact,
+            relevance_score: 0.5,
+            created_at: chrono::Utc::now(),
+            last_accessed_at: chrono::Utc::now(),
+            access_count: 0,
+            source_request_id: None,
+            updated_at: None,
+            superseded_by: None,
+        };
+        // Rows written before the word rule still load: the store keeps only
+        // the character bounds.
+        for (id, content) in [(1, "Hello"), (2, "World"), (3, "Kubernetes")] {
+            system
+                .store
+                .store_entry(crate::memory::MemoryEntryInput::Entry(legacy(id, content)), None)
+                .unwrap();
+        }
+        let app = routes(system.clone());
+
+        let (status, page) =
+            request(app.clone(), "GET", "/entries?namespace=user%3A%3Alegacy", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total_count"], 3);
+
+        let (status, edited) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/entries/{}", Uuid::from_u128(1)),
+            Some(json!({"content": "Hello means greeting the team", "memory_type": "fact"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(edited["content"], "Hello means greeting the team");
+
+        let (status, superseded) = request(
+            app.clone(),
+            "POST",
+            &format!("/entries/{}/supersede", Uuid::from_u128(2)),
+            Some(json!({"superseded_by": Uuid::from_u128(1).to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(superseded["entry"]["superseded_by"], Uuid::from_u128(1).to_string());
+
+        let (status, _) = request(
+            app.clone(),
+            "DELETE",
+            &format!("/entries/{}", Uuid::from_u128(3)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(system.store.get_entry_by_id(Uuid::from_u128(3)).unwrap().is_none());
+        assert_eq!(system.store.namespace_generation("user::legacy").unwrap(), 3);
     }
 
     #[tokio::test]

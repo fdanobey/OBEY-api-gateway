@@ -21,9 +21,10 @@ use super::extractor::{
 use super::sensitive::{SensitiveContentScanner, SensitiveScanOptions};
 use super::store::MemoryStore;
 use super::vector::VECTOR_INDEX_TIMEOUT;
+use super::validation::{validate_memory_content, MemoryContentError};
 use super::{
-    spawn_store_task, validate_memory_content_words, MemoryEntry, MemoryError, MemoryType,
-    MemoryVectorTier, MEMORY_EXTRACTION_INTERNAL_TAG,
+    spawn_store_task, MemoryEntry, MemoryError, MemoryType, MemoryVectorTier,
+    MEMORY_EXTRACTION_INTERNAL_TAG,
 };
 
 /// Maximum entries sent to the provider in one consolidation batch.
@@ -734,13 +735,16 @@ async fn validate_merge(
         tracing::warn!("memory consolidation merge mixes namespaces or types");
         return false;
     }
-    if !(5..=4096).contains(&merged_content.chars().count()) {
-        tracing::warn!("memory consolidation merged content has invalid length");
-        return false;
-    }
-    if validate_memory_content_words(merged_content).is_err() {
-        tracing::warn!("memory consolidation merged content is below minimum word count");
-        return false;
+    match validate_memory_content(merged_content) {
+        Ok(()) => {}
+        Err(MemoryContentError::TooFewWords { .. }) => {
+            tracing::warn!("memory consolidation merged content is below minimum word count");
+            return false;
+        }
+        Err(MemoryContentError::TooShort { .. } | MemoryContentError::TooLong { .. }) => {
+            tracing::warn!("memory consolidation merged content has invalid length");
+            return false;
+        }
     }
     let scan = match context
         .scanner

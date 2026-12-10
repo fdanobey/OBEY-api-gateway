@@ -22,13 +22,11 @@ use crate::compression::protection::{ProtectedRange, ProtectionScanner};
 use super::metrics::{MemoryMetrics, StoreMethod};
 use super::sensitive::{SensitiveContentScanner, SensitiveScanOptions};
 use super::store::{MemoryStore, NewMemoryEntry};
+use super::validation::{
+    validate_memory_content, MemoryContentError, MAX_MEMORY_CHARS, MIN_MEMORY_CHARS,
+};
 use super::{MemoryEntry, MemoryError, MemoryType, ResolvedNamespace};
 
-const MIN_MEMORY_CHARS: usize = 5;
-const MAX_MEMORY_CHARS: usize = 4_096;
-/// Minimum whitespace-separated words for a stored memory. Single words and
-/// bare paths carry no reusable meaning on their own.
-const MIN_MEMORY_WORDS: usize = 3;
 pub const MEMORY_EXTRACTION_INTERNAL_TAG: &str = "memory_extraction";
 
 /// Patterns that indicate image or binary content which must never be
@@ -759,25 +757,29 @@ async fn store_candidates(
         let mut below_minimum_word_count = 0u32;
         let mut kept = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            let content = candidate.content.trim();
-            let character_count = content.chars().count();
-            if !(MIN_MEMORY_CHARS..=MAX_MEMORY_CHARS).contains(&character_count) {
-                counts.rejected = counts.rejected.saturating_add(1);
-                tracing::warn!(
-                    character_count,
-                    "discarding memory extraction outside content length limits"
-                );
-                continue;
+            match validate_memory_content(candidate.content.trim()) {
+                Ok(()) => kept.push(candidate),
+                Err(
+                    MemoryContentError::TooShort {
+                        length: character_count,
+                        ..
+                    }
+                    | MemoryContentError::TooLong {
+                        length: character_count,
+                        ..
+                    },
+                ) => {
+                    counts.rejected = counts.rejected.saturating_add(1);
+                    tracing::warn!(
+                        character_count,
+                        "discarding memory extraction outside content length limits"
+                    );
+                }
+                Err(MemoryContentError::TooFewWords { .. }) => {
+                    counts.rejected = counts.rejected.saturating_add(1);
+                    below_minimum_word_count = below_minimum_word_count.saturating_add(1);
+                }
             }
-
-            let word_count = content.split_whitespace().count();
-            if word_count < MIN_MEMORY_WORDS {
-                counts.rejected = counts.rejected.saturating_add(1);
-                below_minimum_word_count = below_minimum_word_count.saturating_add(1);
-                continue;
-            }
-
-            kept.push(candidate);
         }
         if below_minimum_word_count > 0 {
             tracing::warn!(
