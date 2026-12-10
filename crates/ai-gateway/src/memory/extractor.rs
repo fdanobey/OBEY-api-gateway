@@ -129,6 +129,9 @@ pub struct ExtractionCounts {
     pub rejected: u32,
     pub sensitive_rejected: u32,
     pub duplicates_skipped: u32,
+    /// Candidates whose required PII inspection failed (`fail_closed`); the
+    /// rest of that batch was skipped without writing.
+    pub inspection_failures: u32,
 }
 
 /// One structured memory returned by an internal extraction provider.
@@ -796,8 +799,10 @@ async fn store_candidates(
 	// index and cause issues when re-injected into non-vision models.
 	if looks_like_image_or_binary(content) {
 		counts.rejected = counts.rejected.saturating_add(1);
+		// Metadata only: candidate text never reaches the logs.
 		tracing::warn!(
-			content_preview = %content.chars().take(100).collect::<String>(),
+			character_count = content.chars().count(),
+			reason = "image_or_binary",
 			"discarding memory extraction that looks like encoded image or binary data"
 		);
 		continue;
@@ -809,16 +814,28 @@ async fn store_candidates(
             continue;
         }
 
-        let scan = scanner
+        let scan = match scanner
             .scan_with_options(
                 content,
                 SensitiveScanOptions {
                     allow_sensitive_storage: policy.allow_sensitive_storage,
-                    ..SensitiveScanOptions::default()
                 },
             )
             .await
-            .map_err(|error| MemoryError::Extraction(error.to_string()))?;
+        {
+            Ok(scan) => scan,
+            Err(error) => {
+                // Required inspection failed (fail_closed): nothing that was
+                // not inspected is written. The client response is unaffected.
+                counts.inspection_failures = counts.inspection_failures.saturating_add(1);
+                tracing::warn!(
+                    namespace = target_namespace,
+                    error = %error,
+                    "memory PII inspection failed; skipping the rest of this extraction batch"
+                );
+                break;
+            }
+        };
         if scan.contains_sensitive {
             counts.rejected = counts.rejected.saturating_add(1);
             counts.sensitive_rejected = counts.sensitive_rejected.saturating_add(1);
@@ -1421,6 +1438,112 @@ async fn provider_timeout_is_retunable_after_construction() {
         extractor.set_provider_timeout(Duration::from_secs(60)),
         Duration::from_millis(20)
     );
+}
+
+#[test]
+fn image_candidate_warning_logs_metadata_only() {
+    let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+    let (extractor, store) = test_extractor(provider, 1, Duration::from_secs(1));
+    let candidates = vec![StructuredMemoryCandidate {
+        content: "data:image/png;base64,zebracanaryPAYLOAD with several more words".to_owned(),
+        memory_type: MemoryType::Fact,
+    }];
+    let output = captured_warnings();
+    let capture = LogCapture(output.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || capture.clone())
+        .finish();
+    let counts = tracing::subscriber::with_default(subscriber, || {
+        futures::executor::block_on(extractor.persist_compression_candidates(
+            candidates,
+            &namespace(),
+            None,
+            ExtractionPolicy::default(),
+        ))
+    })
+    .unwrap();
+
+    assert_eq!(counts.rejected, 1);
+    assert_eq!(store.namespace_count("user::test::project::abc").unwrap(), 0);
+    let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("reason=\"image_or_binary\""), "{text}");
+    assert!(!text.contains("zebracanary"), "{text}");
+    assert!(!text.contains("data:image"), "{text}");
+}
+
+struct FailingPiiProvider;
+
+#[async_trait]
+impl crate::guardrail::provider::GuardrailProvider for FailingPiiProvider {
+    async fn analyze(
+        &self,
+        _content: &str,
+    ) -> Result<Vec<crate::guardrail::provider::Finding>, crate::guardrail::provider::GuardrailProviderError>
+    {
+        Err(crate::guardrail::provider::GuardrailProviderError::UpstreamStatus {
+            status: 500,
+            message: "pii backend down".to_owned(),
+        })
+    }
+
+    fn provider_type(&self) -> &'static str {
+        "mock_pii"
+    }
+}
+
+#[tokio::test]
+async fn fail_closed_inspection_failure_stops_the_batch_without_writing() {
+    let store = Arc::new(MemoryStore::new(Path::new(":memory:")).unwrap());
+    let metrics = Arc::new(MemoryMetrics::new());
+    let scanner = Arc::new(
+        SensitiveContentScanner::new(
+            &[],
+            Some(crate::memory::sensitive::ResolvedPiiProvider {
+                name: "memory-pii".to_owned(),
+                provider_type: "mock_pii",
+                provider: Arc::new(FailingPiiProvider),
+                timeout: Duration::from_secs(1),
+                failure_policy: crate::memory::config::PiiProviderFailureMode::FailClosed,
+                selection: crate::memory::sensitive::PiiProviderSelection::Explicit,
+            }),
+        )
+        .unwrap()
+        .with_metrics(metrics.clone()),
+    );
+    let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+    let extractor = MemoryExtractor::with_metrics(
+        store.clone(),
+        scanner,
+        provider,
+        1,
+        Duration::from_secs(1),
+        metrics.clone(),
+    )
+    .unwrap();
+    let messages = vec![
+        ExtractionMessage::caller(
+            ExtractionRole::User,
+            "Remember this the release train leaves Monday.",
+        ),
+        ExtractionMessage::caller(
+            ExtractionRole::User,
+            "Remember this the staging freeze starts Friday.",
+        ),
+    ];
+
+    let counts = extractor
+        .extract_explicit(&messages, &namespace(), None, ExtractionPolicy::default())
+        .await
+        .expect("an inspection failure is not an extraction error");
+
+    assert_eq!(counts.inspection_failures, 1);
+    assert_eq!(counts.stored, 0);
+    assert_eq!(store.namespace_count("user::test::project::abc").unwrap(), 0);
+    assert!(metrics
+        .gather()
+        .contains("obey_memory_pii_inspection_failures_total{policy=\"fail_closed\"} 1\n"));
 }
 }
 

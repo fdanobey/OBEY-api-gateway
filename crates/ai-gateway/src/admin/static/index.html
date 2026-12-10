@@ -2624,7 +2624,7 @@ body.sec-banner-active{padding-top:3.2rem}
       <div class="form-row">
         <div class="form-group">
           <div class="form-check"><input type="checkbox" id="mem-allow-sensitive"><label for="mem-allow-sensitive">Allow Sensitive Storage</label></div>
-          <div class="hint">When disabled, PII-like content is rejected</div>
+          <div class="hint">When disabled, content matching the built-in detectors, custom patterns or the PII provider is rejected. Enabling it turns all of these checks off.</div>
         </div>
         <div class="form-group">
           <div class="form-check"><input type="checkbox" id="mem-show-feedback" checked><label for="mem-show-feedback">Show Feedback</label></div>
@@ -2642,6 +2642,29 @@ body.sec-banner-active{padding-top:3.2rem}
           <textarea id="mem-default-prompts" rows="3" spellcheck="false" autocomplete="off" placeholder="One prompt per line"></textarea>
           <div class="hint">System prompts that do not identify a separate agent context (one per line)</div>
         </div>
+      </div>
+    </fieldset>
+
+    <fieldset><legend>Sensitive-Content Protection</legend>
+      <p class="hint" style="margin-bottom:.75rem">Every memory write is checked by built-in detectors (API keys, access tokens, URL credentials, email, phone, US SSN, payment cards), the custom patterns above and, when selected, a PII guardrail provider. Detection is best-effort and cannot guarantee that every sensitive value is found.</p>
+      <div class="form-row">
+        <div class="form-group">
+          <label for="mem-pii-provider">PII Provider</label>
+          <select id="mem-pii-provider"><option value="">(automatic)</option></select>
+          <div class="hint">A presidio, regex or custom_http provider from Guardrails. Automatic uses the only presidio provider; with several, pick one here.</div>
+        </div>
+        <div class="form-group">
+          <label for="mem-pii-failure-policy">Provider Failure Policy</label>
+          <select id="mem-pii-failure-policy">
+            <option value="fail_closed">Fail closed: skip the memory write</option>
+            <option value="fail_open">Fail open: store when built-in and custom checks pass</option>
+          </select>
+          <div class="hint">Applies when the PII provider errors or times out. Chat requests are never blocked.</div>
+        </div>
+      </div>
+      <div id="mem-protection-summary" aria-live="polite" style="font-size:.85rem;padding:.6rem .75rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg)">
+        <div><strong>Active protection:</strong> <span id="mem-protection-status">—</span></div>
+        <div style="color:var(--text-muted);margin-top:.25rem" id="mem-protection-detail"></div>
       </div>
     </fieldset>
 
@@ -8725,6 +8748,10 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
     document.getElementById('mem-default-prompts').value = memListText(mem.default_prompts);
     document.getElementById('mem-allow-sensitive').checked = !!mem.allow_sensitive_storage;
     document.getElementById('mem-show-feedback').checked = mem.show_feedback !== false;
+    var piiNames = memEligiblePiiProviders();
+    if (mem.pii_provider && piiNames.indexOf(mem.pii_provider) === -1) piiNames.push(mem.pii_provider);
+    setSelectOptions(document.getElementById('mem-pii-provider'), '(automatic)', piiNames, mem.pii_provider || '');
+    document.getElementById('mem-pii-failure-policy').value = mem.pii_provider_failure_policy === 'fail_open' ? 'fail_open' : 'fail_closed';
     document.getElementById('mem-auto-extract').checked = !!mem.auto_extract_enabled;
     document.getElementById('mem-extract-provider').value = mem.auto_extract_provider || '';
     if (mem.auto_extract_provider) {
@@ -8790,6 +8817,8 @@ document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retriev
     mem.max_memories_per_namespace = memInt('mem-max-per-ns', 1000);
     mem.allow_sensitive_storage = document.getElementById('mem-allow-sensitive').checked;
     mem.show_feedback = document.getElementById('mem-show-feedback').checked;
+    mem.pii_provider = document.getElementById('mem-pii-provider').value.trim() || null;
+    mem.pii_provider_failure_policy = document.getElementById('mem-pii-failure-policy').value || 'fail_closed';
     mem.custom_sensitive_patterns = memCollectList('mem-custom-patterns', mem.custom_sensitive_patterns);
     mem.default_prompts = memCollectList('mem-default-prompts', mem.default_prompts);
     var qUrl = document.getElementById('mem-qdrant-url').value.trim();
@@ -8813,6 +8842,33 @@ document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retriev
   }
 
   function memApiUrl(path) { return apiUrl('memory/' + path); }
+
+  // Guardrail providers that can inspect memory writes (memory.pii_provider).
+  function memEligiblePiiProviders() {
+    var providers = (config && config.guardrails && Array.isArray(config.guardrails.providers)) ? config.guardrails.providers : [];
+    return providers
+      .filter(function(p) { return p && p.name && ['presidio', 'regex', 'custom_http'].indexOf(p.type) !== -1; })
+      .map(function(p) { return String(p.name); });
+  }
+  // Content-free protection summary from GET /admin/memory/stats.
+  function memRenderProtection(p) {
+    var status = document.getElementById('mem-protection-status');
+    var detail = document.getElementById('mem-protection-detail');
+    if (!p) { status.textContent = '—'; detail.textContent = ''; return; }
+    var provider = 'built-in and custom detection only (no PII provider)';
+    if (p.pii_provider) {
+      provider = 'PII provider ' + p.pii_provider.name + ' (' + p.pii_provider.type + ', ' + p.selection_status + ', ' + p.failure_policy + ', ' + p.pii_provider.timeout_seconds + ' s timeout)';
+    } else if (p.selection_status === 'ambiguous') {
+      provider = 'no PII provider: several presidio providers (' + (p.ambiguous_candidates || []).join(', ') + '); choose one above';
+    }
+    status.textContent = p.allow_sensitive_storage ? 'OFF: sensitive storage is allowed, nothing is checked' : provider;
+    detail.textContent = 'Built-in categories: ' + (p.builtin_categories || []).join(', ') + ' · Custom patterns: ' + (p.custom_pattern_count != null ? p.custom_pattern_count : 0);
+  }
+  document.getElementById('mem-allow-sensitive').addEventListener('change', function() {
+    if (this.checked && !window.confirm('Allow sensitive storage? Built-in detection, custom patterns and the PII provider will stop checking memory writes, so API keys, credentials and personal data can be stored. The setting applies when you save.')) {
+      this.checked = false;
+    }
+  });
 
   function memLoadStats() {
     fetch(memApiUrl('stats'))
@@ -8838,8 +8894,10 @@ document.getElementById('mem-stat-consolidation').title = lastPass
 + ', skipped batches ' + passCount('skipped_batches')
 + ', provider errors ' + passCount('provider_errors')
 : 'No consolidation pass since the gateway started';
+memRenderProtection(s.sensitive_protection);
 })
 .catch(function() {
+memRenderProtection(null);
 document.getElementById('mem-stat-total').textContent = '—';
 document.getElementById('mem-stat-ns').textContent = '—';
 document.getElementById('mem-stat-relevance').textContent = '—';

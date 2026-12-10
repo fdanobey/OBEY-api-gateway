@@ -630,6 +630,9 @@ async fn stats(State(state): State<MemoryAdminState>) -> Response {
             "storage_size_bytes": stats.storage_size_bytes,
             "last_decay_cycle": stats.last_decay_cycle,
             "consolidation": consolidation,
+            // Categories, counts and provider identity only: no patterns,
+            // credentials or provider endpoints.
+            "sensitive_protection": system.sensitive_protection_summary().await,
         }))
         .into_response()
     }
@@ -1009,6 +1012,29 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(projects.as_array().unwrap().len(), 1);
         assert_eq!(projects[0]["entry_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn stats_report_sensitive_protection_without_patterns() {
+        let config = MemoryConfig {
+            database_path: ":memory:".to_owned(),
+            custom_sensitive_patterns: vec!["ZETA-[0-9]{4}".to_owned()],
+            ..MemoryConfig::default()
+        };
+        let app = routes(Arc::new(MemorySystem::new(config, None, None).await.unwrap()));
+        let (status, stats) = request(app, "GET", "/stats", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let protection = &stats["sensitive_protection"];
+        assert_eq!(protection["custom_pattern_count"], 1);
+        assert_eq!(protection["selection_status"], "none");
+        assert_eq!(protection["pii_provider"], Value::Null);
+        assert_eq!(protection["failure_policy"], "fail_closed");
+        assert_eq!(protection["allow_sensitive_storage"], false);
+        let categories = protection["builtin_categories"].as_array().unwrap();
+        for category in ["email", "phone", "national_id", "payment_card", "api_key"] {
+            assert!(categories.iter().any(|value| value == category), "{category}");
+        }
+        assert!(!stats.to_string().contains("ZETA"), "patterns are never exposed");
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::InjectionStrategy;
+use crate::guardrail::config::{GuardrailConfig, GuardrailProviderType};
 
 const MAX_DATABASE_PATH_CHARS: usize = 4_096;
 const MAX_INJECTION_TOKENS: u32 = 10_000;
@@ -49,6 +50,111 @@ pub struct MemoryConfig {
     pub qdrant: Option<MemoryQdrantConfig>,
     pub default_prompts: Vec<String>,
     pub custom_sensitive_patterns: Vec<String>,
+    /// Name of the guardrail provider (`guardrails.providers`, type
+    /// `presidio`, `regex` or `custom_http`) that inspects every memory
+    /// write. Unset: the only `presidio` provider is used, if exactly one
+    /// exists (see [`select_pii_provider`]).
+    pub pii_provider: Option<String>,
+    /// What a memory write does when the PII provider fails or times out.
+    pub pii_provider_failure_policy: PiiProviderFailureMode,
+}
+
+/// Memory-write behavior when the PII provider cannot complete inspection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PiiProviderFailureMode {
+    /// Skip the write; the inference request is unaffected.
+    #[default]
+    FailClosed,
+    /// Store when built-in and custom detection find nothing.
+    FailOpen,
+}
+
+impl PiiProviderFailureMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FailClosed => "fail_closed",
+            Self::FailOpen => "fail_open",
+        }
+    }
+}
+
+/// Result of [`select_pii_provider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiiProviderChoice {
+    /// No provider configured or eligible; built-in and custom detection only.
+    None,
+    /// `memory.pii_provider` names an eligible provider.
+    Explicit(String),
+    /// `memory.pii_provider` is unset and exactly one `presidio` provider exists.
+    Automatic(String),
+    /// `memory.pii_provider` is unset and several `presidio` providers exist;
+    /// none is selected.
+    Ambiguous(Vec<String>),
+    /// `memory.pii_provider` names a missing or ineligible provider.
+    Invalid(String),
+}
+
+/// Guardrail provider types that can inspect memory writes.
+const PII_ELIGIBLE_PROVIDER_TYPES: &str = "presidio, regex or custom_http";
+
+fn guardrail_type_label(provider_type: GuardrailProviderType) -> &'static str {
+    match provider_type {
+        GuardrailProviderType::Regex => "regex",
+        GuardrailProviderType::Presidio => "presidio",
+        GuardrailProviderType::OpenaiModeration => "openai_moderation",
+        GuardrailProviderType::Lakera => "lakera",
+        GuardrailProviderType::CustomHttp => "custom_http",
+        GuardrailProviderType::Semantic => "semantic",
+        GuardrailProviderType::UnicodeStego => "unicode_stego",
+    }
+}
+
+/// Deterministic PII provider selection (TASK §3.2): an explicit
+/// `memory.pii_provider` must name a `presidio`, `regex` or `custom_http`
+/// guardrail provider; when unset, exactly one `presidio` provider is
+/// selected automatically, several are ambiguous and none is selected.
+pub fn select_pii_provider(
+    memory: &MemoryConfig,
+    guardrails: Option<&GuardrailConfig>,
+) -> PiiProviderChoice {
+    let providers = guardrails.map_or(&[][..], |config| config.providers.as_slice());
+    if let Some(name) = memory
+        .pii_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return match providers.iter().find(|provider| provider.name == name) {
+            None => PiiProviderChoice::Invalid(format!(
+                "names guardrail provider {name:?}, which is not declared in guardrails.providers"
+            )),
+            Some(provider)
+                if !matches!(
+                    provider.provider_type,
+                    GuardrailProviderType::Presidio
+                        | GuardrailProviderType::Regex
+                        | GuardrailProviderType::CustomHttp
+                ) =>
+            {
+                PiiProviderChoice::Invalid(format!(
+                    "names guardrail provider {name:?} of type {}; memory PII inspection supports {PII_ELIGIBLE_PROVIDER_TYPES} providers",
+                    guardrail_type_label(provider.provider_type)
+                ))
+            }
+            Some(_) => PiiProviderChoice::Explicit(name.to_owned()),
+        };
+    }
+    let mut presidio = providers
+        .iter()
+        .filter(|provider| provider.provider_type == GuardrailProviderType::Presidio)
+        .map(|provider| provider.name.clone())
+        .collect::<Vec<_>>();
+    match presidio.len() {
+        0 => PiiProviderChoice::None,
+        1 => PiiProviderChoice::Automatic(presidio.remove(0)),
+        _ => PiiProviderChoice::Ambiguous(presidio),
+    }
 }
 
 /// Where consolidation batches are sent.
@@ -95,6 +201,8 @@ impl Default for MemoryConfig {
             qdrant: None,
             default_prompts: Vec::new(),
             custom_sensitive_patterns: Vec::new(),
+            pii_provider: None,
+            pii_provider_failure_policy: PiiProviderFailureMode::FailClosed,
         }
     }
 }
@@ -199,6 +307,16 @@ impl MemoryConfig {
 
         if let Some(qdrant) = &self.qdrant {
             qdrant.validate_into(&mut errors);
+        }
+
+        // The pattern itself is never echoed: it may describe the secret.
+        for (index, pattern) in self.custom_sensitive_patterns.iter().enumerate() {
+            if regex::Regex::new(pattern).is_err() {
+                errors.push(MemoryConfigError::new(
+                    format!("custom_sensitive_patterns[{index}]"),
+                    "is not a valid regular expression",
+                ));
+            }
         }
 
         validation_result(errors)
@@ -774,6 +892,11 @@ mod tests {
         assert!(config.qdrant.is_none());
         assert!(config.default_prompts.is_empty());
         assert!(config.custom_sensitive_patterns.is_empty());
+        assert!(config.pii_provider.is_none());
+        assert_eq!(
+            config.pii_provider_failure_policy,
+            PiiProviderFailureMode::FailClosed
+        );
         config.validate().unwrap();
     }
 
@@ -1494,5 +1617,137 @@ vector_weight: 0.6
     fn preservation_qdrant_config_empty_yaml_matches_default() {
         let config: MemoryQdrantConfig = serde_yaml::from_str("{}").unwrap();
         assert_eq!(config, MemoryQdrantConfig::default());
+    }
+
+    #[test]
+    fn invalid_custom_patterns_name_the_index_without_echoing_the_pattern() {
+        let config = MemoryConfig {
+            custom_sensitive_patterns: vec![
+                "VALID-[0-9]+".to_owned(),
+                "(?<hunter2".to_owned(),
+            ],
+            ..MemoryConfig::default()
+        };
+
+        let errors = config.validate().unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, "custom_sensitive_patterns[1]");
+        assert_eq!(errors[0].message, "is not a valid regular expression");
+        assert!(!errors[0].to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn pii_provider_fields_deserialize_with_snake_case_policy() {
+        let config: MemoryConfig = serde_yaml::from_str(
+            "pii_provider: memory-pii\npii_provider_failure_policy: fail_open\n",
+        )
+        .unwrap();
+        assert_eq!(config.pii_provider.as_deref(), Some("memory-pii"));
+        assert_eq!(
+            config.pii_provider_failure_policy,
+            PiiProviderFailureMode::FailOpen
+        );
+        assert!(serde_yaml::from_str::<MemoryConfig>("pii_provider_failure_policy: skip\n").is_err());
+    }
+
+    fn guardrail_provider(
+        name: &str,
+        provider_type: GuardrailProviderType,
+    ) -> crate::guardrail::config::GuardrailProviderConfig {
+        crate::guardrail::config::GuardrailProviderConfig {
+            name: name.to_owned(),
+            provider_type,
+            failure_policy: crate::guardrail::config::FailurePolicy::FailClose,
+            timeout_seconds: 5,
+            settings: Default::default(),
+        }
+    }
+
+    fn guardrails(providers: Vec<crate::guardrail::config::GuardrailProviderConfig>) -> GuardrailConfig {
+        GuardrailConfig {
+            providers,
+            ..GuardrailConfig::default()
+        }
+    }
+
+    #[test]
+    fn pii_provider_selection_is_deterministic() {
+        let unset = MemoryConfig::default();
+        assert_eq!(select_pii_provider(&unset, None), PiiProviderChoice::None);
+        let regex_only = guardrails(vec![guardrail_provider("pii-regex", GuardrailProviderType::Regex)]);
+        assert_eq!(
+            select_pii_provider(&unset, Some(&regex_only)),
+            PiiProviderChoice::None,
+            "regex and custom_http are eligible only by explicit name"
+        );
+
+        let one = guardrails(vec![
+            guardrail_provider("moderation", GuardrailProviderType::OpenaiModeration),
+            guardrail_provider("presidio-a", GuardrailProviderType::Presidio),
+        ]);
+        assert_eq!(
+            select_pii_provider(&unset, Some(&one)),
+            PiiProviderChoice::Automatic("presidio-a".to_owned())
+        );
+
+        let two = guardrails(vec![
+            guardrail_provider("presidio-a", GuardrailProviderType::Presidio),
+            guardrail_provider("presidio-b", GuardrailProviderType::Presidio),
+            guardrail_provider("pii-http", GuardrailProviderType::CustomHttp),
+        ]);
+        assert_eq!(
+            select_pii_provider(&unset, Some(&two)),
+            PiiProviderChoice::Ambiguous(vec!["presidio-a".to_owned(), "presidio-b".to_owned()])
+        );
+
+        for name in ["presidio-b", "pii-http"] {
+            let explicit = MemoryConfig {
+                pii_provider: Some(name.to_owned()),
+                ..MemoryConfig::default()
+            };
+            assert_eq!(
+                select_pii_provider(&explicit, Some(&two)),
+                PiiProviderChoice::Explicit(name.to_owned())
+            );
+        }
+        let blank = MemoryConfig {
+            pii_provider: Some("  ".to_owned()),
+            ..MemoryConfig::default()
+        };
+        assert_eq!(
+            select_pii_provider(&blank, Some(&one)),
+            PiiProviderChoice::Automatic("presidio-a".to_owned()),
+            "a blank name means automatic"
+        );
+    }
+
+    #[test]
+    fn unknown_and_ineligible_pii_providers_are_invalid() {
+        let config = guardrails(vec![
+            guardrail_provider("moderation", GuardrailProviderType::OpenaiModeration),
+            guardrail_provider("semantic", GuardrailProviderType::Semantic),
+        ]);
+        let missing = MemoryConfig {
+            pii_provider: Some("missing".to_owned()),
+            ..MemoryConfig::default()
+        };
+        assert!(matches!(
+            select_pii_provider(&missing, Some(&config)),
+            PiiProviderChoice::Invalid(message) if message.contains("missing") && message.contains("not declared")
+        ));
+        assert!(matches!(
+            select_pii_provider(&missing, None),
+            PiiProviderChoice::Invalid(_)
+        ));
+        for (name, label) in [("moderation", "openai_moderation"), ("semantic", "semantic")] {
+            let ineligible = MemoryConfig {
+                pii_provider: Some(name.to_owned()),
+                ..MemoryConfig::default()
+            };
+            assert!(matches!(
+                select_pii_provider(&ineligible, Some(&config)),
+                PiiProviderChoice::Invalid(message) if message.contains(label)
+            ));
+        }
     }
 }

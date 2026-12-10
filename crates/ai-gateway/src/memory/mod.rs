@@ -20,8 +20,9 @@ pub(crate) mod validation;
 pub mod vector;
 
 pub use config::{
-    ConsolidationRoute, EffectiveMemoryConfig, MemoryConfig, MemoryConfigError, MemoryQdrantConfig,
-    MemoryValidationResult, ModelGroupMemoryOverride, ProviderMemoryOverride,
+    select_pii_provider, ConsolidationRoute, EffectiveMemoryConfig, MemoryConfig,
+    MemoryConfigError, MemoryQdrantConfig, MemoryValidationResult, ModelGroupMemoryOverride,
+    PiiProviderChoice, PiiProviderFailureMode, ProviderMemoryOverride,
 };
 pub use consolidation::{
     group_candidates, parse_decisions, run_consolidation, ConsolidationContext,
@@ -47,8 +48,10 @@ pub use metrics::{ConsolidationLastPass, MemoryMetrics};
 pub use namespace::{sanitize_vk_id, validate_namespace, MAX_NAMESPACE_CHARS, MAX_VK_ID_CHARS};
 pub use scoring::{apply_decay, compute_score, recency_boost};
 pub use sensitive::{
-    PiiProviderErrorKind, PiiProviderFailurePolicy, SensitiveContentScanner, SensitiveMatchSource,
-    SensitiveScanError, SensitiveScanOptions, SensitiveScanResult,
+    PiiProviderErrorKind, PiiProviderSelection, PiiProviderSummary, PiiSelectionStatus,
+    ResolvedPiiProvider, SensitiveCategory, SensitiveContentScanner, SensitiveMatchSource,
+    SensitiveProtection, SensitiveProtectionSummary, SensitiveScanError, SensitiveScanOptions,
+    SensitiveScanResult,
 };
 pub use store::{
     EvictedEntry, MemoryEntryInput, MemoryEntryPage, MemoryNamespace, MemorySort,
@@ -72,7 +75,6 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::compression::token_counter::TokenCounter;
-use crate::guardrail::provider::GuardrailProvider;
 use crate::models::openai::OpenAIRequest;
 
 use decay::DisabledConsolidationHook;
@@ -695,7 +697,7 @@ impl MemorySystem {
     /// without coupling the memory module to router dispatch.
     pub async fn new(
         config: MemoryConfig,
-        pii_provider: Option<Arc<dyn GuardrailProvider>>,
+        pii_provider: Option<ResolvedPiiProvider>,
         extraction_provider: Option<Arc<dyn MemoryExtractionProvider>>,
     ) -> Result<Self, MemoryError> {
         Self::new_with_vector(config, pii_provider, extraction_provider, None).await
@@ -703,7 +705,7 @@ impl MemorySystem {
 
     pub async fn new_with_vector(
         config: MemoryConfig,
-        pii_provider: Option<Arc<dyn GuardrailProvider>>,
+        pii_provider: Option<ResolvedPiiProvider>,
         extraction_provider: Option<Arc<dyn MemoryExtractionProvider>>,
         vector_tier: Option<Arc<dyn MemoryVectorTier>>,
     ) -> Result<Self, MemoryError> {
@@ -728,7 +730,8 @@ impl MemorySystem {
         ));
         let scanner = Arc::new(
             SensitiveContentScanner::new(&config.custom_sensitive_patterns, pii_provider)
-                .map_err(|error| MemoryError::Config(error.to_string()))?,
+                .map_err(|error| MemoryError::Config(error.to_string()))?
+                .with_metrics(metrics.clone()),
         );
         let extraction_provider_available = extraction_provider.is_some();
         let provider = extraction_provider.unwrap_or_else(|| Arc::new(DisabledExtractionProvider));
@@ -837,7 +840,6 @@ impl MemorySystem {
                 &content,
                 SensitiveScanOptions {
                     allow_sensitive_storage: config.allow_sensitive_storage,
-                    ..SensitiveScanOptions::default()
                 },
             )
             .await
@@ -924,7 +926,6 @@ impl MemorySystem {
                 content,
                 SensitiveScanOptions {
                     allow_sensitive_storage: config.allow_sensitive_storage,
-                    ..SensitiveScanOptions::default()
                 },
             )
             .await
@@ -1089,6 +1090,20 @@ impl MemorySystem {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(publisher);
         Ok(())
+    }
+
+    /// Installs the PII provider protection the gateway resolved from the
+    /// configuration (startup and every reload). Replaces the previous one.
+    pub fn set_pii_provider(&self, protection: SensitiveProtection) {
+        self.sensitive_scanner.set_pii_provider(protection);
+    }
+
+    /// Content- and credential-free view of the active sensitive-content
+    /// protection for the admin stats endpoint.
+    pub async fn sensitive_protection_summary(&self) -> SensitiveProtectionSummary {
+        let config = self.config.read().await;
+        self.sensitive_scanner
+            .summary(config.allow_sensitive_storage, config.pii_provider_failure_policy)
     }
 
     /// Detects context, resolves the virtual-key namespace, and injects memories.
@@ -1356,6 +1371,11 @@ impl MemorySystem {
                 "database_path change requires a gateway restart".to_owned(),
             ));
         }
+        // The extractor and consolidation share this scanner, so the new
+        // patterns apply to the next write on every path.
+        self.sensitive_scanner
+            .replace_custom_patterns(&new_config.custom_sensitive_patterns)
+            .map_err(|error| MemoryError::Config(error.to_string()))?;
         warn_sensitive_storage_once(&new_config);
 
         let previous_qdrant = self.config.read().await.qdrant.clone();

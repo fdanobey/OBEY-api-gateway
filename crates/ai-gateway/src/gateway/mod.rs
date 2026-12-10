@@ -27,7 +27,10 @@ use crate::config::{AdminSecurityMode, Config};
 use crate::error::GatewayError;
 use crate::guardrail::GuardrailEngine;
 use crate::logger::RequestLogger;
-use crate::memory::{MemoryExtractionProvider, MemorySystem};
+use crate::memory::{
+    MemoryExtractionProvider, MemorySystem, PiiProviderChoice, PiiProviderSelection,
+    ResolvedPiiProvider, SensitiveProtection,
+};
 use crate::metrics::{Metrics, ProviderBudgetStore, ProviderBudgetStoreError};
 use crate::oauth::{OAuthManager, OAuthTokenStore};
 use crate::prompt_library::{build_prompt_library, PromptLibrary};
@@ -1877,6 +1880,11 @@ pub(crate) async fn build_memory_runtime(
     else {
         return Ok(None);
     };
+    // Resolved first: a PII provider that cannot be built keeps memory off
+    // instead of starting it with weaker protection than configured.
+    let protection = resolve_memory_pii_provider(config).map_err(|message| {
+        crate::memory::MemoryError::Config(format!("memory.pii_provider: {message}"))
+    })?;
     let vector_tier = build_memory_vector_tier(config).await;
     let extraction_provider: Arc<dyn MemoryExtractionProvider> = Arc::new(
         memory_dispatch::RoutedMemoryAdapter::new(deps.config_arc.clone(), deps.dispatch.clone()),
@@ -1884,8 +1892,77 @@ pub(crate) async fn build_memory_runtime(
     let system =
         MemorySystem::new_with_vector(memory_config, None, Some(extraction_provider), vector_tier)
             .await?;
+    install_memory_pii_protection(&system, protection);
     system.set_eviction_publisher(deps.memory_events.clone())?;
     Ok(Some(Arc::new(system)))
+}
+
+/// Resolves the guardrail provider persistent memory uses for PII
+/// inspection (TASK §3.2): `memory.pii_provider` or the only `presidio`
+/// provider, built through the guardrail factory with the configured
+/// outbound-fetch rules. The error names the problem without credentials.
+fn resolve_memory_pii_provider(config: &Config) -> Result<SensitiveProtection, String> {
+    let Some(memory) = config.memory.as_ref() else {
+        return Ok(SensitiveProtection::default());
+    };
+    let guardrails = config.guardrails.as_ref();
+    let (name, selection) = match crate::memory::select_pii_provider(memory, guardrails) {
+        PiiProviderChoice::None => return Ok(SensitiveProtection::default()),
+        PiiProviderChoice::Ambiguous(candidates) => {
+            return Ok(SensitiveProtection {
+                provider: None,
+                ambiguous_candidates: candidates,
+            })
+        }
+        PiiProviderChoice::Invalid(message) => return Err(message),
+        PiiProviderChoice::Explicit(name) => (name, PiiProviderSelection::Explicit),
+        PiiProviderChoice::Automatic(name) => (name, PiiProviderSelection::Automatic),
+    };
+    // `select_pii_provider` only names providers declared in `guardrails`.
+    let Some((guardrails, provider_config)) = guardrails.and_then(|guardrails| {
+        guardrails
+            .providers
+            .iter()
+            .find(|provider| provider.name == name)
+            .map(|provider| (guardrails, provider))
+    }) else {
+        return Err(format!("guardrail provider {name:?} is not declared"));
+    };
+    let http_client = reqwest::Client::new();
+    match crate::guardrail::factory::build_provider_by_name(
+        guardrails,
+        &name,
+        &http_client,
+        None,
+        &config.security.outbound_fetch,
+    ) {
+        Ok(Some(provider)) => Ok(SensitiveProtection {
+            provider: Some(ResolvedPiiProvider {
+                provider_type: provider.provider_type(),
+                provider,
+                timeout: std::time::Duration::from_secs(provider_config.timeout_seconds),
+                failure_policy: memory.pii_provider_failure_policy,
+                selection,
+                name,
+            }),
+            ambiguous_candidates: Vec::new(),
+        }),
+        Ok(None) => Err(format!("guardrail provider {name:?} is not declared")),
+        Err(error) => Err(format!(
+            "guardrail provider {name:?} could not be built for memory PII inspection: {error}"
+        )),
+    }
+}
+
+/// Hands resolved PII protection to a running memory system.
+fn install_memory_pii_protection(system: &MemorySystem, protection: SensitiveProtection) {
+    if !protection.ambiguous_candidates.is_empty() {
+        tracing::warn!(
+            candidates = ?protection.ambiguous_candidates,
+            "Several presidio guardrail providers are configured and memory.pii_provider is not set; memory writes use built-in and custom detection only until memory.pii_provider names one"
+        );
+    }
+    system.set_pii_provider(protection);
 }
 
 /// Resolve the `budgets.db` path as a sibling of the logs database, the
@@ -2149,8 +2226,20 @@ pub async fn precheck_runtime_config_update(
     state: &AppState,
     new_config: &Config,
 ) -> Result<(), ConfigApplyRejection> {
+    precheck_resolving_memory_protection(state, new_config)
+        .await
+        .map(|_| ())
+}
+
+/// [`precheck_runtime_config_update`] that also returns the memory PII
+/// protection resolved for `new_config` (`None` while memory is absent or
+/// disabled), so apply installs exactly what the precheck accepted.
+async fn precheck_resolving_memory_protection(
+    state: &AppState,
+    new_config: &Config,
+) -> Result<Option<SensitiveProtection>, ConfigApplyRejection> {
     let Some(requested) = new_config.memory.as_ref().filter(|memory| memory.enabled) else {
-        return Ok(());
+        return Ok(None);
     };
     let active = state.memory_system.read().await.clone();
     if let Some(system) = active {
@@ -2169,7 +2258,16 @@ pub async fn precheck_runtime_config_update(
             "memory",
             format!("{error}; no part of this update was applied"),
         )
-    })
+    })?;
+    resolve_memory_pii_provider(new_config)
+        .map(Some)
+        .map_err(|message| {
+            ConfigApplyRejection::new(
+                ConfigApplyRejectionKind::InvalidComponent,
+                "memory.pii_provider",
+                format!("{message}; no part of this update was applied"),
+            )
+        })
 }
 
 /// Applies a validated config to the running gateway.
@@ -2196,7 +2294,7 @@ async fn apply_checked_runtime_config_update(
     state: &AppState,
     new_config: Config,
 ) -> Result<(), ConfigApplyRejection> {
-    precheck_runtime_config_update(state, &new_config).await?;
+    let mut memory_protection = precheck_resolving_memory_protection(state, &new_config).await?;
     let loop_detection = new_config.loop_detection.clone();
     let compression = new_config.compression.clone();
     let smart_routing = new_config.smart_routing.clone();
@@ -2421,6 +2519,11 @@ state.router.clear_deprecations_for_reload(&provider_names);
         (_, Some(config)) if !config.enabled => Some(None),
         (Some(system), Some(config)) => match system.reload(config).await {
             Ok(()) => {
+                // Every reload re-installs the provider, so a change to
+                // `guardrails` alone also reaches memory writes.
+                if let Some(protection) = memory_protection.take() {
+                    install_memory_pii_protection(&system, protection);
+                }
                 if let Some(tier) = rebuilt_memory_vector.clone() {
                     system.set_vector_tier(tier).await;
                 }

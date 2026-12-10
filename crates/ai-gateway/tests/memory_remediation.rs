@@ -1,5 +1,11 @@
 //! Persistent-memory remediation integration tests.
 //!
+//! FEAT-003 (TASK §3.1–§3.3; finding F1): built-in detection, a configured
+//! `custom_http` PII provider on wiremock selected through
+//! `memory.pii_provider`, fail-closed/fail-open policy, reload without
+//! restart, config validation, and every memory write path leaving SQLite,
+//! FTS, the vector tier and logs free of rejected content.
+//!
 //! FEAT-002 (TASK §3.4, §3.11; findings F2, F20, F21): non-destructive memory
 //! admin saves through `PATCH /admin/config/memory` (RFC 7386 merge patch
 //! with `base_revision`), the `X-Obey-Memory-Revision` guard on the
@@ -9,19 +15,35 @@
 //! events exactly once.
 //!
 //! Every test runs against a temp config file and temp databases
-//! (`common::isolate_databases`); no network calls are made.
+//! (`common::isolate_databases`); network calls go only to loopback
+//! wiremock servers.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
+use uuid::Uuid;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use ai_gateway::config::{AdminAuthConfig, Config};
 use ai_gateway::dashboard::{hashed_namespace, MemoryEventType};
 use ai_gateway::gateway::GatewayServer;
-use ai_gateway::memory::{MemoryConfig, MemoryQdrantConfig};
+use ai_gateway::guardrail::config::{
+    FailurePolicy, GuardrailConfig, GuardrailProviderConfig, GuardrailProviderType,
+    ProviderSettings,
+};
+use ai_gateway::memory::{
+    AdminCreateError, AsyncExtractionOutcome, AsyncExtractionSchedule, ExtractionMessage,
+    ExtractionPolicy, ExtractionRole, MemoryConfig, MemoryEntry, MemoryError,
+    MemoryExtractionProvider, MemoryExtractionProviderError, MemoryExtractionProviderRequest,
+    MemoryQdrantConfig, MemorySystem, MemoryType, MemoryVectorTier, PiiProviderFailureMode,
+    ResolvedNamespace, StructuredMemoryCandidate, VectorMatch,
+};
 
 use crate::common;
 
@@ -551,4 +573,699 @@ async fn patch_memory_config_requires_admin_auth() {
     assert_eq!(fixture.yaml_bytes(), before);
     std::env::remove_var(user_env);
     std::env::remove_var(pass_env);
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-003: sensitive-content protection (F1)
+// ---------------------------------------------------------------------------
+
+const PII_PROVIDER: &str = "memory-pii";
+/// Flagged by the mock provider but by no built-in detector.
+const PROVIDER_ONLY_PII: &str = "The escalation contact is Jordan Placeholder in accounting";
+const CLEAN_NOTE: &str = "The quartzbeacon release ships on Tuesday evening";
+
+/// `custom_http` guardrail provider at `{server_uri}/scan`; eligible for
+/// memory only by explicit name (no pipeline uses it).
+fn pii_guardrails(server_uri: &str, timeout_seconds: u64) -> GuardrailConfig {
+    GuardrailConfig {
+        providers: vec![GuardrailProviderConfig {
+            name: PII_PROVIDER.to_owned(),
+            provider_type: GuardrailProviderType::CustomHttp,
+            failure_policy: FailurePolicy::FailClose,
+            timeout_seconds,
+            settings: ProviderSettings {
+                url: Some(format!("{server_uri}/scan")),
+                ..Default::default()
+            },
+        }],
+        ..GuardrailConfig::default()
+    }
+}
+
+/// The wiremock servers listen on plain-HTTP loopback.
+fn allow_loopback_http(config: &mut Config) {
+    config.security.outbound_fetch.caller.allow_private_hosts = true;
+    config.security.outbound_fetch.caller.allow_http = true;
+}
+
+/// Wire format of `tests/guardrail_custom_http.rs`.
+fn pii_flagged() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "findings": [{ "entity_label": "PERSON", "start": 0, "end": 6, "score": 0.9 }]
+    }))
+}
+
+fn pii_clear() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({ "findings": [] }))
+}
+
+fn pii_outage() -> ResponseTemplate {
+    ResponseTemplate::new(500).set_body_string("pii backend down")
+}
+
+async fn pii_server(response: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/scan"))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn pii_calls(server: &MockServer) -> usize {
+    server.received_requests().await.unwrap().len()
+}
+
+fn running_memory(dir: &std::path::Path) -> MemoryConfig {
+    MemoryConfig {
+        enabled: true,
+        database_path: dir.join("memory.db").to_string_lossy().into_owned(),
+        ..MemoryConfig::default()
+    }
+}
+
+/// Running memory that names the wiremock provider; `upstream` (when
+/// given) serves the chat completions of `budget-group`.
+async fn pii_gateway(
+    server: &MockServer,
+    policy: PiiProviderFailureMode,
+    timeout_seconds: u64,
+    upstream: Option<&MockServer>,
+) -> Fixture {
+    let server_uri = server.uri();
+    let upstream_uri = upstream.map(MockServer::uri);
+    gateway_with(
+        |dir| {
+            Some(MemoryConfig {
+                pii_provider: Some(PII_PROVIDER.to_owned()),
+                pii_provider_failure_policy: policy,
+                ..running_memory(dir)
+            })
+        },
+        move |config| {
+            config.guardrails = Some(pii_guardrails(&server_uri, timeout_seconds));
+            allow_loopback_http(config);
+            if let Some(upstream_uri) = upstream_uri {
+                config.providers[0].base_url = Some(upstream_uri);
+            }
+        },
+    )
+    .await
+}
+
+async fn admin_create(fixture: &Fixture, content: &str) -> (StatusCode, Value) {
+    send(
+        &fixture.app,
+        Request::post("/admin/memory/entries")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"namespace": "user::pii", "content": content, "memory_type": "fact"})
+                    .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+}
+
+fn memory_rows(database_path: &str) -> i64 {
+    let connection = rusqlite::Connection::open(database_path).unwrap();
+    connection
+        .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// FTS index hits for one token (reads the index, not the content table).
+fn fts_matches(database_path: &str, token: &str) -> i64 {
+    let connection = rusqlite::Connection::open(database_path).unwrap();
+    connection
+        .query_row(
+            "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH ?1",
+            [token],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+async fn memory_metrics(fixture: &Fixture) -> String {
+    let system = fixture.server.state.memory_system.read().await.clone().unwrap();
+    system.metrics.gather()
+}
+
+#[tokio::test]
+async fn configured_pii_provider_is_invoked_and_its_findings_reject_admin_writes() {
+    let server = pii_server(pii_flagged()).await;
+    let fixture = pii_gateway(&server, PiiProviderFailureMode::FailClosed, 2, None).await;
+
+    let (status, body) = admin_create(&fixture, PROVIDER_ONLY_PII).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "sensitive_content");
+    assert_eq!(pii_calls(&server).await, 1, "one provider call per write");
+
+    // Built-in detection rejects a synthetic email before the provider is
+    // asked, so already-detected values are not sent out.
+    let (status, body) =
+        admin_create(&fixture, "Reach the release team at jordan.placeholder@example.com today").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "sensitive_content");
+    assert_eq!(pii_calls(&server).await, 1);
+    assert_eq!(memory_rows(&fixture.memory_db_path("memory.db")), 0);
+}
+
+#[tokio::test]
+async fn pii_provider_outage_fails_closed_without_storing() {
+    let server = pii_server(pii_outage()).await;
+    let fixture = pii_gateway(&server, PiiProviderFailureMode::FailClosed, 2, None).await;
+
+    let (status, body) = admin_create(&fixture, CLEAN_NOTE).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(!body.to_string().contains("quartzbeacon"), "{body}");
+    assert_eq!(pii_calls(&server).await, 1);
+    let database = fixture.memory_db_path("memory.db");
+    assert_eq!(memory_rows(&database), 0);
+    assert_eq!(fts_matches(&database, "quartzbeacon"), 0);
+    assert!(memory_metrics(&fixture)
+        .await
+        .contains("obey_memory_pii_inspection_failures_total{policy=\"fail_closed\"} 1\n"));
+}
+
+#[tokio::test]
+async fn pii_provider_malformed_response_fails_closed_without_storing() {
+    let server = pii_server(ResponseTemplate::new(200).set_body_string("not json")).await;
+    let fixture = pii_gateway(&server, PiiProviderFailureMode::FailClosed, 2, None).await;
+
+    let (status, body) = admin_create(&fixture, CLEAN_NOTE).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.to_string().contains("MalformedResponse"), "{body}");
+    let database = fixture.memory_db_path("memory.db");
+    assert_eq!(memory_rows(&database), 0);
+    assert_eq!(fts_matches(&database, "quartzbeacon"), 0);
+}
+
+#[tokio::test]
+async fn pii_provider_timeout_fails_closed_without_storing() {
+    let server = pii_server(pii_clear().set_delay(std::time::Duration::from_secs(5))).await;
+    let fixture = pii_gateway(&server, PiiProviderFailureMode::FailClosed, 1, None).await;
+
+    let (status, body) = admin_create(&fixture, CLEAN_NOTE).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(memory_rows(&fixture.memory_db_path("memory.db")), 0);
+}
+
+#[tokio::test]
+async fn chat_succeeds_while_a_provider_outage_skips_explicit_memory() {
+    let server = pii_server(pii_outage()).await;
+    let upstream = MockServer::start().await;
+    common::mount_ok_mock(&upstream, 1).await;
+    let fixture = pii_gateway(&server, PiiProviderFailureMode::FailClosed, 2, Some(&upstream)).await;
+
+    let (status, body) = send(
+        &fixture.app,
+        Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "budget-group",
+                    "messages": [{"role": "user", "content": format!("Remember this: {CLEAN_NOTE}.")}]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(pii_calls(&server).await, 1, "the explicit trigger was inspected");
+    assert_eq!(memory_rows(&fixture.memory_db_path("memory.db")), 0);
+    assert!(memory_metrics(&fixture)
+        .await
+        .contains("obey_memory_pii_inspection_failures_total{policy=\"fail_closed\"} 1\n"));
+}
+
+#[tokio::test]
+async fn fail_open_stores_when_the_provider_is_down() {
+    let server = pii_server(pii_outage()).await;
+    let fixture = pii_gateway(&server, PiiProviderFailureMode::FailOpen, 2, None).await;
+
+    let (status, body) = admin_create(&fixture, CLEAN_NOTE).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(memory_rows(&fixture.memory_db_path("memory.db")), 1);
+    assert!(memory_metrics(&fixture)
+        .await
+        .contains("obey_memory_pii_inspection_failures_total{policy=\"fail_open\"} 1\n"));
+    // Built-in detection still applies under fail_open.
+    let (status, _) = admin_create(&fixture, "Card 4111 1111 1111 1111 pays the vendor").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn patch_adding_a_custom_pattern_rejects_the_next_write_without_restart() {
+    let fixture = gateway(|dir| Some(running_memory(dir))).await;
+    let system = fixture.server.state.memory_system.read().await.clone().unwrap();
+
+    let (status, body) = admin_create(&fixture, "Ticket ZETA-4242 tracks the rollout plan").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let revision = current_revision(&fixture).await;
+    let (status, body) = patch_memory(
+        &fixture,
+        &revision,
+        json!({"custom_sensitive_patterns": ["ZETA-[0-9]{4}"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = admin_create(&fixture, "Ticket ZETA-9999 tracks the second rollout").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "sensitive_content");
+    let current = fixture.server.state.memory_system.read().await.clone().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&system, &current), "no restart or rebuild");
+}
+
+#[tokio::test]
+async fn reload_switches_the_pii_provider_without_restart() {
+    let flagging = pii_server(pii_flagged()).await;
+    let clearing = pii_server(pii_clear()).await;
+    let flagging_uri = flagging.uri();
+    let fixture = gateway_with(
+        |dir| Some(running_memory(dir)),
+        move |config| {
+            config.guardrails = Some(pii_guardrails(&flagging_uri, 2));
+            allow_loopback_http(config);
+        },
+    )
+    .await;
+    let system = fixture.server.state.memory_system.read().await.clone().unwrap();
+
+    // custom_http is never auto-selected.
+    let (status, _) = admin_create(&fixture, PROVIDER_ONLY_PII).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(pii_calls(&flagging).await, 0);
+
+    let revision = current_revision(&fixture).await;
+    let (status, body) =
+        patch_memory(&fixture, &revision, json!({"pii_provider": PII_PROVIDER})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = admin_create(&fixture, "The second escalation contact is Avery Sample").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(pii_calls(&flagging).await, 1);
+
+    // A reload that changes only `guardrails` re-binds memory as well.
+    let mut config = fixture.live_config().await;
+    config.guardrails = Some(pii_guardrails(&clearing.uri(), 2));
+    fixture.write_config(&config);
+    let (status, body) = send(&fixture.app, post_reload()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = admin_create(&fixture, "The third escalation contact is Riley Example").await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(pii_calls(&clearing).await, 1);
+    assert_eq!(pii_calls(&flagging).await, 1);
+    let current = fixture.server.state.memory_system.read().await.clone().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&system, &current), "no restart or rebuild");
+}
+
+#[tokio::test]
+async fn invalid_patterns_and_provider_references_are_rejected_by_field() {
+    let fixture = gateway(|dir| Some(running_memory(dir))).await;
+    let before = fixture.yaml_bytes();
+
+    let mut attempted = fixture.live_config().await;
+    attempted.memory.as_mut().unwrap().custom_sensitive_patterns = vec!["(?<hunter2".to_owned()];
+    let (status, body) = send(&fixture.app, put_config(&attempted, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let text = body.to_string();
+    assert!(text.contains("memory.custom_sensitive_patterns[0]"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+
+    let revision = current_revision(&fixture).await;
+    let (status, body) = patch_memory(
+        &fixture,
+        &revision,
+        json!({"custom_sensitive_patterns": ["ok", "(?<hunter2"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let text = body.to_string();
+    assert!(text.contains("memory.custom_sensitive_patterns[1]"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+
+    let (status, body) =
+        patch_memory(&fixture, &revision, json!({"pii_provider": "missing-provider"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("memory.pii_provider"), "{body}");
+
+    assert_eq!(fixture.yaml_bytes(), before, "rejected updates never reach the file");
+}
+
+#[tokio::test]
+async fn stats_expose_the_active_protection_without_endpoints() {
+    let server = pii_server(pii_clear()).await;
+    let fixture = pii_gateway(&server, PiiProviderFailureMode::FailClosed, 2, None).await;
+
+    let (status, stats) = send(
+        &fixture.app,
+        Request::get("/admin/memory/stats").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    let protection = &stats["sensitive_protection"];
+    assert_eq!(protection["selection_status"], "explicit");
+    assert_eq!(protection["pii_provider"]["name"], PII_PROVIDER);
+    assert_eq!(protection["pii_provider"]["type"], "custom_http");
+    assert_eq!(protection["pii_provider"]["timeout_seconds"], 2);
+    assert_eq!(protection["failure_policy"], "fail_closed");
+    assert_eq!(protection["allow_sensitive_storage"], false);
+    let address = server.address().to_string();
+    assert!(!stats.to_string().contains(&address), "provider endpoint is not exposed");
+}
+
+// --- Write paths: rejected content reaches no store, index, tier or log ---
+
+/// Sensitive by built-in detection (email); `marker` finds it in FTS/logs.
+fn sensitive_text(marker: &str) -> String {
+    format!("Remember this: {marker} contact is jordan.placeholder@example.com for access")
+}
+
+struct RecordingTier {
+    events: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl MemoryVectorTier for RecordingTier {
+    async fn index(&self, entry: &MemoryEntry) -> Result<(), MemoryError> {
+        self.events.lock().unwrap().push(format!("index:{}", entry.id));
+        Ok(())
+    }
+
+    async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<VectorMatch>, MemoryError> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_entry(&self, id: Uuid) -> Result<(), MemoryError> {
+        self.events.lock().unwrap().push(format!("delete:{id}"));
+        Ok(())
+    }
+}
+
+/// Extraction and consolidation provider with a settable answer.
+struct ScriptedProvider {
+    candidates: Mutex<Vec<StructuredMemoryCandidate>>,
+}
+
+#[async_trait]
+impl MemoryExtractionProvider for ScriptedProvider {
+    async fn extract(
+        &self,
+        _request: MemoryExtractionProviderRequest,
+    ) -> Result<Vec<StructuredMemoryCandidate>, MemoryExtractionProviderError> {
+        Ok(self.candidates.lock().unwrap().clone())
+    }
+}
+
+#[derive(Clone)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Memory system with a recording tier and a scripted provider. Field order
+/// drops the system (and its SQLite handle) before the temp dir.
+struct WritePathFixture {
+    system: Arc<MemorySystem>,
+    tier: Arc<RecordingTier>,
+    provider: Arc<ScriptedProvider>,
+    logs: Arc<Mutex<Vec<u8>>>,
+    _log_guard: tracing::subscriber::DefaultGuard,
+    database: String,
+    _dir: tempfile::TempDir,
+}
+
+impl WritePathFixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("memory.db").to_string_lossy().into_owned();
+        // Captures this test thread, which runs every spawned task too
+        // (current-thread runtime).
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let sink = LogSink(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || sink.clone())
+            .finish();
+        let log_guard = tracing::subscriber::set_default(subscriber);
+        let provider = Arc::new(ScriptedProvider {
+            candidates: Mutex::new(Vec::new()),
+        });
+        let config = MemoryConfig {
+            enabled: true,
+            database_path: database.clone(),
+            auto_extract_enabled: true,
+            auto_extract_provider: "internal".to_owned(),
+            auto_extract_model: "extractor".to_owned(),
+            auto_extract_min_turns: 1,
+            ..MemoryConfig::default()
+        };
+        let system = Arc::new(
+            MemorySystem::new_with_vector(config, None, Some(provider.clone()), None)
+                .await
+                .unwrap(),
+        );
+        let tier = Arc::new(RecordingTier {
+            events: Mutex::new(Vec::new()),
+        });
+        system
+            .set_vector_tier(Some(tier.clone() as Arc<dyn MemoryVectorTier>))
+            .await;
+        Self {
+            system,
+            tier,
+            provider,
+            logs,
+            _log_guard: log_guard,
+            database,
+            _dir: dir,
+        }
+    }
+
+    fn namespace() -> ResolvedNamespace {
+        ResolvedNamespace {
+            user_scope: "user::paths".to_owned(),
+            context_scope: None,
+        }
+    }
+
+    async fn create_clean(&self, content: &str) -> MemoryEntry {
+        let entry = self
+            .system
+            .admin_create("user::paths".to_owned(), content.to_owned(), MemoryType::Fact)
+            .await
+            .unwrap();
+        self.wait_for_tier_event(&format!("index:{}", entry.id)).await;
+        entry
+    }
+
+    async fn wait_for_tier_event(&self, event: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !self.tier.events.lock().unwrap().iter().any(|seen| seen == event) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("vector index event");
+    }
+
+    /// Rejected content never reached SQLite, FTS, the vector tier or logs.
+    async fn assert_untouched(&self, marker: &str, tier_before: &[String]) {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let connection = rusqlite::Connection::open(&self.database).unwrap();
+        let rows: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM memories WHERE content LIKE ?1",
+                [format!("%{marker}%")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "memories row for {marker}");
+        assert_eq!(fts_matches(&self.database, marker), 0, "FTS entry for {marker}");
+        assert_eq!(
+            self.tier.events.lock().unwrap().as_slice(),
+            tier_before,
+            "vector tier untouched"
+        );
+        let logs = self.logs();
+        assert!(!logs.contains(marker), "{logs}");
+        assert!(!logs.contains("jordan.placeholder"), "{logs}");
+    }
+
+    fn logs(&self) -> String {
+        String::from_utf8(self.logs.lock().unwrap().clone()).unwrap()
+    }
+
+    /// The capture works: the extractor's content-free rejection line is there.
+    fn assert_rejection_logged(&self) {
+        let logs = self.logs();
+        assert!(logs.contains("discarding sensitive memory extraction"), "{logs}");
+    }
+}
+
+#[tokio::test]
+async fn explicit_trigger_path_rejects_sensitive_content_everywhere() {
+    let fixture = WritePathFixture::new().await;
+    let counts = fixture
+        .system
+        .extract_explicit_response(
+            &[ExtractionMessage::caller(
+                ExtractionRole::User,
+                sensitive_text("explicitmarker"),
+            )],
+            &WritePathFixture::namespace(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.sensitive_rejected, 1);
+    assert_eq!(counts.stored, 0);
+    fixture.assert_untouched("explicitmarker", &[]).await;
+    fixture.assert_rejection_logged();
+}
+
+#[tokio::test]
+async fn automatic_extraction_path_rejects_sensitive_content_everywhere() {
+    let fixture = WritePathFixture::new().await;
+    *fixture.provider.candidates.lock().unwrap() = vec![StructuredMemoryCandidate {
+        content: sensitive_text("automaticmarker"),
+        memory_type: MemoryType::Fact,
+    }];
+    let schedule = fixture
+        .system
+        .schedule_automatic_extraction(
+            &[ExtractionMessage::caller(
+                ExtractionRole::User,
+                "What is the release plan for this week?",
+            )],
+            "The release ships on Tuesday.",
+            &WritePathFixture::namespace(),
+            None,
+        )
+        .await;
+    let AsyncExtractionSchedule::Spawned(handle) = schedule else {
+        panic!("automatic extraction must be scheduled");
+    };
+    let AsyncExtractionOutcome::Completed(counts) = handle.await.unwrap() else {
+        panic!("automatic extraction must complete");
+    };
+    assert_eq!(counts.sensitive_rejected, 1);
+    assert_eq!(counts.stored, 0);
+    fixture.assert_untouched("automaticmarker", &[]).await;
+    fixture.assert_rejection_logged();
+}
+
+#[tokio::test]
+async fn compression_heuristic_path_rejects_sensitive_content_everywhere() {
+    let fixture = WritePathFixture::new().await;
+    let counts = fixture
+        .system
+        .extractor
+        .persist_compression_candidates(
+            vec![StructuredMemoryCandidate {
+                content: sensitive_text("compressionmarker"),
+                memory_type: MemoryType::Decision,
+            }],
+            &WritePathFixture::namespace(),
+            None,
+            ExtractionPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.sensitive_rejected, 1);
+    fixture.assert_untouched("compressionmarker", &[]).await;
+    fixture.assert_rejection_logged();
+}
+
+#[tokio::test]
+async fn admin_create_path_rejects_sensitive_content_everywhere() {
+    let fixture = WritePathFixture::new().await;
+    let result = fixture
+        .system
+        .admin_create(
+            "user::paths".to_owned(),
+            sensitive_text("createmarker"),
+            MemoryType::Fact,
+        )
+        .await;
+    assert!(matches!(result, Err(AdminCreateError::SensitiveContent)));
+    fixture.assert_untouched("createmarker", &[]).await;
+}
+
+#[tokio::test]
+async fn admin_edit_path_rejects_sensitive_content_everywhere() {
+    let fixture = WritePathFixture::new().await;
+    let entry = fixture
+        .create_clean("The deployment pipeline runs nightly builds")
+        .await;
+    let tier_before = fixture.tier.events.lock().unwrap().clone();
+
+    let result = fixture
+        .system
+        .admin_edit(entry.id, &sensitive_text("editmarker"), "fact")
+        .await;
+    assert!(matches!(result, Err(AdminCreateError::SensitiveContent)));
+    let stored = fixture.system.store.get_entry_by_id(entry.id).unwrap().unwrap();
+    assert_eq!(stored.content, entry.content);
+    fixture.assert_untouched("editmarker", &tier_before).await;
+}
+
+#[tokio::test]
+async fn consolidation_merge_path_rejects_sensitive_content_everywhere() {
+    let fixture = WritePathFixture::new().await;
+    let a = fixture
+        .create_clean("The deployment target for staging is fly.io in the eu-west region")
+        .await;
+    let b = fixture
+        .create_clean("The deployment target for staging is fly.io in the eu-central region")
+        .await;
+    let tier_before = fixture.tier.events.lock().unwrap().clone();
+    *fixture.provider.candidates.lock().unwrap() = vec![StructuredMemoryCandidate {
+        content: json!([{
+            "action": "merge",
+            "source_ids": [a.id.to_string(), b.id.to_string()],
+            "merged_content": sensitive_text("mergemarker")
+        }])
+        .to_string(),
+        memory_type: MemoryType::Fact,
+    }];
+
+    let job_id = fixture.system.start_consolidation_job().await.unwrap();
+    let counts = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let status = fixture.system.consolidation_job_status().await.unwrap();
+            assert_eq!(status.job_id, job_id);
+            if let Some(counts) = status.counts {
+                return counts;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("consolidation job finishes");
+    assert_eq!(counts.merged, 0);
+    assert_eq!(counts.superseded, 0);
+    let listed = fixture
+        .system
+        .store
+        .list_entries_with_superseded("user::paths", 10, 0, true)
+        .unwrap();
+    assert_eq!(listed.entries.len(), 2);
+    assert!(listed.entries.iter().all(|entry| entry.superseded_by.is_none()));
+    fixture.assert_untouched("mergemarker", &tier_before).await;
 }

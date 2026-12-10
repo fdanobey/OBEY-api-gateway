@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 
+use super::config::PiiProviderFailureMode;
 use super::consolidation::ConsolidationCounts;
 
 const RETRIEVALS_METRIC: &str = "obey_memory_retrievals_total";
@@ -19,6 +20,9 @@ const CONSOLIDATION_KEPT_METRIC: &str = "obey_memory_consolidation_kept_total";
 const CONSOLIDATION_SKIPPED_METRIC: &str = "obey_memory_consolidation_skipped_batches_total";
 const CONSOLIDATION_PROVIDER_ERRORS_METRIC: &str =
     "obey_memory_consolidation_provider_errors_total";
+const PII_INSPECTION_FAILURES_METRIC: &str = "obey_memory_pii_inspection_failures_total";
+const PII_FAILURE_POLICIES: [PiiProviderFailureMode; 2] =
+    [PiiProviderFailureMode::FailClosed, PiiProviderFailureMode::FailOpen];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NamespaceType {
@@ -84,6 +88,8 @@ pub struct MemoryMetrics {
     consolidation_kept: AtomicU64,
     consolidation_skipped_batches: AtomicU64,
     consolidation_provider_errors: AtomicU64,
+    /// PII provider failures, indexed fail_closed / fail_open.
+    pii_inspection_failures: [AtomicU64; 2],
     last_consolidation_pass: Mutex<Option<ConsolidationLastPass>>,
 }
 
@@ -110,6 +116,11 @@ impl MemoryMetrics {
 
     pub(crate) fn record_decay_evictions(&self, count: u64) {
         saturating_add(&self.decay_evictions, count);
+    }
+
+    /// One PII provider call that failed or timed out during a memory write.
+    pub(crate) fn record_pii_inspection_failure(&self, policy: PiiProviderFailureMode) {
+        saturating_add(&self.pii_inspection_failures[pii_policy_index(policy)], 1);
     }
 
     /// Merge one consolidation pass into the counters and last-pass summary.
@@ -253,6 +264,27 @@ impl MemoryMetrics {
             CONSOLIDATION_PROVIDER_ERRORS_METRIC,
             load(&self.consolidation_provider_errors),
         );
+
+        output.push_str(
+            "# HELP obey_memory_pii_inspection_failures_total Memory-write PII provider failures by failure policy\n",
+        );
+        output.push_str("# TYPE obey_memory_pii_inspection_failures_total counter\n");
+        for policy in PII_FAILURE_POLICIES {
+            write_labeled_counter(
+                output,
+                PII_INSPECTION_FAILURES_METRIC,
+                "policy",
+                policy.label(),
+                load(&self.pii_inspection_failures[pii_policy_index(policy)]),
+            );
+        }
+    }
+}
+
+fn pii_policy_index(policy: PiiProviderFailureMode) -> usize {
+    match policy {
+        PiiProviderFailureMode::FailClosed => 0,
+        PiiProviderFailureMode::FailOpen => 1,
     }
 }
 
@@ -343,6 +375,9 @@ mod tests {
     assert!(output.contains("obey_memory_project_detections_total{context_type=\"agent\"} 1\n"));
     assert!(output.contains("obey_memory_project_detections_total{context_type=\"user\"} 1\n"));
     assert!(output.contains("obey_memory_decay_evictions_total 5\n"));
+    assert!(output
+        .contains("obey_memory_pii_inspection_failures_total{policy=\"fail_closed\"} 0\n"));
+    assert!(output.contains("obey_memory_pii_inspection_failures_total{policy=\"fail_open\"} 0\n"));
     assert_eq!(output.matches("namespace_type=").count(), 3);
     assert_eq!(output.matches("extraction_method=").count(), 3);
     assert_eq!(output.matches("context_type=").count(), 3);

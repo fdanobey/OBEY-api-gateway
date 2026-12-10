@@ -26,6 +26,7 @@ Parent entries (F1–F25) roll up their children: a parent closes only when ever
 | Date | Step | State |
 |---|---|---|
 | 2026-12-09 | Wave 1 discovery (planner) | Ledger created; every finding re-verified against 6aa4bf1; all items Pending except where marked Already correct. |
+| 2026-12-10 | FEAT-003 (sensitive-content protection) | F1.1–F1.11 Fixed and verified; F1 parent Implemented; verification incomplete until FEAT-010 documents protection and the sensitive-storage choice (D02). |
 
 ## Summary counts (Wave 1)
 
@@ -40,109 +41,131 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Wiki promises email/phone/SSN/card rejection; gateway passes `pii_provider: None`; only 4 built-in secret patterns plus custom patterns.
 - Assessment: Confirmed. Children F1.1–F1.11. Three new defects found in Wave 1 (F1.6 reload, F1.7 validation, F1.8 raw-content log, F1.11 provider timeout).
 - Files/symbols: `memory/sensitive.rs` `SECRET_PATTERNS`, `SensitiveContentScanner`; `memory/mod.rs` `MemorySystem::new_with_vector`, `reload`; `gateway/mod.rs` `build_memory_system`, `apply_runtime_config_update`; `memory/extractor.rs` `store_candidates`.
-- Decision: §3.1, §3.2, §3.3 · Depends on: F2/F20/F21 lifecycle wiring (FEAT-002) · Assigned: FEAT-003 coder · Status: Pending
+- Decision: §3.1, §3.2, §3.3 · Depends on: F2/F20/F21 lifecycle wiring (FEAT-002) · Assigned: FEAT-003 coder · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F1 criteria; all children closed.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F1.1–F1.11 (FEAT-003 commit). · Tests: see children. · Verification: every child Fixed and verified (FEAT-003). · Blockers: TASK §7 F1 "intentional sensitive-storage configuration remains explicit and documented": the explicit choice (admin `confirm()`, stats block) is done; the wiki text (D02) belongs to FEAT-010.
 
 ### F1.1 · Critical · Built-in detection lacks email, phone, SSN, payment card
 - Reported: Documented PII categories are persistable under defaults.
 - Assessment: Confirmed. `SECRET_PATTERNS` holds only `openai_key`, `aws_access_key`, `bearer_token`, `url_password`.
 - Files/symbols: `memory/sensitive.rs` `SECRET_PATTERNS`, `scan_with_options`.
-- Decision: §3.1 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.1 · Depends on: — · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: Add bounded, context-aware built-in detectors: email, phone (E.164 and NANP-style with separators, minimum digit count), US SSN (area/group/serial validity rules), payment card (13–19 digits with separators, Luhn checksum). Return metadata only.
 - Acceptance: Synthetic positives detected; near-miss negatives (version strings, dates, order numbers, Luhn-invalid digit runs) not flagged; no matched values in results or logs.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/sensitive.rs` `BUILTIN_DETECTORS` with `SensitiveCategory::{Email, Phone, NationalId, PaymentCard}` (plus the secret categories of F1.2): email; phone = E.164 (`+`, 10–15 digits) or formatted NANP `NXX-NXX-XXXX` (validator 10–15 digits); SSN dashed or spaced with area ≠ 000/666/9xx, group ≠ 00, serial ≠ 0000, plain 9 digits only within 24 characters after "ssn"/"social security"; payment card = 13–19 digits with optional single space/dash separators, Luhn-valid, not all one digit. Overlapping matches count once (priority order), so a URL credential is not also counted as an email. `SensitiveScanResult.categories` carries categories only.
+- Tests: `memory::sensitive::tests::each_category_detects_synthetic_values`, `near_miss_values_are_not_flagged` (dates, semantic versions, times, Luhn-invalid runs, plain order/room numbers, reserved SSN ranges, all-zero card, IPv4, UUID, `user@localhost`, `lodash@4.17.21`), `detects_each_builtin_without_returning_values` (unchanged).
+- Verification: `cargo test -p ai-gateway --lib memory` → 303 passed, 0 failed, 2 ignored. · Blockers: —
 
 ### F1.2 · Critical · Modern secret formats missed
 - Reported: `sk-proj-`, `sk-ant-`, `ghp_` keys not detected.
 - Assessment: Confirmed. `\bsk-[A-Za-z0-9]{20,}\b` fails on the hyphen in `sk-proj-…`/`sk-ant-…`; no GitHub token pattern.
 - Files/symbols: `memory/sensitive.rs` `SECRET_PATTERNS`.
-- Decision: §3.1 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.1 · Depends on: — · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: Patterns for OpenAI project/service keys (`sk-proj-`, `sk-svcacct-`, `sk-admin-`), Anthropic (`sk-ant-`), GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), keeping legacy patterns.
 - Acceptance: Each format detected in synthetic tests; legacy formats still detected.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/sensitive.rs` built-in `ApiKey` detectors `sk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20,}`, `sk-ant-[A-Za-z0-9_-]{20,}`, legacy `sk-[A-Za-z0-9]{20,}`, `(AKIA|ASIA)[A-Z0-9]{16}`, `AIza[0-9A-Za-z_-]{35}`; `AccessToken` detectors `gh[pousr]_[A-Za-z0-9]{36}`, `github_pat_[A-Za-z0-9_]{22,}`, `xox[abpors]-[A-Za-z0-9-]{10,}`, bearer; `UrlCredential` URL password (kept).
+- Tests: `memory::sensitive::tests::each_category_detects_synthetic_values` (every format above), `memory::property_tests::property_sensitive_builtins_reject` and `detects_each_builtin_without_returning_values` (legacy formats, unchanged).
+- Verification: `cargo test -p ai-gateway --lib memory` → 303 passed, 0 failed, 2 ignored. · Blockers: —
 
 ### F1.3 · Critical · Gateway never wires a PII provider
 - Reported: `pii_provider: None` at memory initialization.
 - Assessment: Confirmed in both `build_memory_system` (startup) and the `(None, Some(config))` arm of `apply_runtime_config_update` (reload).
 - Files/symbols: `gateway/mod.rs` `build_memory_system`, `apply_runtime_config_update`; `guardrail/factory.rs` `build_registry`.
-- Decision: §3.2 · Depends on: F21.2 (central build path) · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.2 · Depends on: F21.2 (central build path) · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: Resolve the memory PII provider from `guardrails.providers` through the existing `build_registry` / `GuardrailProvider` abstraction; pass it at startup and on every reload.
 - Acceptance: A configured mock PII provider is invoked on memory writes (integration test counts calls).
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `guardrail/factory.rs` `build_provider_by_name` (wraps the private `build_provider`, same outbound-fetch guard). `gateway/mod.rs` `resolve_memory_pii_provider(&Config) -> Result<SensitiveProtection, String>` and `install_memory_pii_protection`, used by `build_memory_runtime` (startup and reload-enable; failure keeps memory off and is logged) and by the precheck/apply memory arm. `MemorySystem::set_pii_provider(SensitiveProtection)`.
+- Tests: `memory_remediation::configured_pii_provider_is_invoked_and_its_findings_reject_admin_writes` (guardrails `custom_http` on wiremock selected via `memory.pii_provider`: 400 `sensitive_content`, exactly 1 provider call; a built-in email match is rejected without a provider call), `guardrail::factory::tests::build_provider_by_name_builds_only_the_named_provider`.
+- Verification: `cargo test -p ai-gateway --test suite memory_remediation::` → 28 passed; `cargo test -p ai-gateway --lib guardrail::factory` → 8 passed; `cargo test -p ai-gateway --test suite guardrail_` → 60 passed, 5 ignored (guardrail suites unchanged). · Blockers: —
 
 ### F1.4 · Critical · No deterministic provider selection
 - Reported: Selection rules undefined.
 - Assessment: Confirmed. `MemoryConfig` has no provider reference.
 - Files/symbols: `memory/config.rs` `MemoryConfig`; `config/validation.rs` memory block.
-- Decision: §3.2 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.2 · Depends on: — · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: `memory.pii_provider` (explicit guardrail provider name; eligible types `presidio`, `regex`, `custom_http`; others rejected by validation). When unset: exactly one `presidio` provider → auto-selected; zero → none; more than one → none selected, status `ambiguous`, warning logged. Validation errors for unknown names and ineligible types.
 - Acceptance: Tests for none, one eligible, multiple, explicit, invalid name, ineligible type.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/config.rs` `MemoryConfig.pii_provider: Option<String>` (blank = unset), `select_pii_provider(&MemoryConfig, Option<&GuardrailConfig>) -> PiiProviderChoice::{None, Explicit, Automatic, Ambiguous, Invalid}`; `config/validation.rs` reports `Invalid` as field `memory.pii_provider`; the reload precheck rejects resolution or build failures with 400 `invalid_configuration` field `memory.pii_provider`; ambiguity logs a warning on install and shows `selection_status: ambiguous`.
+- Tests: `memory::config::tests::pii_provider_selection_is_deterministic` (none, regex only, one presidio, two presidio = ambiguous, explicit presidio and custom_http, blank name), `unknown_and_ineligible_pii_providers_are_invalid`, `config::validation::tests::memory_pii_provider_reference_is_validated` (unknown, ineligible, ambiguous = no error, explicit), `memory_remediation::invalid_patterns_and_provider_references_are_rejected_by_field`.
+- Verification: `cargo test -p ai-gateway --lib config::validation` → 165 passed; `--lib memory` → 303 passed / 2 ignored; `--test suite memory_remediation::` → 28 passed. · Blockers: —
 
 ### F1.5 · Critical · Required-provider failure policy
 - Reported: Writes must fail closed when a required provider cannot inspect.
 - Assessment: Partially correct. `PiiProviderFailurePolicy::Surface` (default) already returns an error and admin/extraction/consolidation paths abort the write; there is no configuration to mark a provider optional and no distinction in metrics.
 - Files/symbols: `memory/sensitive.rs` `PiiProviderFailurePolicy`; `memory/config.rs`.
-- Decision: §3.3 · Depends on: F1.4 · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.3 · Depends on: F1.4 · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: `memory.pii_provider_failure_policy: fail_closed (default) | fail_open`. Fail-closed rejects the write with a content-safe reason and a metric; primary inference unaffected. Fail-open applies only when explicitly configured; never silently substitutes built-ins for a required provider.
 - Acceptance: Outage/timeout/malformed-response tests: write rejected, chat request still 200, no row/FTS/vector record created.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/config.rs` `PiiProviderFailureMode::{FailClosed (default), FailOpen}` (`fail_closed`/`fail_open`), carried by `ResolvedPiiProvider.failure_policy`; `SensitiveScanOptions.pii_failure_policy` and `PiiProviderFailurePolicy` removed. fail_closed → `SensitiveScanError::PiiProvider` (provider type + kind only): admin create/edit answer 500 `server_error`, extraction stops the batch and counts `ExtractionCounts.inspection_failures`, a consolidation merge is rejected. fail_open → no provider finding plus a content-free warning. Both count `obey_memory_pii_inspection_failures_total{policy}` (`memory/metrics.rs`). Built-in and custom detection always run; no provider configured is not an outage.
+- Tests: `memory::sensitive::tests::provider_failures_are_sanitized_and_fail_closed_by_default`, `fail_open_continues_without_a_provider_finding`, `memory::extractor::tests::fail_closed_inspection_failure_stops_the_batch_without_writing`; integration `memory_remediation::pii_provider_outage_fails_closed_without_storing` (HTTP 500: no row, no FTS hit, metric 1), `pii_provider_malformed_response_fails_closed_without_storing`, `pii_provider_timeout_fails_closed_without_storing`, `chat_succeeds_while_a_provider_outage_skips_explicit_memory` (chat 200, 1 provider call, 0 rows), `fail_open_stores_when_the_provider_is_down` (201, built-ins still reject a card).
+- Verification: `--lib memory` → 303 passed / 2 ignored; `--test suite memory_remediation::` → 28 passed. Nothing is stored, so no vector record or retry state exists (write-path tests in F1.9 check the tier). · Blockers: —
 
 ### F1.6 · High · Hot reload ignores sensitive-protection changes (new)
 - Reported: (Wave 1) not in review.
 - Assessment: Confirmed. `MemorySystem::reload` never rebuilds the scanner; `custom_sensitive_patterns` changes apply only after restart.
 - Files/symbols: `memory/mod.rs` `MemorySystem::reload`, `sensitive_scanner`; `memory/extractor.rs` `MemoryExtractor.sensitive_scanner`; `memory/mod.rs` `MemoryConsolidationRunner`.
-- Decision: §3.2, §3.11 · Depends on: F20 precheck · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.2, §3.11 · Depends on: F20 precheck · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: Make the scanner hot-swappable (shared `Arc<SensitiveContentScanner>` with an internal swappable snapshot) and replace it atomically on reload.
 - Acceptance: Reload adding a custom pattern rejects matching content on the next write without restart.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `SensitiveContentScanner { state: std::sync::RwLock<Arc<ScannerState>> }` (compiled custom patterns + `SensitiveProtection`), `replace_custom_patterns` (an invalid list keeps the previous patterns), `set_pii_provider`; scans clone the `Arc` and hold no lock across `.await`. `MemorySystem::reload` replaces the patterns before mutating anything; `apply_checked_runtime_config_update` installs the provider its own precheck resolved on every successful reload, also when only `guardrails` changed.
+- Tests: `memory::sensitive::tests::replaced_custom_patterns_apply_to_the_next_scan`, `set_pii_provider_swaps_the_provider_and_summary`; integration `memory_remediation::patch_adding_a_custom_pattern_rejects_the_next_write_without_restart`, `reload_switches_the_pii_provider_without_restart` (PATCH `pii_provider`, then a guardrails-only file reload rebinds to a second wiremock server; same `MemorySystem` Arc throughout).
+- Verification: `--lib memory` → 303 passed / 2 ignored; `--test suite memory_remediation::` → 28 passed; `--lib gateway::` → 205 passed. · Blockers: —
 
 ### F1.7 · High · Custom patterns not validated by config validation (new)
 - Reported: (Wave 1).
 - Assessment: Confirmed. `MemoryConfig::validate` does not compile `custom_sensitive_patterns`; an invalid regex makes `MemorySystem::new` fail (memory silently disabled at startup) or reload fail (logged only).
 - Files/symbols: `memory/config.rs` `MemoryConfig::validate`.
-- Decision: §3.11 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.11 · Depends on: — · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: Compile each pattern in validation; error names the index, never echoes the pattern.
 - Acceptance: PUT /admin/config with an invalid pattern returns 400 naming `memory.custom_sensitive_patterns[i]`.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/config.rs` `MemoryConfig::validate` compiles each pattern; error field `custom_sensitive_patterns[i]`, message "is not a valid regular expression" (scoped to `memory.custom_sensitive_patterns[i]` by `config/validation.rs`).
+- Tests: `memory::config::tests::invalid_custom_patterns_name_the_index_without_echoing_the_pattern`, `config::validation::tests::invalid_memory_custom_pattern_is_reported_by_index_without_the_pattern`, integration `memory_remediation::invalid_patterns_and_provider_references_are_rejected_by_field` (PUT → 400 naming `memory.custom_sensitive_patterns[0]`, PATCH → `[1]`, pattern text absent, YAML byte-identical).
+- Verification: `--lib config::validation` → 165 passed; `--test suite memory_remediation::` → 28 passed. · Blockers: —
 
 ### F1.8 · High · Raw memory content written to logs (new)
 - Reported: (Wave 1); TASK requires rejected content never reaches logs.
 - Assessment: Confirmed. `store_candidates` logs `content_preview` (first 100 chars) for image-like candidates before the sensitive scan.
 - Files/symbols: `memory/extractor.rs` `store_candidates` (`looks_like_image_or_binary` branch).
-- Decision: §3.1 · Depends on: — · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.1 · Depends on: — · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: Log only metadata (character count, reason).
 - Acceptance: Captured-log test asserts no candidate text appears.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/extractor.rs` `store_candidates` image/binary warning logs `character_count` and `reason="image_or_binary"`; the new inspection-failure warnings carry namespace, provider name/type and error kind only.
+- Tests: `memory::extractor::tests::image_candidate_warning_logs_metadata_only`; integration write-path tests (F1.9) capture tracing at DEBUG and assert neither the marker nor the synthetic email appears, and that the content-free rejection line was captured.
+- Verification: `--lib memory` → 303 passed / 2 ignored; `--test suite memory_remediation::` → 28 passed. · Blockers: —
 
 ### F1.9 · Critical · Every write path inspected
 - Reported: Protect auto-extract, explicit triggers, admin create/edit, supersession, consolidation, import.
 - Assessment: Scanner is called in `store_candidates` (explicit, automatic, compression heuristic), `admin_create`, `admin_edit`, consolidation `validate_merge`. Supersession writes no content. No import endpoint exists (N/A). Needs retained integration tests proving rejected content creates no SQLite/FTS/vector/retry state.
 - Files/symbols: `memory/extractor.rs` `store_candidates`; `memory/mod.rs` `admin_create`, `admin_edit`; `memory/consolidation.rs` `validate_merge`.
-- Decision: §3.1 · Depends on: F1.1–F1.5 · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.1 · Depends on: F1.1–F1.5 · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: Keep scan-before-write ordering in every path; add path-by-path regression tests.
 - Acceptance: For each path, sensitive synthetic content leaves `memories`, `memories_fts`, vector tier and retry columns untouched.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Scan-before-write order kept in `store_candidates` (explicit, automatic, compression heuristic), `admin_create`, `admin_edit` and consolidation `validate_merge`; all share the one swappable scanner. A fail_closed scan error in extraction now ends the batch with `Ok(counts)` instead of an error, so the request path is unaffected and nothing uninspected is written. Supersession writes no content; there is no import endpoint (not applicable).
+- Tests: `memory_remediation::explicit_trigger_path_rejects_sensitive_content_everywhere`, `automatic_extraction_path_…`, `compression_heuristic_path_…`, `admin_create_path_…`, `admin_edit_path_…` (stored content unchanged), `consolidation_merge_path_…` (no merge, sources stay active): each asserts no `memories` row, no `memories_fts` index hit, an unchanged recording vector tier and no candidate text in captured logs. No row is written, so no vector retry columns exist for the content.
+- Verification: `cargo test -p ai-gateway --test suite memory_remediation::` → 28 passed; `cargo test -p ai-gateway --test suite memory_` → 48 passed. · Blockers: —
 
 ### F1.10 · Medium · Protection state not exposed; sensitive storage choice not explicit enough
 - Reported: Expose active protection without credentials; enabling sensitive storage must be explicit.
 - Assessment: Confirmed. `warn_sensitive_storage_once` logs once; no admin view of built-in categories, custom pattern count, selected provider, failure policy. Admin checkbox toggles `allow_sensitive_storage` without confirmation.
 - Files/symbols: `memory/mod.rs` `warn_sensitive_storage_once`; `memory/admin.rs` `stats`; `admin/static/index.html` `mem-allow-sensitive`.
-- Decision: §3.2, §3.3 · Depends on: F1.4 · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.2, §3.3 · Depends on: F1.4 · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: Add `sensitive_protection` block to `GET /admin/memory/stats` (categories, custom pattern count, provider name/type/selection mode, failure policy, bypass flag); UI shows it and confirms before enabling sensitive storage.
 - Acceptance: Stats response contains the block and no credentials; UI confirm present.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/admin.rs` `stats` adds `sensitive_protection` = `MemorySystem::sensitive_protection_summary()` (`SensitiveProtectionSummary`: `builtin_categories`, `custom_pattern_count`, `pii_provider` {name, type, timeout_seconds} or null, `selection_status` explicit/automatic/none/ambiguous, `ambiguous_candidates`, `failure_policy`, `allow_sensitive_storage`; no patterns, endpoints or credentials). `admin/static/index.html`: "Sensitive-Content Protection" fieldset with `mem-pii-provider` ("(automatic)" plus presidio/regex/custom_http providers from `config.guardrails.providers`), `mem-pii-failure-policy`, a summary panel fed by stats (textContent only), and `confirm()` before enabling `mem-allow-sensitive`.
+- Tests: `memory::admin::tests::stats_report_sensitive_protection_without_patterns`, integration `memory_remediation::stats_expose_the_active_protection_without_endpoints`, `cargo test -p ai-gateway --test suite xss_lint::` → 6 passed.
+- Verification: chrome-devtools against a local debug build (127.0.0.1:18093, temp config and AI_GATEWAY_DATA_DIR, removed afterwards): selector offered (automatic), memory-pii, presidio-main (openai_moderation excluded); panel read "PII provider memory-pii (custom_http, explicit, fail_closed, 2 s timeout)" and "Custom patterns: 1"; dismissing the confirm left the box unchecked, accepting checked it, unchecking did not prompt; tab Save sent PATCH `{pii_provider: null, pii_provider_failure_policy: "fail_open"}` → 200, the panel switched to "presidio-main (presidio, automatic, fail_open, 5 s timeout)" and the YAML kept `custom_sensitive_patterns`. Only console error: the unrelated 502 from POST /admin/providers/models (dummy provider at 127.0.0.1:9). · Blockers: —
 
 ### F1.11 · High · PII provider call has no timeout (new)
 - Reported: (Wave 1).
 - Assessment: Confirmed. `scan_with_options` awaits `provider.analyze` with no deadline; a hung provider stalls extraction workers and admin writes.
 - Files/symbols: `memory/sensitive.rs` `scan_with_options`.
-- Decision: §3.3 · Depends on: F1.4 · Assigned: FEAT-003 · Status: Pending
+- Decision: §3.3 · Depends on: F1.4 · Assigned: FEAT-003 · Status: Fixed and verified
 - Remediation: Bound the call with the guardrail provider's `timeout_seconds`; a timeout is a provider failure under the configured policy.
 - Acceptance: Deterministic timeout test (paused clock or short timeout) rejects the write under fail_closed.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/sensitive.rs` `scan_with_options` wraps `analyze` in `tokio::time::timeout(ResolvedPiiProvider.timeout)` (= the guardrail provider's `timeout_seconds`); a timeout is `PiiProviderErrorKind::Timeout` under the configured policy.
+- Tests: `memory::sensitive::tests::provider_timeout_is_a_failure_under_the_configured_policy` (never-answering provider, 20 ms bound: fail_closed → `Timeout` error, fail_open → clear result), integration `memory_remediation::pii_provider_timeout_fails_closed_without_storing` (1 s bound, 5 s delayed mock → 500, 0 rows).
+- Verification: `--lib memory` → 303 passed / 2 ignored; `--test suite memory_remediation::` → 28 passed. · Blockers: —
 
 ---
 

@@ -752,7 +752,6 @@ async fn validate_merge(
             merged_content,
             SensitiveScanOptions {
                 allow_sensitive_storage: context.allow_sensitive_storage,
-                ..SensitiveScanOptions::default()
             },
         )
         .await

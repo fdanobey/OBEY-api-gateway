@@ -509,6 +509,17 @@ impl Config {
                 &mut errors,
             );
 
+            if let crate::memory::PiiProviderChoice::Invalid(message) =
+                crate::memory::select_pii_provider(memory, self.guardrails.as_ref())
+            {
+                errors.push(ValidationError::InvalidValue {
+                    field: "memory.pii_provider".to_string(),
+                    value: message,
+                    expected: "the name of a presidio, regex or custom_http provider in guardrails.providers"
+                        .to_string(),
+                });
+            }
+
             let consolidation_group = memory.consolidation_model_group.trim();
             if !consolidation_group.is_empty()
                 && !configured_model_group_names.contains(consolidation_group)
@@ -3134,6 +3145,98 @@ model_groups:
             ValidationError::InvalidValue { field, value, .. }
                 if field == "memory.qdrant.embedding_provider" && value == "missing-embedding"
         )));
+    }
+
+    #[test]
+    fn invalid_memory_custom_pattern_is_reported_by_index_without_the_pattern() {
+        let mut config = minimal_valid_config();
+        config.memory = Some(crate::memory::MemoryConfig {
+            custom_sensitive_patterns: vec!["OK-[0-9]+".to_string(), "(?<hunter2".to_string()],
+            ..Default::default()
+        });
+
+        let errors = config.validate().unwrap_err();
+        assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, value, .. }
+                if field == "memory.custom_sensitive_patterns[1]"
+                    && value == "is not a valid regular expression"
+        )), "{errors:?}");
+        assert!(!format!("{errors:?}").contains("hunter2"));
+    }
+
+    fn memory_guardrail_provider(
+        name: &str,
+        provider_type: crate::guardrail::config::GuardrailProviderType,
+    ) -> crate::guardrail::config::GuardrailProviderConfig {
+        crate::guardrail::config::GuardrailProviderConfig {
+            name: name.to_string(),
+            provider_type,
+            failure_policy: crate::guardrail::config::FailurePolicy::FailClose,
+            timeout_seconds: 5,
+            settings: crate::guardrail::config::ProviderSettings {
+                endpoint: Some("https://presidio.example.com/analyze".to_string()),
+                entities: vec!["EMAIL_ADDRESS".to_string()],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn pii_provider_errors(config: &Config) -> Vec<String> {
+        match config.validate() {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors
+                .into_iter()
+                .filter_map(|error| match error {
+                    ValidationError::InvalidValue { field, value, .. }
+                        if field == "memory.pii_provider" =>
+                    {
+                        Some(value)
+                    }
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn memory_pii_provider_reference_is_validated() {
+        use crate::guardrail::config::{GuardrailConfig, GuardrailProviderType};
+        let mut config = minimal_valid_config();
+        config.guardrails = Some(GuardrailConfig {
+            providers: vec![
+                memory_guardrail_provider("presidio-a", GuardrailProviderType::Presidio),
+                memory_guardrail_provider("presidio-b", GuardrailProviderType::Presidio),
+                memory_guardrail_provider("moderation", GuardrailProviderType::OpenaiModeration),
+            ],
+            ..Default::default()
+        });
+
+        config.memory = Some(crate::memory::MemoryConfig {
+            pii_provider: Some("missing".to_string()),
+            ..Default::default()
+        });
+        let errors = pii_provider_errors(&config);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("missing"));
+
+        config.memory = Some(crate::memory::MemoryConfig {
+            pii_provider: Some("moderation".to_string()),
+            ..Default::default()
+        });
+        let errors = pii_provider_errors(&config);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("openai_moderation"));
+
+        // Two presidio providers and no explicit name: ambiguous, not an error.
+        config.memory = Some(crate::memory::MemoryConfig::default());
+        assert!(pii_provider_errors(&config).is_empty());
+
+        config.memory = Some(crate::memory::MemoryConfig {
+            pii_provider: Some("presidio-b".to_string()),
+            ..Default::default()
+        });
+        assert!(pii_provider_errors(&config).is_empty());
     }
 
     #[test]
