@@ -29,6 +29,7 @@ Parent entries (F1–F25) roll up their children: a parent closes only when ever
 | 2026-12-10 | FEAT-003 (sensitive-content protection) | F1.1–F1.11 Fixed and verified; F1 parent Implemented; verification incomplete until FEAT-010 documents protection and the sensitive-storage choice (D02). |
 | 2026-12-10 | FEAT-004 (namespace isolation, project detection) | F4.1–F4.4, F12, F12.1–F12.7 Fixed and verified; F4.7 re-verified (Already correct); F4.5 In progress (admin form done, wiki → FEAT-010); F4 parent In progress (F4.5 wiki, F4.6 → FEAT-007, F4.8 → FEAT-010). |
 | 2026-12-10 | FEAT-005 (new-turn extraction, routing, bounded queue) | F3.1–F3.3, F3.5–F3.7, F6.1–F6.8, F13.3, F14.1, F14.8 Fixed and verified; F3 and F6 parents Implemented; verification incomplete until FEAT-010 documents the extraction semantics, routing and queue (D10/D12); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008, F14.6 → FEAT-006, F14.7 → FEAT-007). |
+| 2026-12-10 | FEAT-006 (retrieval bounds, relevance, aging, decay) | F9.1–F9.5, F10, F10.1–F10.4, F11.1–F11.4, F11.6, F14.6 Fixed and verified; F11.5 In progress (code comments done, wiki → FEAT-010); F9 and F11 parents Implemented; verification incomplete until FEAT-010 documents the query-limit precedence and the ranking/decay/capacity policies (D07/D12); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008, F14.7 → FEAT-007). |
 
 ## Summary counts (Wave 1)
 
@@ -680,50 +681,50 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: `retrieval_query_max_chars` only via Qdrant; whole conversation → FTS MATCH with unbounded OR terms.
 - Assessment: Confirmed. Children F9.1–F9.5.
 - Files/symbols: `gateway/handlers.rs` `preprocess_memory_request`, `truncate_query_tail`; `memory/store.rs` `fts_query_from_user_text`.
-- Decision: §3.9 · Depends on: FEAT-004 · Assigned: FEAT-006 coder · Status: Pending
+- Decision: §3.9 · Depends on: FEAT-004 · Assigned: FEAT-006 coder · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F9 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F9.1–F9.5 fixed (FEAT-006). · Tests: see children. · Verification: children Fixed and verified; the field precedence is documented in doc comments and the admin form, the wiki (D07/D12) follows in FEAT-010. · Blockers: wiki documentation of `memory.retrieval_query_max_chars` vs `qdrant.retrieval_query_max_chars` (FEAT-010).
 
 ### F9.1 · Medium · Cap is 0 without Qdrant
 - Assessment: Confirmed (`map_or(0, …)`).
 - Files/symbols: `gateway/handlers.rs` `preprocess_memory_request`.
-- Reported: Qdrant-disabled unbounded. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Reported: Qdrant-disabled unbounded. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Top-level `memory.retrieval_query_max_chars` (default 4096) for lexical; `qdrant.retrieval_query_max_chars` keeps governing the embedding query; documented precedence.
 - Acceptance: Qdrant-disabled test bounds query length.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: New `MemoryConfig.retrieval_query_max_chars: usize` (default 4096, validated 1..=65536 as `memory.retrieval_query_max_chars`) bounds the lexical query with or without Qdrant; `preprocess_memory_request` reads it (the `qdrant.map_or(0, …)` cap is gone). Precedence (doc comments on both fields, admin hints): the embedding query is the same text cut to its first `qdrant.retrieval_query_max_chars` characters (`0` = no extra cap), so the smaller limit governs vector retrieval; existing Qdrant configs keep their meaning as an embedding cap. Admin control `mem-retrieval-query-max-chars` (1–65536) next to the namespace cap; the Qdrant control is relabelled "Embedding Query Max Characters". · Tests: `memory::config::tests::lexical_retrieval_query_limit_defaults_and_is_range_checked`; `gateway::handlers::tests::retrieval_query_is_bounded_for_long_conversations` (401 messages of 5,000 chars → exactly 4,096 chars, newest first); `tests/memory_remediation.rs::lexical_retrieval_without_qdrant_uses_bounded_recent_user_text` (Qdrant disabled: a memory matching only a user turn beyond the 4,096-char budget is not injected; the same question inside the budget recalls it). · Verification: `cargo test -p ai-gateway --lib memory` 365 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --lib gateway::handlers::tests` 99 passed; `cargo test -p ai-gateway --test suite memory_` 60 passed; chrome-devtools (local debug build, temp config): control shows the YAML value 1200; Save Memory Config sent `PATCH /admin/config/memory {changes:{retrieval_query_max_chars:2500}}` → 200, live config and saved YAML updated; value 0 → 400 naming `memory.retrieval_query_max_chars`, live value unchanged. · Blockers: —
 
 ### F9.2 · Medium · No term or expression cap
 - Assessment: Confirmed.
 - Files/symbols: `memory/store.rs` `fts_query_from_user_text`.
-- Reported: Tens of thousands of OR terms. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Reported: Tens of thousands of OR terms. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Deduplicate, drop stopwords and 1-char tokens, cap terms (32) and expression bytes; keep quoting.
 - Acceptance: 100k-word input yields ≤32 terms; construction time bounded.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `fts_query_from_user_text(query, FtsMode) -> Option<FtsQuery {expression, terms}>`: whitespace split, non-alphanumeric edges trimmed, case-insensitive dedupe in input order (first spelling kept), `FtsMode::Retrieval` drops one-character tokens and a 180-word English stopword list (sorted, binary search; `’` folded to `'`), at most 32 terms (`MAX_FTS_QUERY_TERMS`) and 2,048 expression bytes (`MAX_FTS_EXPRESSION_BYTES`; a term that does not fit is skipped, not cut), quoting unchanged. One pass over the input, early exit at 32 terms. · Tests: `memory::store::tests::fts_query_builder_caps_terms_and_expression_bytes` (100,000 distinct words → 32 terms, ≤2,048 bytes, built in 43.7 µs; 100,000 stopword/duplicate/1-char words → 2 terms in 13.2 ms; 40 × 120-char tokens → 16 terms, 2,012 bytes; a 5,000-char token is skipped); `retrieval_drops_stopwords_and_short_tokens_but_admin_search_keeps_them`. · Verification: `cargo test -p ai-gateway --lib memory` 365 passed / 0 failed / 2 ignored (timings from `-- --nocapture` on the cap test, debug test profile). · Blockers: —
 
 ### F9.3 · Medium · Query uses every message, not current intent
 - Assessment: Confirmed (all messages incl. system/assistant joined).
 - Files/symbols: `gateway/handlers.rs` `preprocess_memory_request`.
-- Reported: Prefer current user intent. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Reported: Prefer current user intent. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Newest user message first, then bounded recent user context; exclude system and gateway-injected text.
 - Acceptance: Test: system prompt words never appear in the FTS expression.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `handlers::build_retrieval_query(request, max_chars)` replaces the all-messages join: role `user` messages only (system, developer, assistant and tool never count, so system prompts, recalled-memory blocks and model output stay out), newest first, then older ones newest → oldest while the budget lasts; newline separators count; a message that does not fit keeps its leading characters. The 32-term cap therefore takes the newest intent first. · Tests: `gateway::handlers::tests::retrieval_query_lists_newest_user_text_first_and_skips_other_roles` (system/assistant/tool/developer words and `[Recalled memories]` absent; array content parts included; separator accounting); integration test above (a memory matching only the system prompt is never injected). · Verification: `cargo test -p ai-gateway --lib gateway::handlers::tests` 99 passed; `cargo test -p ai-gateway --test suite memory_` 60 passed. · Blockers: —
 
 ### F9.4 · Low · Unicode boundary safety
 - Assessment: `truncate_query_tail` is char-safe; new builder must stay char-safe.
 - Files/symbols: `gateway/handlers.rs` `truncate_query_tail`.
-- Reported: Handle Unicode safely. · Decision: §3.9 · Depends on: F9.2 · Assigned: FEAT-006 · Status: Pending
+- Reported: Handle Unicode safely. · Decision: §3.9 · Depends on: F9.2 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Property test on multibyte input.
 - Acceptance: Property test passes.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `build_retrieval_query` cuts with `char_indices` (never inside a character); the embedding cut `injector::embedding_query` likewise; the builder only slices at `trim_matches` boundaries. · Tests: property tests `memory::store::tests::fts_query_builder_is_unicode_safe_and_bounded` (arbitrary `\PC{0,600}` text in both modes: ≤32 terms, ≤2,048 bytes, terms start/end alphanumeric and are case-insensitively distinct, `retrieve` and `search_entries` accept the expression) and `gateway::handlers::tests::retrieval_query_stays_within_budget_on_char_boundaries` (arbitrary roles/text, budget 0..400: ≤ budget chars, starts with the newest user text's leading chars); `retrieval_query_is_bounded_for_long_conversations` (`é`/`界` input); `injector::tests::embedding_query_keeps_leading_characters_on_char_boundaries`. · Verification: `cargo test -p ai-gateway --lib memory` 365 passed; `--lib gateway::handlers::tests` 99 passed. · Blockers: —
 
 ### F9.5 · Low · Admin search uses the same builder
 - Assessment: `search_entries_sorted` calls `fts_query_from_user_text`.
 - Files/symbols: `memory/store.rs` `search_entries_sorted`.
-- Reported: Malformed/hostile input. · Decision: §3.9 · Depends on: F9.2 · Assigned: FEAT-006 · Status: Pending
+- Reported: Malformed/hostile input. · Decision: §3.9 · Depends on: F9.2 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Same caps; existing special-character tests keep passing.
 - Acceptance: `search_with_fts5_special_characters_never_panics` and new cap test pass.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `search_entries_sorted` builds with `FtsMode::AdminSearch`: the same 32-term / 2,048-byte caps and quoting, but stopwords and one-character tokens are kept because an administrator typed them. · Tests: `search_with_fts5_special_characters_never_panics`, `fts_syntax_errors_map_to_config_not_silent_fallback` (expression assertion unchanged: `"a""b" OR "AND" OR "c"`) and the other `search_*` tests pass unchanged; new `admin_search_applies_the_same_caps_to_huge_queries` (100,001-word query → OK, the matching entry found). · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: —
 
 ---
 
@@ -733,42 +734,42 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: One shared common word injects unrelated memories.
 - Assessment: Confirmed. Children F10.1–F10.4.
 - Files/symbols: `memory/store.rs` `retrieve`, `normalize_fts_rank`; `memory/injector.rs` `merge_retrieval_scores`.
-- Decision: §3.9 · Depends on: F9 · Assigned: FEAT-006 · Status: Pending
+- Decision: §3.9 · Depends on: F9 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F10 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F10.1–F10.4 fixed (FEAT-006). · Tests: see children. · Verification: every F10 criterion is covered by the children's fixtures (incidental matches not injected, strong outranks weak, lexical-only, vector-only and hybrid ranking, token budget). · Blockers: —
 
 ### F10.1 · Medium · bm25 normalized to ≈1
 - Assessment: Confirmed. For negative bm25 r, `-r/(-r+1e-6)` ≈ 1.
 - Files/symbols: `memory/store.rs` `normalize_fts_rank`.
-- Reported: Relevance discarded. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Reported: Relevance discarded. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Relative normalization within the candidate set (best = 1) plus matched-term coverage; minimum lexical relevance gate.
 - Acceptance: Ranking fixtures: strong match outranks incidental.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FTS5 `bm25()` (negative, lower is better; FTS5 clamps IDF of terms in more than half the rows to 1e-6) is now used as `relative_bm25 = bm25 / best_bm25` (best candidate = 1.0). Coverage = distinct query terms the row matched / query terms, counted exactly with one per-term `MATCH` restricted to the candidate rowids (`matched_term_counts`, ≤32 queries). Eligibility: ≥1 matched term and `relative_bm25 ≥ minimum_relevance_threshold` (default 0.2, replacing the 0.25 cutoff on the final score). Ranking: `memory/scoring.rs::rank_score = relative_bm25 × (0.5 + 0.5 × coverage) × max(relevance_score, 0.05) × (0.5 + 0.5 / (1 + 0.1 × days_since_access)) × scope_boost(1.5 context)`; store.rs calls it (inline formula and `normalize_fts_rank` removed; `compute_score` replaced by `rank_score`/`ranked_score`; `CONTEXT_SCOPE_BOOST` lives in scoring.rs). `ScoredMemory` gains `lexical_score` (relative bm25 × coverage factor) and `vector_score`. · Tests: `memory::store::tests::retrieval_threshold_drops_weak_relative_matches` (bm25 derived by hand: weak row ≈ 0.151 of the strong one → excluded at 0.2, included at 0.1 with lexical_score ≈ 0.0947); `strong_matches_outrank_incidental_ones_and_stopwords_never_match`; `retrieval_ranks_normalized_fts_relevance_descending` (unchanged); `memory::scoring::tests::relative_bm25_scales_against_the_best_candidate`, `importance_and_recency_have_floors_so_strong_matches_stay_ranked`, property `score_composes_formula_for_valid_inputs`; `memory::property_tests` scoring properties moved to `rank_score` with the new expected formula. · Verification: `cargo test -p ai-gateway --lib memory` 365 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F10.2 · Medium · Stopword matches
 - Assessment: Confirmed.
 - Files/symbols: `memory/store.rs` `fts_query_from_user_text`.
-- Reported: `the` injects memories. · Decision: §3.9 · Depends on: F9.2 · Assigned: FEAT-006 · Status: Pending
+- Reported: `the` injects memories. · Decision: §3.9 · Depends on: F9.2 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Stopword removal; coverage threshold.
 - Acceptance: Query sharing only stopwords injects nothing.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Retrieval queries drop the 180-word stopword list and one-character tokens (F9.2), so a stopword-only query builds no FTS query; coverage weights partial matches (F10.1). Coverage is a ranking factor, not an eligibility gate (the eligibility gate is ≥1 matched non-stopword term plus relative bm25 ≥ 0.2, as planned). · Tests: `strong_matches_outrank_incidental_ones_and_stopwords_never_match` (`"the on all"`, `"It is THE one, a b c"`, `"what's on? and the"` retrieve nothing even with threshold 0.0; a row sharing only "deployment" with the query has relative bm25 ≈ 1e-6 and is excluded by default); integration `lexical_retrieval_without_qdrant_uses_bounded_recent_user_text`. · Verification: `cargo test -p ai-gateway --lib memory` 365 passed; `--test suite memory_` 60 passed. · Blockers: —
 
 ### F10.3 · Medium · Hybrid merge inflates weak matches
 - Assessment: Confirmed. Lexical scores normalized to the set maximum; vector-only additions unconditioned.
 - Files/symbols: `memory/injector.rs` `merge_retrieval_scores`.
-- Reported: Vector-assisted retrieval meaningful. · Decision: §3.9 · Depends on: F10.1 · Assigned: FEAT-006 · Status: Pending
+- Reported: Vector-assisted retrieval meaningful. · Decision: §3.9 · Depends on: F10.1 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Merge absolute normalized lexical relevance and vector similarity; final minimum score.
 - Acceptance: Fixtures for lexical-only, vector-only, hybrid.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `merge_retrieval_scores(lexical, vector_entries, fts_weight, vector_weight, context_scope, now)`: relevance = `fts_share × lexical_score + vector_share × similarity` (weights normalized to sum 1; no rescaling to the set maximum; similarity already ≥ `similarity_threshold`, clamped to [0, 1]), times the same importance × recency × scope factor (`scoring::ranked_score`); candidates below 0.1 dropped, best 50 kept, ties ordered by id. `retrieve_with_vector_fallback` passes the namespace's context scope and `Utc::now()`. The embedding query is `injector::embedding_query(query, qdrant.retrieval_query_max_chars)` (leading characters of the newest-first lexical query). · Tests: `memory::injector::tests::hybrid_merge_combines_absolute_relevance_and_drops_weak_candidates` (expected 0.94 / 0.48 / 0.231 order derived by hand; weak lexical 0.08 and decayed vector 0.023 dropped; a weak lexical-only set is no longer inflated; context boost 1.5; invalid weights keep lexical); `hybrid_and_vector_only_retrieval_rank_through_a_fake_tier` (fake tier: hybrid 0.777 > 0.492, other-namespace match dropped; vector-only ranks by similarity); `memory::tests::normalized_merge_uses_normalized_weight_sum` (rewritten with the importance factor), `vector_retrieval_failure_returns_fts_unchanged` (unchanged); lexical-only: `memory::tests::lexical_only_injection_ranks_old_strong_matches_within_the_budget`. · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: —
 
 ### F10.4 · Medium · Deterministic ranking evidence
 - Assessment: None.
 - Files/symbols: `memory/store.rs` tests.
-- Reported: Fixtures demonstrate quality. · Decision: §3.9 · Depends on: F10.1–F10.3 · Assigned: FEAT-006 · Status: Pending
+- Reported: Fixtures demonstrate quality. · Decision: §3.9 · Depends on: F10.1–F10.3 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Fixture set with expected order; token budget respected.
 - Acceptance: Tests pass.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Deterministic fixtures with expected orders derived from the FTS5 bm25 formula (k1 1.2, b 0.75, IDF clamp) and the ranking formula, written as comments next to each assertion. · Tests: store fixtures (F10.1/F10.2), merge and fake-tier fixtures (F10.3), and `memory::tests::lexical_only_injection_ranks_old_strong_matches_within_the_budget` (Qdrant disabled, six memories: with a budget of exactly one memory block only the top-ranked year-old strong match is injected and `injection_tokens ≤ budget`; with 500 tokens both matches are injected in rank order; the unrelated memory never is). · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: —
 
 ---
 
@@ -778,58 +779,58 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Recency × fixed 0.25 cutoff blocks old memories; decay lowers all entries.
 - Assessment: Confirmed. Children F11.1–F11.6.
 - Files/symbols: `memory/store.rs` `retrieve`, `run_decay_cycle`; `memory/decay.rs` `spawn_scheduler`; `memory/scoring.rs`.
-- Decision: §3.9 · Depends on: F10 · Assigned: FEAT-006 · Status: Pending
+- Decision: §3.9 · Depends on: F10 · Assigned: FEAT-006 · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F11 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F11.1–F11.4 and F11.6 fixed; F11.5 code comments done (FEAT-006). · Tests: see children. · Verification: every code criterion verified; "Namespace capacity behavior is documented" needs the wiki section (F11.5, FEAT-010). · Blockers: F11.5 wiki documentation (FEAT-010).
 
 ### F11.1 · Medium · ~31-day cutoff
 - Assessment: Confirmed. Rank ≈1, relevance 1.0: `1/(1+0.1d) < 0.25` for d > 30.
 - Files/symbols: `memory/store.rs` `retrieve` (`DEFAULT_MIN_RELEVANCE_THRESHOLD`).
-- Reported: Unreachable after ~31 days. · Decision: §3.9 · Depends on: F10.1 · Assigned: FEAT-006 · Status: Pending
+- Reported: Unreachable after ~31 days. · Decision: §3.9 · Depends on: F10.1 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Eligibility from lexical/vector relevance; recency/importance only reorder eligible candidates (bounded multiplier floor).
 - Acceptance: Strong match 365 days old is retrieved; test covers 31 days.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Eligibility is lexical only (≥1 matched term, relative bm25 ≥ 0.2) or vector similarity ≥ `similarity_threshold`; age never gates. Recency has a floor of 0.5 (`0.5 + 0.5 / (1 + 0.1 d)`) and importance a floor of 0.05, so they reorder eligible candidates only. Lexical-only retrieval has no final-score cutoff; the hybrid merge keeps its 0.1 floor on the combined score (a strong old match still clears it: 0.6 × 0.75 × 0.513 ≈ 0.23). · Tests: `memory::store::tests::strongly_relevant_memories_stay_retrievable_after_31_and_365_days` (both strong matches retrieved with exact `lexical_score × recency` scores; the unrelated 365-day memory is not a candidate); `retrieval_recency_boost_prefers_recent_access` rewritten (30-day row now scores exactly 0.625 of the fresh row and is retrieved under the default threshold); `memory::tests::lexical_only_injection_ranks_old_strong_matches_within_the_budget` (a 365-day strong match is injected first). · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: —
 
 ### F11.2 · Medium · ~1-week context cutoff with decay
 - Assessment: Confirmed. 0.85^6 × 1/1.6 ≈ 0.236 < 0.25.
 - Files/symbols: `memory/store.rs` `run_decay_cycle`.
-- Reported: Context unreachable in ~a week. · Decision: §3.9 · Depends on: F11.1 · Assigned: FEAT-006 · Status: Pending
+- Reported: Context unreachable in ~a week. · Decision: §3.9 · Depends on: F11.1 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: As F11.1; decay affects ordering and eviction only.
 - Acceptance: Test with 7 decay cycles retrieves a strong context match.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: As F11.1: decayed `relevance_score` enters ranking as importance (floor 0.05) and drives capacity eviction; it never removes a candidate. · Tests: `memory::store::tests::context_memory_stays_retrievable_after_seven_daily_decay_cycles` (seven daily cycles → relevance 0.85^7 ≈ 0.321; retrieved with the exact score 0.85^7 × (0.5 + 0.5/1.9) × 1.5; the old formula gave ≈ 0.169 < 0.25). · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: —
 
 ### F11.3 · Medium · Decay applies to all entries
 - Assessment: Confirmed (UPDATE without inactivity filter).
 - Files/symbols: `memory/store.rs` `run_decay_cycle`.
-- Reported: Wiki says unused only. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Reported: Wiki says unused only. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Decay only rows with `last_accessed_at` older than one decay period.
 - Acceptance: Recently accessed row keeps its score.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `run_decay_cycle(cap, completed_at, period)` decays only rows with `last_accessed_at < completed_at - period` (period = `decay_schedule_hours`, min 1 h). · Tests: `memory::store::tests::decay_lowers_only_entries_inactive_for_a_whole_period` (3 days unused → decayed; 2 h and exactly one period ago → unchanged); `decay_cycle_updates_all_types_evicts_deterministically_and_records_metadata` rewritten for the new signature (all four fixture rows are inactive, so the per-type multipliers, eviction and metadata assertions are unchanged; asserts `!skipped`). · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: —
 
 ### F11.4 · Medium · Scheduler not restart-safe (new detail)
 - Assessment: Confirmed. `interval_at(now + period)` restarts on every reload and process start; `last_decay_cycle` metadata unused; frequent restarts mean decay never runs; repeated jobs are not guarded.
 - Files/symbols: `memory/decay.rs` `spawn_scheduler`, `restart_decay_scheduler`; `memory/store.rs` `record_decay_cycle`.
-- Reported: Deterministic and restart-safe. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Reported: Deterministic and restart-safe. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: First tick at `last_decay_cycle + period` (or now if overdue); cycle is a no-op when less than one period has elapsed (guard inside the transaction).
 - Acceptance: Two back-to-back `run_once` calls decay once; restart honours stored timestamp. Cancellation tests still pass.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `run_decay_cycle` reads `last_decay_cycle` inside a `BEGIN IMMEDIATE` transaction; less than one period since it → no decay, timestamp kept, `DecayCycleResult.skipped = true` (capacity eviction still runs). `DecayScheduler` keeps its `period`; the spawned task computes its first deadline from `MemoryStore::decay_schedule_anchor(now)` on the blocking pool (last completed cycle, else a `decay_schedule_anchor` metadata row written on the first start, so frequent restarts cannot postpone the first decay) via `cycle_delay(anchor, now, period)` (overdue → 0; future anchor → one period). Both `with_parts` and `restart_decay_scheduler` (hot reload) use it, so reloads and restarts neither postpone nor repeat decay. A skipped scheduled tick publishes its evictions, skips vector retry and consolidation, and re-arms for the stored due time; `run_once` (manual) still runs consolidation. `interval_at(now + period)` removed. · Tests: `memory::decay::tests::first_cycle_delay_follows_the_stored_anchor`, `schedule_anchor_survives_restarts_until_the_first_cycle_completes`, `restart_runs_an_overdue_cycle_once_and_reload_does_not_repeat_it` (stored cycle 30 h old → the started scheduler decays at once; a reload right after does not repeat it), `back_to_back_run_once_calls_decay_once`; `memory::store::tests::back_to_back_decay_cycles_decay_once_and_keep_evicting`; existing `cancellation_and_restart_replace_the_owned_task`, `direct_cycle_runs_on_blocking_pool`, consolidation-hook tests pass unchanged (two `run_once` calls still run two consolidation passes). · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: —
 
 ### F11.5 · Low · Capacity and eviction policy undocumented
 - Assessment: Unreachable rows still count toward `max_memories_per_namespace`; eviction orders by relevance/last access.
 - Files/symbols: `memory/store.rs` `store_entry`, `run_decay_cycle`.
-- Reported: Document capacity. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 (code comments/tests) + FEAT-010 (docs) · Status: Pending
+- Reported: Document capacity. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 (code comments/tests) + FEAT-010 (docs) · Status: In progress
 - Remediation: Keep eviction policy; document separate ranking/decay/eviction policies.
 - Acceptance: Wiki section; eviction tests unchanged.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Eviction policy unchanged. Code comments now state the separate policies: `memory/scoring.rs` module docs (eligibility, ranking, decay), `MemoryStore::run_decay_cycle` docs (decay at most once per period on inactive rows; capacity eviction every cycle by lowest `relevance_score`, then least recent access, oldest, id; ranking never deletes or hides entries), `DEFAULT_MIN_RELEVANCE_THRESHOLD` docs. No expiration/retention policy exists; age alone never deletes. · Tests: eviction tests unchanged and passing (`eviction_uses_all_deterministic_ties`, `checked_insert_returns_capacity_evictions`, `property_namespace_eviction_maintains_cap`); `back_to_back_decay_cycles_decay_once_and_keep_evicting` shows eviction on a skipped cycle. · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: wiki section (FEAT-010).
 
 ### F11.6 · Low · Frequently used memories not penalized
 - Assessment: `update_access_metadata` refreshes `last_accessed_at` and +0.1 relevance; with F11.3 they are not decayed.
 - Files/symbols: `memory/store.rs` `update_access_metadata`.
-- Reported: No unintended inactivity penalty. · Decision: §3.9 · Depends on: F11.3 · Assigned: FEAT-006 · Status: Pending
+- Reported: No unintended inactivity penalty. · Decision: §3.9 · Depends on: F11.3 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Test.
 - Acceptance: Accessed entry unchanged after a decay cycle.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: With F11.3 an entry accessed within the last period is never decayed; injection refreshes `last_accessed_at` (+0.1 relevance) through `spawn_store_task` (F14.6). · Tests: `memory::store::tests::decay_lowers_only_entries_inactive_for_a_whole_period` (an entry accessed 4 h before the next cycle keeps its boosted 0.9 while an inactive one decays). · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: —
 
 ---
 
@@ -978,7 +979,7 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Decision: §3.10 (SQLite authoritative), TASK F14 · Depends on: — · Assigned: FEAT-001/005/006/007/008 (per child) · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F14 criteria.
-- Changes: FEAT-001: F14.4 fixed. FEAT-005: F14.1, F14.8 fixed. · Tests: see children. · Verification: see children. · Blockers: F14.2, F14.3, F14.5 (FEAT-008), F14.6 (FEAT-006), F14.7 (FEAT-007).
+- Changes: FEAT-001: F14.4 fixed. FEAT-005: F14.1, F14.8 fixed. FEAT-006: F14.6 fixed. · Tests: see children. · Verification: see children. · Blockers: F14.2, F14.3, F14.5 (FEAT-008), F14.7 (FEAT-007).
 
 ### F14.1 · Medium · Extractor `store_candidates`
 - Assessment: Confirmed (`find_duplicate`, `store_entry` inline).
@@ -1023,10 +1024,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F14.6 · Medium · Access-metadata update inline in `process_request` (new)
 - Assessment: Confirmed (`inject_candidates` → `update_access_metadata`).
 - Files/symbols: `memory/injector.rs` `inject_candidates`; `memory/mod.rs` `process_request`.
-- Reported: (Wave 1). · Decision: — · Depends on: — · Assigned: FEAT-006 · Status: Pending
+- Reported: (Wave 1). · Decision: — · Depends on: — · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: Return selected ids; update via `spawn_store_task`.
 - Acceptance: Review + injection tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemoryInjector::inject_candidates` no longer touches SQLite and returns `(InjectionResult, Vec<Uuid>)` (the injected ids); `MemorySystem::process_request` runs `update_access_metadata` for them in one `spawn_store_task` (errors still propagate as before). Review: no synchronous store call remains on `process_request`'s async path (label upsert, generations, retrieval and the access update all run in `spawn_store_task`; the vector-fallback `get_entries_by_ids` is F14.7, FEAT-007). The test-only `MemoryInjector::inject` keeps its inline update by design (sync API, no production caller). · Tests: `memory::tests::lexical_only_injection_ranks_old_strong_matches_within_the_budget` (injected entry: access_count 1 and a new `last_accessed_at`; non-injected entries unchanged); `request_and_response_round_trip_injects_then_extracts` and the injector tests pass. · Verification: `cargo test -p ai-gateway --lib memory` 365 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F14.7 · Medium · Vector fallback loads entries inline (new)
 - Assessment: Confirmed (`store.get_entries_by_ids`).

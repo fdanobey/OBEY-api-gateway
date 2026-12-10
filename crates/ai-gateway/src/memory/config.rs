@@ -18,6 +18,7 @@ const MAX_AUTO_EXTRACT_QUEUE_CAPACITY: u32 = 1_024;
 const MAX_AUTO_EXTRACT_CONCURRENT: u32 = 8;
 const MAX_MEMORIES_PER_NAMESPACE: u32 = 100_000;
 const MAX_QDRANT_COLLECTION_CHARS: usize = 255;
+const MAX_RETRIEVAL_QUERY_CHARS: u64 = 65_536;
 
 /// Global persistent-memory settings from the top-level `memory` section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,6 +28,13 @@ pub struct MemoryConfig {
     pub database_path: String,
     pub injection_strategy: InjectionStrategy,
     pub max_injection_tokens: u32,
+    /// Characters of caller user text used for lexical (FTS5) retrieval:
+    /// the newest user message first, then older user messages newest to
+    /// oldest while the budget lasts. System, assistant and tool messages
+    /// never count. Range 1..=65536. The Qdrant embedding query is this same
+    /// text cut to `qdrant.retrieval_query_max_chars` when that is non-zero,
+    /// so the smaller of the two limits governs vector retrieval.
+    pub retrieval_query_max_chars: usize,
     pub auto_extract_enabled: bool,
     pub auto_extract_provider: String,
     pub auto_extract_model: String,
@@ -210,6 +218,7 @@ impl Default for MemoryConfig {
             database_path: "./memory.db".to_owned(),
             injection_strategy: InjectionStrategy::SystemPromptPrefix,
             max_injection_tokens: 500,
+            retrieval_query_max_chars: 4_096,
             auto_extract_enabled: false,
             auto_extract_provider: String::new(),
             auto_extract_model: String::new(),
@@ -282,6 +291,13 @@ impl MemoryConfig {
             self.max_injection_tokens,
             0,
             MAX_INJECTION_TOKENS,
+            &mut errors,
+        );
+        validate_u64_range(
+            "retrieval_query_max_chars",
+            u64::try_from(self.retrieval_query_max_chars).unwrap_or(u64::MAX),
+            1,
+            MAX_RETRIEVAL_QUERY_CHARS,
             &mut errors,
         );
         validate_u32_range(
@@ -511,10 +527,12 @@ pub struct MemoryQdrantConfig {
     /// lexical results instead of blocking the request. Keeps a slow or
     /// unreachable embedding provider from stalling routing. Range 1..=120s.
     pub retrieval_timeout_seconds: u64,
-    /// Maximum number of characters of the concatenated conversation used to
-    /// build the retrieval embedding query. The query is truncated to the most
-    /// recent characters before embedding, so retrieval latency does not grow
-    /// unbounded with conversation length. `0` disables the cap.
+    /// Maximum characters of the retrieval query sent to the embedding
+    /// model. The embedding query is the lexical retrieval text (bounded by
+    /// the top-level `memory.retrieval_query_max_chars`, newest user message
+    /// first) cut to its first this-many characters, so embedding latency
+    /// does not grow with conversation length. `0` applies no extra cap: the
+    /// top-level limit alone governs.
     pub retrieval_query_max_chars: usize,
     /// Manual override for the embedding vector dimension.
     /// When set, bypasses both the lookup table and the probe-on-first-store
@@ -1197,6 +1215,33 @@ mod tests {
         assert_eq!(yaml.auto_extract_model_group, "extract");
         assert_eq!(yaml.auto_extract_queue_capacity, 8);
         assert_eq!(yaml.auto_extract_max_concurrent, 2);
+    }
+
+    #[test]
+    fn lexical_retrieval_query_limit_defaults_and_is_range_checked() {
+        let defaults = MemoryConfig::default();
+        assert_eq!(defaults.retrieval_query_max_chars, 4_096);
+        assert!(defaults.qdrant.is_none(), "the limit applies without Qdrant");
+        for (chars, valid) in [(1, true), (65_536, true), (0, false), (65_537, false)] {
+            let config = MemoryConfig {
+                retrieval_query_max_chars: chars,
+                ..MemoryConfig::default()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "{chars}");
+        }
+        let errors = MemoryConfig {
+            retrieval_query_max_chars: 0,
+            ..MemoryConfig::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(has_error(&errors, "retrieval_query_max_chars", "1..=65536"));
+        let yaml: MemoryConfig = serde_yaml::from_str(
+            "retrieval_query_max_chars: 1200\nqdrant:\n  qdrant_url: http://127.0.0.1:6334\n  embedding_provider: openai\n  embedding_model: text-embedding-3-small\n  retrieval_query_max_chars: 300\n",
+        )
+        .unwrap();
+        assert_eq!(yaml.retrieval_query_max_chars, 1_200);
+        assert_eq!(yaml.qdrant.unwrap().retrieval_query_max_chars, 300);
     }
 
     #[test]

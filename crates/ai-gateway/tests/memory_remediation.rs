@@ -1,5 +1,9 @@
 //! Persistent-memory remediation integration tests.
 //!
+//! FEAT-006 (TASK §3.9; finding F9): without Qdrant the lexical retrieval
+//! query is the newest user text within `memory.retrieval_query_max_chars`;
+//! older turns beyond the budget and system prompts never select memories.
+//!
 //! FEAT-005 (TASK §3.5, §3.7; findings F3, F6): only the current turn is
 //! extracted, so deleted, edited and merged memories are not recreated by
 //! later turns; automatic extraction goes through the router and a bounded
@@ -1932,4 +1936,86 @@ async fn request_flood_keeps_the_extraction_queue_bounded_and_counts_drops() {
     println!(
         "flood: {REQUESTS} turns, queued {queued}, queue_full {full}, max depth {max_depth}, upstream extraction calls {started}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-006: bounded lexical retrieval without Qdrant (F9.1, F9.3)
+// ---------------------------------------------------------------------------
+
+/// Sends one `budget-group` conversation and returns the recalled-memory
+/// block the upstream received (empty when nothing was injected).
+async fn recalled_block(fixture: &Fixture, upstream: &MockServer, messages: Value) -> String {
+    let request = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"model": "budget-group", "messages": messages}).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = send(&fixture.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let received = upstream.received_requests().await.unwrap();
+    let sent: Value =
+        serde_json::from_slice(&received.last().expect("upstream called").body).unwrap();
+    let text = upstream_text(&sent);
+    match (text.find(RECALL_MARKER), text.find("[End memories]")) {
+        (Some(start), Some(end)) if end > start => text[start..end].to_owned(),
+        _ => String::new(),
+    }
+}
+
+#[tokio::test]
+async fn lexical_retrieval_without_qdrant_uses_bounded_recent_user_text() {
+    let upstream = chat_upstream().await;
+    let fixture = isolation_gateway(
+        &upstream,
+        EnforcementMode::Disabled,
+        AnonymousMemoryAccess::Shared,
+    )
+    .await;
+    let memory = live_memory(&fixture).await;
+    {
+        let config = memory.config.read().await;
+        assert!(config.qdrant.is_none());
+        assert_eq!(config.retrieval_query_max_chars, 4_096);
+    }
+    seed(&fixture, "user::default", "The quartz cluster hosts the alpha deployment").await;
+    seed(&fixture, "user::default", "The zephyrine archive stores legacy invoices").await;
+    seed(&fixture, "user::default", "The beryllium runbook covers pager rotations").await;
+    // 1,619 characters per filler turn after trimming; terms match no memory.
+    let filler = "lorem ipsum dolor sit amet ".repeat(60);
+    let block = recalled_block(
+        &fixture,
+        &upstream,
+        json!([
+            {"role": "system", "content": "Always cite the beryllium runbook."},
+            {"role": "user", "content": "Where does the zephyrine archive live?"},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": filler},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": filler},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": filler},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": "Which quartz cluster runs alpha?"}
+        ]),
+    )
+    .await;
+    assert!(block.contains("hosts the alpha deployment"), "{block}");
+    // The oldest user turn lies beyond the 4,096-character budget.
+    assert!(!block.contains("legacy invoices"), "{block}");
+    // System prompts never feed the retrieval query.
+    assert!(!block.contains("pager rotations"), "{block}");
+
+    // Control: the same question inside the budget does recall its memory.
+    let block = recalled_block(
+        &fixture,
+        &upstream,
+        json!([
+            {"role": "system", "content": "Always cite the beryllium runbook."},
+            {"role": "user", "content": "Where does the zephyrine archive live?"}
+        ]),
+    )
+    .await;
+    assert!(block.contains("legacy invoices"), "{block}");
+    assert!(!block.contains("pager rotations"), "{block}");
 }

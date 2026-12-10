@@ -2623,6 +2623,13 @@ body.sec-banner-active{padding-top:3.2rem}
       </div>
       <div class="form-row">
         <div class="form-group">
+          <label for="mem-retrieval-query-max-chars">Retrieval Query Max Characters</label>
+          <input type="number" id="mem-retrieval-query-max-chars" value="4096" min="1" max="65536" aria-describedby="mem-retrieval-query-max-chars-hint">
+          <div class="hint" id="mem-retrieval-query-max-chars-hint">User text searched for relevant memories, newest message first (1–65536). Applies with or without Qdrant; system and assistant messages are never searched.</div>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
           <div class="form-check"><input type="checkbox" id="mem-allow-sensitive"><label for="mem-allow-sensitive">Allow Sensitive Storage</label></div>
           <div class="hint">When disabled, content matching the built-in detectors, custom patterns or the PII provider is rejected. Enabling it turns all of these checks off.</div>
         </div>
@@ -2793,9 +2800,9 @@ body.sec-banner-active{padding-top:3.2rem}
 <div class="hint">Embedding plus search ceiling per request; on timeout lexical results are used (1–120)</div>
 </div>
 <div class="form-group">
-<label for="mem-qdrant-query-max-chars">Retrieval Query Max Characters</label>
+<label for="mem-qdrant-query-max-chars">Embedding Query Max Characters</label>
 <input type="number" id="mem-qdrant-query-max-chars" value="4096" min="0">
-<div class="hint">Most recent conversation characters embedded for retrieval; 0 disables the cap</div>
+<div class="hint">Leading characters of the retrieval query (newest user text first) sent to the embedding model; 0 uses the whole retrieval query</div>
 </div>
 </div>
 <div class="form-row">
@@ -8772,6 +8779,7 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
     document.getElementById('mem-max-injection-tokens').value = memValue(mem.max_injection_tokens, 500);
     document.getElementById('mem-decay-hours').value = memValue(mem.decay_schedule_hours, 24);
     document.getElementById('mem-max-per-ns').value = memValue(mem.max_memories_per_namespace, 1000);
+    document.getElementById('mem-retrieval-query-max-chars').value = memValue(mem.retrieval_query_max_chars, 4096);
     document.getElementById('mem-custom-patterns').value = memListText(mem.custom_sensitive_patterns);
     document.getElementById('mem-default-prompts').value = memListText(mem.default_prompts);
     document.getElementById('mem-allow-sensitive').checked = !!mem.allow_sensitive_storage;
@@ -8853,6 +8861,7 @@ document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retriev
     mem.consolidation_max_concurrent_batches = memInt('mem-consolidation-max-concurrent', 2);
     mem.decay_schedule_hours = memInt('mem-decay-hours', 24);
     mem.max_memories_per_namespace = memInt('mem-max-per-ns', 1000);
+    mem.retrieval_query_max_chars = memInt('mem-retrieval-query-max-chars', 4096);
     mem.allow_sensitive_storage = document.getElementById('mem-allow-sensitive').checked;
     mem.show_feedback = document.getElementById('mem-show-feedback').checked;
     mem.pii_provider = document.getElementById('mem-pii-provider').value.trim() || null;

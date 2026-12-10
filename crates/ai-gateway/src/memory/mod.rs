@@ -51,7 +51,7 @@ pub use namespace::{
     explicit_project_context, is_valid_project_id, sanitize_vk_id, validate_namespace,
     MemoryIdentity, MAX_NAMESPACE_CHARS, MAX_PROJECT_ID_CHARS, MAX_VK_ID_CHARS,
 };
-pub use scoring::{apply_decay, compute_score, recency_boost};
+pub use scoring::{apply_decay, rank_score, ranked_score, recency_boost};
 pub use sensitive::{
     PiiProviderErrorKind, PiiProviderSelection, PiiProviderSummary, PiiSelectionStatus,
     ResolvedPiiProvider, SensitiveCategory, SensitiveContentScanner, SensitiveMatchSource,
@@ -301,7 +301,13 @@ pub enum InjectionStrategy {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredMemory {
     pub entry: MemoryEntry,
+    /// Ranking score: relevance × importance × recency × scope.
     pub final_score: f64,
+    /// Lexical relevance in `[0.0, 1.0]` (relative bm25 weighted by term
+    /// coverage); `0.0` when the candidate came from vector search only.
+    pub lexical_score: f64,
+    /// Vector similarity in `[0.0, 1.0]`; `0.0` without a vector match.
+    pub vector_score: f64,
     pub estimated_tokens: u32,
 }
 
@@ -1175,6 +1181,10 @@ impl MemorySystem {
     /// `Ok(None)` means the request gets no memory: mode `off`, or no
     /// trusted identity while anonymous access is disabled. An explicit
     /// project in `identity` replaces automatic detection.
+    ///
+    /// `query` is the bounded lexical retrieval text (newest user message
+    /// first, at most `memory.retrieval_query_max_chars`); the embedding
+    /// query is its first `qdrant.retrieval_query_max_chars` characters.
     #[allow(clippy::too_many_arguments)]
     pub async fn process_request(
         &self,
@@ -1258,7 +1268,7 @@ impl MemorySystem {
                     &self.store,
                     tier.as_ref(),
                     &namespace,
-                    query,
+                    injector::embedding_query(query, qdrant.retrieval_query_max_chars),
                     lexical,
                     qdrant.fts_weight,
                     qdrant.vector_weight,
@@ -1268,14 +1278,22 @@ impl MemorySystem {
             } else {
                 lexical
             };
-            self.injector.inject_candidates(
+            let (injection, selected_ids) = self.injector.inject_candidates(
                 request,
                 candidates,
                 effective_config.injection_strategy,
                 model_context_window,
                 post_truncation_tokens,
                 effective_config.max_injection_tokens,
-            )?
+            );
+            if !selected_ids.is_empty() {
+                // The access update is a synchronous SQLite write; keep it
+                // off the async workers like retrieval above.
+                let store = Arc::clone(&self.store);
+                spawn_store_task(move || store.update_access_metadata(&selected_ids, Utc::now()))
+                    .await?;
+            }
+            injection
         } else {
             InjectionResult::default()
         };
@@ -2646,19 +2664,28 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
         let mut second = sample_entry();
         second.id = Uuid::from_u128(2);
         second.content = "Second vector candidate".to_owned();
+        // Both entries were last accessed `now`, so recency is 1.0 and the
+        // factor is the importance (relevance_score 0.75, no context scope).
+        let now = first.last_accessed_at;
         let merged = merge_retrieval_scores(
             vec![ScoredMemory {
                 entry: first.clone(),
                 final_score: 2.0,
+                lexical_score: 1.0,
+                vector_score: 0.0,
                 estimated_tokens: 0,
             }],
             vec![(second.clone(), 0.5)],
             2.0,
             1.0,
+            None,
+            now,
         );
         assert_eq!(merged[0].entry.id, first.id);
-        assert!((merged[0].final_score - (2.0 / 3.0)).abs() < 1.0e-9);
-        assert!((merged[1].final_score - (1.0 / 3.0)).abs() < 1.0e-9);
+        assert!((merged[0].final_score - (2.0 / 3.0) * 0.75).abs() < 1.0e-9);
+        assert!((merged[1].final_score - (1.0 / 3.0) * 0.5 * 0.75).abs() < 1.0e-9);
+        assert_eq!(merged[0].lexical_score, 1.0);
+        assert_eq!(merged[1].vector_score, 0.5);
     }
 
     #[tokio::test]
@@ -2667,6 +2694,8 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
         let lexical = vec![ScoredMemory {
             entry: sample_entry(),
             final_score: 0.75,
+            lexical_score: 1.0,
+            vector_score: 0.0,
             estimated_tokens: 0,
         }];
         let namespace = ResolvedNamespace {
@@ -2914,6 +2943,117 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
         assert_eq!(response_result.extraction.stored, 1);
         assert_eq!(response_result.automatic_extraction, EnqueueOutcome::Disabled);
         assert_eq!(system.store.namespace_count("user::roundtrip").unwrap(), 2);
+    }
+
+    /// Qdrant disabled: lexical-only retrieval injects strong matches in
+    /// rank order within the token budget (a year-old strong match included),
+    /// never an unrelated memory, and updates access metadata (off the async
+    /// workers) only for the injected entries.
+    #[tokio::test]
+    async fn lexical_only_injection_ranks_old_strong_matches_within_the_budget() {
+        let system = system(MemoryConfig {
+            enabled: true,
+            database_path: ":memory:".to_owned(),
+            ..MemoryConfig::default()
+        })
+        .await;
+        let now = Utc::now();
+        let stored = |id: u128, days: i64, content: &str| {
+            let mut entry = sample_entry();
+            entry.id = Uuid::from_u128(id);
+            entry.namespace = "user::budget".to_owned();
+            entry.content = content.to_owned();
+            entry.memory_type = MemoryType::Fact;
+            entry.relevance_score = 1.0;
+            entry.access_count = 0;
+            entry.last_accessed_at = now - chrono::Duration::days(days);
+            system.store.store_entry(entry, None).unwrap()
+        };
+        let year_old = stored(1, 365, "The billing service retries failed invoices hourly");
+        let fresh = stored(2, 2, "Billing invoices are archived after ninety days");
+        let unrelated = stored(3, 400, "Weekend hiking trail closes at sunset");
+        for (id, content) in [
+            (4, "Kitchen inventory counts happen weekly"),
+            (5, "Office plants need water on Mondays"),
+            (6, "Parking passes renew each spring"),
+        ] {
+            stored(id, 1, content);
+        }
+        // Query terms: billing, retry, failed, invoices. The year-old entry
+        // matches three (one rare: "failed") and ranks first despite its age:
+        // 0.875 × (0.5 + 0.5 / 37.5) ≈ 0.45 against the fresh entry's
+        // ≈ 0.47 × 0.75 × 0.92 ≈ 0.32.
+        let query = "how does billing retry failed invoices";
+        let one_block = format_memories(&[ScoredMemory {
+            entry: year_old.clone(),
+            final_score: 1.0,
+            lexical_score: 1.0,
+            vector_score: 0.0,
+            estimated_tokens: 0,
+        }])
+        .unwrap();
+        let budget = TokenCounter::new().count_text("gpt-4o-mini", &one_block);
+        let effective = |max_injection_tokens| EffectiveMemoryConfig {
+            max_injection_tokens,
+            ..enabled_effective()
+        };
+
+        let mut tight = request(query);
+        let result = system
+            .process_request(
+                &mut tight,
+                query,
+                128_000,
+                100,
+                effective(budget),
+                &key_identity("budget"),
+                MemoryMode::Configured,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.injection.memories_injected, 1);
+        assert!(result.injection.injection_tokens <= budget);
+        assert_eq!(tight.messages[0].content, json!(one_block));
+        let accessed = system.store.get_entry_by_id(year_old.id).unwrap().unwrap();
+        assert_eq!(accessed.access_count, 1);
+        assert!(accessed.last_accessed_at > year_old.last_accessed_at);
+        let untouched = system.store.get_entry_by_id(fresh.id).unwrap().unwrap();
+        assert_eq!(untouched.access_count, 0);
+        assert_eq!(
+            untouched.last_accessed_at.timestamp(),
+            fresh.last_accessed_at.timestamp()
+        );
+
+        let mut roomy = request(query);
+        let result = system
+            .process_request(
+                &mut roomy,
+                query,
+                128_000,
+                100,
+                effective(500),
+                &key_identity("budget"),
+                MemoryMode::Configured,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.injection.memories_injected, 2);
+        let block = roomy.messages[0].content_as_text();
+        let first = block.find(&year_old.content).expect("strong match injected");
+        let second = block.find(&fresh.content).expect("second match injected");
+        assert!(first < second, "{block}");
+        assert!(!block.contains(&unrelated.content));
+        assert_eq!(
+            system
+                .store
+                .get_entry_by_id(unrelated.id)
+                .unwrap()
+                .unwrap()
+                .access_count,
+            0
+        );
     }
 
     /// The request captures each scope's generation; a lifecycle change
@@ -3201,6 +3341,8 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
         let scored = ScoredMemory {
             entry: entry.clone(),
             final_score: 1.125,
+            lexical_score: 0.75,
+            vector_score: 0.5,
             estimated_tokens: 12,
         };
         let namespace = ResolvedNamespace {

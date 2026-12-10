@@ -1519,10 +1519,7 @@ async fn preprocess_memory_request(
         (
             memory.resolve(provider_override, model_group.memory.as_ref()),
             config.context.default_context_window,
-            memory
-                .qdrant
-                .as_ref()
-                .map_or(0, |qdrant| qdrant.retrieval_query_max_chars),
+            memory.retrieval_query_max_chars,
         )
     };
     if !effective.enabled {
@@ -1530,19 +1527,9 @@ async fn preprocess_memory_request(
     }
 
     let extraction_messages = extraction_messages(request);
-    let query = {
-        let full = request
-            .messages
-            .iter()
-            .map(|message| message.content_as_text())
-            .filter(|content| !content.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        // Cap the retrieval-embedding input so a growing conversation cannot
-        // make the embed call slower without bound. The tail is kept because
-        // the most recent turns are the most relevant retrieval context.
-        truncate_query_tail(full, retrieval_query_max_chars)
-    };
+    // Bounded with or without Qdrant: lexical retrieval cost cannot grow with
+    // the conversation. The embedding query is cut from this same text.
+    let query = build_retrieval_query(request, retrieval_query_max_chars);
     let context_window = state
         .router
         .context_manager()
@@ -1615,15 +1602,42 @@ async fn preprocess_memory_request(
 	})
 }
 
-/// Truncate a retrieval query to at most `max_chars` characters, keeping the
-/// tail (most recent content). `max_chars == 0` disables the cap. Truncation
-/// respects char boundaries so the result is always valid UTF-8.
-fn truncate_query_tail(query: String, max_chars: usize) -> String {
-    if max_chars == 0 || query.chars().count() <= max_chars {
-        return query;
+/// Memory retrieval text for a request: the newest caller user message
+/// first, then older user messages newest to oldest while `max_chars`
+/// characters last (newline separators count; a message that does not fit
+/// keeps its leading characters). System, assistant and tool messages never
+/// contribute, so system prompts, gateway-injected blocks and model output
+/// stay out of the query. Cuts fall on character boundaries.
+fn build_retrieval_query(request: &OpenAIRequest, max_chars: usize) -> String {
+    let mut query = String::new();
+    let mut remaining = max_chars;
+    for message in request
+        .messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "user")
+    {
+        let separator = usize::from(!query.is_empty());
+        if remaining <= separator {
+            break;
+        }
+        let text = message.content_as_text();
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let budget = remaining - separator;
+        let (part, used) = match text.char_indices().nth(budget) {
+            Some((index, _)) => (&text[..index], budget),
+            None => (text, text.chars().count()),
+        };
+        if separator == 1 {
+            query.push('\n');
+        }
+        query.push_str(part);
+        remaining -= separator + used;
     }
-    let skip = query.chars().count() - max_chars;
-    query.chars().skip(skip).collect()
+    query
 }
 
 fn extraction_messages(request: &OpenAIRequest) -> Vec<ExtractionMessage> {
@@ -13941,7 +13955,7 @@ fn gemini_model_from_entry(entry: &Model) -> crate::gemini::GeminiModel {
 mod tests {
  use super::{
  append_feedback_to_response, attach_smart_routing_headers, attach_validation_status_header,
- build_keepalive, cache_allowed_for_validation, chunk_carries_answer, chunk_carries_content,
+ build_keepalive, build_retrieval_query, cache_allowed_for_validation, chunk_carries_answer, chunk_carries_content,
  classify_relay_line, classify_stream_error, collect_structured_output_failure,
  eager_sse_response, early_event_chunk, emit_sse_error_event, force_eager_structured_stream,
  heartbeat_chunk, heartbeat_chunk_placeholder_reasoning, is_tool_call_turn, is_transient_stream_truncation, json_model,
@@ -14122,6 +14136,102 @@ mod tests {
         );
         assert_eq!(options.identity(None).virtual_key_id, None);
         assert_eq!(memory_write_scope(None), None);
+    }
+
+    fn retrieval_request(messages: serde_json::Value) -> OpenAIRequest {
+        serde_json::from_value(serde_json::json!({"model": "m", "messages": messages})).unwrap()
+    }
+
+    #[test]
+    fn retrieval_query_lists_newest_user_text_first_and_skips_other_roles() {
+        let request = retrieval_request(serde_json::json!([
+            {"role": "system", "content": "SYSTEMWORD guidance [Recalled memories]"},
+            {"role": "user", "content": "first question about alpha"},
+            {"role": "assistant", "content": "ASSISTANTWORD reply"},
+            {"role": "tool", "content": "TOOLWORD output", "tool_call_id": "call-1"},
+            {"role": "developer", "content": "DEVELOPERWORD rules"},
+            {"role": "user", "content": [{"type": "text", "text": "  array question about beta  "}]},
+            {"role": "user", "content": "   "},
+            {"role": "assistant", "content": ""}
+        ]));
+        let query = build_retrieval_query(&request, 4_096);
+        assert_eq!(query, "array question about beta\nfirst question about alpha");
+        for excluded in ["SYSTEMWORD", "ASSISTANTWORD", "TOOLWORD", "DEVELOPERWORD", "Recalled"] {
+            assert!(!query.contains(excluded), "{excluded}");
+        }
+
+        // Newline separators count against the budget.
+        let short = retrieval_request(serde_json::json!([
+            {"role": "user", "content": "abc"},
+            {"role": "user", "content": "de"}
+        ]));
+        for (max_chars, expected) in [
+            (6, "de\nabc"),
+            (5, "de\nab"),
+            (4, "de\na"),
+            (3, "de"),
+            (2, "de"),
+            (1, "d"),
+            (0, ""),
+        ] {
+            assert_eq!(build_retrieval_query(&short, max_chars), expected, "{max_chars}");
+        }
+    }
+
+    #[test]
+    fn retrieval_query_is_bounded_for_long_conversations() {
+        let filler = "é".repeat(5_000);
+        let mut messages =
+            vec![serde_json::json!({"role": "user", "content": "ancient zephyrine topic"})];
+        for _ in 0..200 {
+            messages.push(serde_json::json!({"role": "user", "content": filler}));
+            messages.push(serde_json::json!({"role": "assistant", "content": filler}));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": "newest quartz question"}));
+        let request = retrieval_request(serde_json::Value::Array(messages));
+        let started = Instant::now();
+        let query = build_retrieval_query(&request, 4_096);
+        let elapsed = started.elapsed();
+        assert_eq!(query.chars().count(), 4_096);
+        assert!(query.starts_with("newest quartz question\n"));
+        assert!(!query.contains("zephyrine"));
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+
+        // A single oversized message keeps its leading characters.
+        let big = retrieval_request(serde_json::json!([
+            {"role": "user", "content": "界".repeat(10_000)}
+        ]));
+        assert_eq!(build_retrieval_query(&big, 4_096), "界".repeat(4_096));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn retrieval_query_stays_within_budget_on_char_boundaries(
+            turns in proptest::collection::vec(("(user|assistant|system)", "\\PC{0,300}"), 0..12),
+            max_chars in 0usize..400,
+        ) {
+            let messages = turns
+                .iter()
+                .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+                .collect::<Vec<_>>();
+            let request = retrieval_request(serde_json::Value::Array(messages));
+            let query = build_retrieval_query(&request, max_chars);
+            prop_assert!(query.chars().count() <= max_chars);
+            let newest = turns
+                .iter()
+                .rev()
+                .filter(|(role, _)| role == "user")
+                .map(|(_, content)| content.trim())
+                .find(|content| !content.is_empty());
+            if let Some(newest) = newest {
+                let expected = newest.chars().take(max_chars).collect::<String>();
+                prop_assert!(query.starts_with(&expected));
+            } else {
+                prop_assert!(query.is_empty());
+            }
+        }
     }
 
 #[test]

@@ -14,8 +14,7 @@ use crate::memory::extractor::{
     CompressionMessageSnapshot, CompressionRemovalReport,
 };
 use crate::memory::injector::{format_memories, strip_formatting, MemoryInjector};
-use crate::memory::scoring::{apply_decay, compute_score};
-use crate::memory::store::CONTEXT_SCOPE_BOOST;
+use crate::memory::scoring::{apply_decay, rank_score, CONTEXT_SCOPE_BOOST};
 use crate::memory::{MemoryEntry, MemoryStore, ScoredMemory, SensitiveMatchSource};
 
 fn timestamp() -> chrono::DateTime<Utc> {
@@ -40,6 +39,8 @@ fn scored(id: u128, memory_type: MemoryType, content: String, score: f64) -> Sco
                 superseded_by: None,
             },
             final_score: score,
+            lexical_score: 0.0,
+            vector_score: 0.0,
             estimated_tokens: 0,
         }
     }
@@ -132,17 +133,18 @@ proptest! {
 
     #[test]
     fn property_decay_and_scoring_formula(
-        rank in 0.0f64..10_000.0,
+        lexical in 0.0f64..=1.0,
+        coverage in 0.0f64..=1.0,
         relevance in 0.0f64..=1.0,
         elapsed_hours in 0i64..24_000,
         type_index in 0usize..4,
     ) {
         let now = timestamp();
         let last_accessed = now - Duration::hours(elapsed_hours);
-        let user_score = compute_score(rank, relevance, last_accessed, now, false);
-        let context_score = compute_score(rank, relevance, last_accessed, now, true);
-        let expected_recency = 1.0 / (1.0 + elapsed_hours as f64 / 24.0 * 0.1);
-        let expected = rank * relevance * expected_recency;
+        let user_score = rank_score(lexical, coverage, relevance, last_accessed, now, false);
+        let context_score = rank_score(lexical, coverage, relevance, last_accessed, now, true);
+        let expected_recency = 0.5 + 0.5 / (1.0 + elapsed_hours as f64 / 24.0 * 0.1);
+        let expected = lexical * (0.5 + 0.5 * coverage) * relevance.max(0.05) * expected_recency;
         prop_assert!((user_score - expected).abs() <= expected.abs().max(1.0) * 1e-12);
         prop_assert!((context_score - user_score * CONTEXT_SCOPE_BOOST).abs() <= user_score.abs().max(1.0) * 1e-12);
         let multiplier = [0.99, 0.95, 0.85, 0.98][type_index];
@@ -165,14 +167,15 @@ proptest! {
 
     #[test]
     fn property_scope_boost_is_exact(
-        rank in 0.0f64..10_000.0,
+        lexical in 0.0f64..=1.0,
+        coverage in 0.0f64..=1.0,
         relevance in 0.0f64..=1.0,
         elapsed_days in 0i64..1_000,
     ) {
         let now = timestamp();
         let last_accessed = now - Duration::days(elapsed_days);
-        let user = compute_score(rank, relevance, last_accessed, now, false);
-        let context = compute_score(rank, relevance, last_accessed, now, true);
+        let user = rank_score(lexical, coverage, relevance, last_accessed, now, false);
+        let context = rank_score(lexical, coverage, relevance, last_accessed, now, true);
         prop_assert!((context - user * 1.5).abs() <= user.abs().max(1.0) * 1e-12);
     }
 

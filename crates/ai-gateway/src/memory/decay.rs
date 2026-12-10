@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::{self, Instant, MissedTickBehavior};
-use tracing::{error, info};
+use tokio::time::{self, Instant};
+use tracing::{debug, error, info};
 
 use super::metrics::MemoryMetrics;
 use super::store::{DecayCycleResult, MemoryStore};
@@ -45,6 +45,9 @@ pub struct DecayScheduler {
     store: MemoryStore,
     metrics: Arc<MemoryMetrics>,
     max_memories_per_namespace: usize,
+    /// Decay period from `decay_schedule_hours`; decay runs at most once
+    /// per period and lowers only entries unused for a whole period.
+    period: Duration,
     vector_retry: Option<Arc<dyn VectorRetryCallback>>,
     eviction_publisher: Option<Arc<dyn EvictionEventPublisher>>,
     consolidation_hook: Arc<dyn ConsolidationHook>,
@@ -93,6 +96,7 @@ impl DecayScheduler {
             store,
             metrics,
             max_memories_per_namespace,
+            period: decay_period(schedule_hours),
             vector_retry: None,
             eviction_publisher: None,
             consolidation_hook,
@@ -124,7 +128,8 @@ impl DecayScheduler {
         validate_cap(max_memories_per_namespace)?;
         self.cancel_current();
         self.max_memories_per_namespace = max_memories_per_namespace;
-        let period = Duration::from_secs(u64::from(schedule_hours.max(MIN_SCHEDULE_HOURS)) * 3_600);
+        let period = decay_period(schedule_hours);
+        self.period = period;
         let (cancel, vector_retry_receiver) = watch::channel(false);
         self.cancel = Some(cancel);
         self.handle = Some(spawn_scheduler(
@@ -145,8 +150,16 @@ impl DecayScheduler {
         self.cancel_current();
     }
 
+    /// Runs one cycle now. Decay itself is skipped (and reported) when the
+    /// last completed cycle is less than one period old; eviction and the
+    /// consolidation pass still run.
     pub async fn run_once(&self) -> Result<DecayCycleResult, MemoryError> {
-        let result = run_cycle(self.store.clone(), self.max_memories_per_namespace).await?;
+        let result = run_cycle(
+            self.store.clone(),
+            self.max_memories_per_namespace,
+            self.period,
+        )
+        .await?;
         self.metrics.record_decay_evictions(result.evicted_count);
         publish_evictions(self.eviction_publisher.as_deref(), &result);
         // Requirement 3.6: one consolidation pass per completed decay cycle,
@@ -192,8 +205,10 @@ fn spawn_scheduler(
     mut cancel: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut interval = time::interval_at(Instant::now() + period, period);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // The first cycle is due one period after the stored anchor (the
+        // last completed cycle), so restarts and hot reloads neither
+        // postpone nor repeat decay; an overdue cycle runs immediately.
+        let mut deadline = Instant::now() + next_cycle_delay(&store, period).await;
         loop {
             tokio::select! {
                 changed = cancel.changed() => {
@@ -201,8 +216,18 @@ fn spawn_scheduler(
                         break;
                     }
                 }
-                _ = interval.tick() => {
-                    match run_cycle(store.clone(), max_memories_per_namespace).await {
+                _ = time::sleep_until(deadline) => {
+                    deadline = Instant::now() + period;
+                    match run_cycle(store.clone(), max_memories_per_namespace, period).await {
+                        Ok(result) if result.skipped => {
+                            // Not due yet (another scheduler on this database
+                            // or clock drift): keep the evictions, wait for the
+                            // stored due time, skip the post-decay work.
+                            metrics.record_decay_evictions(result.evicted_count);
+                            publish_evictions(eviction_publisher.as_deref(), &result);
+                            debug!("memory decay cycle not due yet");
+                            deadline = Instant::now() + next_cycle_delay(&store, period).await;
+                        }
                         Ok(result) => {
                             metrics.record_decay_evictions(result.evicted_count);
                             if let Some(callback) = &vector_retry {
@@ -262,12 +287,46 @@ async fn run_consolidation_hook_fail_safe(hook: &Arc<dyn ConsolidationHook>) {
 async fn run_cycle(
     store: MemoryStore,
     max_memories_per_namespace: usize,
+    period: Duration,
 ) -> Result<DecayCycleResult, MemoryError> {
     tokio::task::spawn_blocking(move || {
-        store.run_decay_cycle(max_memories_per_namespace, Utc::now())
+        store.run_decay_cycle(max_memories_per_namespace, Utc::now(), period)
     })
     .await
     .map_err(|error| MemoryError::TaskFailed(format!("memory decay task failed: {error}")))?
+}
+
+fn decay_period(schedule_hours: u32) -> Duration {
+    Duration::from_secs(u64::from(schedule_hours.max(MIN_SCHEDULE_HOURS)) * 3_600)
+}
+
+/// Delay until the next decay cycle, read from the store on the blocking
+/// pool. A failed read waits one full period.
+async fn next_cycle_delay(store: &MemoryStore, period: Duration) -> Duration {
+    let store = store.clone();
+    let anchor =
+        tokio::task::spawn_blocking(move || store.decay_schedule_anchor(Utc::now())).await;
+    match anchor {
+        Ok(Ok(anchor)) => cycle_delay(anchor, Utc::now(), period),
+        Ok(Err(error)) => {
+            error!(error = %error, "memory decay schedule could not be read");
+            period
+        }
+        Err(error) => {
+            error!(error = %error, "memory decay schedule task failed");
+            period
+        }
+    }
+}
+
+/// Time from `now` until `anchor + period`: zero when overdue, at most one
+/// period when `anchor` lies in the future (clock moved back).
+fn cycle_delay(anchor: DateTime<Utc>, now: DateTime<Utc>, period: Duration) -> Duration {
+    let elapsed = now.signed_duration_since(anchor);
+    match elapsed.to_std() {
+        Ok(elapsed) => period.saturating_sub(elapsed),
+        Err(_) => period,
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +342,7 @@ mod tests {
             store: store.clone(),
             metrics: Arc::new(MemoryMetrics::new()),
             max_memories_per_namespace: 10,
+            period: decay_period(24),
             vector_retry: None,
             eviction_publisher: None,
             consolidation_hook: Arc::new(DisabledConsolidationHook),
@@ -291,10 +351,123 @@ mod tests {
         };
 
         let result = scheduler.run_once().await.unwrap();
+        assert!(!result.skipped);
         assert_eq!(result.decayed_count, 0);
         assert_eq!(result.evicted_count, 0);
         assert_eq!(result.vector_retry_pending_count, 0);
         assert!(store.stats().unwrap().last_decay_cycle.is_some());
+    }
+
+    #[test]
+    fn first_cycle_delay_follows_the_stored_anchor() {
+        let period = Duration::from_secs(24 * 3_600);
+        let anchor = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        // Restart 10 hours after the last cycle: 14 hours remain.
+        assert_eq!(
+            cycle_delay(anchor, anchor + chrono::Duration::hours(10), period),
+            Duration::from_secs(14 * 3_600)
+        );
+        // Exactly due and overdue: run immediately.
+        assert_eq!(
+            cycle_delay(anchor, anchor + chrono::Duration::hours(24), period),
+            Duration::ZERO
+        );
+        assert_eq!(
+            cycle_delay(anchor, anchor + chrono::Duration::days(9), period),
+            Duration::ZERO
+        );
+        // Anchor in the future (clock moved back): wait one period, never longer.
+        assert_eq!(cycle_delay(anchor, anchor - chrono::Duration::days(3), period), period);
+        // Restarting at the anchor itself waits the whole period.
+        assert_eq!(cycle_delay(anchor, anchor, period), period);
+    }
+
+    #[test]
+    fn schedule_anchor_survives_restarts_until_the_first_cycle_completes() {
+        let store = MemoryStore::new(Path::new(":memory:")).unwrap();
+        let first_start = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        assert_eq!(store.decay_schedule_anchor(first_start).unwrap(), first_start);
+        // A restart 5 hours later keeps the original anchor, so frequent
+        // restarts cannot postpone the first decay forever.
+        let restart = first_start + chrono::Duration::hours(5);
+        assert_eq!(store.decay_schedule_anchor(restart).unwrap(), first_start);
+        let period = decay_period(24);
+        assert_eq!(
+            cycle_delay(store.decay_schedule_anchor(restart).unwrap(), restart, period),
+            Duration::from_secs(19 * 3_600)
+        );
+        // After a completed cycle the cycle timestamp is the anchor.
+        let completed = first_start + chrono::Duration::hours(24);
+        assert!(!store.run_decay_cycle(10, completed, period).unwrap().skipped);
+        assert_eq!(store.decay_schedule_anchor(restart).unwrap(), completed);
+    }
+
+    #[tokio::test]
+    async fn restart_runs_an_overdue_cycle_once_and_reload_does_not_repeat_it() {
+        let store = MemoryStore::new(Path::new(":memory:")).unwrap();
+        let overdue = Utc::now() - chrono::Duration::hours(30);
+        store.record_decay_cycle(overdue).unwrap();
+        let last_cycle = |store: &MemoryStore| store.stats().unwrap().last_decay_cycle;
+
+        let mut scheduler = DecayScheduler::start(store.clone(), 24, 10).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while last_cycle(&store).is_some_and(|at| at.timestamp() == overdue.timestamp()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an overdue cycle runs right after start");
+        let completed = last_cycle(&store).unwrap();
+        assert!(completed > overdue);
+
+        // A hot reload restarts the task; the cycle that just ran is not repeated.
+        scheduler.restart_decay_scheduler(24, 10).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(last_cycle(&store), Some(completed));
+        scheduler.cancel();
+    }
+
+    #[tokio::test]
+    async fn back_to_back_run_once_calls_decay_once() {
+        let store = MemoryStore::new(Path::new(":memory:")).unwrap();
+        let mut entry = crate::memory::MemoryEntry {
+            id: uuid::Uuid::from_u128(1),
+            namespace: "user::decay".to_owned(),
+            content: "Inactive decay candidate entry".to_owned(),
+            memory_type: crate::memory::MemoryType::Context,
+            relevance_score: 1.0,
+            created_at: Utc::now() - chrono::Duration::days(30),
+            last_accessed_at: Utc::now() - chrono::Duration::days(30),
+            access_count: 0,
+            source_request_id: None,
+            updated_at: None,
+            superseded_by: None,
+        };
+        store.store_entry(entry.clone(), None).unwrap();
+        entry.id = uuid::Uuid::from_u128(2);
+        entry.content = "Second inactive decay candidate entry".to_owned();
+        store.store_entry(entry, None).unwrap();
+        let scheduler =
+            DecayScheduler::with_metrics(store.clone(), 24, 10, Arc::new(MemoryMetrics::new()))
+                .unwrap();
+
+        let first = scheduler.run_once().await.unwrap();
+        let second = scheduler.run_once().await.unwrap();
+
+        assert!(!first.skipped);
+        assert_eq!(first.decayed_count, 2);
+        assert!(second.skipped);
+        assert_eq!(second.decayed_count, 0);
+        let score = store
+            .get_entry_by_id(uuid::Uuid::from_u128(1))
+            .unwrap()
+            .unwrap()
+            .relevance_score;
+        assert!((score - 0.85).abs() < 1e-12, "{score}");
+        assert_eq!(
+            store.stats().unwrap().last_decay_cycle.map(|at| at.timestamp()),
+            Some(first.completed_at.timestamp())
+        );
     }
 
     #[tokio::test]

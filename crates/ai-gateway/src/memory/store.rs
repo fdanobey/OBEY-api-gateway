@@ -5,19 +5,21 @@
 //! a later Qdrant integration can retry failed work without losing entries.
 //! Timestamps are stored as UTC epoch seconds (`INTEGER`), matching `KeyStore`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::metrics::{MemoryMetrics, NamespaceType};
 use super::namespace::validate_namespace as is_valid_namespace;
+use super::scoring::{lexical_score, rank_score, relative_bm25, term_coverage};
 use super::validation::{MAX_MEMORY_CHARS, MIN_MEMORY_CHARS};
 use super::{MemoryEntry, MemoryError, MemoryType, ScoredMemory};
 
@@ -37,9 +39,16 @@ pub const DEFAULT_MAX_MEMORIES_PER_NAMESPACE: usize = 1_000;
 /// need complete listings (consolidation) paginate with this page size.
 pub(crate) const MAX_LIST_LIMIT: usize = 200;
 const MAX_RETRIEVAL_CANDIDATES: usize = 50;
-const DEFAULT_MIN_RELEVANCE_THRESHOLD: f64 = 0.25;
-pub(crate) const CONTEXT_SCOPE_BOOST: f64 = 1.5;
-const SECONDS_PER_DAY: f64 = 86_400.0;
+/// Minimum relative bm25 (best candidate = 1.0) a lexical candidate needs to
+/// be retrieved. Recency and importance only reorder eligible candidates.
+const DEFAULT_MIN_RELEVANCE_THRESHOLD: f64 = 0.2;
+/// Distinct terms one FTS5 query may carry.
+const MAX_FTS_QUERY_TERMS: usize = 32;
+/// Byte length of one generated FTS5 MATCH expression.
+const MAX_FTS_EXPRESSION_BYTES: usize = 2_048;
+/// Metadata key recording when decay scheduling started on a database that
+/// has not completed a decay cycle yet.
+const DECAY_SCHEDULE_ANCHOR_KEY: &str = "decay_schedule_anchor";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewMemoryEntry {
@@ -177,6 +186,10 @@ pub struct NamespaceEviction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecayCycleResult {
     pub completed_at: DateTime<Utc>,
+    /// `true` when less than one decay period passed since the last
+    /// completed cycle: nothing decayed and `last_decay_cycle` is unchanged
+    /// (capacity eviction still ran).
+    pub skipped: bool,
     pub decayed_count: u64,
     pub evicted_count: u64,
     pub vector_retry_pending_count: u64,
@@ -720,7 +733,8 @@ pub fn search_entries_sorted(
     let sql_offset = i64::try_from(offset).map_err(store_external_error)?;
     let superseded_flag: i64 = if include_superseded { 1 } else { 0 };
     let conn = self.connection()?;
-    let fts_query = fts_query_from_user_text(query);
+    let fts_query = fts_query_from_user_text(query, FtsMode::AdminSearch)
+        .map(|fts_query| fts_query.expression);
     let (total_count, entries) = if let Some(fts_query) = &fts_query {
         let total_count = query_u64(
             &conn,
@@ -958,7 +972,7 @@ WHERE vector_index_status = 'not_configured'",
         if let Some(context_scope) = context_scope {
             validate_namespace(context_scope)?;
         }
-        let Some(fts_query) = fts_query_from_user_text(query) else {
+        let Some(fts_query) = fts_query_from_user_text(query, FtsMode::Retrieval) else {
             return Ok(Vec::new());
         };
         let threshold = minimum_relevance_threshold.unwrap_or(DEFAULT_MIN_RELEVANCE_THRESHOLD);
@@ -973,46 +987,67 @@ WHERE vector_index_status = 'not_configured'",
             .map_err(store_external_error)?
             .checked_mul(if context_scope.is_some() { 2 } else { 1 })
             .ok_or_else(|| store_external_error(NumericOverflow))?;
-    let mut statement = conn.prepare(
-        "SELECT m.id, m.namespace, m.content, m.memory_type, m.relevance_score,
-        m.created_at, m.last_accessed_at, m.access_count, m.source_request_id,
-        m.updated_at, m.superseded_by,
-        bm25(memories_fts) AS raw_rank
-        FROM memories_fts
-        JOIN memories m ON m.rowid = memories_fts.rowid
-        WHERE memories_fts MATCH ?1
-        AND (m.namespace = ?2 OR (?3 IS NOT NULL AND m.namespace = ?3))
-        AND m.superseded_by IS NULL
-        ORDER BY raw_rank ASC, m.rowid ASC
-        LIMIT ?4",
-    )?;
-    let rows = statement.query_map(
-        params![fts_query, user_scope, context_scope, scope_candidate_limit],
-        |row| Ok((memory_entry_from_row(row)?, row.get::<_, f64>(11)?)),
-    )?;
+        let mut statement = conn.prepare(
+            "SELECT m.id, m.namespace, m.content, m.memory_type, m.relevance_score,
+            m.created_at, m.last_accessed_at, m.access_count, m.source_request_id,
+            m.updated_at, m.superseded_by,
+            bm25(memories_fts) AS raw_rank, m.rowid
+            FROM memories_fts
+            JOIN memories m ON m.rowid = memories_fts.rowid
+            WHERE memories_fts MATCH ?1
+            AND (m.namespace = ?2 OR (?3 IS NOT NULL AND m.namespace = ?3))
+            AND m.superseded_by IS NULL
+            ORDER BY raw_rank ASC, m.rowid ASC
+            LIMIT ?4",
+        )?;
+        let rows = statement
+            .query_map(
+                params![
+                    fts_query.expression,
+                    user_scope,
+                    context_scope,
+                    scope_candidate_limit
+                ],
+                |row| {
+                    Ok((
+                        memory_entry_from_row(row)?,
+                        row.get::<_, f64>(11)?,
+                        row.get::<_, i64>(12)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        // Rows arrive best-first, so the first rank is the query's best bm25.
+        let best_rank = rows.first().map_or(0.0, |(_, raw_rank, _)| *raw_rank);
+        let rowids = rows.iter().map(|(_, _, rowid)| *rowid).collect::<Vec<_>>();
+        let matched_terms = matched_term_counts(&conn, &fts_query.terms, &rowids)?;
+        drop(conn);
         let mut candidates = Vec::new();
-        for row in rows {
-            let (entry, raw_rank) = row?;
-            let normalized_rank = normalize_fts_rank(raw_rank);
-            let elapsed_seconds = now
-                .signed_duration_since(entry.last_accessed_at)
-                .num_milliseconds() as f64
-                / 1_000.0;
-            let days_since_access = (elapsed_seconds / SECONDS_PER_DAY).max(0.0);
-            let recency_boost = 1.0 / (1.0 + days_since_access * 0.1);
-            let scope_boost = if context_scope == Some(entry.namespace.as_str()) {
-                CONTEXT_SCOPE_BOOST
-            } else {
-                1.0
-            };
-            let final_score = normalized_rank * entry.relevance_score * recency_boost * scope_boost;
-            if final_score.is_finite() && final_score >= threshold {
-                candidates.push(ScoredMemory {
-                    entry,
-                    final_score,
-                    estimated_tokens: 0,
-                });
+        for (entry, raw_rank, rowid) in rows {
+            let matched = matched_terms.get(&rowid).copied().unwrap_or(0);
+            let lexical = relative_bm25(raw_rank, best_rank);
+            // Eligibility depends on lexical relevance alone; age and
+            // importance only reorder eligible candidates.
+            if matched == 0 || lexical < threshold {
+                continue;
             }
+            let coverage = term_coverage(matched, fts_query.terms.len());
+            let final_score = rank_score(
+                lexical,
+                coverage,
+                entry.relevance_score,
+                entry.last_accessed_at,
+                now,
+                context_scope == Some(entry.namespace.as_str()),
+            );
+            candidates.push(ScoredMemory {
+                entry,
+                final_score,
+                lexical_score: lexical_score(lexical, coverage),
+                vector_score: 0.0,
+                estimated_tokens: 0,
+            });
         }
 
         candidates.sort_by(|left, right| right.final_score.total_cmp(&left.final_score));
@@ -1179,10 +1214,24 @@ WHERE vector_index_status = 'not_configured'",
         Ok(())
     }
 
+    /// One lifecycle cycle: relevance decay, then capacity eviction.
+    ///
+    /// Decay runs at most once per `period`: when less than `period` passed
+    /// since the recorded `last_decay_cycle` (checked inside the write
+    /// transaction, so restarts, reloads and concurrent schedulers cannot
+    /// repeat it), nothing decays, the timestamp is kept and the result is
+    /// `skipped`. Decay lowers only entries not accessed during the last
+    /// `period` (`last_accessed_at < completed_at - period`).
+    ///
+    /// Capacity eviction is a separate policy and runs on every cycle: each
+    /// namespace over `max_memories_per_namespace` loses its lowest
+    /// `relevance_score` rows (ties: least recently accessed, oldest, id).
+    /// Retrieval ranking never deletes or hides entries.
     pub fn run_decay_cycle(
         &self,
         max_memories_per_namespace: usize,
         completed_at: DateTime<Utc>,
+        period: Duration,
     ) -> Result<DecayCycleResult, MemoryError> {
         if max_memories_per_namespace == 0 {
             return Err(MemoryError::Config(
@@ -1190,18 +1239,27 @@ WHERE vector_index_status = 'not_configured'",
             ));
         }
         let cap = i64::try_from(max_memories_per_namespace).map_err(store_external_error)?;
+        let period_seconds = i64::try_from(period.as_secs()).map_err(store_external_error)?;
         let mut conn = self.connection()?;
-        let transaction = conn.transaction()?;
-        let decayed_count = u64::try_from(transaction.execute(
-            "UPDATE memories SET relevance_score = max(0.0, relevance_score * CASE memory_type
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let skipped = metadata_timestamp(&transaction, "last_decay_cycle")?.is_some_and(|last| {
+            completed_at.timestamp().saturating_sub(last.timestamp()) < period_seconds
+        });
+        let decayed_count = if skipped {
+            0
+        } else {
+            u64::try_from(transaction.execute(
+                "UPDATE memories SET relevance_score = max(0.0, relevance_score * CASE memory_type
 WHEN 'preference' THEN 0.99
 WHEN 'fact' THEN 0.95
 WHEN 'context' THEN 0.85
 WHEN 'decision' THEN 0.98
-END)",
-            [],
-        )?)
-        .map_err(store_external_error)?;
+END)
+WHERE last_accessed_at < ?1",
+                [completed_at.timestamp().saturating_sub(period_seconds)],
+            )?)
+            .map_err(store_external_error)?
+        };
         let mut namespace_evictions = Vec::new();
         let mut evicted = Vec::new();
         {
@@ -1256,11 +1314,13 @@ WHERE vector_index_status IN ('pending', 'retry')
 AND (vector_next_retry_at IS NULL OR vector_next_retry_at <= ?1)",
             [completed_at.timestamp()],
         )?;
-        transaction.execute(
-            "INSERT INTO memory_metadata(key, value) VALUES ('last_decay_cycle', ?1)
+        if !skipped {
+            transaction.execute(
+                "INSERT INTO memory_metadata(key, value) VALUES ('last_decay_cycle', ?1)
 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [completed_at.timestamp().to_string()],
-        )?;
+                [completed_at.timestamp().to_string()],
+            )?;
+        }
         transaction.commit()?;
         let evicted_count = namespace_evictions
             .iter()
@@ -1271,6 +1331,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             })?;
         Ok(DecayCycleResult {
             completed_at,
+            skipped,
             decayed_count,
             evicted_count,
             vector_retry_pending_count,
@@ -1306,6 +1367,23 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(candidates)
+    }
+
+    /// Start of the current decay period: the last completed decay cycle,
+    /// else the first time a scheduler asked on this database (recorded on
+    /// that first call). Decay schedules therefore survive restarts and
+    /// reloads instead of starting over on every start.
+    pub fn decay_schedule_anchor(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, MemoryError> {
+        let conn = self.connection()?;
+        if let Some(last) = metadata_timestamp(&conn, "last_decay_cycle")? {
+            return Ok(last);
+        }
+        conn.execute(
+            "INSERT INTO memory_metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO NOTHING",
+            params![DECAY_SCHEDULE_ANCHOR_KEY, now.timestamp().to_string()],
+        )?;
+        Ok(metadata_timestamp(&conn, DECAY_SCHEDULE_ANCHOR_KEY)?.unwrap_or(now))
     }
 
     pub fn record_decay_cycle(&self, completed_at: DateTime<Utc>) -> Result<(), MemoryError> {
@@ -1482,26 +1560,130 @@ fn map_fts_match_error(error: impl Into<MemoryError>) -> MemoryError {
     error
 }
 
-fn fts_query_from_user_text(query: &str) -> Option<String> {
-    let tokens = query
-        .split_whitespace()
-        .map(|token| token.trim_matches(|character: char| !character.is_alphanumeric()))
-        .filter(|token| !token.is_empty())
-        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
-        .collect::<Vec<_>>();
-    (!tokens.is_empty()).then(|| tokens.join(" OR "))
+/// What an FTS5 query is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FtsMode {
+    /// Automatic retrieval: drops one-character tokens and English
+    /// stopwords so incidental common words never match.
+    Retrieval,
+    /// Administrator search: keeps every token the administrator typed.
+    AdminSearch,
 }
 
-fn normalize_fts_rank(raw_rank: f64) -> f64 {
-    if !raw_rank.is_finite() {
-        return 0.0;
+/// A bounded, quoted FTS5 MATCH expression and the distinct terms in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FtsQuery {
+    /// Quoted terms joined with ` OR `; at most [`MAX_FTS_EXPRESSION_BYTES`].
+    expression: String,
+    /// Distinct terms in input order (first spelling kept), at most
+    /// [`MAX_FTS_QUERY_TERMS`].
+    terms: Vec<String>,
+}
+
+/// Builds a bounded FTS5 query from untrusted text.
+///
+/// Tokens are split on whitespace, trimmed of non-alphanumeric edges,
+/// deduplicated case-insensitively in order and quoted, so operators and
+/// punctuation stay literal. Building stops at [`MAX_FTS_QUERY_TERMS`]
+/// terms; a term that would push the expression past
+/// [`MAX_FTS_EXPRESSION_BYTES`] is skipped. Work is linear in the input.
+fn fts_query_from_user_text(query: &str, mode: FtsMode) -> Option<FtsQuery> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut folded_terms: Vec<String> = Vec::new();
+    let mut expression = String::new();
+    for token in query.split_whitespace() {
+        if terms.len() == MAX_FTS_QUERY_TERMS {
+            break;
+        }
+        let token = token.trim_matches(|character: char| !character.is_alphanumeric());
+        if token.is_empty() {
+            continue;
+        }
+        let folded = token.to_lowercase();
+        if mode == FtsMode::Retrieval && (token.chars().nth(1).is_none() || is_stopword(&folded)) {
+            continue;
+        }
+        if folded_terms.contains(&folded) {
+            continue;
+        }
+        let quoted = quote_fts_term(token);
+        let separator = if expression.is_empty() { "" } else { " OR " };
+        if expression.len() + separator.len() + quoted.len() > MAX_FTS_EXPRESSION_BYTES {
+            continue;
+        }
+        expression.push_str(separator);
+        expression.push_str(&quoted);
+        terms.push(token.to_owned());
+        folded_terms.push(folded);
     }
-    let positive_rank = if raw_rank < 0.0 {
-        -raw_rank
-    } else {
-        1.0 / (1.0 + raw_rank)
-    };
-    positive_rank / (positive_rank + 1.0e-6)
+    (!terms.is_empty()).then_some(FtsQuery { expression, terms })
+}
+
+fn quote_fts_term(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
+/// Common English words that carry no topic (lowercase, sorted for binary
+/// search). Retrieval queries drop them.
+const ENGLISH_STOPWORDS: &[&str] = &[
+    "about", "above", "after", "again", "against", "all", "also", "am", "an", "and", "any",
+    "are", "aren't", "as", "at", "be", "because", "been", "before", "being", "below",
+    "between", "both", "but", "by", "can", "can't", "cannot", "could", "couldn't", "did",
+    "didn't", "do", "does", "doesn't", "doing", "don't", "down", "during", "each", "else",
+    "even", "ever", "every", "few", "for", "from", "further", "get", "gets", "got", "had",
+    "hadn't", "has", "hasn't", "have", "haven't", "having", "he", "he's", "her", "here",
+    "hers", "herself", "him", "himself", "his", "how", "however", "i'd", "i'll", "i'm",
+    "i've", "if", "in", "into", "is", "isn't", "it", "it's", "its", "itself", "just",
+    "let", "let's", "like", "may", "me", "might", "more", "most", "much", "must", "my",
+    "myself", "no", "nor", "not", "now", "of", "off", "on", "once", "only", "or", "other",
+    "our", "ours", "ourselves", "out", "over", "own", "please", "same", "shall", "she",
+    "she's", "should", "shouldn't", "so", "some", "such", "than", "thank", "thanks", "that",
+    "that's", "the", "their", "theirs", "them", "themselves", "then", "there", "there's",
+    "these", "they", "they're", "this", "those", "through", "to", "too", "under", "until",
+    "up", "upon", "us", "very", "was", "wasn't", "we", "we're", "were", "weren't", "what",
+    "what's", "when", "where", "which", "while", "who", "whom", "why", "will", "with",
+    "won't", "would", "wouldn't", "yes", "yet", "you", "you'd", "you'll", "you're",
+    "you've", "your", "yours", "yourself", "yourselves",
+];
+
+fn is_stopword(folded: &str) -> bool {
+    let normalized = folded.replace('\u{2019}', "'");
+    ENGLISH_STOPWORDS.binary_search(&normalized.as_str()).is_ok()
+}
+
+/// Number of distinct query terms each candidate row matched.
+///
+/// One FTS5 MATCH per term, restricted to the candidate rowids, so the
+/// count uses exactly the tokenizer that produced the candidates. Bounded
+/// by [`MAX_FTS_QUERY_TERMS`] queries over at most one candidate page.
+fn matched_term_counts(
+    conn: &Connection,
+    terms: &[String],
+    rowids: &[i64],
+) -> Result<HashMap<i64, usize>, MemoryError> {
+    let mut counts = HashMap::with_capacity(rowids.len());
+    if rowids.is_empty() {
+        return Ok(counts);
+    }
+    let placeholders = (2..rowids.len() + 2)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut statement = conn.prepare(&format!(
+        "SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?1 AND rowid IN ({placeholders})"
+    ))?;
+    for term in terms {
+        let values = std::iter::once(SqlValue::Text(quote_fts_term(term)))
+            .chain(rowids.iter().map(|rowid| SqlValue::Integer(*rowid)))
+            .collect::<Vec<_>>();
+        let matched = statement
+            .query_map(rusqlite::params_from_iter(values), |row| row.get::<_, i64>(0))
+            .map_err(map_fts_match_error)?;
+        for rowid in matched {
+            *counts.entry(rowid?).or_insert(0) += 1;
+        }
+    }
+    Ok(counts)
 }
 
 /// Lowercase hex SHA-256 of the trimmed content, stored as `content_hash`.
@@ -2169,8 +2351,13 @@ mod tests {
             store.store_entry(memory, Some(10)).unwrap();
         }
 
-        let result = store.run_decay_cycle(2, completed_at).unwrap();
+        // Every fixture row was last accessed at ~1_700_000_100, far more than
+        // one 24-hour period before `completed_at`, so all four are inactive.
+        let result = store
+            .run_decay_cycle(2, completed_at, Duration::from_secs(86_400))
+            .unwrap();
         assert_eq!(result.completed_at, completed_at);
+        assert!(!result.skipped);
         assert_eq!(result.decayed_count, 4);
         assert_eq!(result.evicted_count, 1);
         assert_eq!(result.vector_retry_pending_count, 0);
@@ -2397,17 +2584,286 @@ WHERE id = ?1",
             saved.last_accessed_at = Utc::now();
             store.store_entry(saved, None).unwrap();
         }
+        // Every row has four tokens and matches both terms once, so all share
+        // the best bm25: relative lexical relevance 1.0, coverage 2/2.
+        // No candidate can exceed the best match, so a threshold above 1.0
+        // admits nothing.
         assert!(store
             .retrieve("user::cap", None, "capped searchable", Some(2.0))
             .unwrap()
             .is_empty());
-        assert_eq!(
-            store
-                .retrieve("user::cap", None, "capped searchable", Some(0.0))
-                .unwrap()
-                .len(),
-            MAX_RETRIEVAL_CANDIDATES
+        for threshold in [None, Some(0.0), Some(1.0)] {
+            let results = store
+                .retrieve("user::cap", None, "capped searchable", threshold)
+                .unwrap();
+            assert_eq!(results.len(), MAX_RETRIEVAL_CANDIDATES, "{threshold:?}");
+            assert!(results.iter().all(|result| result.lexical_score == 1.0));
+            assert!(results.iter().all(|result| result.vector_score == 0.0));
+            assert!(results
+                .windows(2)
+                .all(|pair| pair[0].final_score >= pair[1].final_score));
+        }
+    }
+
+    #[test]
+    fn retrieval_threshold_drops_weak_relative_matches() {
+        let store = in_memory_store();
+        let now = Utc::now();
+        let mut strong = entry(1, "user::weak", "kubernetes ingress controller timeout");
+        strong.relevance_score = 1.0;
+        strong.last_accessed_at = now;
+        // 16 tokens, matching only "ingress".
+        let mut weak = entry(
+            2,
+            "user::weak",
+            "notes about ingress plus many unrelated words padding the content considerably for length here today friends",
         );
+        weak.relevance_score = 1.0;
+        weak.last_accessed_at = now;
+        store.store_entry(strong.clone(), None).unwrap();
+        store.store_entry(weak.clone(), None).unwrap();
+        let query = "kubernetes ingress controller timeout";
+
+        // With two rows every term's FTS5 IDF clamps to 1e-6, so bm25 is the
+        // length-normalized term frequency: avgdl = (4 + 16) / 2 = 10.
+        // Strong: 4 × 2.2 / (1 + 1.2 × (0.25 + 0.75 × 0.4)) = 4 × 1.3253.
+        // Weak:   1 × 2.2 / (1 + 1.2 × (0.25 + 0.75 × 1.6)) = 0.8029.
+        // Relative lexical relevance of the weak row: 0.8029 / 5.3012 ≈ 0.151.
+        let default = store.retrieve("user::weak", None, query, None).unwrap();
+        assert_eq!(
+            default.iter().map(|result| result.entry.id).collect::<Vec<_>>(),
+            vec![strong.id]
+        );
+        let permissive = store.retrieve("user::weak", None, query, Some(0.1)).unwrap();
+        assert_eq!(
+            permissive.iter().map(|result| result.entry.id).collect::<Vec<_>>(),
+            vec![strong.id, weak.id]
+        );
+        let expected_relative = 0.8029 / 5.3012;
+        let expected_weak = expected_relative * (0.5 + 0.5 * 0.25);
+        assert!(
+            (permissive[1].lexical_score - expected_weak).abs() < 0.002,
+            "{}",
+            permissive[1].lexical_score
+        );
+        assert_eq!(permissive[0].lexical_score, 1.0);
+    }
+
+    #[test]
+    fn strong_matches_outrank_incidental_ones_and_stopwords_never_match() {
+        let store = in_memory_store();
+        let now = Utc::now();
+        let fixtures = [
+            (1, "The staging deployment uses blue green rollout on kubernetes"),
+            (2, "Lunch order for the team: deployment of pizza happens Friday"),
+            (3, "The cat sleeps on the sofa all afternoon"),
+        ];
+        for (id, content) in fixtures {
+            let mut saved = entry(id, "user::rank-fixture", content);
+            saved.relevance_score = 1.0;
+            saved.last_accessed_at = now;
+            store.store_entry(saved, None).unwrap();
+        }
+        let query = "how do we roll out the kubernetes staging deployment";
+        // Retrieval terms: roll, kubernetes, staging, deployment ("how", "do",
+        // "we", "out", "the" are stopwords). Row 1 matches three terms whose
+        // IDF is log((3 - 1 + 0.5) / 1.5) ≈ 0.51 plus "deployment" (in two
+        // of three rows, IDF clamped to 1e-6); row 2 matches only
+        // "deployment", so its relative bm25 is ~1e-6 and it is ineligible.
+        // Row 3 shares only stopwords and never matches.
+        let results = store.retrieve("user::rank-fixture", None, query, None).unwrap();
+        assert_eq!(
+            results.iter().map(|result| result.entry.id).collect::<Vec<_>>(),
+            vec![Uuid::from_u128(1)]
+        );
+        let everything = store
+            .retrieve("user::rank-fixture", None, query, Some(0.0))
+            .unwrap();
+        assert_eq!(
+            everything.iter().map(|result| result.entry.id).collect::<Vec<_>>(),
+            vec![Uuid::from_u128(1), Uuid::from_u128(2)]
+        );
+        assert!(everything[0].final_score > everything[1].final_score * 1_000.0);
+
+        // Queries sharing only stopwords (and one-character tokens) with the
+        // stored rows retrieve nothing, even with no lexical threshold.
+        for stopword_query in ["the on all", "It is THE one, a b c", "what's on? and the"] {
+            assert!(
+                store
+                    .retrieve("user::rank-fixture", None, stopword_query, Some(0.0))
+                    .unwrap()
+                    .is_empty(),
+                "{stopword_query}"
+            );
+        }
+    }
+
+    #[test]
+    fn strongly_relevant_memories_stay_retrievable_after_31_and_365_days() {
+        let store = in_memory_store();
+        let now = Utc::now();
+        let cases = [
+            (1, 31, "Quarterly invoices export to the finance ledger service"),
+            (2, 365, "The finance ledger service rotates invoices nightly"),
+            (3, 365, "Garden tomatoes need watering twice every week"),
+        ];
+        for (id, days, content) in cases {
+            let mut saved = entry(id, "user::aging", content);
+            saved.relevance_score = 1.0;
+            saved.last_accessed_at = now - chrono::Duration::days(days);
+            store.store_entry(saved, None).unwrap();
+        }
+        // Before the fix the score was rank (≈1) × recency 1 / (1 + 0.1 d)
+        // against a 0.25 cutoff: 0.244 at 31 days and 0.027 at 365 days, so
+        // both strong matches were unreachable.
+        let results = store
+            .retrieve("user::aging", None, "finance ledger invoices", None)
+            .unwrap();
+        let ids = results.iter().map(|result| result.entry.id).collect::<Vec<_>>();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(ids.contains(&Uuid::from_u128(1)));
+        assert!(ids.contains(&Uuid::from_u128(2)));
+        // The unrelated old memory is never a candidate.
+        assert!(!ids.contains(&Uuid::from_u128(3)));
+        // Recency keeps its floor: a year-old strong match keeps more than
+        // half the weight of its 31-day-old peer of equal lexical relevance.
+        for result in &results {
+            let days = if result.entry.id == Uuid::from_u128(1) { 31.0 } else { 365.0 };
+            let recency = 0.5 + 0.5 / (1.0 + 0.1 * days);
+            assert!(
+                (result.final_score - result.lexical_score * recency).abs() < 1e-6,
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_memory_stays_retrievable_after_seven_daily_decay_cycles() {
+        let store = in_memory_store();
+        let now = Utc::now();
+        let mut context = entry(
+            1,
+            "user::decayed::project::abc",
+            "Sprint goal migrates billing webhooks",
+        );
+        context.memory_type = MemoryType::Context;
+        context.relevance_score = 1.0;
+        context.last_accessed_at = now - chrono::Duration::days(9);
+        store.store_entry(context.clone(), None).unwrap();
+        let day = Duration::from_secs(86_400);
+        for cycle in 0..7_i64 {
+            let completed_at = now - chrono::Duration::days(7 - cycle);
+            let result = store.run_decay_cycle(10, completed_at, day).unwrap();
+            assert!(!result.skipped, "cycle {cycle}");
+            assert_eq!(result.decayed_count, 1, "cycle {cycle}");
+        }
+        let decayed = store.get_entry_by_id(context.id).unwrap().unwrap();
+        assert!((decayed.relevance_score - 0.85_f64.powi(7)).abs() < 1e-9);
+
+        // Old formula: 0.85^7 × 1 / (1 + 0.9) ≈ 0.169 < 0.25 → unreachable.
+        let results = store
+            .retrieve(
+                "user::decayed",
+                Some("user::decayed::project::abc"),
+                "billing webhooks sprint",
+                None,
+            )
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].entry.id, context.id);
+        let expected = 0.85_f64.powi(7) * (0.5 + 0.5 / 1.9) * 1.5;
+        assert!(
+            (results[0].final_score - expected).abs() < 1e-6,
+            "{}",
+            results[0].final_score
+        );
+    }
+
+    #[test]
+    fn decay_lowers_only_entries_inactive_for_a_whole_period() {
+        let store = in_memory_store();
+        let completed_at = at(1_800_000_000);
+        let day = Duration::from_secs(86_400);
+        let cases = [
+            (1, completed_at - chrono::Duration::days(3)),
+            (2, completed_at - chrono::Duration::hours(2)),
+            // Exactly one period ago is still within the active window.
+            (3, completed_at - chrono::Duration::days(1)),
+        ];
+        for (id, last_accessed_at) in cases {
+            let mut saved = entry(id, "user::inactive", &format!("inactivity decay fixture {id}"));
+            saved.relevance_score = 0.8;
+            saved.last_accessed_at = last_accessed_at;
+            store.store_entry(saved, None).unwrap();
+        }
+        let result = store.run_decay_cycle(10, completed_at, day).unwrap();
+        assert_eq!(result.decayed_count, 1);
+        let score = |id: u128| {
+            store
+                .get_entry_by_id(Uuid::from_u128(id))
+                .unwrap()
+                .unwrap()
+                .relevance_score
+        };
+        assert!((score(1) - 0.8 * 0.95).abs() < 1e-12);
+        assert_eq!(score(2), 0.8);
+        assert_eq!(score(3), 0.8);
+
+        // A memory in active use keeps its score across later cycles.
+        store
+            .update_access_metadata(
+                &[Uuid::from_u128(2)],
+                completed_at + chrono::Duration::hours(20),
+            )
+            .unwrap();
+        let next = store
+            .run_decay_cycle(10, completed_at + chrono::Duration::days(1), day)
+            .unwrap();
+        assert!(!next.skipped);
+        assert!((score(2) - 0.9).abs() < 1e-12);
+        assert!((score(3) - 0.8 * 0.95).abs() < 1e-12);
+    }
+
+    #[test]
+    fn back_to_back_decay_cycles_decay_once_and_keep_evicting() {
+        let store = in_memory_store();
+        let completed_at = at(1_800_000_000);
+        let day = Duration::from_secs(86_400);
+        for id in 1..=3 {
+            let mut saved = entry(id, "user::twice", &format!("repeated cycle fixture {id}"));
+            saved.relevance_score = 0.5 + id as f64 / 10.0;
+            store.store_entry(saved, None).unwrap();
+        }
+        let first = store.run_decay_cycle(10, completed_at, day).unwrap();
+        assert!(!first.skipped);
+        assert_eq!(first.decayed_count, 3);
+        let after_first = store.list_entries("user::twice", 10, 0).unwrap();
+
+        // An hour later (a restart, a reload or a second scheduler): no decay,
+        // the recorded cycle stays, but capacity eviction still applies.
+        let second = store
+            .run_decay_cycle(2, completed_at + chrono::Duration::hours(1), day)
+            .unwrap();
+        assert!(second.skipped);
+        assert_eq!(second.decayed_count, 0);
+        assert_eq!(second.evicted_count, 1);
+        assert_eq!(second.evicted[0].id, Uuid::from_u128(1));
+        assert_eq!(store.stats().unwrap().last_decay_cycle, Some(completed_at));
+        for kept in store.list_entries("user::twice", 10, 0).unwrap().entries {
+            let before = after_first
+                .entries
+                .iter()
+                .find(|entry| entry.id == kept.id)
+                .unwrap();
+            assert_eq!(kept.relevance_score, before.relevance_score);
+        }
+
+        // One full period later decay runs again.
+        let next_day = completed_at + chrono::Duration::days(1);
+        let third = store.run_decay_cycle(2, next_day, day).unwrap();
+        assert!(!third.skipped);
+        assert_eq!(third.decayed_count, 2);
+        assert_eq!(store.stats().unwrap().last_decay_cycle, Some(next_day));
     }
 
     #[test]
@@ -2444,11 +2900,22 @@ WHERE id = ?1",
         recent.last_accessed_at = now;
         store.store_entry(old, None).unwrap();
         store.store_entry(recent.clone(), None).unwrap();
-        let results = store
-            .retrieve("user::recent", None, "identical recency terms", Some(0.0))
-            .unwrap();
-        assert_eq!(results[0].entry.id, recent.id);
-        assert!(results[0].final_score > results[1].final_score);
+        // Equal length and term frequency: both rows are best matches
+        // (relative bm25 1.0, coverage 3/3) with equal importance, so only
+        // recency separates them: 0.5 + 0.5 / (1 + 0.1 × 30) = 0.625 of the
+        // fresh row's score, still retrieved under the default threshold.
+        for threshold in [Some(0.0), None] {
+            let results = store
+                .retrieve("user::recent", None, "identical recency terms", threshold)
+                .unwrap();
+            assert_eq!(results.len(), 2, "{threshold:?}");
+            assert_eq!(results[0].entry.id, recent.id);
+            assert!(results[0].final_score > results[1].final_score);
+            assert_eq!(results[0].lexical_score, 1.0);
+            assert_eq!(results[1].lexical_score, 1.0);
+            let ratio = results[1].final_score / results[0].final_score;
+            assert!((ratio - 0.625).abs() < 1e-6, "{ratio}");
+        }
     }
 
 #[test]
@@ -3156,9 +3623,135 @@ fn fts_syntax_errors_map_to_config_not_silent_fallback() {
     ));
     // The sanitizer itself keeps quoting every token.
     assert_eq!(
-        fts_query_from_user_text("a\"b AND *c*"),
+        fts_query_from_user_text("a\"b AND *c*", FtsMode::AdminSearch)
+            .map(|query| query.expression),
         Some("\"a\"\"b\" OR \"AND\" OR \"c\"".to_owned())
     );
+}
+
+#[test]
+fn fts_query_builder_caps_terms_and_expression_bytes() {
+    // 100,000 distinct words: building stops after 32 terms.
+    let distinct = (0..100_000)
+        .map(|index| format!("topic{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let started = std::time::Instant::now();
+    let query = fts_query_from_user_text(&distinct, FtsMode::Retrieval).unwrap();
+    let distinct_elapsed = started.elapsed();
+    assert_eq!(query.terms.len(), MAX_FTS_QUERY_TERMS);
+    assert!(query.expression.len() <= MAX_FTS_EXPRESSION_BYTES);
+    assert_eq!(query.terms[0], "topic0");
+    assert_eq!(query.terms[31], "topic31");
+
+    // 100,000 words of stopwords, duplicates and one-character tokens: the
+    // whole input is scanned once and yields only the distinct real terms.
+    let noisy = ["the", "Project", "and", "x", "PROJECT", "of", "ledger", "to"]
+        .iter()
+        .cycle()
+        .take(100_000)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let started = std::time::Instant::now();
+    let query = fts_query_from_user_text(&noisy, FtsMode::Retrieval).unwrap();
+    let noisy_elapsed = started.elapsed();
+    assert_eq!(query.terms, vec!["Project".to_owned(), "ledger".to_owned()]);
+    assert_eq!(query.expression, "\"Project\" OR \"ledger\"");
+
+    // Long tokens: the byte cap binds before the term cap. Each quoted term
+    // is 122 bytes; n terms need 126n - 4 bytes, so 16 fit in 2,048.
+    let long = (0..40)
+        .map(|index| format!("{index:03}{}", "k".repeat(117)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = fts_query_from_user_text(&long, FtsMode::Retrieval).unwrap();
+    assert_eq!(query.terms.len(), 16);
+    assert_eq!(query.expression.len(), 126 * 16 - 4);
+
+    // One token longer than the whole budget is skipped, not truncated.
+    let oversized = format!("{} ledger", "z".repeat(5_000));
+    let query = fts_query_from_user_text(&oversized, FtsMode::Retrieval).unwrap();
+    assert_eq!(query.terms, vec!["ledger".to_owned()]);
+
+    eprintln!(
+        "fts query construction: 100k distinct words {distinct_elapsed:?}, \
+         100k noisy words {noisy_elapsed:?}"
+    );
+    assert!(distinct_elapsed < std::time::Duration::from_secs(2));
+    assert!(noisy_elapsed < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn retrieval_drops_stopwords_and_short_tokens_but_admin_search_keeps_them() {
+    let text = "What is the C API for the ledger? I think it's R2";
+    let retrieval = fts_query_from_user_text(text, FtsMode::Retrieval).unwrap();
+    assert_eq!(
+        retrieval.terms,
+        vec!["API".to_owned(), "ledger".to_owned(), "think".to_owned(), "R2".to_owned()]
+    );
+    let admin = fts_query_from_user_text(text, FtsMode::AdminSearch).unwrap();
+    assert_eq!(
+        admin.terms,
+        ["What", "is", "the", "C", "API", "for", "ledger", "I", "think", "it's", "R2"]
+            .map(str::to_owned)
+            .to_vec()
+    );
+    assert_eq!(fts_query_from_user_text("the and of it", FtsMode::Retrieval), None);
+    assert!(fts_query_from_user_text("the and of it", FtsMode::AdminSearch).is_some());
+    assert!(ENGLISH_STOPWORDS.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn admin_search_applies_the_same_caps_to_huge_queries() {
+    let store = in_memory_store();
+    store
+        .store_entry(entry(1, "user::one", "ledger reconciliation runs nightly"), None)
+        .unwrap();
+    let huge = format!(
+        "ledger {}",
+        (0..100_000).map(|index| format!("noise{index}")).collect::<Vec<_>>().join(" ")
+    );
+    let page = store
+        .search_entries(&huge, None, None, false, MAX_LIST_LIMIT, 0)
+        .unwrap();
+    assert_eq!(page.total_count, 1);
+    let retrieved = store.retrieve("user::one", None, &huge, None).unwrap();
+    assert_eq!(retrieved.len(), 1);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn fts_query_builder_is_unicode_safe_and_bounded(
+        text in "\\PC{0,600}",
+        retrieval in proptest::prelude::any::<bool>(),
+    ) {
+        let mode = if retrieval { FtsMode::Retrieval } else { FtsMode::AdminSearch };
+        if let Some(query) = fts_query_from_user_text(&text, mode) {
+            proptest::prop_assert!(query.terms.len() <= MAX_FTS_QUERY_TERMS);
+            proptest::prop_assert!(query.expression.len() <= MAX_FTS_EXPRESSION_BYTES);
+            let mut folded = Vec::new();
+            for term in &query.terms {
+                proptest::prop_assert!(term.chars().next().is_some_and(char::is_alphanumeric));
+                proptest::prop_assert!(term.chars().last().is_some_and(char::is_alphanumeric));
+                proptest::prop_assert!(text.contains(term.as_str()));
+                let lower = term.to_lowercase();
+                proptest::prop_assert!(!folded.contains(&lower));
+                folded.push(lower);
+            }
+            // The quoted expression is valid FTS5 syntax for any input.
+            let store = in_memory_store();
+            store
+                .store_entry(entry(1, "user::unicode", "unicode fixture content"), None)
+                .unwrap();
+            proptest::prop_assert!(store.retrieve("user::unicode", None, &text, Some(0.0)).is_ok());
+            proptest::prop_assert!(store
+                .search_entries(&text, None, None, false, MAX_LIST_LIMIT, 0)
+                .is_ok());
+        }
+    }
 }
 
 #[test]
