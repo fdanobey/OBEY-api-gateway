@@ -65,6 +65,10 @@ pub struct MemoryConfig {
     pub consolidation_max_concurrent_batches: u32,
     pub max_memories_per_namespace: u32,
     pub allow_sensitive_storage: bool,
+    /// Append a memory activity line to Chat Completions text replies.
+    /// Default `false` (TASK §3.8): responses are unchanged unless enabled.
+    /// Structured-output and tool-call turns, pass-through streaming relays
+    /// and the Responses, Anthropic and Gemini front doors never get it.
     pub show_feedback: bool,
     pub qdrant: Option<MemoryQdrantConfig>,
     pub default_prompts: Vec<String>,
@@ -235,7 +239,7 @@ impl Default for MemoryConfig {
             consolidation_max_concurrent_batches: 2,
             max_memories_per_namespace: 1_000,
             allow_sensitive_storage: false,
-            show_feedback: true,
+            show_feedback: false,
             qdrant: None,
             default_prompts: Vec::new(),
             custom_sensitive_patterns: Vec::new(),
@@ -1063,6 +1067,17 @@ mod tests {
     }
 
     #[test]
+    fn show_feedback_defaults_off_and_keeps_an_explicit_opt_in() {
+        let absent: MemoryConfig = serde_yaml::from_str("enabled: true\n").unwrap();
+        assert!(!absent.show_feedback);
+        assert!(!absent.resolve(None, None).show_feedback);
+        let opted_in: MemoryConfig =
+            serde_yaml::from_str("enabled: true\nshow_feedback: true\n").unwrap();
+        assert!(opted_in.show_feedback);
+        assert!(opted_in.resolve(None, None).show_feedback);
+    }
+
+    #[test]
     fn serde_defaults_match_documented_values() {
         let config: MemoryConfig = serde_yaml::from_str("{}").unwrap();
 
@@ -1083,7 +1098,7 @@ mod tests {
         assert_eq!(config.consolidation_max_concurrent_batches, 2);
         assert_eq!(config.max_memories_per_namespace, 1_000);
         assert!(!config.allow_sensitive_storage);
-        assert!(config.show_feedback);
+        assert!(!config.show_feedback);
         assert!(config.qdrant.is_none());
         assert!(config.default_prompts.is_empty());
         assert!(config.custom_sensitive_patterns.is_empty());

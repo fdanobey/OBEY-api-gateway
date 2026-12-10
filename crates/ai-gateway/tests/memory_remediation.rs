@@ -1,5 +1,14 @@
 //! Persistent-memory remediation integration tests.
 //!
+//! FEAT-009 (TASK §3.8, §7 F5/F22): `/v1/responses` (buffered, streamed,
+//! structured input items, `previous_response_id`) injects recalled memory
+//! before its pre-call guardrail and extracts only new input; the Anthropic
+//! and Gemini front doors extract like Chat Completions and the Gemini
+//! native passthrough body carries the recalled block; memory feedback is
+//! off by default and, when enabled, never touches structured-output or
+//! tool-call turns, precedes the SSE finish chunk and is absent from
+//! pass-through relays.
+//!
 //! FEAT-006 (TASK §3.9; finding F9): without Qdrant the lexical retrieval
 //! query is the newest user text within `memory.retrieval_query_max_chars`;
 //! older turns beyond the budget and system prompts never select memories.
@@ -44,7 +53,7 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use ai_gateway::config::{AdminAuthConfig, Config};
+use ai_gateway::config::{AdminAuthConfig, Config, StreamingConfig};
 use ai_gateway::dashboard::{hashed_namespace, MemoryEventType};
 use ai_gateway::gateway::GatewayServer;
 use ai_gateway::guardrail::config::{
@@ -2023,4 +2032,592 @@ async fn lexical_retrieval_without_qdrant_uses_bounded_recent_user_text() {
     .await;
     assert!(block.contains("legacy invoices"), "{block}");
     assert!(!block.contains("pager rotations"), "{block}");
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-009: Responses API and front-door parity, protocol-safe feedback
+// (TASK §3.8, §7 F5, F22)
+// ---------------------------------------------------------------------------
+
+const SSE_REPLY_ID: &str = "chatcmpl-memory-sse";
+const FEEDBACK_MARKER: &str = "memories injected";
+
+/// Upstream answering every chat completion with a real SSE stream
+/// ("Noted."): buffered dispatch reassembles it, pass-through relays it.
+async fn sse_chat_upstream() -> MockServer {
+    let chunk = |delta: Value, finish_reason: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": SSE_REPLY_ID,
+                "object": "chat.completion.chunk",
+                "created": 1_700_000_000_i64,
+                "model": "gpt-4.1-nano",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+            })
+        )
+    };
+    let body = format!(
+        "{}{}data: [DONE]\n\n",
+        chunk(json!({"role": "assistant", "content": "Noted."}), Value::Null),
+        chunk(json!({}), json!("stop")),
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Upstream answering every chat completion with `message` (JSON).
+async fn json_reply_upstream(message: Value, finish_reason: &str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-memory-json",
+            "object": "chat.completion",
+            "created": 1_700_000_000_i64,
+            "model": "gpt-4.1-nano",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Running memory behind required virtual keys (exact cache off), routing
+/// `budget-group` to `upstream`; returns the fixture and one key whose user
+/// namespace holds [`SHARED_FACT`].
+async fn keyed_memory_gateway(
+    upstream: &MockServer,
+    show_feedback: bool,
+    customize: impl FnOnce(&mut Config),
+) -> (Fixture, CreateKeyResponse) {
+    let upstream_uri = upstream.uri();
+    let fixture = gateway_with(
+        |dir| {
+            Some(MemoryConfig {
+                show_feedback,
+                ..running_memory(dir)
+            })
+        },
+        move |config| {
+            config.providers[0].base_url = Some(upstream_uri);
+            config.virtual_keys.enforcement = EnforcementMode::Required;
+            config.exact_cache.enabled = false;
+            customize(config);
+        },
+    )
+    .await;
+    let key = create_key(&fixture).await;
+    seed(&fixture, &format!("user::{}", key.id), SHARED_FACT).await;
+    (fixture, key)
+}
+
+fn buffered_streaming(config: &mut Config) {
+    config.streaming = Some(StreamingConfig {
+        passthrough_enabled: false,
+        ..StreamingConfig::default()
+    });
+}
+
+async fn post_json(
+    fixture: &Fixture,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut builder = Request::post(uri).header("content-type", "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    send(&fixture.app, builder.body(Body::from(body.to_string())).unwrap()).await
+}
+
+async fn last_upstream_body(upstream: &MockServer) -> Value {
+    let received = upstream.received_requests().await.unwrap();
+    serde_json::from_slice(&received.last().expect("upstream called").body).unwrap()
+}
+
+/// `data:` payloads of an SSE response body.
+fn sse_payloads(body: &Value) -> Vec<String> {
+    body.as_str()
+        .expect("SSE body")
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|data| data.trim().to_owned())
+        .collect()
+}
+
+/// Polls until `namespace` holds `expected` entries (detached extraction).
+async fn wait_for_namespace_count(fixture: &Fixture, namespace: &str, expected: u64) {
+    let memory = live_memory(fixture).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let count = memory.store.namespace_count(namespace).unwrap();
+        if count >= expected {
+            assert_eq!(count, expected, "{namespace}");
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{namespace} has {count} entries, expected {expected}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn responses_requests_carry_recalled_memory_and_store_new_input_triggers() {
+    let upstream = sse_chat_upstream().await;
+    let (fixture, key) = keyed_memory_gateway(&upstream, false, |_| {}).await;
+    let auth = bearer(&key);
+    let namespace = format!("user::{}", key.id);
+    let memory = live_memory(&fixture).await;
+
+    // Buffered: the recalled block reaches the upstream body.
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/responses",
+        &[("authorization", &auth)],
+        json!({"model": "budget-group", "input": "Which cluster runs the alpha deployment?"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("Noted."), "{body}");
+    let sent = upstream_text(&last_upstream_body(&upstream).await);
+    assert!(sent.contains(RECALL_MARKER) && sent.contains("quartz"), "{sent}");
+
+    // Buffered trigger: stored before the response returns.
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/responses",
+        &[("authorization", &auth)],
+        json!({
+            "model": "budget-group",
+            "input": "Remember this: the alpha deployment window is Friday night."
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(memory.store.namespace_count(&namespace).unwrap(), 2);
+
+    // Streamed structured input items: recall injected upstream, the
+    // trigger stored after completion, the client events untouched.
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/responses",
+        &[("authorization", &auth)],
+        json!({
+            "model": "budget-group",
+            "stream": true,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "Remember this: the alpha deployment cluster drains on Mondays."
+                }]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = body.as_str().expect("SSE body");
+    assert!(events.contains("response.completed"), "{events}");
+    assert!(!events.contains(RECALL_MARKER) && !events.contains(FEEDBACK_MARKER), "{events}");
+    let sent = upstream_text(&last_upstream_body(&upstream).await);
+    assert!(sent.contains(RECALL_MARKER) && sent.contains("quartz"), "{sent}");
+    wait_for_namespace_count(&fixture, &namespace, 3).await;
+}
+
+#[tokio::test]
+async fn responses_read_only_turn_and_previous_response_history_are_not_extracted() {
+    let upstream = sse_chat_upstream().await;
+    let (fixture, key) = keyed_memory_gateway(&upstream, false, |_| {}).await;
+    let auth = bearer(&key);
+    let namespace = format!("user::{}", key.id);
+    let memory = live_memory(&fixture).await;
+    let trigger = "Remember this: the alpha deployment cluster is quartz.";
+
+    let (status, first) = post_json(
+        &fixture,
+        "/v1/responses",
+        &[("authorization", &auth), ("x-obey-memory-mode", "read-only")],
+        json!({"model": "budget-group", "store": true, "input": trigger}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(memory.store.namespace_count(&namespace).unwrap(), 1, "read-only stores nothing");
+    let first_id = first["id"].as_str().expect("response id").to_owned();
+
+    let (status, second) = post_json(
+        &fixture,
+        "/v1/responses",
+        &[("authorization", &auth)],
+        json!({
+            "model": "budget-group",
+            "store": true,
+            "previous_response_id": first_id,
+            "input": "Which cluster runs the alpha deployment?"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    // The history (with its trigger) is replayed upstream with one fresh
+    // recalled block, but the history trigger is not extracted.
+    let sent = upstream_text(&last_upstream_body(&upstream).await);
+    assert!(sent.contains(trigger), "{sent}");
+    assert_eq!(sent.matches(RECALL_MARKER).count(), 1, "{sent}");
+    assert_eq!(memory.store.namespace_count(&namespace).unwrap(), 1);
+
+    // Stored responses keep the client's own input and instructions.
+    for id in [first_id.as_str(), second["id"].as_str().expect("response id")] {
+        let stored = fixture
+            .server
+            .state
+            .responses_store
+            .get_response(&key.id, id)
+            .unwrap()
+            .expect("response stored");
+        let input = serde_json::to_string(&stored.input_items).unwrap();
+        assert!(!input.contains(RECALL_MARKER), "{input}");
+        assert!(stored.instructions.is_none());
+    }
+}
+
+#[tokio::test]
+async fn responses_recalled_memory_is_inspected_by_the_pre_call_guardrail() {
+    let upstream = sse_chat_upstream().await;
+    // Blocks any request carrying "quartz", which only the recalled
+    // memory contains.
+    let guardrails: GuardrailConfig = serde_yaml::from_str(
+        "providers:\n  - name: recall-regex\n    type: regex\n    failure_policy: fail_close\n    patterns:\n      - name: recalled-cluster\n        regex: 'quartz'\n        entity: CLUSTER\n        mode: deny\npipelines:\n  - name: recall-check\n    stages:\n      - name: check\n        provider: recall-regex\n        phase: pre_call\n        action: block\nglobal_default_pipeline: recall-check\n",
+    )
+    .expect("guardrail config");
+    let (fixture, key) =
+        keyed_memory_gateway(&upstream, false, move |config| config.guardrails = Some(guardrails))
+            .await;
+    let auth = bearer(&key);
+
+    for stream in [false, true] {
+        let (status, body) = post_json(
+            &fixture,
+            "/v1/responses",
+            &[("authorization", &auth)],
+            json!({
+                "model": "budget-group",
+                "stream": stream,
+                "input": "Which cluster runs the alpha deployment?"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["type"], "guardrail_policy_violation", "{body}");
+    }
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+
+    // Without recall the same request passes the guardrail.
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/responses",
+        &[("authorization", &auth), ("x-obey-memory-mode", "off")],
+        json!({"model": "budget-group", "input": "Which cluster runs the alpha deployment?"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn anthropic_and_gemini_front_doors_store_explicit_triggers() {
+    let upstream = sse_chat_upstream().await;
+    let (fixture, key) = keyed_memory_gateway(&upstream, false, |_| {}).await;
+    let auth = bearer(&key);
+    let namespace = format!("user::{}", key.id);
+    let memory = live_memory(&fixture).await;
+    let anthropic = [("authorization", auth.as_str()), ("anthropic-version", "2023-06-01")];
+    let messages = |content: &str, stream: bool| {
+        json!({
+            "model": "budget-group",
+            "max_tokens": 64,
+            "stream": stream,
+            "messages": [{"role": "user", "content": content}]
+        })
+    };
+    let gemini = [("x-goog-api-key", key.key.as_str())];
+    let contents = |text: &str| json!({"contents": [{"role": "user", "parts": [{"text": text}]}]});
+
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/messages",
+        &anthropic,
+        messages("Remember this: the alpha deployment window is Friday night.", false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains(FEEDBACK_MARKER), "{body}");
+    assert_eq!(memory.store.namespace_count(&namespace).unwrap(), 2);
+
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/messages",
+        &anthropic,
+        messages("Remember this: the beta rollout pauses on Mondays.", true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains(FEEDBACK_MARKER), "{body}");
+    wait_for_namespace_count(&fixture, &namespace, 3).await;
+
+    let (status, body) = post_json(
+        &fixture,
+        "/v1beta/models/budget-group:generateContent",
+        &gemini,
+        contents("Remember this: the gamma cluster restarts at noon."),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(memory.store.namespace_count(&namespace).unwrap(), 4);
+
+    let (status, body) = post_json(
+        &fixture,
+        "/v1beta/models/budget-group:streamGenerateContent?alt=sse",
+        &gemini,
+        contents("Remember this: the delta backups finish before dawn."),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_for_namespace_count(&fixture, &namespace, 5).await;
+
+    // Read-only keeps the front door from writing.
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/messages",
+        &[
+            ("authorization", auth.as_str()),
+            ("anthropic-version", "2023-06-01"),
+            ("x-obey-memory-mode", "read-only"),
+        ],
+        messages("Remember this: the epsilon queue drains every hour.", false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(memory.store.namespace_count(&namespace).unwrap(), 5);
+}
+
+#[tokio::test]
+async fn gemini_native_passthrough_body_carries_the_recalled_block() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "Noted."}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12},
+            "responseId": "resp-memory-passthrough",
+            "modelVersion": "gemini-2.5-flash"
+        })))
+        .mount(&upstream)
+        .await;
+    let (fixture, key) = keyed_memory_gateway(&upstream, false, |config| {
+        config.providers[0].provider_type = "gemini".to_owned();
+        config.providers[0].resolved_api_key = Some("PROVIDER-KEY-test".to_owned());
+        config.model_groups[0].models[0].model = "gemini-2.5-flash".to_owned();
+    })
+    .await;
+
+    let (status, body) = post_json(
+        &fixture,
+        "/v1beta/models/budget-group:generateContent",
+        &[("x-goog-api-key", key.key.as_str())],
+        json!({
+            "systemInstruction": {"parts": [{"text": "Be terse."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Which cluster runs the alpha deployment?"}]}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("Noted."), "{body}");
+    let sent = last_upstream_body(&upstream).await;
+    let parts = sent["systemInstruction"]["parts"].as_array().expect("system parts");
+    let recalled = parts[0]["text"].as_str().expect("recalled text");
+    assert!(
+        recalled.starts_with(RECALL_MARKER)
+            && recalled.ends_with("[End memories]")
+            && recalled.contains("quartz"),
+        "{sent}"
+    );
+    assert_eq!(parts[1]["text"], "Be terse.", "{sent}");
+    assert_eq!(parts.len(), 2, "{sent}");
+    assert_eq!(
+        sent["contents"][0]["parts"][0]["text"],
+        "Which cluster runs the alpha deployment?"
+    );
+}
+
+#[tokio::test]
+async fn memory_feedback_is_off_by_default_and_opt_in_marks_plain_text_replies() {
+    let upstream = chat_upstream().await;
+    for show_feedback in [false, true] {
+        let (fixture, key) = keyed_memory_gateway(&upstream, show_feedback, |_| {}).await;
+        let body = conversation_turn(
+            &fixture,
+            &[("authorization", &bearer(&key))],
+            json!([{"role": "user", "content": "Remember this: the alpha deployment cluster drains on Mondays."}]),
+        )
+        .await;
+        let content = body["choices"][0]["message"]["content"].as_str().expect("content");
+        if show_feedback {
+            assert_eq!(
+                content,
+                "Noted.\n\n---\n📝 1 memories injected | 1 memories stored"
+            );
+        } else {
+            assert_eq!(content, "Noted.", "default responses are never modified");
+        }
+    }
+}
+
+#[tokio::test]
+async fn opted_in_feedback_leaves_structured_output_and_tool_call_turns_unchanged() {
+    let question = json!([{"role": "user", "content": "Which cluster runs the alpha deployment?"}]);
+
+    let json_reply = json_reply_upstream(
+        json!({"role": "assistant", "content": "{\"cluster\":\"quartz\"}"}),
+        "stop",
+    )
+    .await;
+    let (fixture, key) = keyed_memory_gateway(&json_reply, true, |_| {}).await;
+    let auth = bearer(&key);
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/chat/completions",
+        &[("authorization", &auth)],
+        json!({
+            "model": "budget-group",
+            "messages": question.clone(),
+            "response_format": {"type": "json_object"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "{\"cluster\":\"quartz\"}");
+    // Control: the same turn without a response format gets feedback.
+    let body = conversation_turn(&fixture, &[("authorization", &auth)], question.clone()).await;
+    assert!(
+        body["choices"][0]["message"]["content"]
+            .as_str()
+            .is_some_and(|content| content.contains(FEEDBACK_MARKER)),
+        "{body}"
+    );
+
+    let tool_reply = json_reply_upstream(
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_memory",
+                "type": "function",
+                "function": {"name": "lookup_cluster", "arguments": "{\"service\":\"alpha\"}"}
+            }]
+        }),
+        "tool_calls",
+    )
+    .await;
+    let (fixture, key) = keyed_memory_gateway(&tool_reply, true, buffered_streaming).await;
+    let auth = bearer(&key);
+    let body = conversation_turn(&fixture, &[("authorization", &auth)], question.clone()).await;
+    assert_eq!(body["choices"][0]["message"]["tool_calls"][0]["id"], "call_memory");
+    assert!(!body.to_string().contains(FEEDBACK_MARKER), "{body}");
+
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/chat/completions",
+        &[("authorization", &auth)],
+        json!({"model": "budget-group", "stream": true, "messages": question}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let payloads = sse_payloads(&body);
+    assert!(payloads.iter().all(|payload| !payload.contains(FEEDBACK_MARKER)), "{body}");
+    assert_eq!(payloads.last().map(String::as_str), Some("[DONE]"));
+    let finish: Value = serde_json::from_str(&payloads[payloads.len() - 2]).unwrap();
+    assert_eq!(finish["choices"][0]["finish_reason"], "tool_calls", "{body}");
+}
+
+#[tokio::test]
+async fn opted_in_streaming_feedback_precedes_the_finish_chunk() {
+    let upstream = chat_upstream().await;
+    let (fixture, key) = keyed_memory_gateway(&upstream, true, buffered_streaming).await;
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/chat/completions",
+        &[("authorization", &bearer(&key))],
+        json!({
+            "model": "budget-group",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Which cluster runs the alpha deployment?"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let payloads = sse_payloads(&body);
+    assert_eq!(payloads.last().map(String::as_str), Some("[DONE]"), "{body}");
+    let chunks: Vec<Value> = payloads[..payloads.len() - 1]
+        .iter()
+        .map(|payload| serde_json::from_str(payload).expect("JSON chunk"))
+        .collect();
+    let feedback = chunks
+        .iter()
+        .position(|chunk| {
+            chunk["choices"][0]["delta"]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains(FEEDBACK_MARKER))
+        })
+        .unwrap_or_else(|| panic!("feedback chunk missing: {body}"));
+    let finish = chunks
+        .iter()
+        .position(|chunk| !chunk["choices"][0]["finish_reason"].is_null())
+        .unwrap_or_else(|| panic!("finish chunk missing: {body}"));
+    assert!(feedback < finish, "{body}");
+    assert_eq!(finish, chunks.len() - 1, "nothing follows the finish chunk: {body}");
+    assert_eq!(chunks[feedback]["id"], chunks[finish]["id"], "{body}");
+}
+
+#[tokio::test]
+async fn pass_through_relay_emits_no_feedback_chunk() {
+    let upstream = sse_chat_upstream().await;
+    let (fixture, key) = keyed_memory_gateway(&upstream, true, |_| {}).await;
+    let (status, body) = post_json(
+        &fixture,
+        "/v1/chat/completions",
+        &[("authorization", &bearer(&key))],
+        json!({
+            "model": "budget-group",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Which cluster runs the alpha deployment?"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Recall was injected, so a feedback line would have been due.
+    let sent = upstream_text(&last_upstream_body(&upstream).await);
+    assert!(sent.contains(RECALL_MARKER), "{sent}");
+    let payloads = sse_payloads(&body);
+    assert!(
+        payloads.iter().any(|payload| payload.contains(SSE_REPLY_ID)),
+        "upstream chunks relayed: {body}"
+    );
+    assert!(payloads.iter().all(|payload| !payload.contains(FEEDBACK_MARKER)), "{body}");
+    assert_eq!(payloads.last().map(String::as_str), Some("[DONE]"), "{body}");
 }

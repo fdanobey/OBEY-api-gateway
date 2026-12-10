@@ -44,8 +44,8 @@ pub use extractor::{
     EXTRACTION_CONTEXT_PREFIX, MAX_QUEUED_JOBS_PER_NAMESPACE, MEMORY_EXTRACTION_INTERNAL_TAG,
 };
 pub use injector::{
-    available_budget, format_memories, merge_retrieval_scores, retrieve_with_vector_fallback,
-    strip_formatting, MemoryInjector,
+    available_budget, extract_injected_block, format_memories, merge_retrieval_scores,
+    remove_injected_block, retrieve_with_vector_fallback, strip_formatting, MemoryInjector,
 };
 pub use metrics::{ConsolidationLastPass, MemoryMetrics};
 pub use namespace::{
@@ -338,6 +338,10 @@ pub struct MemoryRequestResult {
     /// Lifecycle generations of `namespace`, read before injection; every
     /// extraction write of this request checks them.
     pub generations: NamespaceGenerations,
+    /// The recalled-memory envelope injected into the request (`None` when
+    /// nothing was injected). Later guardrail passes may rewrite the copy in
+    /// the request; [`extract_injected_block`] reads that current text.
+    pub injected_block: Option<String>,
 }
 
 /// Result of response-side explicit extraction and background scheduling.
@@ -1230,7 +1234,7 @@ impl MemorySystem {
         })
         .await?;
 
-        let injection = if effective_config.enabled {
+        let (injection, injected_block) = if effective_config.enabled {
             let injector = Arc::clone(&self.injector);
             let retrieval_namespace = namespace.clone();
             let retrieval_query = query.to_owned();
@@ -1256,7 +1260,7 @@ impl MemorySystem {
             } else {
                 lexical
             };
-            let (injection, selected_ids) = self.injector.inject_candidates(
+            let (injection, selected_ids, injected_block) = self.injector.inject_candidates(
                 request,
                 candidates,
                 effective_config.injection_strategy,
@@ -1271,9 +1275,9 @@ impl MemorySystem {
                 spawn_store_task(move || store.update_access_metadata(&selected_ids, Utc::now()))
                     .await?;
             }
-            injection
+            (injection, injected_block)
         } else {
-            InjectionResult::default()
+            (InjectionResult::default(), None)
         };
 
         Ok(Some(MemoryRequestResult {
@@ -1281,6 +1285,7 @@ impl MemorySystem {
             namespace,
             injection,
             generations,
+            injected_block,
         }))
     }
 
@@ -3188,6 +3193,8 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
         assert_eq!(result.injection.memories_injected, 1);
         assert!(result.injection.injection_tokens <= budget);
         assert_eq!(tight.messages[0].content, json!(one_block));
+        assert_eq!(result.injected_block.as_deref(), Some(one_block.as_str()));
+        assert_eq!(extract_injected_block(&tight), Some(one_block.clone()));
         let accessed = system.store.get_entry_by_id(year_old.id).unwrap().unwrap();
         assert_eq!(accessed.access_count, 1);
         assert!(accessed.last_accessed_at > year_old.last_accessed_at);

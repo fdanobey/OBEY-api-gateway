@@ -32,6 +32,7 @@ Parent entries (F1–F25) roll up their children: a parent closes only when ever
 | 2026-12-10 | FEAT-006 (retrieval bounds, relevance, aging, decay) | F9.1–F9.5, F10, F10.1–F10.4, F11.1–F11.4, F11.6, F14.6 Fixed and verified; F11.5 In progress (code comments done, wiki → FEAT-010); F9 and F11 parents Implemented; verification incomplete until FEAT-010 documents the query-limit precedence and the ranking/decay/capacity policies (D07/D12); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008, F14.7 → FEAT-007). |
 | 2026-12-10 | FEAT-007 (namespace-filtered, authenticated Qdrant, URL handling) | F7.1–F7.3, F7.5, F17, F17.1–F17.5, F23.1, F23.3, F2.7, F4.6, F14.7 Fixed and verified; F2 parent Fixed and verified; F7.4 Implemented; verification incomplete (live `#[ignore]` Qdrant test not run: no Qdrant, Docker daemon down); F7 parent Implemented; verification incomplete (F7.4); F23.2 and F23 parent Implemented; verification incomplete until the wiki documents endpoint/port behavior (D07, FEAT-010); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008). |
 | 2026-12-10 | FEAT-008 (vector lifecycle sync, recovery, bounded retries) | F14.2, F14.3, F14.5, F16.1–F16.5, F16.7, F16.8, F18.1–F18.5, F19.1–F19.6 Fixed and verified; F14 parent Fixed and verified; F16.6 Implemented; verification incomplete (live `#[ignore]` Qdrant scroll not run: no Qdrant, Docker daemon down); F16, F18, F19 parents Implemented; verification incomplete until F16.6 runs live and FEAT-010 documents retry, recovery and reconciliation (D07/D12). |
+| 2026-12-10 | FEAT-009 (Responses API and front-door parity, protocol-safe feedback) | F5 and F5.1–F5.8, F22.1, F22.2, F22.4, F22.5, F22.7 Fixed and verified; F22.6 and F22.8 In progress (kept and tested, wiki → FEAT-010 D08); F22 parent In progress (F22.3 → FEAT-010). |
 
 ## Summary counts (Wave 1)
 
@@ -439,74 +440,74 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: `/v1/responses` outside the memory lifecycle.
 - Assessment: Confirmed; Anthropic/Gemini front doors also lack extraction; native passthrough drops injected memory. Children F5.1–F5.8.
 - Files/symbols: `gateway/handlers.rs` `responses_create`, `responses_create_buffered`, `responses_create_stream`, `responses_create_codex_buffered`, `responses_create_codex_stream`, `anthropic_create_buffered`, `anthropic_create_stream`, `gemini_generate_buffered`, `gemini_generate_stream`.
-- Decision: §3.5, §3.6, §3.8 · Depends on: FEAT-004, FEAT-005, FEAT-006 · Assigned: FEAT-009 coder · Status: Pending
+- Decision: §3.5, §3.6, §3.8 · Depends on: FEAT-004, FEAT-005, FEAT-006 · Assigned: FEAT-009 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F5 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F5.1–F5.8, all Fixed and verified (FEAT-009, see children). FEAT-010 (D12) documents Responses coverage. · Tests: see children. · Verification: `cargo test -p ai-gateway --lib gateway::handlers` 120 passed; `--lib memory` 411 passed / 3 ignored; `--test suite memory_` 69 passed (memory_enhancement_integration 21, memory_remediation 48); `--test suite responses_` 38 passed / 1 ignored; `--test suite anthropic_front_door` 30 passed; `--test suite gemini_front_door` 28 passed; `--test suite guardrail_` 60 passed / 5 ignored; `RUSTFLAGS=-D warnings cargo check -p ai-gateway --all-targets` 0 warnings, 0 errors. · Blockers: —
 
 ### F5.1 · High · Non-Codex Responses paths: no retrieval/injection
 - Assessment: Confirmed. No `preprocess_memory_request` call in `responses_create`.
 - Files/symbols: `gateway/handlers.rs` `responses_create` (non-codex arm).
-- Reported: No memory for Responses. · Decision: §3.6 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Reported: No memory for Responses. · Decision: §3.6 · Depends on: — · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Inject into the translated chat request after output cap and before the pre-call guardrail pass.
 - Acceptance: Upstream body contains the recalled block; stream and buffered.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `responses_create` (non-Codex arm) calls the new `preprocess_responses_memory` on the translated `chat_request` after `apply_request_output_cap` and before `run_pre_call`: identity = authenticated virtual key, mode and project from `X-Obey-Memory-Mode` / `X-Obey-Memory-Project` (`MemoryRequestOptions`), retrieval query from `build_retrieval_query` (FEAT-006) inside `preprocess_memory_request`, under the `MemoryRecall` stall marker. The context is passed to `responses_create_buffered` / `responses_create_stream`, whose `route_request` / `route_request_streaming` calls now run under `scope_memory_write`. · Tests: `memory_remediation::responses_requests_carry_recalled_memory_and_store_new_input_triggers` (buffered and streamed upstream bodies carry `[Recalled memories]` and the seeded fact). · Verification: `cargo test -p ai-gateway --test suite memory_` 69 passed; `--test suite responses_` 38 passed / 1 ignored. · Blockers: —
 
 ### F5.2 · High · Codex Responses path: no memory
 - Assessment: Confirmed.
 - Files/symbols: `gateway/handlers.rs` `responses_create` (codex arm), `build_codex_envelope`.
-- Reported: Codex CLI traffic. · Decision: §3.6 · Depends on: F5.1 · Assigned: FEAT-009 · Status: Pending
+- Reported: Codex CLI traffic. · Decision: §3.6 · Depends on: F5.1 · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Inject into `chat_translation` before pre-call; prepend the recalled block to `envelope["instructions"]`.
 - Acceptance: Envelope instructions carry the block; guardrail sees it.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: The Codex arm runs `preprocess_responses_memory` on `chat_translation` before its pre-call pass. After pre-call, `memory::remove_injected_block(&mut chat_translation)` takes the block out as pre-call left it (so a guardrail-rebuilt envelope `input` does not carry it twice) and `prepend_codex_instructions` puts it ahead of `envelope["instructions"]` (after the redaction-notice merge). `responses_create_codex_buffered` runs `run_memory_extraction` inline on `responses_output_text`; `responses_create_codex_stream` spawns `spawn_streaming_memory_extraction` once `response.completed` arrived and passes the context on when it falls back to the buffered arm. · Tests: `gateway::handlers::guardrail_seam_tests::codex_envelope_carries_the_recalled_block_in_instructions_only` (block removed from the translation, rebuilt input free of it, instructions = block + blank line + provider instructions; empty instructions case). · Verification: `cargo test -p ai-gateway --lib gateway::handlers` 120 passed. · Blockers: — (no end-to-end Codex harness exists: native Codex dispatch needs an OAuth session; plan 9.5 accepts the merge-helper unit test. Ordering before pre-call is the same code path as F5.4.)
 
 ### F5.3 · High · Responses: no extraction, memory mode ignored
 - Assessment: Confirmed.
 - Files/symbols: as F5.1/F5.2 leaf handlers.
-- Reported: Triggers/auto-extract/mode. · Decision: §3.5 · Depends on: FEAT-005 boundary API · Assigned: FEAT-009 · Status: Pending
+- Reported: Triggers/auto-extract/mode. · Decision: §3.5 · Depends on: FEAT-005 boundary API · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Read `X-Obey-Memory-Mode`; after delivery run explicit + automatic extraction on new input items only (history from `previous_response_id` excluded).
 - Acceptance: Trigger phrase in Responses input stored; read-only header prevents it.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: New `run_memory_extraction` (explicit + automatic, dashboard event; `None` for read-only or a failed explicit pass) is shared with `finalize_memory_response`. Responses buffered paths await it after the response is synthesized; the streamed buffered replay and the pass-through producer (after `response.completed`) use `spawn_streaming_memory_extraction`. `read-only` skips both; `off` builds no context. Boundary = FEAT-005 `new_turn_start`. · Tests: `responses_requests_carry_recalled_memory_and_store_new_input_triggers` (buffered trigger stored before the response returns; streamed structured `input_text` trigger stored after completion), `responses_read_only_turn_and_previous_response_history_are_not_extracted` (read-only turn stores nothing). · Verification: `cargo test -p ai-gateway --test suite memory_` 69 passed. · Blockers: —
 
 ### F5.4 · Critical · Recalled content before provider-bound guardrails
 - Assessment: Chat paths already re-run pre-call after injection; Responses must inject before its single pre-call.
 - Files/symbols: `gateway/handlers.rs` `responses_create`.
-- Reported: Recall cannot bypass guardrails. · Decision: §3.6 · Depends on: F5.1, F5.2 · Assigned: FEAT-009 · Status: Pending
+- Reported: Recall cannot bypass guardrails. · Decision: §3.6 · Depends on: F5.1, F5.2 · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Ordering as above.
 - Acceptance: A blocking pre-call stage matching only recalled content blocks the Responses request.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Memory injection runs before the single Responses pre-call pass on both arms (F5.1, F5.2). · Tests: `memory_remediation::responses_recalled_memory_is_inspected_by_the_pre_call_guardrail` (regex stage `quartz` with `action: block`; only the recalled memory contains the token: buffered and streamed requests get 403 `guardrail_policy_violation` and the upstream is never called; `X-Obey-Memory-Mode: off` control gets 200). · Verification: `cargo test -p ai-gateway --test suite memory_` 69 passed; `--test suite guardrail_` 60 passed / 5 ignored. · Blockers: —
 
 ### F5.5 · High · Anthropic and Gemini front doors never extract (new)
 - Assessment: Confirmed. Those handlers call `preprocess_memory_request` but never `finalize_memory_response`/`spawn_streaming_memory_extraction`.
 - Files/symbols: `gateway/handlers.rs` `anthropic_create_buffered`, `anthropic_create_stream`, `gemini_generate_buffered`, `gemini_generate_stream`.
-- Reported: (Wave 1; "equivalent endpoints"). · Decision: §3.5 · Depends on: FEAT-005 · Assigned: FEAT-009 · Status: Pending
+- Reported: (Wave 1; "equivalent endpoints"). · Decision: §3.5 · Depends on: FEAT-005 · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Post-delivery extraction on those paths (no response-text feedback).
 - Acceptance: Trigger phrase via `/v1/messages` and Gemini stored.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `anthropic_create_buffered` and `gemini_generate_buffered` await `run_memory_extraction` after post-call (the stored count now reaches the log row through `with_memory`); `anthropic_create_stream` / `gemini_generate_stream` spawn extraction in the buffered arm and after a successful pass-through stream (assistant text accumulated from `ChatDelta::Text` only). No response-text feedback. · Tests: `memory_remediation::anthropic_and_gemini_front_doors_store_explicit_triggers` (`/v1/messages` buffered and stream, `:generateContent`, `:streamGenerateContent?alt=sse` each store their trigger; a read-only `/v1/messages` turn stores nothing). · Verification: `cargo test -p ai-gateway --test suite memory_` 69 passed; `--test suite anthropic_front_door` 30 passed; `--test suite gemini_front_door` 28 passed. · Blockers: —
 
 ### F5.6 · High · Native passthrough drops injected memory (new)
 - Assessment: Confirmed by code reading. `anthropic_passthrough_scope(&raw_body, …)` and the Gemini equivalent post the raw client body; guardrail redactions are mirrored by `apply_request_transforms_to_raw_body`, memory injection is not, yet access metadata and dashboard injection counts are recorded.
 - Files/symbols: `gateway/handlers.rs` `anthropic_create_buffered/_stream`, `gemini_generate_buffered/_stream`, `inject_redaction_notice_into_raw_body`.
-- Reported: (prior notes). · Decision: §3.6 · Depends on: injected block exposure · Assigned: FEAT-009 · Status: Pending
+- Reported: (prior notes). · Decision: §3.6 · Depends on: injected block exposure · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Mirror the recalled block into the raw body (`system` / `systemInstruction`) with the same helper pattern.
 - Acceptance: Passthrough upstream body contains the block.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemoryRequestResult.injected_block` / `MemoryRequestContext.injected_block` record the injected envelope; `memory::extract_injected_block` reads the request's current copy (after pre-call). New `mirror_chat_request_into_raw_body` replaces the four inline redaction-mirroring blocks of the Anthropic/Gemini handlers: when memories were injected it prepends the post-pre-call block to the native carrier (Anthropic `system` string or block array via `inject_redaction_notice_into_raw_body`; Gemini `systemInstruction.parts`, renaming a client `system_instruction` alias first so one carrier exists) before the passthrough scope is created. Redaction transforms are now diffed against the request with the block removed (`memory::remove_injected_block`): before, the injected system message or prefix shifted the positional text slots, so the native body could get client text replaced by the recalled block or the block twice. · Tests: `memory_remediation::gemini_native_passthrough_body_carries_the_recalled_block` (wiremock Gemini `generateContent`: `systemInstruction.parts[0]` = recalled block, `[1]` = client text, contents unchanged); `gateway::handlers::guardrail_seam_tests::native_bodies_carry_the_recalled_block_ahead_of_client_system_text` (Anthropic string and array system with `cache_control` kept; Gemini camelCase, snake_case and missing carrier; nothing injected → body unchanged); `redactions_stay_aligned_with_the_client_body_around_the_recalled_block` (prefix and synthetic placement: redaction mirrored onto the user text, block exactly once); `memory::injector::tests::injected_block_is_extracted_and_removed_for_every_placement`, `injected_block_reflects_later_rewrites_and_ignores_other_messages`. · Verification: `cargo test -p ai-gateway --lib gateway::handlers` 120 passed; `--lib memory` 411 passed / 3 ignored; `--test suite memory_` 69 passed; `--test suite gemini_front_door` 28 passed. · Blockers: — (Anthropic Bedrock Mantle passthrough is not reachable end-to-end from tests: the Mantle base URL is hardcoded, see deviation 2 in `tests/anthropic_front_door_streaming.rs`; the handler-side helper is unit-tested.)
 
 ### F5.7 · Medium · Continuation and stored responses
 - Assessment: Stored input items come from `extract_input_items(&request)` (original input), so injected memory is not persisted; history from `previous_response_id` must not become extraction candidates.
 - Files/symbols: `gateway/handlers.rs` `responses_create_buffered` (`extract_input_items`).
-- Reported: Continuation workflows. · Decision: §3.5 · Depends on: F5.3 · Assigned: FEAT-009 · Status: Pending
+- Reported: Continuation workflows. · Decision: §3.5 · Depends on: F5.3 · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Extraction boundary = current request's `input` items only.
 - Acceptance: Test with `previous_response_id`: history trigger not re-stored; stored response has no recalled block.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: The boundary follows the last assistant message of the translated request, so history replayed from `previous_response_id` (stored input and output items) is never extracted. Stored responses keep `extract_input_items(&request)` and the client's `instructions`, so the recalled block never enters history. · Tests: `memory_remediation::responses_read_only_turn_and_previous_response_history_are_not_extracted` (turn 2 with `previous_response_id`: the turn-1 trigger is replayed upstream but not stored; exactly one recalled block upstream; both stored responses' input items contain no `[Recalled memories]` and `instructions` is none). · Verification: `cargo test -p ai-gateway --test suite memory_` 69 passed. · Blockers: —
 
 ### F5.8 · High · Protocol validity for structured input/tools
 - Assessment: No Responses feedback exists; must stay that way.
 - Files/symbols: Responses synthesis.
-- Reported: Payloads/events remain protocol-valid. · Decision: §3.8 · Depends on: F5.1–F5.3 · Assigned: FEAT-009 · Status: Pending
+- Reported: Payloads/events remain protocol-valid. · Decision: §3.8 · Depends on: F5.1–F5.3 · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: No text feedback on Responses; function_call items untouched.
 - Acceptance: SSE event sequence test unchanged except upstream content.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: No Responses path emits feedback; synthesized events and `function_call` output items are not modified by memory; recalled text never reaches client events. · Tests: `responses_requests_carry_recalled_memory_and_store_new_input_triggers` (streamed events contain `response.completed`, no `[Recalled memories]`, no feedback text); the existing `responses_` SSE/translation suites pass unchanged. · Verification: `cargo test -p ai-gateway --test suite responses_` 38 passed / 1 ignored; `--test suite memory_` 69 passed. · Blockers: —
 
 ---
 
@@ -1450,26 +1451,26 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: `show_feedback` appends text; wiki says headers.
 - Assessment: Confirmed. Children F22.1–F22.8.
 - Files/symbols: `memory/config.rs` `MemoryConfig::default`; `memory/mod.rs` `format_feedback_suffix`; `gateway/handlers.rs` `finalize_memory_response`, `memory_feedback_chunk`, `relay_passthrough_producer`; `index.html`.
-- Decision: §3.8 · Depends on: — · Assigned: FEAT-009 coder · Status: Pending
+- Decision: §3.8 · Depends on: — · Assigned: FEAT-009 coder · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F22 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-009: F22.1, F22.2, F22.4, F22.5, F22.7 Fixed and verified; F22.6 and F22.8 In progress (code kept and tested, wiki → FEAT-010 D08); F22.3 Pending (FEAT-010). · Tests: see children. · Verification: see children. · Blockers: — (closes when FEAT-010 documents default, placement, exclusions, streaming limits and counts).
 
 ### F22.1 · Medium · Default true
 - Assessment: Confirmed.
 - Files/symbols: `MemoryConfig::default`.
-- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Default false; explicit true preserved.
 - Acceptance: Default request body unchanged.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemoryConfig::default().show_feedback = false` (field doc states the default and the exclusions); an explicit `show_feedback: true` is preserved (the serde default applies only when the key is absent). · Tests: `memory::config::tests::show_feedback_defaults_off_and_keeps_an_explicit_opt_in`, `serde_defaults_match_documented_values` (assertion flipped to the new default); `memory_remediation::memory_feedback_is_off_by_default_and_opt_in_marks_plain_text_replies` (default: reply exactly `Noted.` after a recall and a stored trigger; opt-in: `Noted.\n\n---\n📝 1 memories injected | 1 memories stored`). · Verification: `cargo test -p ai-gateway --lib memory` 411 passed / 3 ignored; `--test suite memory_` 69 passed. · Blockers: —
 
 ### F22.2 · Medium · UI treats absent as true
 - Assessment: Confirmed (`mem.show_feedback !== false`).
 - Files/symbols: `index.html` `populateMemory`.
-- Reported: — · Decision: §3.8 · Depends on: F22.1 · Assigned: FEAT-009 · Status: Pending
+- Reported: — · Decision: §3.8 · Depends on: F22.1 · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: `=== true`.
 - Acceptance: Browser check.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `populateMemory` uses `mem.show_feedback === true`; the `mem-show-feedback` checkbox is no longer `checked` in the markup; its hint (which said "Include memory metadata in response headers") now states default off, the Chat Completions text placement and the exclusions, linked with `aria-describedby`. · Tests: chrome-devtools against a local debug build (127.0.0.1:18099, temp config + `AI_GATEWAY_DATA_DIR`, process stopped and temp dir removed afterwards): default config → checkbox unchecked, `GET /admin/config` `show_feedback: false`, hint shown; checking it + Save Memory Config → `PATCH /admin/config/memory {changes:{show_feedback:true}}` 200, saved YAML `show_feedback: true`, reload shows it checked; only console error is the known 400 from `POST /admin/providers/models` (dummy provider). · Verification: `cargo test -p ai-gateway --test suite xss_lint::` 6 passed. · Blockers: —
 
 ### F22.3 · Medium · Wiki says headers
 - Assessment: Confirmed.
@@ -1482,42 +1483,42 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F22.4 · Medium · Buffered streaming: feedback after the finish chunk
 - Assessment: Likely by code reading (`streaming_chunks_after_early_event` chunks then feedback chunk, then `[DONE]`); verify in FEAT-009.
 - Files/symbols: `gateway/handlers.rs` `chat_completions_stream` arms using `memory_feedback_chunk`.
-- Reported: Streaming sequences valid. · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Reported: Streaming sequences valid. · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Emit the feedback delta before the chunk carrying `finish_reason`.
 - Acceptance: SSE order test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Confirmed: the feedback chunk followed the finish chunk. New `insert_feedback_before_finish` puts the feedback delta before the first chunk carrying a `finish_reason` (taking its `id`, `created` and `model`) at all five buffered chat-stream replay sites (early-event replay, both pre-content-failover buffered fallbacks, relay-enabled fallback, relay-disabled buffered SSE); the tool-call check is kept. · Tests: `gateway::handlers::tests::memory_footer_emitted_on_plain_text_turn` (order, shared envelope, append fallback without a finish chunk); `memory_remediation::opted_in_streaming_feedback_precedes_the_finish_chunk` (end to end: feedback chunk before the finish chunk, finish chunk last before `[DONE]`, same id). · Verification: `cargo test -p ai-gateway --lib gateway::handlers` 120 passed; `--test suite memory_` 69 passed. · Blockers: —
 
 ### F22.5 · Medium · Pass-through relay emits feedback without a tool-call check (new)
 - Assessment: Confirmed (`relay_passthrough_producer` appends feedback after upstream finish unconditionally).
 - Files/symbols: `gateway/handlers.rs` `relay_passthrough_producer`.
-- Reported: (Wave 1). · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Reported: (Wave 1). · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: No feedback on pass-through relays (cannot be placed before the upstream finish); documented limitation.
 - Acceptance: Relay test with tool calls: no feedback chunk.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `relay_passthrough_stream` / `relay_passthrough_producer` lost the `memory_suffix` parameter and the post-finish feedback emission (a comment states why); the 10 relay unit tests drop the argument. With no parameter, no relay (text or tool-call turn) can emit feedback. · Tests: `memory_remediation::pass_through_relay_emits_no_feedback_chunk` (feedback opted in, recall injected upstream, upstream chunks relayed verbatim, no feedback payload, `[DONE]` last); existing `gateway::handlers::tests::relay_*` tests. · Verification: `cargo test -p ai-gateway --lib gateway::handlers` 120 passed; `--test suite memory_` 69 passed. · Blockers: — (limitation for the wiki, FEAT-010 D08).
 
 ### F22.6 · Low · Streaming feedback injection-only at thread start
 - Assessment: Confirmed; intentional.
 - Files/symbols: `gateway/handlers.rs` (stream `memory_suffix`).
-- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 (keep) + FEAT-010 (docs) · Status: Pending
+- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 (keep) + FEAT-010 (docs) · Status: In progress
 - Remediation: Keep; document.
 - Acceptance: Existing tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Kept: buffered chat streams compute the suffix from the injection count at thread start only (extraction runs after the replay). · Tests: `memory_remediation::opted_in_streaming_feedback_precedes_the_finish_chunk` (single-turn stream gets the injection-only line). · Verification: `cargo test -p ai-gateway --test suite memory_` 69 passed. · Blockers: — (wiki → FEAT-010 D08).
 
 ### F22.7 · Medium · Structured/tool exclusions complete
 - Assessment: `requests_structured_output` (json_object/json_schema) and tool-call turn checks exist on chat paths.
 - Files/symbols: `gateway/handlers.rs` `requests_structured_output`, `is_tool_call_turn`, `append_feedback_to_response`.
-- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Pending
+- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 · Status: Fixed and verified
 - Remediation: Keep; add tests with feedback enabled.
 - Acceptance: Tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Exclusions kept unchanged (`requests_structured_output`, the `tool_calls` check in `append_feedback_to_response`, `is_tool_call_turn` at every stream site). · Tests: `memory_remediation::opted_in_feedback_leaves_structured_output_and_tool_call_turns_unchanged` (feedback opted in: `json_object` reply byte-identical; plain-text control gets feedback; tool-call turn carries no feedback non-stream and in a buffered stream that ends with `finish_reason: tool_calls`). · Verification: `cargo test -p ai-gateway --test suite memory_` 69 passed. · Blockers: —
 
 ### F22.8 · Low · Count semantics
 - Assessment: Non-stream counts injection + explicit stores; automatic extraction not counted.
 - Files/symbols: `format_feedback_suffix`.
-- Reported: Accurate counts. · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 + FEAT-010 · Status: Pending
+- Reported: Accurate counts. · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 + FEAT-010 · Status: In progress
 - Remediation: Document; unit test.
 - Acceptance: Test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Semantics unchanged: non-stream = injected + explicitly stored (+ sensitive rejections); automatic extraction is never counted; buffered streams = injection only at thread start. · Tests: `memory::tests::feedback_suffix_formats_activity_and_sensitive_rejections` (existing unit test); `memory_remediation::memory_feedback_is_off_by_default_and_opt_in_marks_plain_text_replies` (exact end-to-end counts `1 memories injected | 1 memories stored`). · Verification: `cargo test -p ai-gateway --lib memory` 411 passed / 3 ignored; `--test suite memory_` 69 passed. · Blockers: — (wiki → FEAT-010 D08).
 
 ---
 

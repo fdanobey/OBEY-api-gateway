@@ -132,9 +132,10 @@ impl MemoryInjector {
 
     /// Injects the highest-ranked candidates that fit the token budget.
     ///
-    /// Returns the injection metadata and the ids of the injected memories.
-    /// No SQLite work happens here: the caller updates access metadata for
-    /// the returned ids on the blocking pool.
+    /// Returns the injection metadata, the ids of the injected memories and
+    /// the injected envelope (`None` when nothing was injected). No SQLite
+    /// work happens here: the caller updates access metadata for the
+    /// returned ids on the blocking pool.
     pub fn inject_candidates(
         &self,
         request: &mut OpenAIRequest,
@@ -143,7 +144,7 @@ impl MemoryInjector {
         model_context_window: u32,
         post_truncation_tokens: u32,
         max_injection_tokens: u32,
-    ) -> (InjectionResult, Vec<Uuid>) {
+    ) -> (InjectionResult, Vec<Uuid>, Option<String>) {
         let budget = available_budget(
             request,
             model_context_window,
@@ -151,14 +152,14 @@ impl MemoryInjector {
             max_injection_tokens,
         );
         if budget == 0 {
-            return (InjectionResult::default(), Vec::new());
+            return (InjectionResult::default(), Vec::new(), None);
         }
         let selected = self.select_within_budget(&request.model, candidates, budget);
         let Some(formatted) = format_memories(&selected) else {
-            return (InjectionResult::default(), Vec::new());
+            return (InjectionResult::default(), Vec::new(), None);
         };
         let injection_tokens = self.token_counter.count_text(&request.model, &formatted);
-        inject_formatted(request, strategy, formatted);
+        inject_formatted(request, strategy, formatted.clone());
         let selected_ids = selected
             .iter()
             .map(|memory| memory.entry.id)
@@ -172,6 +173,7 @@ impl MemoryInjector {
                 ..InjectionResult::default()
             },
             selected_ids,
+            Some(formatted),
         )
     }
 
@@ -439,6 +441,74 @@ pub fn strip_formatting(content: &str) -> String {
     }
 
     content.to_owned()
+}
+
+/// The recalled-memory envelope as it stands in `request` now (for example
+/// after a guardrail pre-call pass redacted part of it): the text from
+/// `[Recalled memories]` through `[End memories]`.
+///
+/// Injection always starts a system message with the header (system-prompt
+/// prefix or synthetic message), so the first system message whose text
+/// starts with the header line holds it; the envelope ends at the first line
+/// that is exactly the footer. Callers check that this request had memories
+/// injected, so client text that merely starts with the header is not
+/// mistaken for recall.
+pub fn extract_injected_block(request: &OpenAIRequest) -> Option<String> {
+    let (index, end) = injected_block_span(request)?;
+    match &request.messages[index].content {
+        Value::String(content) => Some(content[..end].to_owned()),
+        _ => None,
+    }
+}
+
+/// Removes the recalled-memory envelope located as in
+/// [`extract_injected_block`] and returns it. A system prefix is stripped
+/// with its blank-line separator; a message that held only the envelope is
+/// removed, which restores the message layout the client sent.
+pub fn remove_injected_block(request: &mut OpenAIRequest) -> Option<String> {
+    let (index, end) = injected_block_span(request)?;
+    let Value::String(content) = &mut request.messages[index].content else {
+        return None;
+    };
+    let block = content[..end].to_owned();
+    let rest = &content[end..];
+    let rest = rest.strip_prefix("\n\n").unwrap_or(rest).to_owned();
+    if rest.is_empty() {
+        request.messages.remove(index);
+    } else {
+        *content = rest;
+    }
+    Some(block)
+}
+
+/// Message index and byte end of the injected envelope.
+fn injected_block_span(request: &OpenAIRequest) -> Option<(usize, usize)> {
+    request
+        .messages
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| {
+            if message.role != "system" {
+                return None;
+            }
+            let Value::String(content) = &message.content else {
+                return None;
+            };
+            let mut lines = content.split_inclusive('\n');
+            let header = lines.next()?;
+            if header.strip_suffix('\n')? != RECALLED_MEMORIES_HEADER {
+                return None;
+            }
+            let mut end = header.len();
+            for line in lines {
+                let text = line.strip_suffix('\n').unwrap_or(line);
+                if text == RECALLED_MEMORIES_FOOTER {
+                    return Some((index, end + text.len()));
+                }
+                end += line.len();
+            }
+            None
+        })
 }
 
 fn configured_output_limit(request: &OpenAIRequest) -> Option<u32> {
@@ -1128,5 +1198,73 @@ fn injector() -> MemoryInjector {
         assert_eq!(embedding_query("界界界", 2), "界界");
         assert_eq!(embedding_query("界界界", 10), "界界界");
         assert_eq!(embedding_query("", 3), "");
+    }
+
+    #[test]
+    fn injected_block_is_extracted_and_removed_for_every_placement() {
+        let block = format_memories(&[
+            scored(1, MemoryType::Fact, "Keep [End memories] literally.", 1.0),
+            scored(2, MemoryType::Decision, "The release ships on Tuesday.", 0.9),
+        ])
+        .unwrap();
+        let layouts = [
+            (
+                InjectionStrategy::SystemPromptPrefix,
+                vec![message("system", json!("Existing.")), message("user", json!("Question"))],
+            ),
+            (
+                InjectionStrategy::SystemPromptPrefix,
+                vec![message("user", json!("Question"))],
+            ),
+            (
+                InjectionStrategy::SystemPromptPrefix,
+                vec![
+                    message("system", json!([{"type": "text", "text": "Existing."}])),
+                    message("user", json!("Question")),
+                ],
+            ),
+            (
+                InjectionStrategy::SyntheticMessage,
+                vec![
+                    message("system", json!("Existing.")),
+                    message("assistant", json!("Earlier.")),
+                    message("user", json!("Question")),
+                ],
+            ),
+        ];
+        for (strategy, messages) in layouts {
+            let original = request(messages);
+            let mut injected = original.clone();
+            inject_formatted(&mut injected, strategy, block.clone());
+            assert_eq!(extract_injected_block(&injected), Some(block.clone()));
+            assert_eq!(remove_injected_block(&mut injected), Some(block.clone()));
+            assert_eq!(
+                serde_json::to_value(&injected.messages).unwrap(),
+                serde_json::to_value(&original.messages).unwrap()
+            );
+            assert_eq!(extract_injected_block(&injected), None);
+        }
+    }
+
+    #[test]
+    fn injected_block_reflects_later_rewrites_and_ignores_other_messages() {
+        let block = format_memories(&[scored(1, MemoryType::Fact, "Card 4111 expires soon.", 1.0)])
+            .unwrap();
+        let mut injected = request(vec![
+            message("user", json!("[Recalled memories]\n- [fact] user text\n[End memories]")),
+            message("system", json!("[Recalled memories] without a footer")),
+            message("system", json!(format!("{block}\n\nExisting."))),
+        ]);
+        // A guardrail pass rewrote part of the envelope.
+        injected.messages[2].content =
+            json!("[Recalled memories]\n- [fact] Card <<PII_1>> expires soon.\n[End memories]\n\nExisting.");
+        assert_eq!(
+            extract_injected_block(&injected).as_deref(),
+            Some("[Recalled memories]\n- [fact] Card <<PII_1>> expires soon.\n[End memories]")
+        );
+        assert!(remove_injected_block(&mut injected).is_some());
+        assert_eq!(injected.messages.len(), 3);
+        assert_eq!(injected.messages[2].content, json!("Existing."));
+        assert_eq!(extract_injected_block(&request(vec![message("user", json!("Hi"))])), None);
     }
 }

@@ -2634,8 +2634,8 @@ body.sec-banner-active{padding-top:3.2rem}
           <div class="hint">When disabled, content matching the built-in detectors, custom patterns or the PII provider is rejected. Enabling it turns all of these checks off.</div>
         </div>
         <div class="form-group">
-          <div class="form-check"><input type="checkbox" id="mem-show-feedback" checked><label for="mem-show-feedback">Show Feedback</label></div>
-          <div class="hint">Include memory metadata in response headers</div>
+          <div class="form-check"><input type="checkbox" id="mem-show-feedback" aria-describedby="mem-show-feedback-hint"><label for="mem-show-feedback">Show Feedback</label></div>
+          <div class="hint" id="mem-show-feedback-hint">Off by default. When on, Chat Completions text replies end with a short line of memory counts (injected, stored). Structured-output and tool-call replies, pass-through streams and the Responses, Anthropic and Gemini endpoints never get it.</div>
         </div>
       </div>
       <div class="form-row">
@@ -8801,7 +8801,7 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
     document.getElementById('mem-custom-patterns').value = memListText(mem.custom_sensitive_patterns);
     document.getElementById('mem-default-prompts').value = memListText(mem.default_prompts);
     document.getElementById('mem-allow-sensitive').checked = !!mem.allow_sensitive_storage;
-    document.getElementById('mem-show-feedback').checked = mem.show_feedback !== false;
+    document.getElementById('mem-show-feedback').checked = mem.show_feedback === true;
     var piiNames = memEligiblePiiProviders();
     if (mem.pii_provider && piiNames.indexOf(mem.pii_provider) === -1) piiNames.push(mem.pii_provider);
     setSelectOptions(document.getElementById('mem-pii-provider'), '(automatic)', piiNames, mem.pii_provider || '');
