@@ -21,6 +21,7 @@ const CONSOLIDATION_SKIPPED_METRIC: &str = "obey_memory_consolidation_skipped_ba
 const CONSOLIDATION_PROVIDER_ERRORS_METRIC: &str =
     "obey_memory_consolidation_provider_errors_total";
 const PII_INSPECTION_FAILURES_METRIC: &str = "obey_memory_pii_inspection_failures_total";
+const REQUESTS_SKIPPED_METRIC: &str = "obey_memory_requests_skipped_total";
 const PII_FAILURE_POLICIES: [PiiProviderFailureMode; 2] =
     [PiiProviderFailureMode::FailClosed, PiiProviderFailureMode::FailOpen];
 
@@ -90,6 +91,8 @@ pub struct MemoryMetrics {
     consolidation_provider_errors: AtomicU64,
     /// PII provider failures, indexed fail_closed / fail_open.
     pii_inspection_failures: [AtomicU64; 2],
+    /// Requests that got no memory because the caller has no namespace.
+    requests_skipped_no_trusted_identity: AtomicU64,
     last_consolidation_pass: Mutex<Option<ConsolidationLastPass>>,
 }
 
@@ -121,6 +124,11 @@ impl MemoryMetrics {
     /// One PII provider call that failed or timed out during a memory write.
     pub(crate) fn record_pii_inspection_failure(&self, policy: PiiProviderFailureMode) {
         saturating_add(&self.pii_inspection_failures[pii_policy_index(policy)], 1);
+    }
+
+    /// One request without a virtual key while `anonymous_access` is `disabled`.
+    pub(crate) fn record_request_skipped_no_trusted_identity(&self) {
+        saturating_add(&self.requests_skipped_no_trusted_identity, 1);
     }
 
     /// Merge one consolidation pass into the counters and last-pass summary.
@@ -278,6 +286,18 @@ impl MemoryMetrics {
                 load(&self.pii_inspection_failures[pii_policy_index(policy)]),
             );
         }
+
+        output.push_str(
+            "# HELP obey_memory_requests_skipped_total Requests that received no memory processing, by reason\n",
+        );
+        output.push_str("# TYPE obey_memory_requests_skipped_total counter\n");
+        write_labeled_counter(
+            output,
+            REQUESTS_SKIPPED_METRIC,
+            "reason",
+            "no_trusted_identity",
+            load(&self.requests_skipped_no_trusted_identity),
+        );
     }
 }
 
@@ -378,6 +398,12 @@ mod tests {
     assert!(output
         .contains("obey_memory_pii_inspection_failures_total{policy=\"fail_closed\"} 0\n"));
     assert!(output.contains("obey_memory_pii_inspection_failures_total{policy=\"fail_open\"} 0\n"));
+    assert!(output
+        .contains("obey_memory_requests_skipped_total{reason=\"no_trusted_identity\"} 0\n"));
+    metrics.record_request_skipped_no_trusted_identity();
+    assert!(metrics
+        .gather()
+        .contains("obey_memory_requests_skipped_total{reason=\"no_trusted_identity\"} 1\n"));
     assert_eq!(output.matches("namespace_type=").count(), 3);
     assert_eq!(output.matches("extraction_method=").count(), 3);
     assert_eq!(output.matches("context_type=").count(), 3);

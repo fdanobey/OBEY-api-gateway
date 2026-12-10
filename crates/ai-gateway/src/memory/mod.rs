@@ -20,7 +20,8 @@ pub(crate) mod validation;
 pub mod vector;
 
 pub use config::{
-    select_pii_provider, ConsolidationRoute, EffectiveMemoryConfig, MemoryConfig,
+    select_pii_provider, AnonymousMemoryAccess, ConsolidationRoute, EffectiveMemoryConfig,
+    MemoryConfig,
     MemoryConfigError, MemoryQdrantConfig, MemoryValidationResult, ModelGroupMemoryOverride,
     PiiProviderChoice, PiiProviderFailureMode, ProviderMemoryOverride,
 };
@@ -45,7 +46,10 @@ pub use injector::{
     strip_formatting, MemoryInjector,
 };
 pub use metrics::{ConsolidationLastPass, MemoryMetrics};
-pub use namespace::{sanitize_vk_id, validate_namespace, MAX_NAMESPACE_CHARS, MAX_VK_ID_CHARS};
+pub use namespace::{
+    explicit_project_context, is_valid_project_id, sanitize_vk_id, validate_namespace,
+    MemoryIdentity, MAX_NAMESPACE_CHARS, MAX_PROJECT_ID_CHARS, MAX_VK_ID_CHARS,
+};
 pub use scoring::{apply_decay, compute_score, recency_boost};
 pub use sensitive::{
     PiiProviderErrorKind, PiiProviderSelection, PiiProviderSummary, PiiSelectionStatus,
@@ -237,6 +241,51 @@ pub enum ContextType {
 pub struct ResolvedNamespace {
     pub user_scope: String,
     pub context_scope: Option<String>,
+}
+
+/// Per-request memory override from `X-Obey-Memory-Mode` (memory spec
+/// Req 8.1-8.3). `Configured` is the default: no override, configured
+/// memory behavior applies unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryMode {
+    /// Skip memory retrieval/injection and extraction for this request.
+    Off,
+    /// Inject memories as usual but skip extraction for this request.
+    ReadOnly,
+    /// No override: apply configured memory behavior.
+    Configured,
+}
+
+impl MemoryMode {
+    /// True when extraction may run: only the default (no override)
+    /// permits it — `Off` and `ReadOnly` both skip extraction
+    /// (Req 8.1/8.2).
+    pub fn extraction_allowed(self) -> bool {
+        matches!(self, MemoryMode::Configured)
+    }
+}
+
+/// Namespace generations captured when a request starts; a write whose
+/// target generation moved since then is stale.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NamespaceGenerations {
+    pub user: u64,
+    pub context: Option<u64>,
+}
+
+/// Where request-scoped memory writes made below the handler (the router's
+/// compression heuristic) may land. Installed by the handler around routing
+/// with `router::scope_memory_write`; absent means "write nothing".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryWriteScope {
+    /// The caller's resolved namespace.
+    pub namespace: ResolvedNamespace,
+    /// `false` for read-only requests.
+    pub extraction_allowed: bool,
+    /// Index of the first message of the current turn.
+    pub new_turn_start: usize,
+    /// Namespace generations captured before routing.
+    pub generations: Option<NamespaceGenerations>,
 }
 
 /// Placement strategy for recalled memories in an outgoing request.
@@ -1106,7 +1155,33 @@ impl MemorySystem {
             .summary(config.allow_sensitive_storage, config.pii_provider_failure_policy)
     }
 
-    /// Detects context, resolves the virtual-key namespace, and injects memories.
+    /// `true` when `identity` has a memory namespace: a virtual key, or no
+    /// key under `anonymous_access: shared`. A refusal is counted in
+    /// `obey_memory_requests_skipped_total{reason="no_trusted_identity"}`;
+    /// callers check this before preparing request data for memory.
+    pub async fn admit(&self, identity: &MemoryIdentity) -> bool {
+        let anonymous_access = self.config.read().await.anonymous_access;
+        self.admit_with(identity, anonymous_access)
+    }
+
+    fn admit_with(
+        &self,
+        identity: &MemoryIdentity,
+        anonymous_access: AnonymousMemoryAccess,
+    ) -> bool {
+        let admitted = ResolvedNamespace::resolve_for(identity, &ContextType::User, anonymous_access)
+            .is_some();
+        if !admitted {
+            self.metrics.record_request_skipped_no_trusted_identity();
+        }
+        admitted
+    }
+
+    /// Detects context, resolves the caller's namespace, and injects memories.
+    ///
+    /// `Ok(None)` means the request gets no memory: mode `off`, or no
+    /// trusted identity while anonymous access is disabled. An explicit
+    /// project in `identity` replaces automatic detection.
     #[allow(clippy::too_many_arguments)]
     pub async fn process_request(
         &self,
@@ -1115,13 +1190,30 @@ impl MemorySystem {
         model_context_window: u32,
         post_truncation_tokens: u32,
         effective_config: EffectiveMemoryConfig,
-        vk_id: Option<&str>,
-    ) -> Result<MemoryRequestResult, MemoryError> {
-        let detected = self.context_detector.detect_with_label(request);
+        identity: &MemoryIdentity,
+        mode: MemoryMode,
+    ) -> Result<Option<MemoryRequestResult>, MemoryError> {
+        if mode == MemoryMode::Off {
+            return Ok(None);
+        }
+        let anonymous_access = self.config.read().await.anonymous_access;
+        if !self.admit_with(identity, anonymous_access) {
+            return Ok(None);
+        }
+        let detected = match identity.explicit_project.as_deref() {
+            Some(project) => DetectedContext {
+                context: explicit_project_context(project),
+                display_name: sanitize_label(project),
+            },
+            None => self.context_detector.detect_with_label(request),
+        };
         let context = detected.context;
+        let Some(namespace) = ResolvedNamespace::resolve_for(identity, &context, anonymous_access)
+        else {
+            return Ok(None);
+        };
         self.metrics
             .record_project_detection(context_namespace_type(&context));
-        let namespace = ResolvedNamespace::resolve(vk_id, &context);
         let context_kind = match &context {
             ContextType::Project(_) => "project",
             ContextType::Agent(_) => "agent",
@@ -1183,11 +1275,11 @@ impl MemorySystem {
             InjectionResult::default()
         };
 
-        Ok(MemoryRequestResult {
+        Ok(Some(MemoryRequestResult {
             context,
             namespace,
             injection,
-        })
+        }))
     }
 
     /// Performs synchronous explicit extraction for feedback-sensitive paths.
@@ -1780,6 +1872,144 @@ mod tests {
         MemorySystem::new(config, None, None).await.unwrap()
     }
 
+    fn key_identity(vk_id: &str) -> MemoryIdentity {
+        MemoryIdentity {
+            virtual_key_id: Some(vk_id.to_owned()),
+            explicit_project: None,
+        }
+    }
+
+    fn enabled_effective() -> EffectiveMemoryConfig {
+        EffectiveMemoryConfig {
+            enabled: true,
+            injection_strategy: InjectionStrategy::SystemPromptPrefix,
+            max_injection_tokens: 500,
+            show_feedback: true,
+        }
+    }
+
+    async fn system_with_shared_fact(anonymous_access: AnonymousMemoryAccess) -> MemorySystem {
+        let system = system(MemoryConfig {
+            enabled: true,
+            database_path: ":memory:".to_owned(),
+            anonymous_access,
+            ..MemoryConfig::default()
+        })
+        .await;
+        system
+            .store
+            .store_entry(
+                NewMemoryEntry {
+                    namespace: "user::default".to_owned(),
+                    content: "Use alpha project stable Rust conventions.".to_owned(),
+                    memory_type: MemoryType::Decision,
+                    source_request_id: None,
+                },
+                None,
+            )
+            .unwrap();
+        system
+    }
+
+    #[tokio::test]
+    async fn anonymous_requests_get_no_memory_unless_shared_access_is_enabled() {
+        let system = system_with_shared_fact(AnonymousMemoryAccess::Disabled).await;
+        let anonymous = MemoryIdentity::default();
+        assert!(!system.admit(&anonymous).await);
+
+        let mut outgoing = request("alpha project Rust");
+        let original = serde_json::to_value(&outgoing).unwrap();
+        let result = system
+            .process_request(
+                &mut outgoing,
+                "alpha project Rust",
+                128_000,
+                100,
+                enabled_effective(),
+                &anonymous,
+                MemoryMode::Configured,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(serde_json::to_value(outgoing).unwrap(), original);
+        assert!(system
+            .metrics
+            .gather()
+            .contains("obey_memory_requests_skipped_total{reason=\"no_trusted_identity\"} 2\n"));
+        assert_eq!(system.store.stats().unwrap().total_count, 1);
+
+        let shared = system_with_shared_fact(AnonymousMemoryAccess::Shared).await;
+        assert!(shared.admit(&anonymous).await);
+        let mut outgoing = request("alpha project Rust");
+        let result = shared
+            .process_request(
+                &mut outgoing,
+                "alpha project Rust",
+                128_000,
+                100,
+                enabled_effective(),
+                &anonymous,
+                MemoryMode::Configured,
+            )
+            .await
+            .unwrap()
+            .expect("shared anonymous access resolves user::default");
+        assert_eq!(result.namespace.user_scope, "user::default");
+        assert_eq!(result.injection.memories_injected, 1);
+        assert!(shared
+            .metrics
+            .gather()
+            .contains("obey_memory_requests_skipped_total{reason=\"no_trusted_identity\"} 0\n"));
+    }
+
+    #[tokio::test]
+    async fn explicit_project_and_off_mode_shape_the_request_namespace() {
+        let system = system_with_shared_fact(AnonymousMemoryAccess::Disabled).await;
+        let identity = MemoryIdentity {
+            virtual_key_id: Some("vk-a".to_owned()),
+            explicit_project: Some("gateway.v2".to_owned()),
+        };
+        let mut outgoing = request("Inspect /srv/other/src/a.rs and /srv/other/tests/b.rs");
+        let result = system
+            .process_request(
+                &mut outgoing,
+                "alpha",
+                128_000,
+                100,
+                enabled_effective(),
+                &identity,
+                MemoryMode::ReadOnly,
+            )
+            .await
+            .unwrap()
+            .expect("a virtual key resolves a namespace");
+        let expected = explicit_project_context("gateway.v2");
+        let ContextType::Project(hash) = &expected else {
+            panic!("explicit project context");
+        };
+        assert_eq!(result.context, expected);
+        assert_eq!(result.namespace.user_scope, "user::vk-a");
+        assert_eq!(
+            result.namespace.context_scope,
+            Some(format!("user::vk-a::project::{hash}"))
+        );
+
+        let off = system
+            .process_request(
+                &mut request("alpha"),
+                "alpha",
+                128_000,
+                100,
+                enabled_effective(),
+                &identity,
+                MemoryMode::Off,
+            )
+            .await
+            .unwrap();
+        assert_eq!(off, None);
+    }
+
     #[tokio::test]
     async fn memory_system_initializes_sqlite_and_disabled_calls_are_noops() {
         let temp = tempdir().unwrap();
@@ -1805,10 +2035,12 @@ mod tests {
                     max_injection_tokens: 500,
                     show_feedback: true,
                 },
-                Some("vk"),
+                &key_identity("vk"),
+                MemoryMode::Configured,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .expect("a virtual key resolves a namespace");
         assert_eq!(result.injection, InjectionResult::default());
         assert_eq!(serde_json::to_value(outgoing).unwrap(), original);
 
@@ -2626,10 +2858,12 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
                     max_injection_tokens: 500,
                     show_feedback: true,
                 },
-                Some("roundtrip"),
+                &key_identity("roundtrip"),
+                MemoryMode::Configured,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .expect("a virtual key resolves a namespace");
         assert_eq!(request_result.injection.memories_injected, 1);
 
         let response_result = system

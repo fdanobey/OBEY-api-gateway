@@ -281,6 +281,11 @@ async fn start_mock_provider() -> MockServer {
 /// provider at `mock_uri` and a memory section; `memory_yaml` carries the
 /// database path (forward slashes keep the YAML double-quoted string valid
 /// on Windows).
+///
+/// These requests carry no virtual key, so the fixture opts in to
+/// `anonymous_access: shared` explicitly: without it (the default) such
+/// callers get no memory at all. Shared mode keeps the historical
+/// `user::default` namespace the seeded entries live in.
 fn config_with_memory(mock_uri: &str, memory_yaml: &str) -> Config {
     let yaml = format!(
         r#"
@@ -308,6 +313,7 @@ streaming:
   passthrough_enabled: false
 memory:
   enabled: true
+  anonymous_access: shared
   auto_extract_enabled: true
   auto_extract_provider: "test-provider"
   auto_extract_model: "gpt-4"

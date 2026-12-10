@@ -1,5 +1,10 @@
 //! Persistent-memory remediation integration tests.
 //!
+//! FEAT-004 (TASK §3.6; findings F4, F12): two virtual keys never see each
+//! other's memories in upstream request bodies, anonymous callers get no
+//! memory unless `memory.anonymous_access: shared`, and
+//! `X-Obey-Memory-Project` separates the projects of one key.
+//!
 //! FEAT-003 (TASK §3.1–§3.3; finding F1): built-in detection, a configured
 //! `custom_http` PII provider on wiremock selected through
 //! `memory.pii_provider`, fail-closed/fail-open policy, reload without
@@ -37,13 +42,16 @@ use ai_gateway::guardrail::config::{
     FailurePolicy, GuardrailConfig, GuardrailProviderConfig, GuardrailProviderType,
     ProviderSettings,
 };
+use ai_gateway::config::EnforcementMode;
 use ai_gateway::memory::{
-    AdminCreateError, AsyncExtractionOutcome, AsyncExtractionSchedule, ExtractionMessage,
-    ExtractionPolicy, ExtractionRole, MemoryConfig, MemoryEntry, MemoryError,
-    MemoryExtractionProvider, MemoryExtractionProviderError, MemoryExtractionProviderRequest,
-    MemoryQdrantConfig, MemorySystem, MemoryType, MemoryVectorTier, PiiProviderFailureMode,
-    ResolvedNamespace, StructuredMemoryCandidate, VectorMatch,
+    explicit_project_context, AdminCreateError, AnonymousMemoryAccess, AsyncExtractionOutcome,
+    AsyncExtractionSchedule, ContextType, ExtractionMessage, ExtractionPolicy, ExtractionRole,
+    MemoryConfig, MemoryEntry, MemoryError, MemoryExtractionProvider,
+    MemoryExtractionProviderError, MemoryExtractionProviderRequest, MemoryQdrantConfig,
+    MemorySystem, MemoryType, MemoryVectorTier, PiiProviderFailureMode, ResolvedNamespace,
+    StructuredMemoryCandidate, VectorMatch,
 };
+use ai_gateway::virtual_keys::models::{CreateKeyParams, CreateKeyResponse};
 
 use crate::common;
 
@@ -660,6 +668,10 @@ async fn pii_gateway(
             Some(MemoryConfig {
                 pii_provider: Some(PII_PROVIDER.to_owned()),
                 pii_provider_failure_policy: policy,
+                // The chat request of these tests carries no virtual key;
+                // shared anonymous access (explicit opt-in) keeps it on the
+                // memory write path.
+                anonymous_access: AnonymousMemoryAccess::Shared,
                 ..running_memory(dir)
             })
         },
@@ -1268,4 +1280,331 @@ async fn consolidation_merge_path_rejects_sensitive_content_everywhere() {
     assert_eq!(listed.entries.len(), 2);
     assert!(listed.entries.iter().all(|entry| entry.superseded_by.is_none()));
     fixture.assert_untouched("mergemarker", &tier_before).await;
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-004: namespace isolation by default (TASK §3.6; findings F4, F12)
+// ---------------------------------------------------------------------------
+
+const SHARED_FACT: &str = "The alpha deployment runs on the quartz cluster";
+const RECALL_MARKER: &str = "[Recalled memories]";
+
+/// Upstream that answers every chat completion with a fixed reply.
+async fn chat_upstream() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-isolation",
+            "object": "chat.completion",
+            "created": 1_700_000_000_i64,
+            "model": "gpt-4.1-nano",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Noted."},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Running memory (default `anonymous_access` unless overridden) behind the
+/// given virtual-key enforcement, routing `budget-group` to `upstream`.
+async fn isolation_gateway(
+    upstream: &MockServer,
+    enforcement: EnforcementMode,
+    anonymous_access: AnonymousMemoryAccess,
+) -> Fixture {
+    let upstream_uri = upstream.uri();
+    gateway_with(
+        |dir| {
+            Some(MemoryConfig {
+                anonymous_access,
+                ..running_memory(dir)
+            })
+        },
+        move |config| {
+            config.providers[0].base_url = Some(upstream_uri);
+            config.virtual_keys.enforcement = enforcement;
+            // The exact-match cache is looked up before memory runs, so an
+            // identical earlier turn without recalled memories would answer
+            // later turns from the cache and hide the memory path.
+            config.exact_cache.enabled = false;
+        },
+    )
+    .await
+}
+
+async fn create_key(fixture: &Fixture) -> CreateKeyResponse {
+    fixture
+        .server
+        .state
+        .virtual_key_manager
+        .create_key(CreateKeyParams {
+            name: None,
+            budget_limit_usd: None,
+            token_budget: None,
+            budget_window: None,
+            requests_per_minute: None,
+            tokens_per_minute: None,
+            max_output_tokens: None,
+            model_access: None,
+            expires_in: None,
+            loop_detection: None,
+            priority: None,
+            budget_carryover: None,
+        })
+        .await
+        .expect("virtual key created")
+}
+
+async fn live_memory(fixture: &Fixture) -> Arc<MemorySystem> {
+    fixture
+        .server
+        .state
+        .memory_system
+        .read()
+        .await
+        .clone()
+        .expect("memory running")
+}
+
+async fn seed(fixture: &Fixture, namespace: &str, content: &str) {
+    live_memory(fixture)
+        .await
+        .admin_create(namespace.to_owned(), content.to_owned(), MemoryType::Fact)
+        .await
+        .expect("seed memory");
+}
+
+/// Sends one non-streaming `budget-group` turn and returns the body the
+/// upstream received for it.
+async fn chat_turn(
+    fixture: &Fixture,
+    upstream: &MockServer,
+    headers: &[(&str, &str)],
+    content: &str,
+) -> Value {
+    let mut builder =
+        Request::post("/v1/chat/completions").header("content-type", "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder
+        .body(Body::from(
+            json!({
+                "model": "budget-group",
+                "messages": [{"role": "user", "content": content}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, body) = send(&fixture.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let received = upstream.received_requests().await.unwrap();
+    serde_json::from_slice(&received.last().expect("upstream called").body).unwrap()
+}
+
+fn upstream_text(body: &Value) -> String {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn bearer(key: &CreateKeyResponse) -> String {
+    format!("Bearer {}", key.key)
+}
+
+#[tokio::test]
+async fn virtual_keys_never_receive_each_others_memories() {
+    let upstream = chat_upstream().await;
+    let fixture = isolation_gateway(
+        &upstream,
+        EnforcementMode::Required,
+        AnonymousMemoryAccess::Disabled,
+    )
+    .await;
+    let alice = create_key(&fixture).await;
+    let bob = create_key(&fixture).await;
+    seed(&fixture, &format!("user::{}", alice.id), SHARED_FACT).await;
+    seed(
+        &fixture,
+        &format!("user::{}", bob.id),
+        "The alpha deployment runs on the beryl cluster",
+    )
+    .await;
+    // A shared-namespace entry is unreachable for keyed callers too.
+    seed(
+        &fixture,
+        "user::default",
+        "The alpha deployment runs on the jasper cluster",
+    )
+    .await;
+    let question = "Which cluster runs the alpha deployment?";
+
+    let alice_text = upstream_text(
+        &chat_turn(&fixture, &upstream, &[("authorization", &bearer(&alice))], question).await,
+    );
+    assert!(alice_text.contains(RECALL_MARKER), "{alice_text}");
+    assert!(alice_text.contains("quartz"), "{alice_text}");
+    assert!(!alice_text.contains("beryl") && !alice_text.contains("jasper"), "{alice_text}");
+
+    let bob_text = upstream_text(
+        &chat_turn(&fixture, &upstream, &[("authorization", &bearer(&bob))], question).await,
+    );
+    assert!(bob_text.contains("beryl"), "{bob_text}");
+    assert!(!bob_text.contains("quartz") && !bob_text.contains("jasper"), "{bob_text}");
+
+    // An explicit write by one key lands only in its own namespace.
+    chat_turn(
+        &fixture,
+        &upstream,
+        &[("authorization", &bearer(&bob))],
+        "Remember this: the alpha deployment window is Friday night.",
+    )
+    .await;
+    let memory = live_memory(&fixture).await;
+    assert_eq!(memory.store.namespace_count(&format!("user::{}", alice.id)).unwrap(), 1);
+    assert_eq!(memory.store.namespace_count(&format!("user::{}", bob.id)).unwrap(), 2);
+    let alice_text = upstream_text(
+        &chat_turn(
+            &fixture,
+            &upstream,
+            &[("authorization", &bearer(&alice))],
+            "When is the alpha deployment window?",
+        )
+        .await,
+    );
+    assert!(!alice_text.contains("Friday"), "{alice_text}");
+}
+
+#[tokio::test]
+async fn anonymous_requests_get_no_memory_by_default() {
+    let upstream = chat_upstream().await;
+    let fixture = isolation_gateway(
+        &upstream,
+        EnforcementMode::Disabled,
+        AnonymousMemoryAccess::Disabled,
+    )
+    .await;
+    seed(&fixture, "user::default", SHARED_FACT).await;
+
+    let text = upstream_text(
+        &chat_turn(
+            &fixture,
+            &upstream,
+            &[],
+            "Remember this: the alpha deployment cluster is quartz.",
+        )
+        .await,
+    );
+    assert!(!text.contains(RECALL_MARKER), "{text}");
+    let memory = live_memory(&fixture).await;
+    assert_eq!(memory.store.stats().unwrap().total_count, 1, "nothing stored");
+    assert!(memory
+        .metrics
+        .gather()
+        .contains("obey_memory_requests_skipped_total{reason=\"no_trusted_identity\"} 1\n"));
+}
+
+#[tokio::test]
+async fn shared_anonymous_access_keeps_the_user_default_namespace() {
+    let upstream = chat_upstream().await;
+    let fixture = isolation_gateway(
+        &upstream,
+        EnforcementMode::Disabled,
+        AnonymousMemoryAccess::Shared,
+    )
+    .await;
+    seed(&fixture, "user::default", SHARED_FACT).await;
+
+    let text = upstream_text(
+        &chat_turn(
+            &fixture,
+            &upstream,
+            &[],
+            "Remember this: the alpha deployment cluster is quartz.",
+        )
+        .await,
+    );
+    assert!(text.contains(RECALL_MARKER) && text.contains("quartz"), "{text}");
+    let memory = live_memory(&fixture).await;
+    assert_eq!(memory.store.namespace_count("user::default").unwrap(), 2);
+    assert_eq!(memory.store.stats().unwrap().total_count, 2);
+}
+
+#[tokio::test]
+async fn project_header_separates_projects_of_one_key() {
+    let upstream = chat_upstream().await;
+    let fixture = isolation_gateway(
+        &upstream,
+        EnforcementMode::Required,
+        AnonymousMemoryAccess::Disabled,
+    )
+    .await;
+    let key = create_key(&fixture).await;
+    let auth = bearer(&key);
+    let ContextType::Project(alpha_hash) = explicit_project_context("alpha") else {
+        panic!("explicit project context");
+    };
+    let alpha_namespace = format!("user::{}::project::{alpha_hash}", key.id);
+
+    chat_turn(
+        &fixture,
+        &upstream,
+        &[("authorization", &auth), ("x-obey-memory-project", "alpha")],
+        "Remember this: the release train ships on Tuesday evenings.",
+    )
+    .await;
+    let memory = live_memory(&fixture).await;
+    assert_eq!(memory.store.namespace_count(&alpha_namespace).unwrap(), 1);
+
+    let question = "When does the release train ship?";
+    let beta_text = upstream_text(
+        &chat_turn(
+            &fixture,
+            &upstream,
+            &[("authorization", &auth), ("x-obey-memory-project", "beta")],
+            question,
+        )
+        .await,
+    );
+    assert!(!beta_text.contains("Tuesday"), "{beta_text}");
+
+    let alpha_text = upstream_text(
+        &chat_turn(
+            &fixture,
+            &upstream,
+            &[("authorization", &auth), ("x-obey-memory-project", " alpha ")],
+            question,
+        )
+        .await,
+    );
+    assert!(alpha_text.contains("Tuesday"), "{alpha_text}");
+
+    // An invalid header is ignored: detection applies, nothing escapes.
+    let escaped = upstream_text(
+        &chat_turn(
+            &fixture,
+            &upstream,
+            &[("authorization", &auth), ("x-obey-memory-project", "user::other")],
+            question,
+        )
+        .await,
+    );
+    assert!(!escaped.contains("Tuesday"), "{escaped}");
+    for namespace in memory.store.list_namespaces().unwrap() {
+        assert!(
+            namespace.namespace.starts_with(&format!("user::{}", key.id)),
+            "{}",
+            namespace.namespace
+        );
+    }
 }

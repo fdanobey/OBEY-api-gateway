@@ -2643,6 +2643,16 @@ body.sec-banner-active{padding-top:3.2rem}
           <div class="hint">System prompts that do not identify a separate agent context (one per line)</div>
         </div>
       </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label for="mem-anonymous-access">Requests Without a Virtual Key</label>
+          <select id="mem-anonymous-access" aria-describedby="mem-anonymous-access-hint">
+            <option value="disabled">Disabled: no memory</option>
+            <option value="shared">Shared: one common namespace (user::default)</option>
+          </select>
+          <div class="hint" id="mem-anonymous-access-hint">Memory is isolated per virtual key (user::&lt;virtual-key-id&gt;). Warning: shared: every caller without a virtual key reads and writes the same memories.</div>
+        </div>
+      </div>
     </fieldset>
 
     <fieldset><legend>Sensitive-Content Protection</legend>
@@ -2896,7 +2906,7 @@ body.sec-banner-active{padding-top:3.2rem}
       <div class="form-row">
         <div class="form-group">
           <label for="mem-create-ns">Namespace</label>
-          <input type="text" id="mem-create-ns" placeholder="user::project::abc123" autocomplete="off">
+          <input type="text" id="mem-create-ns" placeholder="user::&lt;virtual-key-id&gt;" autocomplete="off">
         </div>
         <div class="form-group">
           <label for="mem-create-type">Memory Type</label>
@@ -8752,6 +8762,7 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
     if (mem.pii_provider && piiNames.indexOf(mem.pii_provider) === -1) piiNames.push(mem.pii_provider);
     setSelectOptions(document.getElementById('mem-pii-provider'), '(automatic)', piiNames, mem.pii_provider || '');
     document.getElementById('mem-pii-failure-policy').value = mem.pii_provider_failure_policy === 'fail_open' ? 'fail_open' : 'fail_closed';
+    document.getElementById('mem-anonymous-access').value = mem.anonymous_access === 'shared' ? 'shared' : 'disabled';
     document.getElementById('mem-auto-extract').checked = !!mem.auto_extract_enabled;
     document.getElementById('mem-extract-provider').value = mem.auto_extract_provider || '';
     if (mem.auto_extract_provider) {
@@ -8819,6 +8830,7 @@ document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retriev
     mem.show_feedback = document.getElementById('mem-show-feedback').checked;
     mem.pii_provider = document.getElementById('mem-pii-provider').value.trim() || null;
     mem.pii_provider_failure_policy = document.getElementById('mem-pii-failure-policy').value || 'fail_closed';
+    mem.anonymous_access = document.getElementById('mem-anonymous-access').value === 'shared' ? 'shared' : 'disabled';
     mem.custom_sensitive_patterns = memCollectList('mem-custom-patterns', mem.custom_sensitive_patterns);
     mem.default_prompts = memCollectList('mem-default-prompts', mem.default_prompts);
     var qUrl = document.getElementById('mem-qdrant-url').value.trim();

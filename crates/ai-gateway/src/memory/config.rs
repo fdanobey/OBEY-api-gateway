@@ -57,6 +57,21 @@ pub struct MemoryConfig {
     pub pii_provider: Option<String>,
     /// What a memory write does when the PII provider fails or times out.
     pub pii_provider_failure_policy: PiiProviderFailureMode,
+    /// Memory for requests without a virtual key. `disabled` (default):
+    /// no retrieval, injection or extraction. `shared`: every such caller
+    /// reads and writes the one `user::default` namespace.
+    pub anonymous_access: AnonymousMemoryAccess,
+}
+
+/// Memory access for callers without a trusted identity (virtual key).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnonymousMemoryAccess {
+    /// No memory for anonymous requests.
+    #[default]
+    Disabled,
+    /// Anonymous requests intentionally share `user::default`.
+    Shared,
 }
 
 /// Memory-write behavior when the PII provider cannot complete inspection.
@@ -203,6 +218,7 @@ impl Default for MemoryConfig {
             custom_sensitive_patterns: Vec::new(),
             pii_provider: None,
             pii_provider_failure_policy: PiiProviderFailureMode::FailClosed,
+            anonymous_access: AnonymousMemoryAccess::Disabled,
         }
     }
 }
@@ -1648,6 +1664,23 @@ vector_weight: 0.6
             PiiProviderFailureMode::FailOpen
         );
         assert!(serde_yaml::from_str::<MemoryConfig>("pii_provider_failure_policy: skip\n").is_err());
+    }
+
+    #[test]
+    fn anonymous_access_defaults_to_disabled_and_accepts_shared() {
+        assert_eq!(
+            MemoryConfig::default().anonymous_access,
+            AnonymousMemoryAccess::Disabled
+        );
+        let config: MemoryConfig = serde_yaml::from_str("enabled: true\n").unwrap();
+        assert_eq!(config.anonymous_access, AnonymousMemoryAccess::Disabled);
+        let shared: MemoryConfig = serde_yaml::from_str("anonymous_access: shared\n").unwrap();
+        assert_eq!(shared.anonymous_access, AnonymousMemoryAccess::Shared);
+        assert_eq!(
+            serde_json::to_value(&shared).unwrap()["anonymous_access"],
+            "shared"
+        );
+        assert!(serde_yaml::from_str::<MemoryConfig>("anonymous_access: open\n").is_err());
     }
 
     fn guardrail_provider(

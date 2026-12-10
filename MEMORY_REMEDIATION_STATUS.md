@@ -27,6 +27,7 @@ Parent entries (F1–F25) roll up their children: a parent closes only when ever
 |---|---|---|
 | 2026-12-09 | Wave 1 discovery (planner) | Ledger created; every finding re-verified against 6aa4bf1; all items Pending except where marked Already correct. |
 | 2026-12-10 | FEAT-003 (sensitive-content protection) | F1.1–F1.11 Fixed and verified; F1 parent Implemented; verification incomplete until FEAT-010 documents protection and the sensitive-storage choice (D02). |
+| 2026-12-10 | FEAT-004 (namespace isolation, project detection) | F4.1–F4.4, F12, F12.1–F12.7 Fixed and verified; F4.7 re-verified (Already correct); F4.5 In progress (admin form done, wiki → FEAT-010); F4 parent In progress (F4.5 wiki, F4.6 → FEAT-007, F4.8 → FEAT-010). |
 
 ## Summary counts (Wave 1)
 
@@ -338,50 +339,59 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Wiki namespace examples wrong; callers without virtual keys share `user::default`.
 - Assessment: Confirmed, plus a cross-tenant write path (F4.3). Children F4.1–F4.9.
 - Files/symbols: `memory/namespace.rs` `ResolvedNamespace::resolve`; `gateway/handlers.rs` `preprocess_memory_request`; `router/router.rs` `run_memory_compression_hook`; wiki.
-- Decision: §3.6 · Depends on: FEAT-002 · Assigned: FEAT-004 coder (code), FEAT-010 (docs) · Status: Pending
+- Decision: §3.6 · Depends on: FEAT-002 · Assigned: FEAT-004 coder (code), FEAT-010 (docs) · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F4 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F4.1–F4.4 and the admin-form part of F4.5 (FEAT-004 commit). · Tests: see children. · Verification: F4.1–F4.4 Fixed and verified, F4.7 re-verified (FEAT-004). · Blockers: F4.5 wiki examples and F4.8 migration guidance (FEAT-010), F4.6 vector filter (FEAT-007).
 
 ### F4.1 · Critical · Unidentified callers share `user::default` by default
 - Assessment: Confirmed. `virtual_keys` enforcement defaults to disabled; `vk_id: None` → `user::default`.
 - Files/symbols: `memory/namespace.rs` `resolve`; `gateway/handlers.rs` `preprocess_memory_request`.
-- Reported: Cross-user disclosure risk. · Decision: §3.6 · Depends on: F4.2 · Assigned: FEAT-004 · Status: Pending
+- Reported: Cross-user disclosure risk. · Decision: §3.6 · Depends on: F4.2 · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: No trusted identity and no opt-in → no retrieval, injection or extraction.
 - Acceptance: Anonymous request with stored `user::default` memories gets no injection and stores nothing.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/namespace.rs` `MemoryIdentity {virtual_key_id, explicit_project}` and `ResolvedNamespace::resolve_for(&MemoryIdentity, &ContextType, AnonymousMemoryAccess) -> Option<_>` (virtual key → `user::{sanitized id}`; no key + `disabled` → `None`; a key id that sanitizes to empty or `default` → `None`, never the shared scope); `memory/mod.rs` `MemorySystem::admit(&MemoryIdentity)` and `process_request(…, &MemoryIdentity, MemoryMode) -> Result<Option<MemoryRequestResult>, _>` (`Ok(None)` plus `obey_memory_requests_skipped_total{reason="no_trusted_identity"}` in `memory/metrics.rs`); `gateway/handlers.rs` `preprocess_memory_request(state, request, &MemoryIdentity, MemoryMode)` gates on `admit` before preparing retrieval data, so anonymous requests get no injection, no explicit/automatic extraction and no write scope.
+- Tests: `memory::tests::anonymous_requests_get_no_memory_unless_shared_access_is_enabled`, `memory::namespace::tests::resolve_for_isolates_virtual_keys_and_gates_anonymous_callers`, `memory::namespace::tests::key_ids_that_sanitize_to_the_shared_segment_get_no_namespace`, `memory_remediation::anonymous_requests_get_no_memory_by_default` (seeded `user::default` memory; anonymous `Remember this:` turn → no `[Recalled memories]` upstream, row count stays 1, skip metric 1), `memory_remediation::virtual_keys_never_receive_each_others_memories` (keys see only their own memory in upstream bodies, neither sees the `user::default` entry, an explicit write by one key stays in its namespace).
+- Verification: `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored; `cargo test -p ai-gateway --test suite memory_` → 53 passed; `cargo test -p ai-gateway --test suite virtual_keys_integration::` → 13 passed. · Blockers: —
 
 ### F4.2 · Critical · No explicit shared-memory opt-in
 - Assessment: Confirmed.
 - Files/symbols: `memory/config.rs` `MemoryConfig`.
-- Reported: Shared behavior must be explicit. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Reported: Shared behavior must be explicit. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: `memory.anonymous_access: disabled (default) | shared`; `shared` keeps the existing `user::default` namespace so current shared deployments keep their data. Admin UI control with warning text.
 - Acceptance: `shared` restores old behavior (existing integration tests opt in).
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/config.rs` `AnonymousMemoryAccess {Disabled (default), Shared}` (serde `disabled`/`shared`) as `MemoryConfig.anonymous_access`; shared mode resolves `user::default` (no data moved); hot reload picks it up through `MemorySystem.config`. `index.html` `mem-anonymous-access` select (Disabled / Shared) with the hint "Warning: shared: every caller without a virtual key reads and writes the same memories."; `populateMemory`/`collectMemory` read and write it, the memory-tab save PATCHes only the changed key. `tests/memory_enhancement_integration.rs` `config_with_memory` sets `anonymous_access: shared` with a comment explaining the explicit opt-in; `tests/memory_remediation.rs` `pii_gateway` opts in for its anonymous chat test.
+- Tests: `memory::config::tests::anonymous_access_defaults_to_disabled_and_accepts_shared`, `memory_remediation::shared_anonymous_access_keeps_the_user_default_namespace` (injects the `user::default` memory and stores the trigger there), all 21 `memory_enhancement_integration::` tests (shared opt-in), `memory_remediation::chat_succeeds_while_a_provider_outage_skips_explicit_memory`.
+- Verification: `cargo test -p ai-gateway --test suite memory_` → 53 passed; chrome-devtools against a local debug build (127.0.0.1:18094, temp config + `AI_GATEWAY_DATA_DIR`, removed afterwards): select shows Disabled for the default config, label "Requests Without a Virtual Key", hint linked by `aria-describedby`; choosing Shared and Save sent `PATCH /admin/config/memory` `{"changes":{"anonymous_access":"shared"}}` → 200, `GET /admin/config` and the saved YAML show `anonymous_access: shared`; only console error: the pre-existing 400 from `POST /admin/providers/models` (dummy provider). · Blockers: —
 
 ### F4.3 · Critical · Compression-heuristic writes ignore the caller identity (new)
 - Assessment: Confirmed. `run_memory_compression_hook` uses `ResolvedNamespace::resolve(None, ..)`, so authenticated users' compressed content lands in `user::default…`.
 - Files/symbols: `router/router.rs` `run_memory_compression_hook`.
-- Reported: (Wave 1). · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Reported: (Wave 1). · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: Handler installs a task-local memory write scope (resolved namespace, mode) around routing; the hook uses it and skips when absent.
 - Acceptance: VK request compression stores under `user::{vk}…` only; anonymous+disabled stores nothing.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/mod.rs` `MemoryWriteScope {namespace, extraction_allowed, new_turn_start, generations: Option<NamespaceGenerations>}` and `NamespaceGenerations {user, context}` (FEAT-005 fills the last two; FEAT-004 sets 0 / None); `router/router.rs` task-local `MEMORY_WRITE_SCOPE` with `scope_memory_write(scope, fut)` and `current_memory_write_scope()`; `run_memory_compression_hook` returns before any work without a scope or when `!extraction_allowed` and persists into the scope namespace (`ResolvedNamespace::resolve(None, ..)` and the re-detection removed). `gateway/handlers.rs` `memory_write_scope(Option<&MemoryRequestContext>)` wraps every routing await of the memory paths: chat non-stream (dispatch, refusal re-dispatch, validation retry), chat stream (early-event direct and spawned relay routing, both pre-content failover `route_request_streaming_excluding` calls, relay-disabled and relay-enabled fallback routing), `stream_buffered_with_post_call` (new `memory_write` parameter: spawned/direct routing and refusal re-dispatch inside the SSE body), the `stream_eager_structured_output` call, Anthropic and Gemini buffered and streaming dispatch.
+- Tests: `router::router::tests::internal_scope_skips_memory_hook_with_memory_system_attached` (inside and control now run inside a writable scope, so the internal tag stays the only difference), `internal_scope_outside_memory_hook_writes_to_the_write_scope_namespace` (rows land only in `user::vk-a` / `user::vk-a::project::…`), `internal_scope_outside_memory_hook_skips_without_a_writable_scope` (no scope, `None` scope, read-only scope → nothing stored).
+- Verification: `cargo test -p ai-gateway --lib router::router::tests::internal_scope` → 5 passed; `cargo test -p ai-gateway --lib gateway::` → 207 passed. · Blockers: —
 
 ### F4.4 · High · Invalid context namespace falls back to a shared scope
 - Assessment: Confirmed in code (`resolve_context_scope` returns `user::default::{kind}::default`); unreachable with current length bounds (max 161 chars).
 - Files/symbols: `memory/namespace.rs` `resolve_context_scope`.
-- Reported: Namespace escape. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Reported: Namespace escape. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: Fall back to the caller's user scope (no context scope).
 - Acceptance: Unit test forcing the fallback keeps the caller's user scope.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/namespace.rs` `resolve_context_scope` returns `Option<String>`; an invalid composed scope gives `context_scope: None` under the caller's user scope (the `user::default::{kind}::default` fallback is gone) for both `resolve` and `resolve_for`.
+- Tests: `memory::namespace::tests::invalid_composed_context_scope_keeps_only_the_callers_user_scope` (valid 250-char user scope whose composed scope exceeds 256 characters).
+- Verification: `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored. · Blockers: —
 
 ### F4.5 · High · Wrong namespace examples (wiki and admin form)
 - Assessment: Confirmed. Wiki `user::project::myapp`, `user_abc123::project::my-web-app`; admin create placeholder `user::project::abc123`.
 - Files/symbols: `wiki/Persistent-Memory.md`; `index.html` `mem-create-ns`.
-- Reported: Misleading examples. · Decision: §3.6 · Depends on: F4.1 · Assigned: FEAT-004 (UI) + FEAT-010 (wiki, D03) · Status: Pending
+- Reported: Misleading examples. · Decision: §3.6 · Depends on: F4.1 · Assigned: FEAT-004 (UI) + FEAT-010 (wiki, D03) · Status: In progress
 - Remediation: Use `user::{vk_uuid}`, `user::{vk_uuid}::project::{16-hex}`, `user::{vk_uuid}::agent::{16-hex}`.
 - Acceptance: Examples match `ResolvedNamespace::resolve` output.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: (UI, FEAT-004) `index.html` `mem-create-ns` placeholder `user::<virtual-key-id>`; the anonymous-access hint names `user::<virtual-key-id>` and `user::default`. Explicit projects (`X-Obey-Memory-Project`) produce `user::{vk}::project::{16-hex of "project-id:" + id}`.
+- Tests: — (static text). · Verification: chrome-devtools: placeholder reads `user::<virtual-key-id>`. · Blockers: wiki examples (D03) are FEAT-010.
 
 ### F4.6 · Critical · Vector retrieval isolation
 - Assessment: Confirmed; tracked as F7.
@@ -397,7 +407,9 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Sanitization must remain effective. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 (re-verify after changes) · Status: Already correct; verified with evidence
 - Remediation: None; keep property tests.
 - Acceptance: Property tests still pass after FEAT-004.
-- Changes: — · Tests: baseline `--lib memory` (267 pass) · Verification: code reading + baseline · Blockers: —
+- Changes: none to `sanitize_vk_id`. Hardening next to it: `resolve_for` refuses a key id that sanitizes to empty or `default` instead of mapping it into the shared `user::default`.
+- Tests: unchanged property tests `prop_sanitized_vk_id_is_safe_ascii_and_bounded`, `prop_resolution_formats_every_context_variant`, `prop_resolved_namespaces_are_valid_and_within_limit` pass after FEAT-004; new `prop_resolve_for_keeps_every_context_under_the_callers_user_scope`, `key_ids_that_sanitize_to_the_shared_segment_get_no_namespace`.
+- Verification: re-verified after FEAT-004: `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored. · Blockers: —
 
 ### F4.8 · High · Migration guidance for `user::default`
 - Assessment: Missing.
@@ -826,66 +838,80 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: URLs read as paths; stray system paths change the project.
 - Assessment: Confirmed. Children F12.1–F12.7.
 - Files/symbols: `memory/context_detector.rs` `UNIX_PATH_RE`, `detect_project`, `project_prefix`.
-- Decision: §3.6 · Depends on: FEAT-002 · Assigned: FEAT-004 coder · Status: Pending
+- Decision: §3.6 · Depends on: FEAT-002 · Assigned: FEAT-004 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F12 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F12.1–F12.7 (FEAT-004 commit); detection work is bounded (at most 256 paths per path style and 64 components per path are considered). · Tests: see children; `memory::context_detector::tests::path_volume_is_bounded` (20,000 paths in one message). · Verification: every child Fixed and verified (FEAT-004); `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored. · Blockers: — (user-facing description of detection and the header is D03, FEAT-010)
 
 ### F12.1 · Medium · URLs produce project identities
 - Assessment: Confirmed. In `https://host/a/b` the second slash starts a match `/host/a/b`.
 - Files/symbols: `context_detector.rs` `UNIX_PATH_RE`.
-- Reported: URLs as paths. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Reported: URLs as paths. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: Strip URLs (`scheme://…`) before path extraction.
 - Acceptance: URL-only messages → no project.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `context_detector.rs` `URL_RE` (`(?i)\b[a-z][a-z0-9+.\-]*://\S*`) replaced by a space in every message before path extraction (covers `https://`, `http://`, `file:///`).
+- Tests: `memory::context_detector::tests::urls_never_produce_a_project` (URL-only text → `User`; a URL next to two project paths does not change the project).
+- Verification: `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored. · Blockers: —
 
 ### F12.2 · Medium · Stray system/dependency path changes the project
 - Assessment: Confirmed. Common prefix of all paths collapses to none when `/usr/lib/...` appears.
 - Files/symbols: `context_detector.rs` `project_prefix`.
-- Reported: `/usr/lib/...`. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Reported: `/usr/lib/...`. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: Ignore OS/dependency roots (`/usr`, `/lib`, `/etc`, `/opt`, `/proc`, `/var`, `/tmp`, `node_modules`, `.cargo/registry`, `site-packages`, `C:\Windows`, `C:\Program Files`, …); choose the dominant project root by frequency instead of the global common prefix.
 - Acceptance: Stray system path does not change detection.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `context_detector.rs` `is_system_or_dependency_path`: Unix first component in `/usr /lib /lib64 /bin /sbin /etc /opt /proc /sys /dev /var /tmp /private /System /Library`; any component `node_modules .cargo .rustup site-packages dist-packages vendor` (case-insensitive on Windows); Windows `X:\Windows`, `X:\Program Files`, `X:\Program Files (x86)`, `X:\ProgramData`, any `AppData`. `dominant_project_root` replaces the all-paths common prefix: a path's root is the part before its first marker (`src crates packages apps lib tests test docs scripts cmd internal pkg`); without a marker the path supports its directory and every candidate root above it; the root with most support (≥2) wins, ties → lexicographically smallest.
+- Tests: `memory::context_detector::tests::stray_system_and_dependency_paths_keep_the_project` (seven stray OS/dependency paths; OS-only text → `User`), `marker_directories_select_the_project_root` (monorepo markers → `/work/mono/`, label `mono`; markerless paths → deepest shared directory).
+- Verification: `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored. · Blockers: —
 
 ### F12.3 · Medium · Paths from model/tool output considered
 - Assessment: Confirmed (all messages).
 - Files/symbols: `context_detector.rs` `detect_messages_with_label`.
-- Reported: Incidental paths in logs/model output. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Reported: Incidental paths in logs/model output. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: Use user and system messages only.
 - Acceptance: Assistant-only paths ignored.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `ContextDetector::detect_messages_with_label` extracts paths from `user` and `system` messages only (role match case-insensitive); assistant and tool messages are skipped.
+- Tests: `memory::context_detector::tests::assistant_and_tool_paths_are_ignored`. Adapted to the rule (assertions unchanged): `detects_unix_project_across_all_messages_and_array_parts` → `detects_unix_project_across_user_and_system_messages_and_array_parts` (first path moved from an assistant to a system message); property test `project_paths_have_priority_over_long_system_prompts` puts the split second path in a user message.
+- Verification: `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored. · Blockers: —
 
 ### F12.4 · Medium · No explicit project identifier
 - Assessment: Confirmed.
 - Files/symbols: `gateway/handlers.rs` (headers); `memory/namespace.rs`.
-- Reported: Prefer explicit IDs. · Decision: §3.6 · Depends on: F4.1 · Assigned: FEAT-004 · Status: Pending
+- Reported: Prefer explicit IDs. · Decision: §3.6 · Depends on: F4.1 · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: `X-Obey-Memory-Project` header (1–128 chars, `[A-Za-z0-9._-]`), hashed to a 16-hex project id under the caller's user scope; invalid value → ignored with debug log (no request failure).
 - Acceptance: Header wins over heuristics; cannot leave the user scope.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `gateway/handlers.rs` `memory_project_header` (trimmed; `memory::is_valid_project_id`; otherwise a content-free DEBUG log and automatic detection) and `MemoryRequestOptions {mode, project}` replacing the `memory_mode: MemoryMode` parameter of `chat_completions_non_stream`, `chat_completions_stream`, `anthropic_create_buffered`, `anthropic_create_stream`, `gemini_generate`, `gemini_generate_buffered`, `gemini_generate_stream` (dispatchers `chat_completions`, `completions`, `anthropic_create`, `gemini_generate_content`); `memory/namespace.rs` `explicit_project_context(id)` = `ContextType::Project(short_hash("project-id:" + id))`, used by `resolve_for` and `process_request` (detection is skipped; the sanitized id is the project label). A header never creates an identity: anonymous + `disabled` stays off.
+- Tests: `gateway::handlers::tests::memory_project_header_accepts_only_bounded_safe_identifiers`, `memory_request_options_build_the_identity_and_write_scope`, `memory::namespace::tests::explicit_project_overrides_detection_under_the_callers_scope`, `project_id_validation_accepts_only_bounded_safe_characters`, `memory::tests::explicit_project_and_off_mode_shape_the_request_namespace`, `memory_remediation::project_header_separates_projects_of_one_key` (write under `alpha` lands in `user::{key}::project::{hash}`; `beta` does not recall it, ` alpha ` does; invalid `user::other` is ignored).
+- Verification: `cargo test -p ai-gateway --lib gateway::handlers::tests::memory` → 8 passed; `cargo test -p ai-gateway --test suite memory_` → 53 passed. · Blockers: —
 
 ### F12.5 · Medium · No conversation-stable selection
 - Assessment: Confirmed. No trustworthy conversation identity exists for chat completions.
 - Files/symbols: `context_detector.rs`.
-- Reported: Stable selection. · Decision: §3.6 · Depends on: F12.2 · Assigned: FEAT-004 · Status: Pending
+- Reported: Stable selection. · Decision: §3.6 · Depends on: F12.2 · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: Deterministic dominant-root selection is stable while the history grows; uncertain → user scope.
 - Acceptance: Adding one incidental path to a 10-turn conversation keeps the same project hash.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `dominant_project_root` (see F12.2); fewer than two agreeing paths → no project (user scope). Hash input format unchanged (`/a/b/` Unix, lowercase `c:/a/b/` Windows), so conversations whose paths agree keep their existing project namespace.
+- Tests: `memory::context_detector::tests::ten_turn_history_with_one_incidental_path_keeps_the_project_hash` (four kinds of incidental path), `existing_two_path_fixtures_keep_their_project_hash` (pinned pre-change hashes `8c491a291c881605` for `/srv/gateway/`, `b3d92d807b71fc96` for `c:/work/gateway/`, `130c451dba94b8fb` for `c:/repo/`), `tied_roots_resolve_to_the_lexicographically_smallest`, `a_legitimate_project_change_is_detected`.
+- Verification: `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored. · Blockers: —
 
 ### F12.6 · Low · Windows paths
 - Assessment: Existing handling (drive-letter split, case-insensitive) works.
 - Files/symbols: `context_detector.rs` `split_windows_match`.
-- Reported: Windows paths correct. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Pending
+- Reported: Windows paths correct. · Decision: §3.6 · Depends on: — · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: Keep tests; add `C:\Windows\…` exclusion test.
 - Acceptance: Tests pass.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Windows OS/profile exclusions (F12.2); drive split and case-insensitive matching kept.
+- Tests: new `memory::context_detector::tests::windows_system_and_profile_paths_are_ignored` (`C:\Windows`, `C:\Program Files`, `C:\ProgramData`, `AppData` → `User`; a `C:\Windows` path between two project paths keeps `c:/work/gateway/`); existing `detects_windows_project_and_normalizes_case`, `labels_use_only_bounded_project_basename`, `rejects_root_only_common_prefixes`, `keeps_mixed_path_formats_separate` and the Windows property cases pass.
+- Verification: `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored. · Blockers: —
 
 ### F12.7 · High · Project cannot override authorization
 - Assessment: Project ids are hashes under `user::{vk}`; correct by construction.
 - Files/symbols: `memory/namespace.rs` `resolve_context_scope`.
-- Reported: Detection cannot override authorization. · Decision: §3.6 · Depends on: F4.4 · Assigned: FEAT-004 · Status: Pending
+- Reported: Detection cannot override authorization. · Decision: §3.6 · Depends on: F4.4 · Assigned: FEAT-004 · Status: Fixed and verified
 - Remediation: Property test over header/detection inputs.
 - Acceptance: Every context scope starts with the caller's user scope.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: the user scope comes only from the virtual key (or shared opt-in); detection and the header only pick the context segment, which is a 16-hex hash or `default` (F4.4 removes the cross-scope fallback).
+- Tests: `memory::namespace::property_tests::prop_resolve_for_keeps_every_context_under_the_callers_user_scope` (arbitrary key ids, header values and detected ids, both access modes: `None` exactly when there is no trusted identity; otherwise every context scope starts with `{user_scope}::`, validates, and an explicit project gives `::project::{16-hex}`); `memory_remediation::project_header_separates_projects_of_one_key` (header `user::other` ignored; every stored namespace starts with `user::{key}`).
+- Verification: `cargo test -p ai-gateway --lib memory` → 326 passed, 0 failed, 2 ignored; `cargo test -p ai-gateway --test suite memory_` → 53 passed. · Blockers: —
 
 ---
 

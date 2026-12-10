@@ -34,7 +34,8 @@ use crate::guardrail::{
 use crate::logger::{CompressionLogMetadata, LogEntry};
 use crate::memory::{
     format_feedback_suffix, ContextType, EffectiveMemoryConfig, ExtractionCounts,
-    ExtractionMessage, ExtractionRole, InjectionResult, MemoryRequestResult, ResolvedNamespace,
+    ExtractionMessage, ExtractionRole, InjectionResult, MemoryIdentity, MemoryMode,
+    MemoryRequestResult, MemoryWriteScope, ResolvedNamespace,
 };
 use crate::metrics::Metrics;
 use crate::models::openai::{Choice, Message, OpenAIRequest, OpenAIResponse, Usage};
@@ -1091,25 +1092,47 @@ fn trace_id_from_headers(headers: &HeaderMap) -> String {
     generate_trace_id(request_id)
 }
 
-/// Per-request memory override from `X-Obey-Memory-Mode` (memory spec
-/// Req 8.1-8.3). `Configured` is the default: no override, configured
-/// memory behavior applies unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemoryMode {
-    /// Skip memory retrieval/injection and extraction for this request.
-    Off,
-    /// Inject memories as usual but skip extraction for this request.
-    ReadOnly,
-    /// No override: apply configured memory behavior.
-    Configured,
+/// Per-request memory controls read from the client headers.
+#[derive(Debug, Clone)]
+struct MemoryRequestOptions {
+    /// `X-Obey-Memory-Mode`.
+    mode: MemoryMode,
+    /// Validated `X-Obey-Memory-Project`.
+    project: Option<String>,
 }
 
-impl MemoryMode {
-    /// True when extraction may run: only the default (no override)
-    /// permits it — `Off` and `ReadOnly` both skip extraction
-    /// (Req 8.1/8.2).
-    fn extraction_allowed(self) -> bool {
-        matches!(self, MemoryMode::Configured)
+impl MemoryRequestOptions {
+    fn from_headers(headers: &HeaderMap) -> Self {
+        Self {
+            mode: memory_mode(headers),
+            project: memory_project_header(headers),
+        }
+    }
+
+    /// The caller's memory identity: the authenticated virtual key plus the
+    /// requested project (untrusted; it only selects a project scope).
+    fn identity(&self, virtual_key_id: Option<&str>) -> MemoryIdentity {
+        MemoryIdentity {
+            virtual_key_id: virtual_key_id.map(str::to_owned),
+            explicit_project: self.project.clone(),
+        }
+    }
+}
+
+/// Parse `X-Obey-Memory-Project`: trimmed, 1–128 characters of
+/// `[A-Za-z0-9._-]`. Anything else is ignored (automatic detection applies)
+/// with a DEBUG log that carries no header content. Only the first value of
+/// a repeated header is read.
+fn memory_project_header(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get("x-obey-memory-project")?;
+    match value.to_str().map(str::trim) {
+        Ok(project) if crate::memory::is_valid_project_id(project) => Some(project.to_owned()),
+        _ => {
+            tracing::debug!(
+                "Ignoring invalid X-Obey-Memory-Project header; automatic project detection applies"
+            );
+            None
+        }
     }
 }
 
@@ -1439,10 +1462,22 @@ struct MemoryRequestContext {
     mode: MemoryMode,
 }
 
+/// Write scope for memory writes made during routing (the router's
+/// compression heuristic): the request's namespace, or `None` when the
+/// request has no memory context (no write happens).
+fn memory_write_scope(context: Option<&MemoryRequestContext>) -> Option<MemoryWriteScope> {
+    context.map(|context| MemoryWriteScope {
+        namespace: context.namespace.clone(),
+        extraction_allowed: context.mode.extraction_allowed(),
+        new_turn_start: 0,
+        generations: None,
+    })
+}
+
 async fn preprocess_memory_request(
     state: &AppState,
     request: &mut OpenAIRequest,
-    virtual_key_id: Option<&str>,
+    identity: &MemoryIdentity,
     mode: MemoryMode,
 ) -> Option<MemoryRequestContext> {
     // Req 8.1: mode `off` skips memory retrieval/injection entirely —
@@ -1455,6 +1490,11 @@ async fn preprocess_memory_request(
         return None;
     }
     let system = state.memory_system.read().await.clone()?;
+    // No virtual key and no `anonymous_access: shared` opt-in: no memory,
+    // decided before any request data is prepared for retrieval.
+    if !system.admit(identity).await {
+        return None;
+    }
     let model_group = state.router.find_model_group(&request.model).await.ok()?;
     let ordered = state.router.select_provider_order(&model_group).await;
     let provider_model = ordered.first().or_else(|| model_group.models.first())?;
@@ -1508,7 +1548,8 @@ async fn preprocess_memory_request(
             context_window,
             post_truncation_tokens,
             effective,
-            virtual_key_id,
+            identity,
+            mode,
         )
         .await;
     // Memory retrieval runs before provider dispatch; surface slow runs so
@@ -1521,7 +1562,8 @@ async fn preprocess_memory_request(
         );
     }
     let result: MemoryRequestResult = match processed {
-        Ok(result) => result,
+        Ok(Some(result)) => result,
+        Ok(None) => return None,
         Err(error) => {
             tracing::warn!(error = %error, "Memory request preprocessing failed; routing unchanged");
             return None;
@@ -3584,7 +3626,7 @@ pub async fn chat_completions(
                 state.metrics.record_output_cap_applied(&trace_id);
             }
     let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
-    let mode = memory_mode(&headers);
+    let memory_options = MemoryRequestOptions::from_headers(&headers);
     // True when a synthetic drill-down resolution loop re-entered the
     // handler: the whole re-dispatch is an extra LLM call the client never
     // sees, so the in-flight entry carries a `tool disclosure` stall reason
@@ -3621,7 +3663,7 @@ pub async fn chat_completions(
                     request,
                     trace_id,
                     virtual_key_id,
-                    mode,
+                    memory_options,
                     tool_disclosure,
                     compression_restore,
                     inbound_telemetry,
@@ -3635,7 +3677,7 @@ pub async fn chat_completions(
  request,
  trace_id,
  virtual_key_id,
- mode,
+ memory_options,
  tool_disclosure,
  compression_restore,
  inbound_telemetry,
@@ -3655,7 +3697,7 @@ async fn chat_completions_non_stream(
     mut request: OpenAIRequest,
     trace_id: String,
     virtual_key_id: Option<String>,
-    memory_mode: MemoryMode,
+    memory_options: MemoryRequestOptions,
     tool_disclosure: bool,
     compression_restore: crate::router::router::ToolCompressionRestore,
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
@@ -3969,11 +4011,12 @@ PreCallOutcome::InvalidAction => {
  let memory_context = preprocess_memory_request(
  &state,
  &mut request,
- virtual_key_id.as_deref(),
- memory_mode,
+ &memory_options.identity(virtual_key_id.as_deref()),
+ memory_options.mode,
  )
  .await;
  drop(memory_stall);
+ let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -4039,9 +4082,12 @@ PreCallOutcome::InvalidAction => {
  }
  }
 
- match state
+ match crate::router::router::scope_memory_write(
+ memory_write.clone(),
+ state
  .router
- .route_request(&request, Some(active_handle.clone()), compression_restore.clone())
+ .route_request(&request, Some(active_handle.clone()), compression_restore.clone()),
+ )
  .await
  {
         Ok(mut response) => {
@@ -4203,9 +4249,12 @@ match engine
 
  // Re-dispatch the already-redacted request to this
  // single target via route_with_failover (Req 12.5).
- let attempt_result = state
+ let attempt_result = crate::router::router::scope_memory_write(
+ memory_write.clone(),
+ state
  .router
- .route_with_failover(&request, vec![target.clone()], None, compression_restore.clone())
+ .route_with_failover(&request, vec![target.clone()], None, compression_restore.clone()),
+ )
  .await;
 
  match attempt_result {
@@ -4481,15 +4530,16 @@ match engine
                                         gateway_processing_ms +=
                                             prompt_started.elapsed().as_secs_f64() * 1_000.0;
 
-        let retry_result = state
-            .router
-            .route_with_failover(
+        let retry_result = crate::router::router::scope_memory_write(
+            memory_write.clone(),
+            state.router.route_with_failover(
                 &retry_request,
                 vec![target.clone()],
                 None,
                 compression_restore.clone(),
-            )
-            .await;
+            ),
+        )
+        .await;
                                         match retry_result {
                                             Ok(mut retry_response) => {
                                                 successful_retry_count += 1;
@@ -4792,7 +4842,7 @@ async fn chat_completions_stream(
     mut request: OpenAIRequest,
     trace_id: String,
     virtual_key_id: Option<String>,
-    memory_mode: MemoryMode,
+    memory_options: MemoryRequestOptions,
     tool_disclosure: bool,
     compression_restore: crate::router::router::ToolCompressionRestore,
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
@@ -5027,11 +5077,14 @@ crate::active_requests::StallReason::MemoryRecall,
 let memory_context = preprocess_memory_request(
 &state,
 &mut request,
-virtual_key_id.as_deref(),
-memory_mode,
+&memory_options.identity(virtual_key_id.as_deref()),
+memory_options.mode,
 )
 .await;
 drop(memory_stall);
+// Routing below runs partly inside lazily polled SSE bodies and spawned
+// tasks, outside this future: each routing await installs the scope.
+let memory_write = memory_write_scope(memory_context.as_ref());
 
 // Recalled memory is injected AFTER the first pre-call pass, so the
 // mutated request is scanned again with the SAME context before
@@ -5152,6 +5205,7 @@ if let Some(engine) = guardrail_engine.as_ref() {
                 Some(active_handle.clone()),
                 compression_restore,
                 client_tool,
+                memory_write,
             )
             .await;
         }
@@ -5163,19 +5217,24 @@ if let Some(engine) = guardrail_engine.as_ref() {
     // before synthetic early events or construction of a lazy SSE body, so the
     // validation status header is final before the first response byte.
     if force_eager_structured_stream(&request) {
-        return stream_eager_structured_output(
-            state,
-            request,
-            trace_id,
-            streaming_config,
-            guardrail_engine,
-            structured_output_engine,
-            selector,
-            guardrail_ctx,
-            request_guard,
-            Some(active_handle.clone()),
-            compression_restore,
-            client_tool,
+        // Eager resolution routes inside this future, so one scope covers
+        // the dispatch and its validation/refusal re-dispatches.
+        return crate::router::router::scope_memory_write(
+            memory_write,
+            stream_eager_structured_output(
+                state,
+                request,
+                trace_id,
+                streaming_config,
+                guardrail_engine,
+                structured_output_engine,
+                selector,
+                guardrail_ctx,
+                request_guard,
+                Some(active_handle.clone()),
+                compression_restore,
+                client_tool,
+            ),
         )
         .await;
     }
@@ -5249,10 +5308,17 @@ let stream = async_stream::stream! {
         let routed_request = request.clone();
         let active_for_routing = active_handle_stream.clone();
         let routing_restore = compression_restore.clone();
+        let routing_memory_write = memory_write.clone();
         let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
-            router
-                .route_request_streaming(&routed_request, Some(active_for_routing), routing_restore)
-                .await
+            crate::router::router::scope_memory_write(
+                routing_memory_write,
+                router.route_request_streaming(
+                    &routed_request,
+                    Some(active_for_routing),
+                    routing_restore,
+                ),
+            )
+            .await
         })));
         // Once the sender side is dropped, `recv()` resolves to `None`
         // immediately; the `if relay_open` guard disables that branch so
@@ -5375,8 +5441,11 @@ let stream = async_stream::stream! {
         (routing_result, relayed_frames, dropped_frames)
         } else {
         (
+        crate::router::router::scope_memory_write(
+        memory_write.clone(),
         state.router
-        .route_request_streaming(&request, Some(active_handle_stream.clone()), compression_restore.clone())
+        .route_request_streaming(&request, Some(active_handle_stream.clone()), compression_restore.clone()),
+        )
         .await,
         0,
         0,
@@ -5759,9 +5828,12 @@ let stream = async_stream::stream! {
         // done, so a buffered attempt inside this call
         // must not tap frames into the un-drained receiver.
         active_handle_stream.detach_reasoning_relay();
-        match state
+        match crate::router::router::scope_memory_write(
+        memory_write.clone(),
+        state
         .router
-        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone())
+        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone()),
+        )
         .await
         {
         Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, .. }) => {
@@ -5864,9 +5936,12 @@ let stream = async_stream::stream! {
         // select loop above is done, so frames tapped by a buffered attempt
         // inside this call must not sit in the un-drained receiver.
         active_handle_stream.detach_reasoning_relay();
-        match state
+        match crate::router::router::scope_memory_write(
+        memory_write.clone(),
+        state
         .router
-        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone())
+        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone()),
+        )
         .await
         {
         // Another eligible provider — relay it,
@@ -6024,10 +6099,13 @@ return sse;
     // Errors here happen BEFORE any SSE chunks are sent, so we return a
     // normal JSON error response with the proper HTTP status code.
     let response = if !relay_enabled_fallback {
-        match state
-            .router
-            .route_request(&request, Some(active_handle.clone()), compression_restore.clone())
-            .await
+        match crate::router::router::scope_memory_write(
+            memory_write.clone(),
+            state
+                .router
+                .route_request(&request, Some(active_handle.clone()), compression_restore.clone()),
+        )
+        .await
         {
             Ok(resp) => resp,
             Err(e) => {
@@ -6082,10 +6160,17 @@ attach_trace_id_header(&mut response, &trace_id);
         let router = Arc::clone(&state.router);
         let routed_request = request.clone();
         let active_for_routing = active_handle_stream.clone();
+        let routing_memory_write = memory_write.clone();
         let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
-            router
-                .route_request(&routed_request, Some(active_for_routing), compression_restore.clone())
-                .await
+            crate::router::router::scope_memory_write(
+                routing_memory_write,
+                router.route_request(
+                    &routed_request,
+                    Some(active_for_routing),
+                    compression_restore.clone(),
+                ),
+            )
+            .await
         })));
 
         // Pre-stream error status regression fix: drive the FIRST step here in
@@ -7370,6 +7455,7 @@ async fn stream_buffered_with_post_call(
  active: Option<crate::active_requests::ActiveRequestHandle>,
  compression_restore: crate::router::router::ToolCompressionRestore,
     client_tool: Option<String>,
+    memory_write: Option<MemoryWriteScope>,
 ) -> Response {
     let emit_early = streaming_config.emit_early_event;
     // Task 7 — buffered reasoning progress relay (Component 4, site 3):
@@ -7445,10 +7531,13 @@ active.suppress_reasoning_content_relay();
         let routed_request = request.clone();
         let active_for_routing = active_stream.clone();
         let routing_restore = compression_restore.clone();
+        let routing_memory_write = memory_write.clone();
         let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
-            router
-                .route_request_streaming(&routed_request, active_for_routing, routing_restore)
-                .await
+            crate::router::router::scope_memory_write(
+                routing_memory_write,
+                router.route_request_streaming(&routed_request, active_for_routing, routing_restore),
+            )
+            .await
         })));
     let mut relay_open = true;
     let result = loop {
@@ -7550,7 +7639,11 @@ active.suppress_reasoning_content_relay();
     relay_dropped = relay_handle.dropped();
     result
     } else {
-    state.router.route_request_streaming(&request, active_stream.clone(), compression_restore.clone()).await
+    crate::router::router::scope_memory_write(
+    memory_write.clone(),
+    state.router.route_request_streaming(&request, active_stream.clone(), compression_restore.clone()),
+    )
+    .await
     };
     match routed {
                 Ok(StreamingResponse::Buffered(response)) => {
@@ -7913,10 +8006,16 @@ tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
 
                         // Re-dispatch the already-redacted request to this single
                         // target (Req 12.5). Buffer the response for detection.
-                        let attempt_result = state
-                            .router
-                            .route_with_failover(&request, vec![target.clone()], None, compression_restore.clone())
-                            .await;
+                        let attempt_result = crate::router::router::scope_memory_write(
+                            memory_write.clone(),
+                            state.router.route_with_failover(
+                                &request,
+                                vec![target.clone()],
+                                None,
+                                compression_restore.clone(),
+                            ),
+                        )
+                        .await;
 
                         match attempt_result {
                             Ok(mut new_response) => {
@@ -10520,7 +10619,7 @@ pub async fn anthropic_create(
  }
     let trace_id = trace_id_from_headers(&headers);
     let claude_session_id = claude_session_id_from(&headers, &request);
-    let memory_mode = memory_mode(&headers);
+    let memory_options = MemoryRequestOptions::from_headers(&headers);
     let inbound_telemetry =
         super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
 
@@ -10601,7 +10700,7 @@ raw_fields.insert(field.to_owned(), serde_json::json!(application.applied_value)
                     virtual_key_id,
                     raw_body,
                     headers,
-                    memory_mode,
+                    memory_options,
                     inbound_telemetry,
                 )
                 .await
@@ -10616,7 +10715,7 @@ raw_fields.insert(field.to_owned(), serde_json::json!(application.applied_value)
                     virtual_key_id,
                     raw_body,
                     headers,
-                    memory_mode,
+                    memory_options,
                     inbound_telemetry,
                 )
                 .await
@@ -10637,7 +10736,7 @@ async fn anthropic_create_buffered(
 	virtual_key_id: Option<String>,
 	mut raw_body: serde_json::Value,
 	headers: HeaderMap,
-	memory_mode: MemoryMode,
+	memory_options: MemoryRequestOptions,
 	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
     state.metrics.start_request();
@@ -10843,11 +10942,12 @@ state.telemetry_snapshot.clone(),
  let memory_context = preprocess_memory_request(
  &state,
  &mut chat_request,
- virtual_key_id.as_deref(),
- memory_mode,
+ &memory_options.identity(virtual_key_id.as_deref()),
+ memory_options.mode,
  )
  .await;
  drop(memory_stall);
+ let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -10936,13 +11036,15 @@ state.telemetry_snapshot.clone(),
  }
 
  let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
- let result = passthrough_scope
- .scope(async {
+ let result = crate::router::router::scope_memory_write(
+ memory_write,
+ passthrough_scope.scope(async {
  state
  .router
  .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
  .await
- })
+ }),
+ )
  .await;
 
  match result {
@@ -11138,7 +11240,7 @@ async fn anthropic_create_stream(
 	virtual_key_id: Option<String>,
 	mut raw_body: serde_json::Value,
 	headers: HeaderMap,
-	memory_mode: MemoryMode,
+	memory_options: MemoryRequestOptions,
 	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
     // Coding-tool attribution (Req 1.1/1.5): recomputed from the original
@@ -11287,11 +11389,12 @@ if let Some(engine) = guardrail_engine.as_ref() {
  let memory_context = preprocess_memory_request(
  &state,
  &mut chat_request,
- virtual_key_id.as_deref(),
- memory_mode,
+ &memory_options.identity(virtual_key_id.as_deref()),
+ memory_options.mode,
  )
  .await;
  drop(memory_stall);
+ let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -11389,24 +11492,28 @@ if let Some(engine) = guardrail_engine.as_ref() {
     let result = if post_call_forces_buffered {
         // Buffered dispatch for post-call analysis; the Buffered arm below
         // runs the full post-call pipeline on the assembled response.
-        passthrough_scope
-            .scope(async {
+        crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
                 state
                     .router
                     .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
                     .await
                     .map(StreamingResponse::Buffered)
-            })
-            .await
+            }),
+        )
+        .await
     } else {
-        passthrough_scope
-            .scope(async {
+        crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
                 state
                     .router
                     .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
                     .await
-            })
-            .await
+            }),
+        )
+        .await
     };
 
 match result {
@@ -12257,7 +12364,7 @@ pub async fn gemini_generate_content(
         }
     };
     let trace_id = trace_id_from_headers(&headers);
-    let memory_mode = memory_mode(&headers);
+    let memory_options = MemoryRequestOptions::from_headers(&headers);
     let inbound_telemetry =
         super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
 
@@ -12293,7 +12400,7 @@ pub async fn gemini_generate_content(
                 trace_id,
                 authenticated_key.map(|Extension(key)| key),
                 headers,
-                memory_mode,
+                memory_options,
                 inbound_telemetry,
                 false,
             )
@@ -12311,7 +12418,7 @@ pub async fn gemini_generate_content(
                 trace_id,
                 authenticated_key.map(|Extension(key)| key),
                 headers,
-                memory_mode,
+                memory_options,
                 inbound_telemetry,
                 true,
             )
@@ -12376,7 +12483,7 @@ async fn gemini_generate(
     trace_id: String,
     authenticated_key: Option<AuthenticatedKey>,
     headers: HeaderMap,
-    memory_mode: MemoryMode,
+    memory_options: MemoryRequestOptions,
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
     stream: bool,
 ) -> Response {
@@ -12443,7 +12550,7 @@ if let Some(application) = &output_cap_application {
                     log_path,
                     virtual_key_id,
                     headers,
-                    memory_mode,
+                    memory_options,
                     inbound_telemetry,
                 )
                 .await
@@ -12457,7 +12564,7 @@ if let Some(application) = &output_cap_application {
                     log_path,
                     virtual_key_id,
                     headers,
-                    memory_mode,
+                    memory_options,
                     inbound_telemetry,
                 )
                 .await
@@ -12477,7 +12584,7 @@ async fn gemini_generate_buffered(
     log_path: &'static str,
     virtual_key_id: Option<String>,
     headers: HeaderMap,
-    memory_mode: MemoryMode,
+    memory_options: MemoryRequestOptions,
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
     state.metrics.start_request();
@@ -12667,11 +12774,12 @@ async fn gemini_generate_buffered(
     let memory_context = preprocess_memory_request(
         &state,
         &mut chat_request,
-        virtual_key_id.as_deref(),
-        memory_mode,
+        &memory_options.identity(virtual_key_id.as_deref()),
+        memory_options.mode,
     )
  .await;
  drop(memory_stall);
+    let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -12756,14 +12864,16 @@ async fn gemini_generate_buffered(
  }
 
  let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
-    let result = passthrough_scope
-        .scope(async {
+    let result = crate::router::router::scope_memory_write(
+        memory_write,
+        passthrough_scope.scope(async {
             state
                 .router
                 .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
                 .await
-        })
-        .await;
+        }),
+    )
+    .await;
 
     match result {
         Ok(mut chat_response) => {
@@ -12930,7 +13040,7 @@ async fn gemini_generate_stream(
     log_path: &'static str,
     virtual_key_id: Option<String>,
     headers: HeaderMap,
-    memory_mode: MemoryMode,
+    memory_options: MemoryRequestOptions,
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
     let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
@@ -13066,11 +13176,12 @@ async fn gemini_generate_stream(
     let memory_context = preprocess_memory_request(
         &state,
         &mut chat_request,
-        virtual_key_id.as_deref(),
-        memory_mode,
+        &memory_options.identity(virtual_key_id.as_deref()),
+        memory_options.mode,
     )
  .await;
  drop(memory_stall);
+    let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -13161,24 +13272,28 @@ async fn gemini_generate_stream(
 
     let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
     let result = if post_call_forces_buffered {
-        passthrough_scope
-            .scope(async {
+        crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
                 state
                     .router
                     .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
                     .await
                     .map(StreamingResponse::Buffered)
-            })
-            .await
+            }),
+        )
+        .await
     } else {
-        passthrough_scope
-            .scope(async {
+        crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
                 state
                     .router
                     .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
                     .await
-            })
-            .await
+            }),
+        )
+        .await
     };
 
     match result {
@@ -13783,7 +13898,8 @@ mod tests {
  classify_relay_line, classify_stream_error, collect_structured_output_failure,
  eager_sse_response, early_event_chunk, emit_sse_error_event, force_eager_structured_stream,
  heartbeat_chunk, heartbeat_chunk_placeholder_reasoning, is_tool_call_turn, is_transient_stream_truncation, json_model,
- journal_event, memory_feedback_chunk, memory_mode, merge_prompt_into_request, multipart_model,
+ journal_event, memory_feedback_chunk, memory_mode, memory_project_header, memory_write_scope,
+ merge_prompt_into_request, multipart_model, MemoryRequestOptions,
  openai_json_response,
  prepare_response_for_client,
  provider_pass_through_response, reasoning_relay_chunk, reasoning_relay_chunk_with_role,
@@ -13906,6 +14022,60 @@ mod tests {
 		assert!(!MemoryMode::ReadOnly.extraction_allowed());
 		assert!(MemoryMode::Configured.extraction_allowed());
 	}
+
+    #[test]
+    fn memory_project_header_accepts_only_bounded_safe_identifiers() {
+        let header = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::HeaderName::from_static("x-obey-memory-project"),
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+            memory_project_header(&headers)
+        };
+        assert_eq!(memory_project_header(&axum::http::HeaderMap::new()), None);
+        assert_eq!(header("gateway").as_deref(), Some("gateway"));
+        assert_eq!(header("  repo.v2_final-1  ").as_deref(), Some("repo.v2_final-1"));
+        let longest = "p".repeat(crate::memory::MAX_PROJECT_ID_CHARS);
+        assert_eq!(header(&longest), Some(longest.clone()));
+
+        for invalid in [
+            "",
+            "   ",
+            "user::vk-b",
+            "../other",
+            "two words",
+            "a/b",
+            "a\\b",
+            &format!("{longest}p"),
+        ] {
+            assert_eq!(header(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn memory_request_options_build_the_identity_and_write_scope() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::HeaderName::from_static("x-obey-memory-mode"),
+            axum::http::HeaderValue::from_static("read-only"),
+        );
+        headers.insert(
+            axum::http::HeaderName::from_static("x-obey-memory-project"),
+            axum::http::HeaderValue::from_static("alpha"),
+        );
+        let options = MemoryRequestOptions::from_headers(&headers);
+        assert_eq!(options.mode, MemoryMode::ReadOnly);
+        assert_eq!(
+            options.identity(Some("vk-a")),
+            crate::memory::MemoryIdentity {
+                virtual_key_id: Some("vk-a".to_owned()),
+                explicit_project: Some("alpha".to_owned()),
+            }
+        );
+        assert_eq!(options.identity(None).virtual_key_id, None);
+        assert_eq!(memory_write_scope(None), None);
+    }
 
 #[test]
 fn pass_through_extracts_models_without_mutating_bodies() {
@@ -17259,7 +17429,7 @@ authenticated_key.as_ref().map(|Extension(key)| key),
             state.metrics.record_output_cap_applied(&trace_id);
         }
         let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
-        let memory_mode = memory_mode(&headers);
+        let memory_options = MemoryRequestOptions::from_headers(&headers);
         let inbound_telemetry =
             super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
         let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
@@ -17271,7 +17441,7 @@ authenticated_key.as_ref().map(|Extension(key)| key),
  request,
  trace_id,
  virtual_key_id,
- memory_mode,
+ memory_options,
  false,
  crate::router::router::ToolCompressionRestore::default(),
  inbound_telemetry,
