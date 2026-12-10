@@ -28,6 +28,7 @@ Parent entries (F1–F25) roll up their children: a parent closes only when ever
 | 2026-12-09 | Wave 1 discovery (planner) | Ledger created; every finding re-verified against 6aa4bf1; all items Pending except where marked Already correct. |
 | 2026-12-10 | FEAT-003 (sensitive-content protection) | F1.1–F1.11 Fixed and verified; F1 parent Implemented; verification incomplete until FEAT-010 documents protection and the sensitive-storage choice (D02). |
 | 2026-12-10 | FEAT-004 (namespace isolation, project detection) | F4.1–F4.4, F12, F12.1–F12.7 Fixed and verified; F4.7 re-verified (Already correct); F4.5 In progress (admin form done, wiki → FEAT-010); F4 parent In progress (F4.5 wiki, F4.6 → FEAT-007, F4.8 → FEAT-010). |
+| 2026-12-10 | FEAT-005 (new-turn extraction, routing, bounded queue) | F3.1–F3.3, F3.5–F3.7, F6.1–F6.8, F13.3, F14.1, F14.8 Fixed and verified; F3 and F6 parents Implemented; verification incomplete until FEAT-010 documents the extraction semantics, routing and queue (D10/D12); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008, F14.6 → FEAT-006, F14.7 → FEAT-007). |
 
 ## Summary counts (Wave 1)
 
@@ -270,34 +271,34 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Historical messages re-extracted each turn; read-only messages extracted later.
 - Assessment: Confirmed, plus a compression-heuristic path (F3.7). Children F3.1–F3.7.
 - Files/symbols: `memory/extractor.rs` `extract_explicit`, `spawn_after_delivery`, `store_candidates`; `memory/store.rs` `find_duplicate`; `gateway/handlers.rs` `extraction_messages`; `router/router.rs` `run_memory_compression_hook`.
-- Decision: §3.5 · Depends on: FEAT-001, FEAT-004 · Assigned: FEAT-001 (store) + FEAT-005 (extraction) · Status: In progress
+- Decision: §3.5 · Depends on: FEAT-001, FEAT-004 · Assigned: FEAT-001 (store) + FEAT-005 (extraction) · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F3 criteria.
-- Changes: FEAT-001 store part done (F3.4 fixed; F3.5/F3.6 store APIs). · Tests: see children. · Verification: see children. · Blockers: F3.1–F3.3, F3.5 wiring, F3.6 capture/check and F3.7 belong to FEAT-005.
+- Changes: FEAT-001 store part (F3.4; F3.5/F3.6 store APIs); FEAT-005 extraction part (F3.1–F3.3, F3.5 wiring, F3.6 capture/check, F3.7). · Tests: see children. · Verification: see children. · Blockers: TASK §3.5 requires the semantics to be documented (new-turn-only extraction, accepted trade-offs, no tombstones): FEAT-010 (D10/D12).
 
 ### F3.1 · High · Explicit triggers scan every historical user message
 - Assessment: Confirmed. `extract_explicit` filters all caller user messages.
 - Files/symbols: `memory/extractor.rs` `extract_explicit`; `gateway/handlers.rs` `extraction_messages`.
-- Reported: Historical messages repeatedly processed. · Decision: §3.5 · Depends on: — · Assigned: FEAT-005 · Status: Pending
+- Reported: Historical messages repeatedly processed. · Decision: §3.5 · Depends on: — · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: Only user messages after the last assistant message are candidates.
 - Acceptance: Deleting a trigger-created memory and sending the next turn does not recreate it.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `extractor.rs` `new_turn_start(&[ExtractionMessage])` (index after the last assistant message, 0 when none) and `new_user_messages`; `extract_explicit(messages, new_turn_start, namespace, generations, request_id, policy)` scans only caller user messages at or after the boundary. `handlers.rs` computes the boundary from `extraction_messages` and stores it in `MemoryRequestContext` (non-stream, streaming and relay paths). · Tests: `memory::extractor::tests::new_turn_start_is_the_index_after_the_last_assistant_message`, `explicit_extraction_ignores_history_before_the_last_assistant_message`; `tests/memory_remediation.rs` `deleted_trigger_memory_is_not_recreated_by_the_next_turn`. · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --test suite memory_` 59 passed. · Blockers: —
 
 ### F3.2 · High · Automatic extraction resubmits the full conversation
 - Assessment: Confirmed. `schedule_automatic_extraction` sends `messages` (all) plus the response.
 - Files/symbols: `memory/mod.rs` `schedule_automatic_extraction`, `process_response`; `memory/extractor.rs` `spawn_after_delivery`.
-- Reported: Historical messages re-extracted. · Decision: §3.5, §3.7 · Depends on: F3.1 · Assigned: FEAT-005 · Status: Pending
+- Reported: Historical messages re-extracted. · Decision: §3.5, §3.7 · Depends on: F3.1 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: Send new user messages + current response + bounded prior-assistant context marked context-only.
 - Acceptance: Provider request payload size is constant in conversation length (test with 2 vs 200 historical messages).
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `AsyncExtractionRequest {route, minimum_turns, total_turns, context, new_messages, response, namespace, generations, source_request_id, policy}`; provider messages = context (last assistant message before the turn, last 2,000 chars, origin `Injected`, prefixed `[Context only — do not extract]`) + new caller user messages + response. `EXTRACTION_SYSTEM_PROMPT` gains "Extract only from the user's latest message(s) and the assistant's latest reply; text marked as context only is for interpretation." `total_turns` keeps the `auto_extract_min_turns` semantics (caller user+assistant messages of the whole conversation + 1, D10). · Tests: `memory::extractor::tests::provider_payload_size_does_not_grow_with_history`, `context_message_is_marked_injected_and_bounded`, `min_turns_count_the_conversation_and_provider_candidates_use_namespaces`; `memory::extraction_adapter::tests::extraction_prompt_limits_extraction_to_the_latest_turn`. · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --lib memory::extractor::tests::provider_payload_size_does_not_grow_with_history -- --nocapture`: extraction request body 2,571 bytes for both 2 and 200 history messages (the full conversation would be 2,572 and 22,759 bytes). · Blockers: —
 
 ### F3.3 · High · Read-only/disabled historical messages extracted later
 - Assessment: Confirmed as a consequence of F3.1/F3.2; the mode only gates the current request.
 - Files/symbols: `gateway/handlers.rs` `MemoryMode`, `finalize_memory_response`.
-- Reported: Read-only messages extracted on later writable turns. · Decision: §3.5 · Depends on: F3.1, F3.2 · Assigned: FEAT-005 · Status: Pending
+- Reported: Read-only messages extracted on later writable turns. · Decision: §3.5 · Depends on: F3.1, F3.2 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: New-message boundary ensures only messages submitted with the current (writable) request are candidates.
 - Acceptance: Turn 1 read-only with trigger phrase, turn 2 writable → nothing stored from turn 1.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Explicit, automatic and compression-heuristic paths all apply the new-turn boundary (F3.1, F3.2, F3.7), so turn-1 text is never a candidate on turn 2 and never sent to the extraction provider. · Tests: `memory::extractor::tests::read_only_turn_trigger_is_not_extracted_on_the_next_writable_turn` (explicit stores nothing; the provider request is exactly context + turn-2 user message + reply); `tests/memory_remediation.rs` `read_only_trigger_turn_is_not_stored_by_the_next_writable_turn` (`X-Obey-Memory-Mode: read-only` turn 1, writable turn 2 over HTTP → store empty). · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --test suite memory_` 59 passed. · Blockers: —
 
 ### F3.4 · High · Duplicate detection excludes superseded entries
 - Assessment: Confirmed. `find_duplicate` filters `superseded_by IS NULL`; existing test `find_duplicate_ignores_superseded_rows` asserts this and must be inverted.
@@ -310,26 +311,26 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F3.5 · High · Duplicate jobs/retries can write duplicates
 - Assessment: Confirmed. `find_duplicate` and `store_entry` are separate lock acquisitions.
 - Files/symbols: `memory/extractor.rs` `store_candidates`; `memory/store.rs`.
-- Reported: Retries cause duplicate writes. · Decision: §3.5 · Depends on: F13.3 · Assigned: FEAT-001 · Status: Implemented; verification incomplete
+- Reported: Retries cause duplicate writes. · Decision: §3.5 · Depends on: F13.3 · Assigned: FEAT-001 + FEAT-005 · Status: Fixed and verified
 - Remediation: Single-transaction check-and-insert store API.
 - Acceptance: Concurrent identical inserts produce one row.
-- Changes: `MemoryStore::store_entry_checked(input, StoreOptions{max_memories_per_namespace, expected_generation, skip_duplicates})` runs generation check, indexed duplicate check, insert and capacity eviction in one `BEGIN IMMEDIATE` transaction under the connection mutex; returns `StoreOutcome::{Stored{entry, evicted}, Duplicate{existing_id}, StaleGeneration}`. · Tests: `memory::store::tests::concurrent_checked_inserts_store_exactly_one_row` (8 threads, same content, `skip_duplicates` → 1 `Stored`, 7 `Duplicate`, 1 row). · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: extraction still calls `find_duplicate` then `store_entry` as two lock acquisitions; FEAT-005 (F14.1) switches `store_candidates` to `store_entry_checked(skip_duplicates: true)` and closes this item.
+- Changes: (FEAT-001) `MemoryStore::store_entry_checked(input, StoreOptions{max_memories_per_namespace, expected_generation, skip_duplicates})` runs generation check, indexed duplicate check, insert and capacity eviction in one `BEGIN IMMEDIATE` transaction under the connection mutex; returns `StoreOutcome::{Stored{entry, evicted}, Duplicate{existing_id}, StaleGeneration}`. (FEAT-005) every extraction write (explicit, automatic, compression heuristic) is one `store_entry_checked{skip_duplicates: true, expected_generation}` in `spawn_store_task`; the separate `find_duplicate` pre-check is gone. Duplicate background jobs are rejected before they run (`EnqueueOutcome::Duplicate`, SHA-256 key of namespace + new messages + response, queued or running). · Tests: `memory::store::tests::concurrent_checked_inserts_store_exactly_one_row` (8 threads → 1 row); `memory::extractor::tests::explicit_extraction_rejects_sensitive_and_skips_exact_duplicates` (repeat run → `duplicates_skipped` 2, one row); `queue_rejects_duplicates_caller_overflow_and_a_full_queue`. · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F3.6 · High · Stale in-flight jobs undo admin lifecycle operations
 - Assessment: Confirmed. No generation or version check.
 - Files/symbols: `memory/store.rs` (new namespace generation table), `memory/mod.rs` admin ops, `memory/extractor.rs`.
-- Reported: Resurrection after delete/edit/merge/supersede. · Decision: §3.5 · Depends on: — · Assigned: FEAT-001 (store API) + FEAT-005 (capture/check) · Status: In progress
+- Reported: Resurrection after delete/edit/merge/supersede. · Decision: §3.5 · Depends on: — · Assigned: FEAT-001 (store API) + FEAT-005 (capture/check) · Status: Fixed and verified
 - Remediation: Per-namespace lifecycle generation bumped by delete/edit/supersede/merge/clear; extraction captures it at request preprocessing and the insert transaction skips candidates when it changed. No content tombstones.
 - Acceptance: Delete during an in-flight job → candidate skipped, `stale_generation` counted.
-- Changes: (FEAT-001, store part) table `memory_namespace_generations`; `MemoryStore::namespace_generation(&str) -> Result<u64>` (0 when absent); private `bump_generation` in the same transaction as `delete_entry` (now transactional, bumps only when a row was deleted), `delete_namespace` (always bumps, also for an empty namespace), `update_entry` (only when a row changed), `mark_superseded` (each distinct namespace of newly marked rows), `create_merged_entry_with_supersession`; `StoreOptions.expected_generation` mismatch → `StoreOutcome::StaleGeneration`, nothing written. Admin delete/edit/supersede/clear and consolidation merge/supersede all reach these store methods. · Tests: `memory::store::tests::lifecycle_operations_bump_namespace_generation`, `stale_expected_generation_stores_nothing`, `memory::admin::tests::legacy_one_word_rows_remain_manageable` (edit + supersede + delete via HTTP → generation 3). · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: FEAT-005 captures generations at preprocessing, passes `expected_generation`, and counts `stale_generation`.
+- Changes: (FEAT-001, store part) table `memory_namespace_generations`; `MemoryStore::namespace_generation(&str) -> Result<u64>` (0 when absent); private `bump_generation` in the same transaction as `delete_entry` (now transactional, bumps only when a row was deleted), `delete_namespace` (always bumps, also for an empty namespace), `update_entry` (only when a row changed), `mark_superseded` (each distinct namespace of newly marked rows), `create_merged_entry_with_supersession`; `StoreOptions.expected_generation` mismatch → `StoreOutcome::StaleGeneration`, nothing written. Admin delete/edit/supersede/clear and consolidation merge/supersede all reach these store methods. (FEAT-005, capture/check) `MemorySystem::process_request` reads `NamespaceGenerations{user, context}` in the same `spawn_store_task` as the label upsert, before injection, and returns them in `MemoryRequestResult.generations`; handlers keep them in `MemoryRequestContext` and the router `MemoryWriteScope`; every extraction write passes the captured generation of its target namespace as `expected_generation` (context scope → `context`, else `user`); `StoreOutcome::StaleGeneration` increments `ExtractionCounts.stale_skipped`, and a job with a stale write ends as `obey_memory_extraction_jobs_total{outcome="stale"}`. No content tombstones. · Tests: `memory::store::tests::lifecycle_operations_bump_namespace_generation`, `stale_expected_generation_stores_nothing`, `memory::admin::tests::legacy_one_word_rows_remain_manageable`; `memory::tests::request_generations_make_later_writes_stale_after_a_lifecycle_change` (admin delete while the request is in flight → `stale_skipped` 1, next request writes again); `memory::extractor::tests::stale_generation_skips_explicit_and_automatic_writes` (explicit stale, queued job `stale` 1, user scope unaffected); `router::router::tests::memory_hook_skips_without_or_with_stale_generations`; `tests/memory_remediation.rs` `deleted_trigger_memory_is_not_recreated_by_the_next_turn`, `edited_memory_is_not_restored_by_the_next_turn`, `merged_sources_stay_superseded_after_the_next_turn`. · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --lib router::router` 270 passed; `cargo test -p ai-gateway --test suite memory_` 59 passed. · Blockers: —
 
 ### F3.7 · High · Compression heuristic extracts history and ignores memory mode (new)
 - Assessment: Confirmed. `run_memory_compression_hook` extracts from every compressed (historical) message on every turn and runs for `read-only`/`off` requests because the router has no mode information.
 - Files/symbols: `router/router.rs` `run_memory_compression_hook`.
-- Reported: (Wave 1). · Decision: §3.5 · Depends on: F4.3 (request scope) · Assigned: FEAT-005 · Status: Pending
+- Reported: (Wave 1). · Decision: §3.5 · Depends on: F4.3 (request scope) · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: Hook reads a request-scoped memory write scope (task-local); skips unless extraction allowed; only candidates whose source message is in the new-turn range persist.
 - Acceptance: Read-only request with compression produces no stored memory; historical compressed message never stored.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: (FEAT-004) scope gate and read-only skip. (FEAT-005) handlers fill `MemoryWriteScope.new_turn_start` and `generations`; `run_memory_compression_hook` returns when `generations` is `None`, uses boundary = max(scope `new_turn_start`, index after the last assistant message of the routed request) because memory injection inserts a system message before the turn, considers only `user` messages at or after it, and persists with the scope generations. · Tests: `router::router::tests::memory_hook_persists_only_current_turn_user_messages` (compressed history not stored, also with an injected system message shifting indices; same text in the current turn stored), `memory_hook_skips_without_or_with_stale_generations`, existing `internal_scope_outside_memory_hook_skips_without_a_writable_scope` (read-only), `internal_scope_skips_memory_hook_with_memory_system_attached`, `internal_scope_outside_memory_hook_writes_to_the_write_scope_namespace` (helper scope now carries generations). · Verification: `cargo test -p ai-gateway --lib router::router` 270 passed. · Blockers: —
 
 ---
 
@@ -512,74 +513,74 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Direct Bearer POST; no failover/limits/logging; serial, uncapped, full conversations.
 - Assessment: Confirmed. Children F6.1–F6.8.
 - Files/symbols: `memory/extraction_adapter.rs` `GatewayExtractionAdapter`; `gateway/memory_dispatch.rs` `RoutedMemoryAdapter::extract`; `memory/extractor.rs` `spawn_after_delivery`.
-- Decision: §3.7 · Depends on: FEAT-001, FEAT-003, FEAT-004 · Assigned: FEAT-005 coder · Status: Pending
+- Decision: §3.7 · Depends on: FEAT-001, FEAT-003, FEAT-004 · Assigned: FEAT-005 coder · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F6 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: see children (FEAT-005). · Tests: see children. · Verification: see children. · Blockers: every child is Fixed and verified; the queue settings, routing, drop behavior and metrics still need user documentation (FEAT-010, D12).
 
 ### F6.1 · High · Direct Bearer POST breaks non-static auth
 - Assessment: Confirmed. Non-consolidation requests go to `GatewayExtractionAdapter::extract` (reqwest bearer).
 - Files/symbols: `gateway/memory_dispatch.rs` `RoutedMemoryAdapter::extract`.
-- Reported: OAuth/Copilot/Codex/Bedrock/Azure fail. · Decision: §3.7 · Depends on: — · Assigned: FEAT-005 · Status: Pending
+- Reported: OAuth/Copilot/Codex/Bedrock/Azure fail. · Decision: §3.7 · Depends on: — · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: Route through `dispatch_internal_chat` (pinned provider/model or model group).
 - Acceptance: Test inverts `auto_extract_requests_bypass_the_router`: request appears in logs with `client_protocol = memory_extraction`.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `RoutedMemoryAdapter::extract` sends every request through `handlers::dispatch_internal_chat` (consolidation → `RequestOrigin::MemoryConsolidation`, extraction → new `RequestOrigin::MemoryExtraction`); the router applies the provider's own authentication. `RoutedMemoryAdapter::new(dispatch)` no longer takes the config; `MemoryRuntimeDeps.config_arc` removed. The direct reqwest path of `GatewayExtractionAdapter` (fields, `new`, `resolve_provider`, `MemoryExtractionProvider` impl) is deleted; it is now a unit struct holding `build_request_body`, `parse_provider_payload`, `is_consolidation_request` and the prompts. · Tests: `gateway::memory_dispatch::tests::auto_extract_requests_route_through_the_router` (replaces `auto_extract_requests_bypass_the_router`; outcome row `client_protocol = memory_extraction`). · Verification: `cargo test -p ai-gateway --lib gateway::memory_dispatch` 8 passed. · Blockers: —
 
 ### F6.2 · High · No routing, failover, limits, logging
 - Assessment: Confirmed by existing test asserting zero log rows.
 - Files/symbols: `gateway/handlers.rs` `dispatch_internal_chat`; `active_requests.rs` `RequestOrigin`.
-- Reported: Bypass. · Decision: §3.7 · Depends on: F6.1 · Assigned: FEAT-005 · Status: Pending
+- Reported: Bypass. · Decision: §3.7 · Depends on: F6.1 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: `RequestOrigin::MemoryExtraction` ("memory_extraction"); one rate token per upstream call (ADR 0002).
 - Acceptance: Failover test (primary 500 → backup) and rate-token test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `active_requests.rs` `RequestOrigin::MemoryExtraction` (label "memory extraction", log protocol `memory_extraction`, serde `memory_extraction`); `write_request_log` drops the request body for `memory_extraction` rows as for `memory_consolidation` (conversation text sent for extraction stays out of logs.db); `dispatch_internal_chat` deadline warning is origin-neutral ("internal request exceeded the gateway deadline", field `origin`). Dashboard: `memory_extraction` protocol filter option, badge and origin label. · Tests: `gateway::memory_dispatch::tests::auto_extract_requests_route_through_the_router` (model-group route, primary 500 → backup, `#attempt` row `upstream_http_500` for primary, outcome row from backup with the same trace id, primary limiter debited exactly 1 token for 1 upstream request, no request body in logs.db); `active_requests::tests::origin_is_omitted_for_client_requests_and_serialized_when_set`; ADR 0002 guards unchanged. · Verification: `cargo test -p ai-gateway --lib gateway::memory_dispatch` 8 passed; `cargo test -p ai-gateway --lib active_requests` 19 passed; `cargo test -p ai-gateway --lib router::router` 270 passed; `cargo test -p ai-gateway --test suite request_outcome_logging::` 7 passed. · Blockers: —
 
 ### F6.3 · High · Unbounded background queue
 - Assessment: Confirmed. One `tokio::spawn` per response, all waiting on `Semaphore::new(1)`.
 - Files/symbols: `memory/extractor.rs` `spawn_after_delivery`, `provider_semaphore`.
-- Reported: No queue cap. · Decision: §3.7 · Depends on: — · Assigned: FEAT-005 · Status: Pending
+- Reported: No queue cap. · Decision: §3.7 · Depends on: — · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: Bounded mpsc queue + fixed worker pool; overflow dropped with metric and warning.
 - Acceptance: Flood test: queue length never exceeds capacity; drops counted.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `extractor.rs` private `ExtractionQueue` owned by `MemoryExtractor`: one tokio `mpsc::channel(auto_extract_queue_capacity)` and `auto_extract_max_concurrent` workers, started on the first job, aborted when the queue drops; `MemoryExtractor::try_enqueue(job) -> EnqueueOutcome {Queued, Duplicate, NamespaceLimit, Full, Disabled, InsufficientTurns}` never waits; a full queue drops the job with a content-free warning and `obey_memory_extraction_jobs_total{outcome="queue_full"}`; per-call timeout `auto_extract_timeout_seconds`; no automatic retry. Config `auto_extract_queue_capacity` (default 64, 1..=1024) and `auto_extract_max_concurrent` (default 1, 1..=8); `MemorySystem::reload` calls `configure_queue` (a change closes the channel: current workers drain and exit, the next job starts the new channel; jobs still draining count against the new capacity). `spawn_after_delivery`, `AsyncExtractionSchedule`, `AsyncExtractionSkipReason`, `AsyncExtractionOutcome` and the provider semaphore are removed. Admin panel: `mem-extract-queue-capacity`, `mem-extract-max-concurrent`. · Tests: `memory::extractor::tests::queue_rejects_duplicates_caller_overflow_and_a_full_queue`, `automatic_extraction_is_background_owned_and_concurrency_bounded`, `async_provider_failure_and_timeout_are_non_fatal`, `provider_timeout_is_retunable_after_construction`; `memory::tests::reload_resizes_the_extraction_queue`, `configured_adapter_is_used_for_background_extraction`; `memory::config::tests::auto_extract_queue_settings_are_range_checked`; `tests/memory_remediation.rs` `request_flood_keeps_the_extraction_queue_bounded_and_counts_drops`. · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored; `cargo test -p ai-gateway --test suite memory_ -- --nocapture` 59 passed, flood: 500 turns with capacity 3 and a 5 s extraction upstream → queued 4, queue_full 496, maximum queue depth 3, 1 upstream extraction call during the flood. UI: chrome-devtools (see F6.8). · Blockers: —
 
 ### F6.4 · High · Complete conversations resent
 - Assessment: Confirmed (same root as F3.2).
 - Files/symbols: `memory/mod.rs` `schedule_automatic_extraction`.
-- Reported: Cost growth. · Decision: §3.7 · Depends on: F3.2 · Assigned: FEAT-005 · Status: Pending
+- Reported: Cost growth. · Decision: §3.7 · Depends on: F3.2 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: See F3.2.
 - Acceptance: Payload-size measurement recorded in FEAT findings.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: See F3.2. · Tests: `memory::extractor::tests::provider_payload_size_does_not_grow_with_history`. · Verification: extraction request body 2,571 bytes for 2 and for 200 history messages; the previous full-conversation payload would be 2,572 and 22,759 bytes (recorded in FEAT-005 findings). Duplicate turns are not re-sent (F6.7) and one provider call per accepted job, no retry. · Blockers: —
 
 ### F6.5 · High · Recursion prevention for internal extraction
 - Assessment: Partially correct. `dispatch_internal_chat` scopes `INTERNAL_REQUEST_TAG`; the router skips compression and the memory hook. Handler-level memory is not reached by internal calls (they bypass HTTP handlers).
 - Files/symbols: `router/router.rs` `scope_internal_request`, `current_internal_request_tag`.
-- Reported: Prevent recursion. · Decision: §3.7 · Depends on: F6.1 · Assigned: FEAT-005 · Status: Pending
+- Reported: Prevent recursion. · Decision: §3.7 · Depends on: F6.1 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: Keep the tag on extraction dispatch; test that no memory write/retrieval happens inside it.
 - Acceptance: Test with memory enabled: extraction dispatch creates no extraction job.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Extraction goes through `dispatch_internal_chat`, which runs routing in `scope_internal_request(MEMORY_EXTRACTION_INTERNAL_TAG)` (router skips compression and the memory hook) and never reaches the HTTP handlers (no retrieval, injection, explicit or automatic extraction); queue workers are spawned tasks, so no `MemoryWriteScope` task-local is inherited either. · Tests: `gateway::memory_dispatch::tests::internal_extraction_dispatch_enqueues_no_extraction_job` (memory + auto-extract enabled; one client turn → `queued` 1, `completed` 1, one upstream extraction call, one stored memory, exactly one `memory_extraction` outcome row next to the chat row); `router::router::tests::internal_scope_skips_memory_hook_with_memory_system_attached`. · Verification: `cargo test -p ai-gateway --lib gateway::memory_dispatch` 8 passed; `cargo test -p ai-gateway --lib router::router` 270 passed. · Blockers: —
 
 ### F6.6 · High · Extraction failure must not fail primary inference
 - Assessment: Currently correct (spawned after delivery; errors logged). Must stay true with the queue.
 - Files/symbols: `gateway/handlers.rs` `finalize_memory_response`.
-- Reported: Keep primary inference available. · Decision: §3.7 · Depends on: F6.3 · Assigned: FEAT-005 · Status: Pending
+- Reported: Keep primary inference available. · Decision: §3.7 · Depends on: F6.3 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: Enqueue is non-blocking; failures are metrics only.
 - Acceptance: Extraction provider 500 → client still 200.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `try_enqueue` is synchronous and non-blocking; the job runs on a queue worker after the response; provider failures, timeouts and storage errors end as `provider_failed` / `timed_out` metrics plus a content-free warning (error class only). · Tests: `tests/memory_remediation.rs` `extraction_provider_failure_leaves_the_client_response_unchanged` (extraction upstream 500 → client 200 with the upstream answer, `provider_failed` 1, one extraction call, nothing stored); `memory::extractor::tests::async_provider_failure_and_timeout_are_non_fatal`. · Verification: `cargo test -p ai-gateway --test suite memory_` 59 passed; `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F6.7 · Medium · No dedupe, fairness, overload observability
 - Assessment: Confirmed.
 - Files/symbols: `memory/extractor.rs`; `memory/metrics.rs`.
-- Reported: Dedupe/fairness/overload handling. · Decision: §3.7 · Depends on: F6.3 · Assigned: FEAT-005 · Status: Pending
+- Reported: Dedupe/fairness/overload handling. · Decision: §3.7 · Depends on: F6.3 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: Job key (namespace + hash of new messages) dedupe; per-namespace queued-job cap; metrics `obey_memory_extraction_jobs_total{outcome}` and queue depth.
 - Acceptance: Duplicate enqueue rejected; per-namespace cap enforced; metrics exported.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Dedupe key = SHA-256 over the namespace (user + context scope), the new messages and the response (length-prefixed fields), held while the job is queued or running; at most `MAX_QUEUED_JOBS_PER_NAMESPACE` = 4 queued jobs per caller (`ResolvedNamespace::user_scope`); `memory/metrics.rs` `obey_memory_extraction_jobs_total{outcome="queued|duplicate|namespace_limit|queue_full|completed|provider_failed|timed_out|stale"}` and gauge `obey_memory_extraction_queue_depth` (jobs waiting for a worker). · Tests: `memory::extractor::tests::queue_rejects_duplicates_caller_overflow_and_a_full_queue` (running and queued duplicates, 4-job caller cap, other namespace with the same text accepted, full at capacity 5, depth gauge, key released after completion); `memory::metrics::tests::prometheus_names_and_exact_bounded_labels_are_stable` (8 outcome labels, gauge TYPE line). · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F6.8 · Medium · No model-group routing option for auto-extract
 - Assessment: Confirmed (consolidation has `consolidation_model_group`).
 - Files/symbols: `memory/config.rs`.
-- Reported: Failover must operate. · Decision: §3.7 · Depends on: F6.1 · Assigned: FEAT-005 · Status: Pending
+- Reported: Failover must operate. · Decision: §3.7 · Depends on: F6.1 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: `auto_extract_model_group` (wins over provider/model) with validation and admin control.
 - Acceptance: Validation and routing tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `MemoryConfig.auto_extract_model_group` (default empty) and `resolve_auto_extract_route() -> Option<ConsolidationRoute>` (group wins, else the pinned pair); `validate` / `validate_with_provider_names` require and resolve `auto_extract_provider`/`auto_extract_model` only without a group; `config/validation.rs` rejects an unknown group as `memory.auto_extract_model_group` (mirrors `consolidation_model_group`). Admin panel `mem-extract-model-group` select filled from the model groups like `mem-consolidation-model-group`. · Tests: `memory::config::tests::auto_extract_model_group_replaces_the_pair_and_wins_routing`; `config::validation::tests::memory_auto_extract_model_group_must_name_a_configured_group`; routing via the group in `gateway::memory_dispatch::tests::auto_extract_requests_route_through_the_router` and `internal_extraction_dispatch_enqueues_no_extraction_job`. · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored (includes the validation test); `cargo test -p ai-gateway --lib gateway::memory_dispatch` 8 passed; `cargo test -p ai-gateway --test suite xss_lint::` 6 passed. UI: chrome-devtools against a local debug build (127.0.0.1:18095, temp config + `AI_GATEWAY_DATA_DIR`, removed afterwards): the three controls show the YAML values (group `extract-group`, capacity 16, concurrency 2); clearing the group sent `PATCH {changes:{auto_extract_model_group:"", ...}}` → 400 (provider/model required without a group); capacity 32 + concurrency 3 sent `PATCH {changes:{auto_extract_max_concurrent:3, auto_extract_queue_capacity:32}}` → 200, live config and saved YAML updated; unknown group → 400 naming `memory.auto_extract_model_group`; dashboard offers the "Memory extraction" protocol filter with no console errors; the only admin console errors were those 400s and the known 400 from `POST /admin/providers/models` (dummy provider). · Blockers: —
 
 ---
 
@@ -945,10 +946,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F13.3 · Medium · Concurrent duplicate inserts
 - Assessment: Confirmed (see F3.5).
 - Files/symbols: `store.rs` (new checked insert).
-- Reported: Transactional safety. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 · Status: Implemented; verification incomplete
+- Reported: Transactional safety. · Decision: §3.5 · Depends on: F13.2 · Assigned: FEAT-001 + FEAT-005 · Status: Fixed and verified
 - Remediation: Check and insert in one transaction under the connection mutex.
 - Acceptance: Parallel inserts test → one row.
-- Changes: `store_entry_checked` (see F3.5); `store_entry` is now a thin wrapper over it (no checks). · Tests: `memory::store::tests::concurrent_checked_inserts_store_exactly_one_row`. · Verification: `cargo test -p ai-gateway --lib memory` 288 passed / 0 failed / 2 ignored. · Blockers: extraction adopts the checked insert in FEAT-005 (F14.1); close together with F3.5.
+- Changes: `store_entry_checked` (see F3.5); `store_entry` is now a thin wrapper over it (no checks). FEAT-005: extraction writes use `store_entry_checked{skip_duplicates: true}` (F14.1), so no extraction path checks and inserts in separate lock acquisitions. · Tests: `memory::store::tests::concurrent_checked_inserts_store_exactly_one_row`; `memory::extractor::tests::explicit_extraction_rejects_sensitive_and_skips_exact_duplicates`. · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F13.4 · Medium · Include superseded entries
 - Assessment: = F3.4.
@@ -977,15 +978,15 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Decision: §3.10 (SQLite authoritative), TASK F14 · Depends on: — · Assigned: FEAT-001/005/006/007/008 (per child) · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F14 criteria.
-- Changes: FEAT-001: F14.4 fixed. · Tests: see children. · Verification: see children. · Blockers: remaining children belong to FEAT-005/006/007/008.
+- Changes: FEAT-001: F14.4 fixed. FEAT-005: F14.1, F14.8 fixed. · Tests: see children. · Verification: see children. · Blockers: F14.2, F14.3, F14.5 (FEAT-008), F14.6 (FEAT-006), F14.7 (FEAT-007).
 
 ### F14.1 · Medium · Extractor `store_candidates`
 - Assessment: Confirmed (`find_duplicate`, `store_entry` inline).
 - Files/symbols: `memory/extractor.rs` `store_candidates`.
-- Reported: extractor.rs:805/832. · Decision: — · Depends on: F13.3 · Assigned: FEAT-005 · Status: Pending
+- Reported: extractor.rs:805/832. · Decision: — · Depends on: F13.3 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: One `spawn_store_task` per candidate write (checked insert); scans stay async outside the lock.
 - Acceptance: Code review + test that extraction completes while another task holds the store mutex briefly.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `store_candidates` keeps validation, the image check and the sensitive scan (async, no lock held; inspection failure still breaks the batch) before each write, then runs one `store_entry_checked` per candidate inside `memory::spawn_store_task`; the inline `find_duplicate` + `store_entry` pair is gone (review: no synchronous store call remains in `extractor.rs` outside `spawn_store_task`). The generation capture in `process_request` shares the existing label-upsert blocking task. Concurrency stays bounded: one blocking task per candidate at a time per batch, queue workers capped by `auto_extract_max_concurrent`. · Tests: `memory::extractor::tests::extraction_waits_for_a_held_store_lock_without_blocking_the_runtime` (current-thread runtime; another thread holds the store mutex for 300 ms; a 10 ms ticker keeps running and the write completes after release); unit tests that used the plain `futures` executor now run on a current-thread tokio runtime (blocking pool required). · Verification: `cargo test -p ai-gateway --lib memory` 344 passed / 0 failed / 2 ignored. · Blockers: —
 
 ### F14.2 · Medium · `MemoryVectorRetryCallback::retry_pending`
 - Assessment: Confirmed.
@@ -1038,10 +1039,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F14.8 · Medium · Router compression hook persistence
 - Assessment: Uses `persist_compression_candidates` → `store_candidates` (F14.1).
 - Files/symbols: `router/router.rs` `run_memory_compression_hook`.
-- Reported: (Wave 1). · Decision: — · Depends on: F14.1 · Assigned: FEAT-005 · Status: Pending
+- Reported: (Wave 1). · Decision: — · Depends on: F14.1 · Assigned: FEAT-005 · Status: Fixed and verified
 - Remediation: Covered by F14.1.
 - Acceptance: As F14.1.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `run_memory_compression_hook` still collects candidates lock-free and spawns `persist_compression_candidates(candidates, namespace, generations, source_request_id, policy)`, which now writes through the same `spawn_store_task` checked inserts (F14.1). · Tests: `router::router::tests::memory_hook_persists_only_current_turn_user_messages`, `internal_scope_outside_memory_hook_writes_to_the_write_scope_namespace`; `tests/memory_remediation.rs` `compression_heuristic_path_rejects_sensitive_content_everywhere`. · Verification: `cargo test -p ai-gateway --lib router::router` 270 passed; `cargo test -p ai-gateway --test suite memory_` 59 passed. · Blockers: —
 
 ---
 

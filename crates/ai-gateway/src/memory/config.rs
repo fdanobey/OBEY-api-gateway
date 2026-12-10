@@ -14,6 +14,8 @@ const MAX_AUTO_EXTRACT_MIN_TURNS: u32 = 100;
 const MAX_AUTO_EXTRACT_TIMEOUT_SECONDS: u64 = 600;
 const MAX_DECAY_SCHEDULE_HOURS: u32 = 8_760;
 const MAX_CONSOLIDATION_CONCURRENT_BATCHES: u32 = 8;
+const MAX_AUTO_EXTRACT_QUEUE_CAPACITY: u32 = 1_024;
+const MAX_AUTO_EXTRACT_CONCURRENT: u32 = 8;
 const MAX_MEMORIES_PER_NAMESPACE: u32 = 100_000;
 const MAX_QDRANT_COLLECTION_CHARS: usize = 255;
 
@@ -33,6 +35,15 @@ pub struct MemoryConfig {
     /// timeout the extraction is discarded and logged; the request itself
     /// already completed. Range 1..=600s.
     pub auto_extract_timeout_seconds: u64,
+    /// When non-empty, automatic extraction routes through this model group
+    /// (failover, rate limits) and `auto_extract_provider`/`auto_extract_model`
+    /// are ignored.
+    pub auto_extract_model_group: String,
+    /// Automatic extraction jobs that may wait for a worker; further jobs
+    /// are dropped and counted. Range 1..=1024.
+    pub auto_extract_queue_capacity: u32,
+    /// Automatic extraction provider calls running at once. Range 1..=8.
+    pub auto_extract_max_concurrent: u32,
     pub decay_schedule_hours: u32,
     pub consolidation_enabled: bool,
     pub consolidation_provider: String,
@@ -204,6 +215,9 @@ impl Default for MemoryConfig {
             auto_extract_model: String::new(),
             auto_extract_min_turns: 4,
             auto_extract_timeout_seconds: 30,
+            auto_extract_model_group: String::new(),
+            auto_extract_queue_capacity: 64,
+            auto_extract_max_concurrent: 1,
             decay_schedule_hours: 24,
             consolidation_enabled: false,
             consolidation_provider: String::new(),
@@ -285,6 +299,20 @@ impl MemoryConfig {
             &mut errors,
         );
         validate_u32_range(
+            "auto_extract_queue_capacity",
+            self.auto_extract_queue_capacity,
+            1,
+            MAX_AUTO_EXTRACT_QUEUE_CAPACITY,
+            &mut errors,
+        );
+        validate_u32_range(
+            "auto_extract_max_concurrent",
+            self.auto_extract_max_concurrent,
+            1,
+            MAX_AUTO_EXTRACT_CONCURRENT,
+            &mut errors,
+        );
+        validate_u32_range(
             "decay_schedule_hours",
             self.decay_schedule_hours,
             1,
@@ -306,17 +334,18 @@ impl MemoryConfig {
             &mut errors,
         );
 
-        if self.auto_extract_enabled {
+        // With a model group the provider/model pair is ignored.
+        if self.auto_extract_enabled && self.auto_extract_model_group.trim().is_empty() {
             validate_nonempty(
                 "auto_extract_provider",
                 &self.auto_extract_provider,
-                "must not be empty when auto_extract_enabled is true",
+                "must not be empty when auto_extract_enabled is true and auto_extract_model_group is empty",
                 &mut errors,
             );
             validate_nonempty(
                 "auto_extract_model",
                 &self.auto_extract_model,
-                "must not be empty when auto_extract_enabled is true",
+                "must not be empty when auto_extract_enabled is true and auto_extract_model_group is empty",
                 &mut errors,
             );
         }
@@ -375,6 +404,23 @@ impl MemoryConfig {
             .map(|(provider, model)| ConsolidationRoute::Pinned { provider, model })
     }
 
+    /// Resolves where automatic extraction requests are sent: a non-empty
+    /// `auto_extract_model_group` wins, else the pinned
+    /// `auto_extract_provider`/`auto_extract_model` pair. `None` when
+    /// neither is complete.
+    pub fn resolve_auto_extract_route(&self) -> Option<ConsolidationRoute> {
+        let group = self.auto_extract_model_group.trim();
+        if !group.is_empty() {
+            return Some(ConsolidationRoute::ModelGroup(group.to_owned()));
+        }
+        let provider = self.auto_extract_provider.trim();
+        let model = self.auto_extract_model.trim();
+        (!provider.is_empty() && !model.is_empty()).then(|| ConsolidationRoute::Pinned {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+        })
+    }
+
     /// Validates local fields and resolves the auto-extraction provider name.
     ///
     /// The Wave 1 parent integration should pass every configured provider name
@@ -389,7 +435,12 @@ impl MemoryConfig {
         let mut errors = self.validate().err().unwrap_or_default();
         let configured: HashSet<&str> = provider_names.into_iter().collect();
 
-        if self.auto_extract_enabled && !self.auto_extract_provider.trim().is_empty() {
+        // A model group is checked by the parent configuration against the
+        // configured groups; the ignored pair is not validated.
+        if self.auto_extract_enabled
+            && self.auto_extract_model_group.trim().is_empty()
+            && !self.auto_extract_provider.trim().is_empty()
+        {
             if !configured.contains(self.auto_extract_provider.trim()) {
                 errors.push(MemoryConfigError::new(
                     "auto_extract_provider",
@@ -1066,6 +1117,86 @@ mod tests {
         config
             .validate_with_provider_names(["missing", "openai"])
             .unwrap();
+    }
+
+    #[test]
+    fn auto_extract_model_group_replaces_the_pair_and_wins_routing() {
+        let defaults = MemoryConfig::default();
+        assert!(defaults.auto_extract_model_group.is_empty());
+        assert_eq!(defaults.auto_extract_queue_capacity, 64);
+        assert_eq!(defaults.auto_extract_max_concurrent, 1);
+        assert_eq!(defaults.resolve_auto_extract_route(), None);
+
+        let grouped = MemoryConfig {
+            auto_extract_enabled: true,
+            auto_extract_model_group: " extract-group ".to_owned(),
+            ..MemoryConfig::default()
+        };
+        grouped.validate().unwrap();
+        grouped.validate_with_provider_names(["openai"]).unwrap();
+        assert_eq!(
+            grouped.resolve_auto_extract_route(),
+            Some(ConsolidationRoute::ModelGroup("extract-group".to_owned()))
+        );
+
+        let both = MemoryConfig {
+            auto_extract_provider: "missing".to_owned(),
+            auto_extract_model: "m".to_owned(),
+            ..grouped.clone()
+        };
+        both.validate_with_provider_names(["openai"]).unwrap();
+        assert_eq!(
+            both.resolve_auto_extract_route(),
+            Some(ConsolidationRoute::ModelGroup("extract-group".to_owned()))
+        );
+
+        let pinned = MemoryConfig {
+            auto_extract_provider: " openai ".to_owned(),
+            auto_extract_model: "gpt-4.1-mini".to_owned(),
+            ..MemoryConfig::default()
+        };
+        assert_eq!(
+            pinned.resolve_auto_extract_route(),
+            Some(ConsolidationRoute::Pinned {
+                provider: "openai".to_owned(),
+                model: "gpt-4.1-mini".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn auto_extract_queue_settings_are_range_checked() {
+        for (capacity, concurrent, valid) in [
+            (1, 1, true),
+            (1_024, 8, true),
+            (0, 1, false),
+            (1_025, 1, false),
+            (64, 0, false),
+            (64, 9, false),
+        ] {
+            let config = MemoryConfig {
+                auto_extract_queue_capacity: capacity,
+                auto_extract_max_concurrent: concurrent,
+                ..MemoryConfig::default()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "{capacity}/{concurrent}");
+        }
+        let errors = MemoryConfig {
+            auto_extract_queue_capacity: 0,
+            auto_extract_max_concurrent: 9,
+            ..MemoryConfig::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(has_error(&errors, "auto_extract_queue_capacity", "1..=1024"));
+        assert!(has_error(&errors, "auto_extract_max_concurrent", "1..=8"));
+        let yaml: MemoryConfig = serde_yaml::from_str(
+            "auto_extract_model_group: extract\nauto_extract_queue_capacity: 8\nauto_extract_max_concurrent: 2\n",
+        )
+        .unwrap();
+        assert_eq!(yaml.auto_extract_model_group, "extract");
+        assert_eq!(yaml.auto_extract_queue_capacity, 8);
+        assert_eq!(yaml.auto_extract_max_concurrent, 2);
     }
 
     #[test]

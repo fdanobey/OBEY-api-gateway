@@ -34,12 +34,13 @@ pub use context_detector::{sanitize_label, ContextDetector, DetectedContext};
 pub use decay::{ConsolidationHook, DecayScheduler, EvictionEventPublisher, VectorRetryCallback};
 pub use extraction_adapter::GatewayExtractionAdapter;
 pub use extractor::{
-    AsyncExtractionOutcome, AsyncExtractionRequest, AsyncExtractionSchedule,
-    AsyncExtractionSkipReason, CompressionExtractionInput, CompressionMessageSnapshot,
-    CompressionRemovalReport, ExtractionCounts, ExtractionMessage, ExtractionMessageOrigin,
-    ExtractionPolicy, ExtractionRole, MemoryExtractionProvider, MemoryExtractionProviderError,
-    MemoryExtractionProviderRequest, MemoryExtractor, StructuredMemoryCandidate,
-    MEMORY_EXTRACTION_INTERNAL_TAG,
+    conversation_turns, extraction_context, new_turn_start, new_user_messages,
+    AsyncExtractionRequest, CompressionExtractionInput, CompressionMessageSnapshot,
+    CompressionRemovalReport, EnqueueOutcome, ExtractionCounts, ExtractionMessage,
+    ExtractionMessageOrigin, ExtractionPolicy, ExtractionRole, MemoryExtractionProvider,
+    MemoryExtractionProviderError, MemoryExtractionProviderRequest, MemoryExtractor,
+    StructuredMemoryCandidate, DEFAULT_EXTRACTION_QUEUE_CAPACITY, EXTRACTION_CONTEXT_MAX_CHARS,
+    EXTRACTION_CONTEXT_PREFIX, MAX_QUEUED_JOBS_PER_NAMESPACE, MEMORY_EXTRACTION_INTERNAL_TAG,
 };
 pub use injector::{
     available_budget, format_memories, merge_retrieval_scores, retrieve_with_vector_fallback,
@@ -319,12 +320,16 @@ pub struct MemoryRequestResult {
     pub context: ContextType,
     pub namespace: ResolvedNamespace,
     pub injection: InjectionResult,
+    /// Lifecycle generations of `namespace`, read before injection; every
+    /// extraction write of this request checks them.
+    pub generations: NamespaceGenerations,
 }
 
 /// Result of response-side explicit extraction and background scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryResponseResult {
     pub extraction: ExtractionCounts,
-    pub automatic_extraction: AsyncExtractionSchedule,
+    pub automatic_extraction: EnqueueOutcome,
 }
 
 struct DisabledExtractionProvider;
@@ -712,6 +717,8 @@ impl VectorRetryCallback for MemoryVectorRetryCallback {
     }
 }
 
+type EvictionPublisherSlot = Arc<std::sync::RwLock<Option<Arc<dyn EvictionEventPublisher>>>>;
+
 /// Coordinates persistent storage, context detection, injection, extraction, and decay.
 pub struct MemorySystem {
     pub store: Arc<MemoryStore>,
@@ -727,7 +734,8 @@ pub struct MemorySystem {
     /// Dashboard eviction sink shared with the decay scheduler; also receives
     /// capacity evictions from admin creates. One slot, so setting it again
     /// replaces it instead of adding a second subscriber.
-    eviction_publisher: std::sync::RwLock<Option<Arc<dyn EvictionEventPublisher>>>,
+    /// Shared with the extractor, which publishes extraction evictions.
+    eviction_publisher: EvictionPublisherSlot,
     extraction_provider: Arc<dyn MemoryExtractionProvider>,
     extraction_provider_available: bool,
     /// Shared consolidation pass gate: one holder at a time across the
@@ -789,24 +797,32 @@ impl MemorySystem {
         let callback_store = store.clone();
         let callback_tier = vector_tier.clone();
         let callback_semaphore = vector_index_semaphore.clone();
-        let extractor = Arc::new(
-            MemoryExtractor::with_metrics(
-                store.clone(),
-                scanner.clone(),
-                Arc::clone(&provider),
-                1,
-                Duration::from_secs(config.auto_extract_timeout_seconds),
-                metrics.clone(),
-            )?
-            .with_stored_entry_callback(Arc::new(move |entry| {
-                schedule_vector_index_task(
-                    callback_store.clone(),
-                    callback_tier.clone(),
-                    callback_semaphore.clone(),
-                    entry,
-                );
-            })),
+        let eviction_publisher: EvictionPublisherSlot = Arc::new(std::sync::RwLock::new(None));
+        let extraction_evictions = Arc::clone(&eviction_publisher);
+        let extractor = MemoryExtractor::with_metrics(
+            store.clone(),
+            scanner.clone(),
+            Arc::clone(&provider),
+            config.auto_extract_max_concurrent as usize,
+            Duration::from_secs(config.auto_extract_timeout_seconds),
+            metrics.clone(),
+        )?
+        .with_stored_entry_callback(Arc::new(move |entry| {
+            schedule_vector_index_task(
+                callback_store.clone(),
+                callback_tier.clone(),
+                callback_semaphore.clone(),
+                entry,
+            );
+        }))
+        .with_evicted_entries_callback(Arc::new(move |evicted| {
+            publish_capacity_evictions(&extraction_evictions, evicted);
+        }));
+        extractor.configure_queue(
+            config.auto_extract_queue_capacity as usize,
+            config.auto_extract_max_concurrent as usize,
         );
+        let extractor = Arc::new(extractor);
     let config = Arc::new(RwLock::new(config));
     let consolidation_pass_gate = Arc::new(tokio::sync::Mutex::new(()));
     let consolidation_job = Arc::new(tokio::sync::Mutex::new(None));
@@ -848,7 +864,7 @@ impl MemorySystem {
             vector_index_semaphore,
             sensitive_scanner: scanner.clone(),
             decay_scheduler: Mutex::new(decay_scheduler),
-            eviction_publisher: std::sync::RwLock::new(None),
+            eviction_publisher,
         extraction_provider: provider,
         extraction_provider_available,
         consolidation_pass_gate,
@@ -922,32 +938,9 @@ impl MemorySystem {
                 "memory store rejected the entry",
             )));
         };
-        self.publish_capacity_evictions(&evicted);
+        publish_capacity_evictions(&self.eviction_publisher, &evicted);
         self.schedule_vector_index(entry.clone()).await;
         Ok((entry, evicted))
-    }
-
-    /// Reports capacity evictions to the dashboard publisher, one event per
-    /// namespace (the same shape as decay-cycle evictions).
-    fn publish_capacity_evictions(&self, evicted: &[EvictedEntry]) {
-        if evicted.is_empty() {
-            return;
-        }
-        let publisher = self
-            .eviction_publisher
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some(publisher) = publisher else {
-            return;
-        };
-        let mut counts: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
-        for entry in evicted {
-            *counts.entry(entry.namespace.as_str()).or_default() += 1;
-        }
-        for (namespace, count) in counts {
-            publisher.publish_eviction(namespace, count);
-        }
     }
 
     /// Validates and synchronously edits one stored entry, then re-indexes it.
@@ -1232,8 +1225,20 @@ impl MemorySystem {
             .unwrap_or(&namespace.user_scope)
             .to_owned();
         let display_name = detected.display_name.clone();
-        spawn_store_task(move || {
-            store.upsert_namespace_labels(&label_scope, context_kind, display_name.as_deref(), None)
+        // Generations are captured here, before the response exists: an admin
+        // delete, edit, merge or clear after this point makes every later
+        // extraction write of this request stale (TASK §3.5).
+        let generation_scopes = (namespace.user_scope.clone(), namespace.context_scope.clone());
+        let generations = spawn_store_task(move || {
+            store.upsert_namespace_labels(&label_scope, context_kind, display_name.as_deref(), None)?;
+            let (user_scope, context_scope) = generation_scopes;
+            Ok(NamespaceGenerations {
+                user: store.namespace_generation(&user_scope)?,
+                context: context_scope
+                    .as_deref()
+                    .map(|scope| store.namespace_generation(scope))
+                    .transpose()?,
+            })
         })
         .await?;
 
@@ -1279,14 +1284,19 @@ impl MemorySystem {
             context,
             namespace,
             injection,
+            generations,
         }))
     }
 
-    /// Performs synchronous explicit extraction for feedback-sensitive paths.
+    /// Explicit-trigger extraction from the current turn (messages at
+    /// `new_turn_start` and later), checked against the request's captured
+    /// `generations`.
     pub async fn extract_explicit_response(
         &self,
         messages: &[ExtractionMessage],
+        new_turn_start: usize,
         namespace: &ResolvedNamespace,
+        generations: NamespaceGenerations,
         request_id: Option<Uuid>,
     ) -> Result<ExtractionCounts, MemoryError> {
         let config = self.config.read().await.clone();
@@ -1297,47 +1307,47 @@ impl MemorySystem {
             .extractor
             .extract_explicit(
                 messages,
+                new_turn_start,
                 namespace,
+                generations,
                 request_id,
-                ExtractionPolicy {
-                    allow_sensitive_storage: config.allow_sensitive_storage,
-                    max_memories_per_namespace: config.max_memories_per_namespace as usize,
-                },
+                extraction_policy(&config),
             )
             .await?;
         self.schedule_unindexed_entries().await?;
         Ok(extraction)
     }
 
-    /// Queue provider extraction after the caller has assembled the response.
+    /// Queue provider extraction of the current turn after the response was
+    /// delivered. Never waits: a full queue, a duplicate job or a caller at
+    /// its queue share drops the job (counted in metrics).
     pub async fn schedule_automatic_extraction(
         &self,
         messages: &[ExtractionMessage],
+        new_turn_start: usize,
         response_content: &str,
         namespace: &ResolvedNamespace,
+        generations: NamespaceGenerations,
         request_id: Option<Uuid>,
-    ) -> AsyncExtractionSchedule {
+    ) -> EnqueueOutcome {
         let config = self.config.read().await.clone();
-        if !config.enabled {
-            return AsyncExtractionSchedule::NotScheduled(AsyncExtractionSkipReason::Disabled);
+        if !config.enabled || !config.auto_extract_enabled {
+            return EnqueueOutcome::Disabled;
         }
-        let mut automatic_messages = messages.to_vec();
-        automatic_messages.push(ExtractionMessage::caller(
-            ExtractionRole::Assistant,
-            response_content,
-        ));
-        self.extractor.spawn_after_delivery(AsyncExtractionRequest {
-            enabled: config.auto_extract_enabled,
-            provider: config.auto_extract_provider,
-            model: config.auto_extract_model,
+        let Some(route) = config.resolve_auto_extract_route() else {
+            return EnqueueOutcome::Disabled;
+        };
+        self.extractor.try_enqueue(AsyncExtractionRequest {
+            route,
             minimum_turns: config.auto_extract_min_turns,
-            messages: automatic_messages,
+            total_turns: conversation_turns(messages).saturating_add(1),
+            context: extraction_context(messages, new_turn_start),
+            new_messages: new_user_messages(messages, new_turn_start),
+            response: response_content.to_owned(),
             namespace: namespace.clone(),
+            generations,
             source_request_id: request_id,
-            policy: ExtractionPolicy {
-                allow_sensitive_storage: config.allow_sensitive_storage,
-                max_memories_per_namespace: config.max_memories_per_namespace as usize,
-            },
+            policy: extraction_policy(&config),
         })
     }
 
@@ -1345,49 +1355,30 @@ impl MemorySystem {
     ///
     /// The caller must invoke this method only after the response has been
     /// delivered. This API never claims delivery occurred; invocation is the
-    /// ordering boundary, and automatic work is spawned only after explicit
+    /// ordering boundary, and automatic work is queued only after explicit
     /// extraction completes.
     pub async fn process_response(
         &self,
         messages: &[ExtractionMessage],
+        new_turn_start: usize,
         response_content: &str,
         namespace: &ResolvedNamespace,
+        generations: NamespaceGenerations,
         request_id: Option<Uuid>,
     ) -> Result<MemoryResponseResult, MemoryError> {
-        let config = self.config.read().await.clone();
-        if !config.enabled {
-            return Ok(MemoryResponseResult {
-                extraction: ExtractionCounts::default(),
-                automatic_extraction: AsyncExtractionSchedule::NotScheduled(
-                    AsyncExtractionSkipReason::Disabled,
-                ),
-            });
-        }
-
-        let policy = ExtractionPolicy {
-            allow_sensitive_storage: config.allow_sensitive_storage,
-            max_memories_per_namespace: config.max_memories_per_namespace as usize,
-        };
         let extraction = self
-            .extractor
-            .extract_explicit(messages, namespace, request_id, policy)
+            .extract_explicit_response(messages, new_turn_start, namespace, generations, request_id)
             .await?;
-        let mut automatic_messages = messages.to_vec();
-        automatic_messages.push(ExtractionMessage::caller(
-            ExtractionRole::Assistant,
-            response_content,
-        ));
-        let automatic_extraction = self.extractor.spawn_after_delivery(AsyncExtractionRequest {
-            enabled: config.auto_extract_enabled,
-            provider: config.auto_extract_provider,
-            model: config.auto_extract_model,
-            minimum_turns: config.auto_extract_min_turns,
-            messages: automatic_messages,
-            namespace: namespace.clone(),
-            source_request_id: request_id,
-            policy,
-        });
-
+        let automatic_extraction = self
+            .schedule_automatic_extraction(
+                messages,
+                new_turn_start,
+                response_content,
+                namespace,
+                generations,
+                request_id,
+            )
+            .await;
         Ok(MemoryResponseResult {
             extraction,
             automatic_extraction,
@@ -1473,6 +1464,10 @@ impl MemorySystem {
         let previous_qdrant = self.config.read().await.qdrant.clone();
         self.extractor
             .set_provider_timeout(Duration::from_secs(new_config.auto_extract_timeout_seconds));
+        self.extractor.configure_queue(
+            new_config.auto_extract_queue_capacity as usize,
+            new_config.auto_extract_max_concurrent as usize,
+        );
         *self.config.write().await = new_config.clone();
         {
             let mut scheduler = self.decay_scheduler.lock().map_err(|_| {
@@ -1500,6 +1495,29 @@ impl MemorySystem {
             *self.vector_tier.write().await = None;
         }
         Ok(())
+    }
+}
+
+/// Reports capacity evictions (admin creates and extraction writes) to the
+/// dashboard publisher, one event per namespace (the same shape as
+/// decay-cycle evictions).
+fn publish_capacity_evictions(slot: &EvictionPublisherSlot, evicted: &[EvictedEntry]) {
+    if evicted.is_empty() {
+        return;
+    }
+    let publisher = slot
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(publisher) = publisher else {
+        return;
+    };
+    let mut counts: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for entry in evicted {
+        *counts.entry(entry.namespace.as_str()).or_default() += 1;
+    }
+    for (namespace, count) in counts {
+        publisher.publish_eviction(namespace, count);
     }
 }
 
@@ -1595,6 +1613,13 @@ fn context_namespace_type(context: &ContextType) -> metrics::NamespaceType {
         ContextType::Project(_) => metrics::NamespaceType::Project,
         ContextType::Agent(_) => metrics::NamespaceType::Agent,
         ContextType::User => metrics::NamespaceType::User,
+    }
+}
+
+fn extraction_policy(config: &MemoryConfig) -> ExtractionPolicy {
+    ExtractionPolicy {
+        allow_sensitive_storage: config.allow_sensitive_storage,
+        max_memories_per_namespace: config.max_memories_per_namespace as usize,
     }
 }
 
@@ -2050,17 +2075,16 @@ mod tests {
                     ExtractionRole::User,
                     "Remember this disabled fact.",
                 )],
+                0,
                 "answer",
                 &result.namespace,
+                result.generations,
                 None,
             )
             .await
             .unwrap();
         assert_eq!(response.extraction, ExtractionCounts::default());
-        assert!(matches!(
-            response.automatic_extraction,
-            AsyncExtractionSchedule::NotScheduled(AsyncExtractionSkipReason::Disabled)
-        ));
+        assert_eq!(response.automatic_extraction, EnqueueOutcome::Disabled);
         assert_eq!(system.store.stats().unwrap().total_count, 0);
     }
 
@@ -2866,24 +2890,115 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
             .expect("a virtual key resolves a namespace");
         assert_eq!(request_result.injection.memories_injected, 1);
 
+        assert_eq!(
+            request_result.generations,
+            NamespaceGenerations {
+                user: 0,
+                context: None
+            }
+        );
         let response_result = system
             .process_response(
                 &[ExtractionMessage::caller(
                     ExtractionRole::User,
                     "Remember this beta project uses SQLite.",
                 )],
+                0,
                 "Acknowledged.",
                 &request_result.namespace,
+                request_result.generations,
                 Some(Uuid::from_u128(99)),
             )
             .await
             .unwrap();
         assert_eq!(response_result.extraction.stored, 1);
-        assert!(matches!(
-            response_result.automatic_extraction,
-            AsyncExtractionSchedule::NotScheduled(AsyncExtractionSkipReason::Disabled)
-        ));
+        assert_eq!(response_result.automatic_extraction, EnqueueOutcome::Disabled);
         assert_eq!(system.store.namespace_count("user::roundtrip").unwrap(), 2);
+    }
+
+    /// The request captures each scope's generation; a lifecycle change
+    /// after that makes the turn's explicit write stale (F3.6).
+    #[tokio::test]
+    async fn request_generations_make_later_writes_stale_after_a_lifecycle_change() {
+        let system = system(MemoryConfig {
+            enabled: true,
+            database_path: ":memory:".to_owned(),
+            ..MemoryConfig::default()
+        })
+        .await;
+        let doomed = system
+            .admin_create(
+                "user::gen".to_owned(),
+                "Use alpha project stable Rust conventions.".to_owned(),
+                MemoryType::Fact,
+            )
+            .await
+            .unwrap();
+        let mut outgoing = request("alpha project Rust");
+        let captured = system
+            .process_request(
+                &mut outgoing,
+                "alpha project Rust",
+                128_000,
+                100,
+                enabled_effective(),
+                &key_identity("gen"),
+                MemoryMode::Configured,
+            )
+            .await
+            .unwrap()
+            .expect("namespace");
+        assert_eq!(captured.generations.user, 0);
+
+        // An admin delete lands while the request is in flight.
+        assert!(system.admin_delete(doomed.id).await.unwrap());
+        let counts = system
+            .extract_explicit_response(
+                &[ExtractionMessage::caller(
+                    ExtractionRole::User,
+                    "I prefer tabs for every Rust file.",
+                )],
+                0,
+                &captured.namespace,
+                captured.generations,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.stored, 0);
+        assert_eq!(counts.stale_skipped, 1);
+        assert_eq!(system.store.namespace_count("user::gen").unwrap(), 0);
+
+        // The next request captures the new generation and writes again.
+        let mut next = request("alpha project Rust");
+        let fresh = system
+            .process_request(
+                &mut next,
+                "alpha project Rust",
+                128_000,
+                100,
+                enabled_effective(),
+                &key_identity("gen"),
+                MemoryMode::Configured,
+            )
+            .await
+            .unwrap()
+            .expect("namespace");
+        assert_eq!(fresh.generations.user, 1);
+        let counts = system
+            .extract_explicit_response(
+                &[ExtractionMessage::caller(
+                    ExtractionRole::User,
+                    "I prefer tabs for every Rust file.",
+                )],
+                0,
+                &fresh.namespace,
+                fresh.generations,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.stored, 1);
     }
 
     #[tokio::test]
@@ -2906,21 +3021,80 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
         let result = system
             .process_response(
                 &[ExtractionMessage::caller(ExtractionRole::User, "question")],
+                0,
                 "answer",
                 &ResolvedNamespace::resolve(Some("adapter"), &ContextType::User),
+                NamespaceGenerations::default(),
                 None,
             )
             .await
             .unwrap();
-        let handle = match result.automatic_extraction {
-            AsyncExtractionSchedule::Spawned(handle) => handle,
-            AsyncExtractionSchedule::NotScheduled(reason) => panic!("not spawned: {reason:?}"),
-        };
-        assert!(matches!(
-            handle.await.unwrap(),
-            AsyncExtractionOutcome::Completed(_)
-        ));
+        assert_eq!(result.automatic_extraction, EnqueueOutcome::Queued);
+        system.extractor.wait_for_idle().await;
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(system
+            .metrics
+            .gather()
+            .contains("obey_memory_extraction_jobs_total{outcome=\"completed\"} 1\n"));
+    }
+
+    /// Reload resizes the queue: the next jobs use the new capacity.
+    #[tokio::test]
+    async fn reload_resizes_the_extraction_queue() {
+        let provider = Arc::new(PausableExtractionProvider::default());
+        let mut config = MemoryConfig {
+            enabled: true,
+            database_path: ":memory:".to_owned(),
+            auto_extract_enabled: true,
+            auto_extract_provider: "provider".to_owned(),
+            auto_extract_model: "model".to_owned(),
+            auto_extract_min_turns: 1,
+            auto_extract_queue_capacity: 8,
+            ..MemoryConfig::default()
+        };
+        let system = MemorySystem::new(config.clone(), None, Some(provider.clone()))
+            .await
+            .unwrap();
+        let guard = provider.hold().await;
+        let enqueue = |index: usize| {
+            let system = &system;
+            async move {
+                system
+                    .schedule_automatic_extraction(
+                        &[ExtractionMessage::caller(
+                            ExtractionRole::User,
+                            format!("question number {index}"),
+                        )],
+                        0,
+                        "answer",
+                        &ResolvedNamespace::resolve(Some(&format!("caller{index}")), &ContextType::User),
+                        NamespaceGenerations::default(),
+                        None,
+                    )
+                    .await
+            }
+        };
+        // One job runs (parked in the provider); the next 8 fill the queue.
+        assert_eq!(enqueue(0).await, EnqueueOutcome::Queued);
+        wait_for_calls(&provider, 1).await;
+        for index in 1..=8 {
+            assert_eq!(enqueue(index).await, EnqueueOutcome::Queued, "job {index}");
+        }
+        assert_eq!(enqueue(9).await, EnqueueOutcome::Full);
+
+        config.auto_extract_queue_capacity = 2;
+        system.reload(config).await.unwrap();
+        // The 8 queued jobs still count against the new capacity of 2.
+        assert_eq!(enqueue(10).await, EnqueueOutcome::Full);
+        drop(guard);
+        system.extractor.wait_for_idle().await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 9);
+        assert_eq!(enqueue(11).await, EnqueueOutcome::Queued);
+        system.extractor.wait_for_idle().await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 10);
+        let metrics = system.metrics.gather();
+        assert!(metrics.contains("obey_memory_extraction_jobs_total{outcome=\"queue_full\"} 2\n"), "{metrics}");
+        assert!(metrics.contains("obey_memory_extraction_queue_depth 0\n"), "{metrics}");
     }
 
     fn sample_entry() -> MemoryEntry {
@@ -3222,6 +3396,54 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
             }]
         );
         assert!(system.store.get_entry_by_id(second.id).unwrap().is_some());
+        assert_eq!(system.store.namespace_count("user::evict").unwrap(), 1);
+    }
+
+    struct RecordingPublisher(Mutex<Vec<(String, u64)>>);
+
+    impl EvictionEventPublisher for RecordingPublisher {
+        fn publish_eviction(&self, namespace: &str, count: u64) {
+            self.0.lock().unwrap().push((namespace.to_owned(), count));
+        }
+    }
+
+    /// Capacity evictions caused by extraction writes reach the dashboard
+    /// publisher like admin-create and decay evictions.
+    #[tokio::test]
+    async fn extraction_capacity_evictions_reach_the_eviction_publisher() {
+        let system = system(MemoryConfig {
+            enabled: true,
+            database_path: ":memory:".to_owned(),
+            max_memories_per_namespace: 1,
+            ..Default::default()
+        })
+        .await;
+        let publisher = Arc::new(RecordingPublisher(Mutex::new(Vec::new())));
+        system.set_eviction_publisher(publisher.clone()).unwrap();
+        let namespace = ResolvedNamespace {
+            user_scope: "user::evict".to_owned(),
+            context_scope: None,
+        };
+        for text in [
+            "Remember this the first capacity fact.",
+            "Remember this the second capacity fact.",
+        ] {
+            let counts = system
+                .extract_explicit_response(
+                    &[ExtractionMessage::caller(ExtractionRole::User, text)],
+                    0,
+                    &namespace,
+                    NamespaceGenerations::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(counts.stored, 1);
+        }
+        assert_eq!(
+            *publisher.0.lock().unwrap(),
+            vec![("user::evict".to_owned(), 1)]
+        );
         assert_eq!(system.store.namespace_count("user::evict").unwrap(), 1);
     }
 }

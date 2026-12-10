@@ -2329,6 +2329,10 @@ pub async fn set_web_search_test_backend(
         if !write_scope.extraction_allowed {
             return;
         }
+        // Without captured generations a write could undo an admin change.
+        let Some(generations) = write_scope.generations else {
+            return;
+        };
         let Some(handle) = &self.memory_system else {
             return;
         };
@@ -2340,6 +2344,18 @@ pub async fn set_web_search_test_backend(
             return;
         }
 
+        // Only user messages of the current turn are candidates (TASK §3.5).
+        // The boundary is re-derived from this request too: memory injection
+        // inserts a system message before it, so the handler's index can be
+        // one short; the later of the two never admits history. Injected
+        // and other system messages are not user messages.
+        let turn_start = write_scope.new_turn_start.max(
+            before_request
+                .messages
+                .iter()
+                .rposition(|message| message.role == "assistant")
+                .map_or(0, |index| index + 1),
+        );
         let counter = crate::compression::token_counter::TokenCounter::new();
         let before_tokens = counter.count_per_message(before_request);
         let before_owned = before_request
@@ -2347,11 +2363,16 @@ pub async fn set_web_search_test_backend(
             .iter()
             .enumerate()
             .zip(&before_tokens)
+            .skip(turn_start)
+            .filter(|((_, message), _)| message.role == "user")
             .map(|((index, message), tokens)| {
                 let content = message.content_as_text();
                 (index.to_string(), content, *tokens as u32)
             })
             .collect::<Vec<_>>();
+        if before_owned.is_empty() {
+            return;
+        }
         let after_tokens = counter.count_per_message(after_request);
         let after_owned = after_request
             .messages
@@ -2417,7 +2438,13 @@ pub async fn set_web_search_test_backend(
         };
         tokio::spawn(async move {
             if let Err(error) = extractor
-                .persist_compression_candidates(candidates, &namespace, source_request_id, policy)
+                .persist_compression_candidates(
+                    candidates,
+                    &namespace,
+                    generations,
+                    source_request_id,
+                    policy,
+                )
                 .await
             {
                 warn!(error = %error, "Failed to persist memory compression candidates");
@@ -17309,8 +17336,19 @@ updates: Default::default(),
             },
             extraction_allowed,
             new_turn_start: 0,
-            generations: None,
+            generations: Some(crate::memory::NamespaceGenerations {
+                user: 0,
+                context: Some(0),
+            }),
         })
+    }
+
+    fn hook_message(role: &str, content: &str) -> Message {
+        Message {
+            role: role.to_string(),
+            content: serde_json::json!(content),
+            extra: serde_json::Map::new(),
+        }
     }
 
     async fn wait_for_memory_entries(memory: &MemorySystem) -> Vec<crate::memory::MemoryEntry> {
@@ -17402,6 +17440,94 @@ updates: Default::default(),
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(fixture.memory.store.export_all().unwrap().is_empty());
         assert_eq!(current_memory_write_scope(), None);
+    }
+
+    /// F3.7: a compressed message before the last assistant message is
+    /// history and is never persisted; the same text in the current turn is.
+    #[tokio::test]
+    async fn memory_hook_persists_only_current_turn_user_messages() {
+        let fixture = memory_hook_fixture().await;
+        let decision = fixture.before.messages[0].content_as_text();
+        let mut before = fixture.before.clone();
+        before.messages = vec![
+            hook_message("user", &decision),
+            hook_message("assistant", "Understood."),
+            hook_message("user", "Thanks, continue with the next step please."),
+        ];
+        let mut after = before.clone();
+        after.messages[0] = hook_message("user", "ok");
+        // The handler reports the boundary of the pre-injection messages.
+        let mut scope = memory_write_scope(true);
+        scope.as_mut().unwrap().new_turn_start = 2;
+        scope_memory_write(
+            scope,
+            fixture.router.run_memory_compression_hook(&before, &after, "history"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fixture.memory.store.export_all().unwrap().is_empty());
+
+        // An injected system message shifts indices; the request's own
+        // boundary still excludes the history.
+        let mut injected = before.clone();
+        injected.messages.insert(0, hook_message("system", "[Recalled memories]"));
+        let mut injected_after = injected.clone();
+        injected_after.messages[1] = hook_message("user", "ok");
+        scope_memory_write(
+            memory_write_scope(true),
+            fixture
+                .router
+                .run_memory_compression_hook(&injected, &injected_after, "injected"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fixture.memory.store.export_all().unwrap().is_empty());
+
+        // Control: the decision as the current turn's message is stored.
+        let mut current = before.clone();
+        current.messages[2] = hook_message("user", &decision);
+        let mut current_after = current.clone();
+        current_after.messages[2] = hook_message("user", "ok");
+        let mut scope = memory_write_scope(true);
+        scope.as_mut().unwrap().new_turn_start = 2;
+        scope_memory_write(
+            scope,
+            fixture
+                .router
+                .run_memory_compression_hook(&current, &current_after, "current"),
+        )
+        .await;
+        wait_for_memory_entries(&fixture.memory).await;
+    }
+
+    /// Without captured generations, or once a namespace changed after
+    /// they were captured, the heuristic stores nothing.
+    #[tokio::test]
+    async fn memory_hook_skips_without_or_with_stale_generations() {
+        let fixture = memory_hook_fixture().await;
+        let mut scope = memory_write_scope(true);
+        scope.as_mut().unwrap().generations = None;
+        scope_memory_write(
+            scope,
+            fixture
+                .router
+                .run_memory_compression_hook(&fixture.before, &fixture.after, "no-generations"),
+        )
+        .await;
+
+        // A namespace clear after capture bumps both scopes' generations.
+        for namespace in ["user::vk-a", "user::vk-a::project::0123456789abcdef"] {
+            fixture.memory.store.delete_namespace(namespace).unwrap();
+        }
+        scope_memory_write(
+            memory_write_scope(true),
+            fixture
+                .router
+                .run_memory_compression_hook(&fixture.before, &fixture.after, "stale"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fixture.memory.store.export_all().unwrap().is_empty());
     }
 
     /// Search tools are injected for client requests and never inside the

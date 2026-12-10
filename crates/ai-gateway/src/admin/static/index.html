@@ -2679,7 +2679,13 @@ body.sec-banner-active{padding-top:3.2rem}
     </fieldset>
 
     <fieldset><legend>Automatic Extraction</legend>
+      <p class="hint" style="margin-bottom:.75rem">After each answered turn, sends the new user message(s), the reply and the previous assistant message (as context only) through the router. Earlier history is never re-extracted.</p>
       <div class="form-check" style="margin-bottom:1rem"><input type="checkbox" id="mem-auto-extract"><label for="mem-auto-extract">Enable Auto-Extract</label></div>
+      <div class="form-group">
+        <label for="mem-extract-model-group">Extraction Model Group</label>
+        <select id="mem-extract-model-group" aria-describedby="mem-extract-model-group-hint"><option value="">-- none: use provider/model below --</option></select>
+        <div class="hint" id="mem-extract-model-group-hint">When set, extraction requests route through this group like normal requests (failover, rate limits); provider/model below are ignored</div>
+      </div>
       <div class="form-row">
         <div class="form-group">
           <label for="mem-extract-provider">Extraction Provider</label>
@@ -2699,6 +2705,18 @@ body.sec-banner-active{padding-top:3.2rem}
 <label for="mem-extract-timeout">Extraction Timeout (seconds)</label>
 <input type="number" id="mem-extract-timeout" value="30" min="1" max="600" style="max-width:200px">
 <div class="hint">Wall-clock ceiling for one automatic extraction provider call (1–600)</div>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label for="mem-extract-queue-capacity">Extraction Queue Capacity</label>
+<input type="number" id="mem-extract-queue-capacity" value="64" min="1" max="1024" style="max-width:200px" aria-describedby="mem-extract-queue-capacity-hint">
+<div class="hint" id="mem-extract-queue-capacity-hint">Jobs that may wait for a worker (1–1024); further jobs are dropped and counted in obey_memory_extraction_jobs_total</div>
+</div>
+<div class="form-group">
+<label for="mem-extract-max-concurrent">Max Concurrent Extractions</label>
+<input type="number" id="mem-extract-max-concurrent" value="1" min="1" max="8" style="max-width:200px" aria-describedby="mem-extract-max-concurrent-hint">
+<div class="hint" id="mem-extract-max-concurrent-hint">Extraction provider calls running at once (1–8)</div>
+</div>
 </div>
 </fieldset>
 
@@ -8772,6 +8790,12 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
     }
     document.getElementById('mem-extract-min-turns').value = memValue(mem.auto_extract_min_turns, 4);
 document.getElementById('mem-extract-timeout').value = memValue(mem.auto_extract_timeout_seconds, 30);
+document.getElementById('mem-extract-queue-capacity').value = memValue(mem.auto_extract_queue_capacity, 64);
+document.getElementById('mem-extract-max-concurrent').value = memValue(mem.auto_extract_max_concurrent, 1);
+var extractGroup = mem.auto_extract_model_group || '';
+var extractGroupNames = Array.prototype.map.call(document.querySelectorAll('#groups-list .grp-name'), function(i){return i.value.trim();}).filter(Boolean);
+if (extractGroup && extractGroupNames.indexOf(extractGroup) === -1) extractGroupNames.push(extractGroup);
+setSelectOptions(document.getElementById('mem-extract-model-group'), '-- none: use provider/model below --', extractGroupNames, extractGroup);
 document.getElementById('mem-consolidation-enabled').checked = !!mem.consolidation_enabled;
 document.getElementById('mem-consolidation-max-concurrent').value = mem.consolidation_max_concurrent_batches != null ? mem.consolidation_max_concurrent_batches : 2;
 document.getElementById('mem-consolidation-provider').value = mem.consolidation_provider || '';
@@ -8819,6 +8843,9 @@ document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retriev
     mem.auto_extract_model = document.getElementById('mem-extract-model').value.trim();
     mem.auto_extract_min_turns = memInt('mem-extract-min-turns', 4);
     mem.auto_extract_timeout_seconds = memInt('mem-extract-timeout', 30);
+    mem.auto_extract_model_group = document.getElementById('mem-extract-model-group').value.trim();
+    mem.auto_extract_queue_capacity = memInt('mem-extract-queue-capacity', 64);
+    mem.auto_extract_max_concurrent = memInt('mem-extract-max-concurrent', 1);
     mem.consolidation_enabled = document.getElementById('mem-consolidation-enabled').checked;
     mem.consolidation_provider = document.getElementById('mem-consolidation-provider').value.trim();
     mem.consolidation_model = document.getElementById('mem-consolidation-model').value.trim();

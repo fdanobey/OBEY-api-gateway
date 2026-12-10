@@ -531,6 +531,15 @@ impl Config {
                 });
             }
 
+            let extract_group = memory.auto_extract_model_group.trim();
+            if !extract_group.is_empty() && !configured_model_group_names.contains(extract_group) {
+                errors.push(ValidationError::InvalidValue {
+                    field: "memory.auto_extract_model_group".to_string(),
+                    value: memory.auto_extract_model_group.clone(),
+                    expected: "the exact name of a configured model group".to_string(),
+                });
+            }
+
             if let Some(qdrant) = &memory.qdrant {
                 let embedding_provider = qdrant.embedding_provider.trim();
                 if !embedding_provider.is_empty()
@@ -3257,6 +3266,35 @@ model_groups:
         config.memory = Some(crate::memory::MemoryConfig {
             consolidation_enabled: true,
             consolidation_model_group: "test-group".to_string(),
+            ..Default::default()
+        });
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn memory_auto_extract_model_group_must_name_a_configured_group() {
+        let mut config = minimal_valid_config();
+        config.memory = Some(crate::memory::MemoryConfig {
+            auto_extract_enabled: true,
+            auto_extract_model_group: "missing-group".to_string(),
+            ..Default::default()
+        });
+        let errors = config.validate().unwrap_err();
+        assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, value, .. }
+                if field == "memory.auto_extract_model_group" && value == "missing-group"
+        )));
+        // A group replaces the provider/model pair: neither is required.
+        assert!(!errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+                if field == "memory.auto_extract_provider" || field == "memory.auto_extract_model"
+        )), "{errors:?}");
+
+        config.memory = Some(crate::memory::MemoryConfig {
+            auto_extract_enabled: true,
+            auto_extract_model_group: "test-group".to_string(),
             ..Default::default()
         });
         config.validate().unwrap();

@@ -1,5 +1,10 @@
 //! Persistent-memory remediation integration tests.
 //!
+//! FEAT-005 (TASK §3.5, §3.7; findings F3, F6): only the current turn is
+//! extracted, so deleted, edited and merged memories are not recreated by
+//! later turns; automatic extraction goes through the router and a bounded
+//! queue, and its failures never change the client response.
+//!
 //! FEAT-004 (TASK §3.6; findings F4, F12): two virtual keys never see each
 //! other's memories in upstream request bodies, anonymous callers get no
 //! memory unless `memory.anonymous_access: shared`, and
@@ -44,11 +49,11 @@ use ai_gateway::guardrail::config::{
 };
 use ai_gateway::config::EnforcementMode;
 use ai_gateway::memory::{
-    explicit_project_context, AdminCreateError, AnonymousMemoryAccess, AsyncExtractionOutcome,
-    AsyncExtractionSchedule, ContextType, ExtractionMessage, ExtractionPolicy, ExtractionRole,
-    MemoryConfig, MemoryEntry, MemoryError, MemoryExtractionProvider,
-    MemoryExtractionProviderError, MemoryExtractionProviderRequest, MemoryQdrantConfig,
-    MemorySystem, MemoryType, MemoryVectorTier, PiiProviderFailureMode, ResolvedNamespace,
+    explicit_project_context, AdminCreateError, AnonymousMemoryAccess, ContextType,
+    EnqueueOutcome, ExtractionMessage, ExtractionPolicy, ExtractionRole, MemoryConfig,
+    MemoryEntry, MemoryError, MemoryExtractionProvider, MemoryExtractionProviderError,
+    MemoryExtractionProviderRequest, MemoryQdrantConfig, MemorySystem, MemoryType,
+    MemoryVectorTier, NamespaceGenerations, PiiProviderFailureMode, ResolvedNamespace,
     StructuredMemoryCandidate, VectorMatch,
 };
 use ai_gateway::virtual_keys::models::{CreateKeyParams, CreateKeyResponse};
@@ -1140,7 +1145,9 @@ async fn explicit_trigger_path_rejects_sensitive_content_everywhere() {
                 ExtractionRole::User,
                 sensitive_text("explicitmarker"),
             )],
+            0,
             &WritePathFixture::namespace(),
+            NamespaceGenerations::default(),
             None,
         )
         .await
@@ -1158,26 +1165,27 @@ async fn automatic_extraction_path_rejects_sensitive_content_everywhere() {
         content: sensitive_text("automaticmarker"),
         memory_type: MemoryType::Fact,
     }];
-    let schedule = fixture
+    let outcome = fixture
         .system
         .schedule_automatic_extraction(
             &[ExtractionMessage::caller(
                 ExtractionRole::User,
                 "What is the release plan for this week?",
             )],
+            0,
             "The release ships on Tuesday.",
             &WritePathFixture::namespace(),
+            NamespaceGenerations::default(),
             None,
         )
         .await;
-    let AsyncExtractionSchedule::Spawned(handle) = schedule else {
-        panic!("automatic extraction must be scheduled");
-    };
-    let AsyncExtractionOutcome::Completed(counts) = handle.await.unwrap() else {
-        panic!("automatic extraction must complete");
-    };
-    assert_eq!(counts.sensitive_rejected, 1);
-    assert_eq!(counts.stored, 0);
+    assert_eq!(outcome, EnqueueOutcome::Queued, "automatic extraction must be queued");
+    wait_for_extraction_jobs(&fixture.system, "completed", 1).await;
+    let metrics = fixture.system.metrics.gather();
+    assert!(
+        metrics.contains("obey_memory_stores_total{extraction_method=\"async_llm\"} 0\n"),
+        "{metrics}"
+    );
     fixture.assert_untouched("automaticmarker", &[]).await;
     fixture.assert_rejection_logged();
 }
@@ -1194,6 +1202,7 @@ async fn compression_heuristic_path_rejects_sensitive_content_everywhere() {
                 memory_type: MemoryType::Decision,
             }],
             &WritePathFixture::namespace(),
+            NamespaceGenerations::default(),
             None,
             ExtractionPolicy::default(),
         )
@@ -1607,4 +1616,320 @@ async fn project_header_separates_projects_of_one_key() {
             namespace.namespace
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-005: new-turn extraction, stale-write protection, routed bounded
+// queue (TASK §3.5, §3.7; findings F3, F6)
+// ---------------------------------------------------------------------------
+
+const TRIGGER_TURN: &str = "Remember this: the release train ships on Tuesday evenings.";
+
+/// Sends one `budget-group` turn with the whole conversation `messages`
+/// and returns the client response body.
+async fn conversation_turn(fixture: &Fixture, headers: &[(&str, &str)], messages: Value) -> Value {
+    let mut builder =
+        Request::post("/v1/chat/completions").header("content-type", "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder
+        .body(Body::from(
+            json!({"model": "budget-group", "messages": messages}).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = send(&fixture.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// Turn 2 of the conversation whose turn 1 was [`TRIGGER_TURN`].
+fn second_turn() -> Value {
+    json!([
+        {"role": "user", "content": TRIGGER_TURN},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "What should we prepare before the next release?"}
+    ])
+}
+
+/// A keyed gateway after turn 1 stored the trigger memory.
+async fn keyed_gateway_with_trigger_memory() -> (MockServer, Fixture, String, MemoryEntry) {
+    let upstream = chat_upstream().await;
+    let fixture = isolation_gateway(
+        &upstream,
+        EnforcementMode::Required,
+        AnonymousMemoryAccess::Disabled,
+    )
+    .await;
+    let auth = bearer(&create_key(&fixture).await);
+    conversation_turn(
+        &fixture,
+        &[("authorization", &auth)],
+        json!([{"role": "user", "content": TRIGGER_TURN}]),
+    )
+    .await;
+    let entries = live_memory(&fixture).await.store.export_all().unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].content, TRIGGER_TURN);
+    let entry = entries.into_iter().next().unwrap();
+    (upstream, fixture, auth, entry)
+}
+
+fn extraction_metric(system: &MemorySystem, prefix: &str) -> u64 {
+    system
+        .metrics
+        .gather()
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("metric {prefix} missing"))
+}
+
+fn job_total(system: &MemorySystem, outcome: &str) -> u64 {
+    extraction_metric(
+        system,
+        &format!("obey_memory_extraction_jobs_total{{outcome=\"{outcome}\"}} "),
+    )
+}
+
+/// Polls the memory metrics until `outcome` reached `expected` jobs.
+async fn wait_for_extraction_jobs(system: &MemorySystem, outcome: &str, expected: u64) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while job_total(system, outcome) < expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{outcome} never reached {expected}: {}",
+            system.metrics.gather()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn deleted_trigger_memory_is_not_recreated_by_the_next_turn() {
+    let (_upstream, fixture, auth, entry) = keyed_gateway_with_trigger_memory().await;
+    let memory = live_memory(&fixture).await;
+    assert!(memory.admin_delete(entry.id).await.unwrap());
+
+    conversation_turn(&fixture, &[("authorization", &auth)], second_turn()).await;
+
+    assert!(memory.store.export_all().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn read_only_trigger_turn_is_not_stored_by_the_next_writable_turn() {
+    let upstream = chat_upstream().await;
+    let fixture = isolation_gateway(
+        &upstream,
+        EnforcementMode::Required,
+        AnonymousMemoryAccess::Disabled,
+    )
+    .await;
+    let auth = bearer(&create_key(&fixture).await);
+    conversation_turn(
+        &fixture,
+        &[("authorization", &auth), ("x-obey-memory-mode", "read-only")],
+        json!([{"role": "user", "content": TRIGGER_TURN}]),
+    )
+    .await;
+    let memory = live_memory(&fixture).await;
+    assert!(memory.store.export_all().unwrap().is_empty());
+
+    conversation_turn(&fixture, &[("authorization", &auth)], second_turn()).await;
+
+    assert!(memory.store.export_all().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn edited_memory_is_not_restored_by_the_next_turn() {
+    let (_upstream, fixture, auth, entry) = keyed_gateway_with_trigger_memory().await;
+    let memory = live_memory(&fixture).await;
+    let edited = "The release train ships on Thursday mornings now.";
+    memory
+        .admin_edit(entry.id, edited, "fact")
+        .await
+        .unwrap()
+        .expect("entry exists");
+
+    conversation_turn(&fixture, &[("authorization", &auth)], second_turn()).await;
+
+    let entries = memory.store.export_all().unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].id, entry.id);
+    assert_eq!(entries[0].content, edited);
+}
+
+#[tokio::test]
+async fn merged_sources_stay_superseded_after_the_next_turn() {
+    let (_upstream, fixture, auth, entry) = keyed_gateway_with_trigger_memory().await;
+    let memory = live_memory(&fixture).await;
+    let other = memory
+        .admin_create(
+            entry.namespace.clone(),
+            "The release train also ships on Friday mornings.".to_owned(),
+            MemoryType::Fact,
+        )
+        .await
+        .unwrap();
+    let merged = memory
+        .store
+        .create_merged_entry_with_supersession(
+            &entry.namespace,
+            "The release train ships on Tuesday evenings and Friday mornings.",
+            MemoryType::Fact,
+            &[entry.id, other.id],
+        )
+        .unwrap();
+
+    conversation_turn(&fixture, &[("authorization", &auth)], second_turn()).await;
+
+    let listed = memory
+        .store
+        .list_entries_with_superseded(&entry.namespace, 10, 0, true)
+        .unwrap()
+        .entries;
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    for source in [entry.id, other.id] {
+        let row = listed.iter().find(|row| row.id == source).unwrap();
+        assert_eq!(row.superseded_by, Some(merged.id));
+    }
+    let active = memory
+        .store
+        .list_entries(&entry.namespace, 10, 0)
+        .unwrap()
+        .entries;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, merged.id);
+}
+
+/// Running memory with automatic extraction through `budget-group` for
+/// anonymous callers (shared opt-in); extraction calls reach `upstream` like
+/// client calls and are told apart by the extraction system prompt.
+async fn extraction_gateway(upstream: &MockServer, queue_capacity: u32) -> Fixture {
+    let upstream_uri = upstream.uri();
+    gateway_with(
+        move |dir| {
+            Some(MemoryConfig {
+                anonymous_access: AnonymousMemoryAccess::Shared,
+                auto_extract_enabled: true,
+                auto_extract_model_group: "budget-group".to_owned(),
+                auto_extract_min_turns: 1,
+                auto_extract_queue_capacity: queue_capacity,
+                ..running_memory(dir)
+            })
+        },
+        move |config| {
+            config.providers[0].base_url = Some(upstream_uri);
+            config.exact_cache.enabled = false;
+            config.retry.max_retries_per_provider = 0;
+            config.retry.backoff_sequence_seconds = vec![0];
+        },
+    )
+    .await
+}
+
+fn extraction_requests() -> wiremock::MockBuilder {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_string_contains("memory extraction assistant"))
+}
+
+async fn extraction_calls(upstream: &MockServer) -> usize {
+    upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            String::from_utf8_lossy(&request.body).contains("memory extraction assistant")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn extraction_provider_failure_leaves_the_client_response_unchanged() {
+    let upstream = chat_upstream().await;
+    extraction_requests()
+        .respond_with(ResponseTemplate::new(500).set_body_string("extractor down"))
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    let fixture = extraction_gateway(&upstream, 64).await;
+
+    let body = conversation_turn(
+        &fixture,
+        &[],
+        json!([{"role": "user", "content": "We deploy the reporting service on Mondays."}]),
+    )
+    .await;
+
+    assert_eq!(body["choices"][0]["message"]["content"], "Noted.", "{body}");
+    let memory = live_memory(&fixture).await;
+    wait_for_extraction_jobs(&memory, "provider_failed", 1).await;
+    assert_eq!(job_total(&memory, "queued"), 1);
+    assert_eq!(job_total(&memory, "completed"), 0);
+    // No automatic retry: one upstream extraction call.
+    assert_eq!(extraction_calls(&upstream).await, 1);
+    assert_eq!(memory.store.stats().unwrap().total_count, 0);
+}
+
+#[tokio::test]
+async fn request_flood_keeps_the_extraction_queue_bounded_and_counts_drops() {
+    const CAPACITY: u32 = 3;
+    const REQUESTS: u64 = 500;
+    let upstream = chat_upstream().await;
+    extraction_requests()
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "id": "chatcmpl-extract",
+                    "object": "chat.completion",
+                    "created": 1_700_000_000_i64,
+                    "model": "gpt-4.1-nano",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "[]"},
+                        "finish_reason": "stop"
+                    }]
+                }))
+                .set_delay(std::time::Duration::from_secs(5)),
+        )
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    let fixture = extraction_gateway(&upstream, CAPACITY).await;
+    let memory = live_memory(&fixture).await;
+    let depth_prefix = "obey_memory_extraction_queue_depth ";
+
+    let mut max_depth = 0;
+    for index in 0..REQUESTS {
+        conversation_turn(
+            &fixture,
+            &[],
+            json!([{"role": "user", "content": format!("Flood question number {index} about the build")}]),
+        )
+        .await;
+        max_depth = max_depth.max(extraction_metric(&memory, depth_prefix));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    assert!(max_depth <= u64::from(CAPACITY), "queue depth reached {max_depth}");
+    let queued = job_total(&memory, "queued");
+    let full = job_total(&memory, "queue_full");
+    // Every delivered turn produced exactly one enqueue result.
+    assert_eq!(
+        queued + full + job_total(&memory, "namespace_limit") + job_total(&memory, "duplicate"),
+        REQUESTS
+    );
+    assert!(full > 0, "no drops were counted");
+    // Accepted jobs are waiting (at most CAPACITY), running (one worker)
+    // or already sent upstream.
+    let started = extraction_calls(&upstream).await as u64;
+    assert!(
+        queued <= u64::from(CAPACITY) + 1 + started,
+        "queued {queued}, upstream calls {started}"
+    );
+    println!(
+        "flood: {REQUESTS} turns, queued {queued}, queue_full {full}, max depth {max_depth}, upstream extraction calls {started}"
+    );
 }

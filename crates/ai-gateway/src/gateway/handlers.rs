@@ -35,7 +35,7 @@ use crate::logger::{CompressionLogMetadata, LogEntry};
 use crate::memory::{
     format_feedback_suffix, ContextType, EffectiveMemoryConfig, ExtractionCounts,
     ExtractionMessage, ExtractionRole, InjectionResult, MemoryIdentity, MemoryMode,
-    MemoryRequestResult, MemoryWriteScope, ResolvedNamespace,
+    MemoryRequestResult, MemoryWriteScope, NamespaceGenerations, ResolvedNamespace,
 };
 use crate::metrics::Metrics;
 use crate::models::openai::{Choice, Message, OpenAIRequest, OpenAIResponse, Usage};
@@ -816,11 +816,14 @@ fn write_request_log(
         // "template content and variable values SHALL NOT be stored").
         // `None` wins even when request-body logging is enabled;
         // attribution lives in the prompt_* columns. Memory consolidation
-        // rows drop the body too: it carries stored memory contents, which
-        // stay in memory.db only (the abandon row already logs `None`).
+        // and extraction rows drop the body too: it carries stored memory
+        // contents or conversation text sent for extraction, which stay out
+        // of logs.db (the abandon row already logs `None`).
         request_body: if context.prompt_id.is_some()
             || context.client_protocol
                 == Some(crate::active_requests::RequestOrigin::MemoryConsolidation.log_protocol())
+            || context.client_protocol
+                == Some(crate::active_requests::RequestOrigin::MemoryExtraction.log_protocol())
         {
             None
         } else {
@@ -1456,6 +1459,12 @@ struct MemoryRequestContext {
     effective: EffectiveMemoryConfig,
     injection: InjectionResult,
     extraction_messages: Vec<ExtractionMessage>,
+    /// First message of the current turn in `extraction_messages` (after
+    /// the last assistant message); earlier messages are never extracted.
+    new_turn_start: usize,
+    /// Namespace generations captured before routing; extraction writes of
+    /// this request are skipped once they moved.
+    generations: NamespaceGenerations,
     /// Per-request override from `X-Obey-Memory-Mode`. `Off` requests
     /// never reach this point (preprocess returns `None`); `ReadOnly`
     /// keeps injection but must skip the extraction paths downstream.
@@ -1463,14 +1472,15 @@ struct MemoryRequestContext {
 }
 
 /// Write scope for memory writes made during routing (the router's
-/// compression heuristic): the request's namespace, or `None` when the
-/// request has no memory context (no write happens).
+/// compression heuristic): the request's namespace, current-turn boundary
+/// and generations, or `None` when the request has no memory context (no
+/// write happens).
 fn memory_write_scope(context: Option<&MemoryRequestContext>) -> Option<MemoryWriteScope> {
     context.map(|context| MemoryWriteScope {
         namespace: context.namespace.clone(),
         extraction_allowed: context.mode.extraction_allowed(),
-        new_turn_start: 0,
-        generations: None,
+        new_turn_start: context.new_turn_start,
+        generations: Some(context.generations),
     })
 }
 
@@ -1591,6 +1601,7 @@ async fn preprocess_memory_request(
             ));
     }
 
+	let new_turn_start = crate::memory::new_turn_start(&extraction_messages);
 	Some(MemoryRequestContext {
 		system,
 		context: result.context,
@@ -1598,6 +1609,8 @@ async fn preprocess_memory_request(
 		effective,
 		injection: result.injection,
 		extraction_messages,
+		new_turn_start,
+		generations: result.generations,
 		mode,
 	})
 }
@@ -1683,7 +1696,13 @@ async fn finalize_memory_response(
         .unwrap_or_default();
     let extraction = match memory
         .system
-        .extract_explicit_response(&memory.extraction_messages, &memory.namespace, request_id)
+        .extract_explicit_response(
+            &memory.extraction_messages,
+            memory.new_turn_start,
+            &memory.namespace,
+            memory.generations,
+            request_id,
+        )
         .await
     {
         Ok(extraction) => extraction,
@@ -1709,8 +1728,10 @@ async fn finalize_memory_response(
         .system
         .schedule_automatic_extraction(
             &memory.extraction_messages,
+            memory.new_turn_start,
             &response_content,
             &memory.namespace,
+            memory.generations,
             request_id,
         )
         .await;
@@ -1754,11 +1775,19 @@ fn spawn_streaming_memory_extraction(
     }
     let system = memory.system.clone();
     let extraction_messages = memory.extraction_messages.clone();
+    let new_turn_start = memory.new_turn_start;
+    let generations = memory.generations;
     let namespace = memory.namespace.clone();
     let memory_events = state.memory_events.clone();
     tokio::spawn(async move {
         match system
-            .extract_explicit_response(&extraction_messages, &namespace, request_id)
+            .extract_explicit_response(
+                &extraction_messages,
+                new_turn_start,
+                &namespace,
+                generations,
+                request_id,
+            )
             .await
         {
             Ok(extraction) => {
@@ -1777,14 +1806,16 @@ fn spawn_streaming_memory_extraction(
                 tracing::warn!(error = %error, "Streaming memory explicit extraction failed");
             }
         }
-        // Schedule automatic (LLM) extraction using the assembled response as
-        // the final assistant turn. `schedule_automatic_extraction` spawns its
-        // own bounded task; awaiting it here only queues the work.
+        // Queue automatic (LLM) extraction of this turn with the assembled
+        // response. The bounded queue never waits; awaiting here only
+        // enqueues the job.
         let _automatic = system
             .schedule_automatic_extraction(
                 &extraction_messages,
+                new_turn_start,
                 &response_content,
                 &namespace,
+                generations,
                 request_id,
             )
             .await;
@@ -3221,7 +3252,8 @@ fn build_active_request_info(
     }
 }
 
-/// Dispatch a gateway-internal chat request (memory consolidation) through
+/// Dispatch a gateway-internal chat request (memory consolidation or
+/// automatic memory extraction) through
 /// the router with the same lifecycle as a buffered client request: an
 /// in-flight registry entry tagged with `origin`, request metrics, the
 /// attempt ledger drained into `#attempt` rows, one outcome row with
@@ -3308,8 +3340,9 @@ pub(crate) async fn dispatch_internal_chat(
             Err(_) => {
                 tracing::warn!(
                     trace_id = %trace_id,
+                    origin = origin.log_protocol(),
                     timeout_seconds = deadline.as_secs(),
-                    "memory consolidation request exceeded the gateway deadline"
+                    "internal request exceeded the gateway deadline"
                 );
                 // The guard is deliberately left incomplete: its Drop writes
                 // the 504 `gateway_deadline` outcome row, exactly like an
@@ -5663,6 +5696,8 @@ let stream = async_stream::stream! {
 			RelayMemoryExtraction {
 				system: memory.system.clone(),
 				extraction_messages: memory.extraction_messages.clone(),
+				new_turn_start: memory.new_turn_start,
+				generations: memory.generations,
 				namespace: memory.namespace.clone(),
 				memory_events: state.memory_events.clone(),
 				request_id: uuid::Uuid::parse_str(&stream_trace_id).ok(),
@@ -9157,6 +9192,8 @@ struct XmlToolDetect {
 struct RelayMemoryExtraction {
     system: Arc<crate::memory::MemorySystem>,
     extraction_messages: Vec<ExtractionMessage>,
+    new_turn_start: usize,
+    generations: NamespaceGenerations,
     namespace: ResolvedNamespace,
     memory_events: Arc<crate::dashboard::MemoryEventHub>,
     request_id: Option<uuid::Uuid>,
@@ -9173,6 +9210,8 @@ impl RelayMemoryExtraction {
 		let RelayMemoryExtraction {
 			system,
 			extraction_messages,
+			new_turn_start,
+			generations,
 			namespace,
 			memory_events,
 			request_id,
@@ -9189,7 +9228,13 @@ impl RelayMemoryExtraction {
 		}
         tokio::spawn(async move {
             match system
-                .extract_explicit_response(&extraction_messages, &namespace, request_id)
+                .extract_explicit_response(
+                    &extraction_messages,
+                    new_turn_start,
+                    &namespace,
+                    generations,
+                    request_id,
+                )
                 .await
             {
                 Ok(extraction) => {
@@ -9211,8 +9256,10 @@ impl RelayMemoryExtraction {
             let _automatic = system
                 .schedule_automatic_extraction(
                     &extraction_messages,
+                    new_turn_start,
                     &response_content,
                     &namespace,
+                    generations,
                     request_id,
                 )
                 .await;

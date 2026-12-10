@@ -384,11 +384,11 @@ true,
 };
         let compression_events = Arc::new(crate::dashboard::CompressionEventHub::new());
         let memory_events = Arc::new(crate::dashboard::MemoryEventHub::new());
-        // Filled right after AppState exists: the routed consolidation
-        // adapter needs the router, which is built after the memory system.
+        // Filled right after AppState exists: the routed consolidation and
+        // extraction adapter needs the router, which is built after the
+        // memory system.
         let memory_dispatch_cell = Arc::new(std::sync::OnceLock::new());
         let memory_deps = MemoryRuntimeDeps {
-            config_arc: config_arc.clone(),
             memory_events: memory_events.clone(),
             dispatch: memory_dispatch_cell.clone(),
         };
@@ -1862,7 +1862,6 @@ async fn build_memory_vector_tier(
 
 /// Shared handles every memory runtime is wired to, at startup and on reload.
 pub(crate) struct MemoryRuntimeDeps {
-    pub(crate) config_arc: Arc<RwLock<Config>>,
     pub(crate) memory_events: Arc<crate::dashboard::MemoryEventHub>,
     pub(crate) dispatch: Arc<std::sync::OnceLock<memory_dispatch::InternalDispatchContext>>,
 }
@@ -1870,8 +1869,9 @@ pub(crate) struct MemoryRuntimeDeps {
 /// The single construction path for the memory runtime, used by
 /// `GatewayServer::new` and by hot reload when memory is enabled. Returns
 /// `Ok(None)` when memory is absent or disabled. The system always gets the
-/// routed extraction adapter (so `auto_extract` can be toggled by reload)
-/// and the dashboard eviction publisher.
+/// routed extraction adapter (so `auto_extract` can be toggled by reload;
+/// consolidation and extraction both go through the router) and the
+/// dashboard eviction publisher.
 pub(crate) async fn build_memory_runtime(
     config: &Config,
     deps: &MemoryRuntimeDeps,
@@ -1886,9 +1886,8 @@ pub(crate) async fn build_memory_runtime(
         crate::memory::MemoryError::Config(format!("memory.pii_provider: {message}"))
     })?;
     let vector_tier = build_memory_vector_tier(config).await;
-    let extraction_provider: Arc<dyn MemoryExtractionProvider> = Arc::new(
-        memory_dispatch::RoutedMemoryAdapter::new(deps.config_arc.clone(), deps.dispatch.clone()),
-    );
+    let extraction_provider: Arc<dyn MemoryExtractionProvider> =
+        Arc::new(memory_dispatch::RoutedMemoryAdapter::new(deps.dispatch.clone()));
     let system =
         MemorySystem::new_with_vector(memory_config, None, Some(extraction_provider), vector_tier)
             .await?;
@@ -2341,7 +2340,6 @@ async fn apply_checked_runtime_config_update(
     let enabled_memory = match (&current_memory_snapshot, requested_memory.as_ref()) {
         (None, Some(memory)) if memory.enabled => {
             let deps = MemoryRuntimeDeps {
-                config_arc: state.config.clone(),
                 memory_events: state.memory_events.clone(),
                 dispatch: Arc::new(std::sync::OnceLock::from(
                     memory_dispatch::InternalDispatchContext::from_state(state),
