@@ -5162,9 +5162,16 @@ provider_type in proptest::sample::select(vec![
 
     fn p3_arb_binding() -> impl Strategy<Value = P3Binding> {
         (0usize..3, 0usize..4, 0usize..P3_BINDING_REFS.len()).prop_map(|(kind, tidx, ridx)| {
+            // Targets are always valid for their kind (model groups t0..t3
+            // exist in the generated config; routes come from the known
+            // list) so target validation never fails here.
+            let target = match kind {
+                2 => KNOWN_GUARDRAIL_ROUTES[tidx].to_string(),
+                _ => format!("t{tidx}"),
+            };
             P3Binding {
                 kind,
-                target: format!("t{tidx}"),
+                target,
                 pipeline_ref: P3_BINDING_REFS[ridx].to_string(),
             }
         })
@@ -5224,7 +5231,16 @@ provider_type in proptest::sample::select(vec![
                 bindings: binding_cfg.clone(),
                 ..Default::default()
             };
-            let config = config_with_guardrails(guardrails);
+            let mut config = config_with_guardrails(guardrails);
+            // Virtual-key bindings require enforcement other than disabled,
+            // and model-group bindings require the group to exist.
+            config.virtual_keys.enforcement = crate::config::EnforcementMode::Optional;
+            let base_group = config.model_groups[0].clone();
+            for i in 0..4 {
+                let mut group = base_group.clone();
+                group.name = format!("t{i}");
+                config.model_groups.push(group);
+            }
 
             // --- Independently recompute expected validity + offending items. ---
             let declared: HashSet<&str> = P3_DECLARED_PROVIDERS.iter().copied().collect();
