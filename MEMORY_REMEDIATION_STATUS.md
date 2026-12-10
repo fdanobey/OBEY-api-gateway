@@ -30,6 +30,7 @@ Parent entries (F1–F25) roll up their children: a parent closes only when ever
 | 2026-12-10 | FEAT-004 (namespace isolation, project detection) | F4.1–F4.4, F12, F12.1–F12.7 Fixed and verified; F4.7 re-verified (Already correct); F4.5 In progress (admin form done, wiki → FEAT-010); F4 parent In progress (F4.5 wiki, F4.6 → FEAT-007, F4.8 → FEAT-010). |
 | 2026-12-10 | FEAT-005 (new-turn extraction, routing, bounded queue) | F3.1–F3.3, F3.5–F3.7, F6.1–F6.8, F13.3, F14.1, F14.8 Fixed and verified; F3 and F6 parents Implemented; verification incomplete until FEAT-010 documents the extraction semantics, routing and queue (D10/D12); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008, F14.6 → FEAT-006, F14.7 → FEAT-007). |
 | 2026-12-10 | FEAT-006 (retrieval bounds, relevance, aging, decay) | F9.1–F9.5, F10, F10.1–F10.4, F11.1–F11.4, F11.6, F14.6 Fixed and verified; F11.5 In progress (code comments done, wiki → FEAT-010); F9 and F11 parents Implemented; verification incomplete until FEAT-010 documents the query-limit precedence and the ranking/decay/capacity policies (D07/D12); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008, F14.7 → FEAT-007). |
+| 2026-12-10 | FEAT-007 (namespace-filtered, authenticated Qdrant, URL handling) | F7.1–F7.3, F7.5, F17, F17.1–F17.5, F23.1, F23.3, F2.7, F4.6, F14.7 Fixed and verified; F2 parent Fixed and verified; F7.4 Implemented; verification incomplete (live `#[ignore]` Qdrant test not run: no Qdrant, Docker daemon down); F7 parent Implemented; verification incomplete (F7.4); F23.2 and F23 parent Implemented; verification incomplete until the wiki documents endpoint/port behavior (D07, FEAT-010); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008). |
 
 ## Summary counts (Wave 1)
 
@@ -178,10 +179,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Memory tab rebuilds config from visible fields, dropping `custom_sensitive_patterns`, `default_prompts`, and resetting Qdrant threshold/timeout/query-chars.
 - Assessment: Confirmed. Children F2.1–F2.9.
 - Files/symbols: `admin/static/index.html` `collectMemory`, `populateMemory`, `mem-save-btn` handler, `collectConfig`; `admin/mod.rs` `update_config`, `get_config`.
-- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 coder · Status: In progress
+- Decision: §3.4 · Depends on: — · Assigned: FEAT-002 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F2 criteria.
-- Changes: FEAT-002 closed F2.1–F2.6, F2.8, F2.9 (see children). · Tests: see children. · Verification: see children. · Blockers: F2.7 (Qdrant credential preservation) is assigned to FEAT-007.
+- Changes: FEAT-002 closed F2.1–F2.6, F2.8, F2.9; FEAT-007 closed F2.7 (see children). · Tests: see children. · Verification: see children; every child is Fixed and verified. · Blockers: —
 
 ### F2.1 · High · Memory tab drops patterns and prompt overrides
 - Reported: Saving removes `custom_sensitive_patterns`, `default_prompts`.
@@ -241,10 +242,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Masked or omitted credentials must not be replaced with blanks.
 - Assessment: Provider keys already preserved by `normalize_config_for_storage`. Memory has no credential today; the new Qdrant API key (F17) must follow the Jev-classifier pattern.
 - Files/symbols: `admin/mod.rs` `normalize_config_for_storage`, `redact_config_for_response`.
-- Decision: §3.4 · Depends on: F17.1 · Assigned: FEAT-007 · Status: Pending
+- Decision: §3.4 · Depends on: F17.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Preserve encrypted Qdrant key when the client omits it; redact in GET; never accept the mask literal.
 - Acceptance: PATCH/PUT without key keeps the stored encrypted key.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `admin/mod.rs` `normalize_memory_qdrant_credentials` (called by `normalize_config_for_storage` for every PUT/PATCH): a literal `api_key`, or an `api_key_env` value that is not an env var name (`secrets::is_env_var_reference` and not `looks_like_plaintext_secret`), is encrypted into `api_key_encrypted`; an env var name is kept and clears a stale encrypted key; with no input (absent, blank or the `[configured]` mask) the stored encrypted key is preserved; a value in `api_key_encrypted` without the `enc-v1:` prefix is never kept; the read-only `api_key_configured` echo is cleared. `patch_memory_config` normalizes against the live config with `memory` removed: the merge base already carries the stored key, so an explicit `null` ("Clear Key") is not restored. · Tests: `admin::tests::memory_qdrant_key_normalization_encrypts_preserves_and_never_stores_the_mask`, `admin::tests::memory_qdrant_key_round_trips_through_admin_saves_without_exposure` (PATCH of an unrelated field and a GET → PUT of the redacted body keep the key live and on disk; the clear PATCH removes it). · Verification: `cargo test -p ai-gateway --lib admin::` 165 passed / 0 failed. chrome-devtools (debug build, temp config): tab Save with a typed key sent only `{"qdrant":{"api_key_env":"<typed>"}}`; the YAML held `api_key_encrypted: enc-v1:…` and no plaintext; the global Save PUT (key field blank) kept it; "Clear Key" sent `{"qdrant":{"api_key_env":null,"api_key_encrypted":null}}` and removed it. · Blockers: —
 
 ### F2.8 · Medium · Explicit reset distinguishable from omission
 - Reported: Explicit reset must differ from omitted field.
@@ -344,7 +345,7 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Decision: §3.6 · Depends on: FEAT-002 · Assigned: FEAT-004 coder (code), FEAT-010 (docs) · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F4 criteria.
-- Changes: F4.1–F4.4 and the admin-form part of F4.5 (FEAT-004 commit). · Tests: see children. · Verification: F4.1–F4.4 Fixed and verified, F4.7 re-verified (FEAT-004). · Blockers: F4.5 wiki examples and F4.8 migration guidance (FEAT-010), F4.6 vector filter (FEAT-007).
+- Changes: F4.1–F4.4 and the admin-form part of F4.5 (FEAT-004 commit); F4.6 vector namespace filter (FEAT-007 commit). · Tests: see children. · Verification: F4.1–F4.4 Fixed and verified, F4.7 re-verified (FEAT-004); F4.6 Fixed and verified (FEAT-007). · Blockers: F4.5 wiki examples and F4.8 migration guidance (FEAT-010).
 
 ### F4.1 · Critical · Unidentified callers share `user::default` by default
 - Assessment: Confirmed. `virtual_keys` enforcement defaults to disabled; `vk_id: None` → `user::default`.
@@ -398,10 +399,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F4.6 · Critical · Vector retrieval isolation
 - Assessment: Confirmed; tracked as F7.
 - Files/symbols: `memory/vector.rs` `search`; `memory/injector.rs` `retrieve_with_vector_fallback`.
-- Reported: SQLite and vector isolation must agree. · Decision: §3.6, §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: SQLite and vector isolation must agree. · Decision: §3.6, §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: See F7.
 - Acceptance: Vector query filter equals the SQLite namespace pair.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/injector.rs` `retrieve_with_vector_fallback` passes `[user_scope, context_scope]` (the `ResolvedNamespace` that SQLite retrieval uses; context omitted when absent or equal) to `MemoryVectorTier::search`, which turns it into the Qdrant `namespace` filter (F7.1). · Tests: `memory::tests::request_vector_search_uses_the_sqlite_namespace_pair` (a keyed request with an explicit project through `MemorySystem::process_request`: the recording tier receives exactly `[result.namespace.user_scope, context_scope]`), `memory::injector::tests::vector_search_is_scoped_to_the_namespace_pair_and_foreign_hits_cannot_starve_it`. · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F4.7 · Medium · Namespace sanitization collisions
 - Assessment: Already correct. VK ids are `Uuid::new_v4().to_string()` (`virtual_keys/mod.rs` ~157, `auth.rs` `stored_to_authenticated`), whose characters all survive `sanitize_vk_id`; property tests in `memory/namespace.rs` pass in baseline.
@@ -591,50 +592,50 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Unfiltered vector search; privacy and top-k starvation.
 - Assessment: Confirmed. Children F7.1–F7.5.
 - Files/symbols: `memory/vector.rs` `MemoryVectorTier::search`, `QdrantMemoryVectorTier::search`; `memory/injector.rs` `retrieve_with_vector_fallback`.
-- Decision: §3.10 · Depends on: FEAT-004 · Assigned: FEAT-007 coder · Status: Pending
+- Decision: §3.10 · Depends on: FEAT-004 · Assigned: FEAT-007 coder · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F7 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-007 (see children). Lexical fallback on vector failure or timeout keeps the SQLite namespace scope unchanged (`retrieve_with_vector_fallback` returns the lexical candidates). · Tests: see children. · Verification: F7.1–F7.3 and F7.5 Fixed and verified; F7.4 implemented, its live Qdrant test not yet run. · Blockers: F7.4 live run (needs a Qdrant at `QDRANT_TEST_URL`).
 
 ### F7.1 · Critical · Search API has no namespace parameter
 - Assessment: Confirmed. `search(query, limit)`; `SearchPointsBuilder` without filter.
 - Files/symbols: `memory/vector.rs`.
-- Reported: Unfiltered queries. · Decision: §3.10 · Depends on: — · Assigned: FEAT-007 · Status: Pending
+- Reported: Unfiltered queries. · Decision: §3.10 · Depends on: — · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: `search(query, namespaces, limit)` with a `Filter` of `namespace` keyword matches; empty namespace list returns no results (no unfiltered fallback).
 - Acceptance: Filter-construction unit test inspects the built `Filter`; recording tier test sees namespaces.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/vector.rs`: `MemoryVectorTier::search(&self, query, namespaces: &[String], limit)`; `pub(crate) fn namespace_filter(&[String]) -> Option<Filter>` = `Filter::should` of `Condition::matches("namespace", MatchValue::Keyword(ns))` per non-empty namespace (explicit `Keyword`: the `From<String>` conversion would turn a value with whitespace into a full-text match); `QdrantMemoryVectorTier::search` returns `Ok(vec![])` for `None` before embedding or calling Qdrant; `search_request` always sets the filter. `VectorMatch` gains `namespace: Option<String>` from the payload (no longer `Copy`). Every implementer updated (memory/mod.rs fakes and `test_support::RecordingVectorTier`, which now records `searches`; injector, consolidation, tests/memory_enhancement_integration.rs, tests/memory_remediation.rs). · Tests: `memory::vector::tests::namespace_filter_is_a_should_of_keyword_matches`, `search_request_always_carries_the_namespace_filter`, `empty_namespaces_search_nothing_and_call_nothing` (wiremock embedding server receives 0 requests, Qdrant at an unreachable port is never called), `memory::tests::request_vector_search_uses_the_sqlite_namespace_pair`. · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored; `cargo test -p ai-gateway --test suite memory_` 60 passed / 0 failed. · Blockers: —
 
 ### F7.2 · High · Top-k starvation
 - Assessment: Confirmed. Limit 50 across all tenants, then post-filter.
 - Files/symbols: `memory/injector.rs` `retrieve_with_vector_fallback`.
-- Reported: Unrelated namespaces consume top-k. · Decision: §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: Unrelated namespaces consume top-k. · Decision: §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Server-side filter.
 - Acceptance: Fake tier with 100 foreign-namespace hits still returns the caller's matches.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: The limit of 50 now applies inside the caller's namespace pair (server-side filter, F7.1). · Tests: `memory::injector::tests::vector_search_is_scoped_to_the_namespace_pair_and_foreign_hits_cannot_starve_it` (fake tier that filters and truncates like Qdrant; 100 foreign points at score 0.99 outrank the caller's two; both caller entries are returned and the tier saw `["user::vk-alpha", "project::vk-alpha::repo"]`). · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F7.3 · High · Revalidation against SQLite
 - Assessment: Partially correct. `get_entries_by_ids` drops superseded and missing rows; namespace post-filter exists.
 - Files/symbols: `memory/store.rs` `get_entries_by_ids`; `memory/injector.rs`.
-- Reported: Ineligible entries must not be injected. · Decision: §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: Ineligible entries must not be injected. · Decision: §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Keep both checks (defense in depth) and add regression tests.
 - Acceptance: Deleted/superseded/foreign ids returned by the tier are never injected.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `retrieve_with_vector_fallback` keeps the SQLite checks (`get_entries_by_ids` drops missing and superseded rows; the namespace post-filter drops foreign rows) and adds a payload pre-filter: a match whose payload namespace is outside the requested pair is not loaded. · Tests: `memory::injector::tests::deleted_superseded_and_foreign_ids_from_the_tier_are_never_injected` (a tier ignoring the filter returns a deleted id, a superseded id, a foreign id without payload namespace, a foreign id with payload namespace and an unknown id; only the eligible entry is returned). · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F7.4 · High · Payload index and migration
 - Assessment: `index()` already writes `namespace` payload, so existing points are filterable; no payload index exists.
 - Files/symbols: `memory/vector.rs` `ensure_collection`, `index`.
-- Reported: Existing collections must migrate safely. · Decision: §3.10, §11 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: Existing collections must migrate safely. · Decision: §3.10, §11 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Implemented; verification incomplete
 - Remediation: Idempotently create a keyword payload index on `namespace`; points without the payload are excluded by the filter and re-indexed by reconciliation (F16.6). Collections are never dropped.
 - Acceptance: Init on an existing collection creates the index without data loss (live Qdrant test `#[ignore]`).
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `QdrantMemoryVectorTier::ensure_collection` ends with `ensure_namespace_index`: `create_field_index(CreateFieldIndexCollectionBuilder::new(collection, "namespace", FieldType::Keyword).wait(true))` (qdrant-client 1.20 API checked in Context7 `/qdrant/rust-client` and the 1.20.0 source) on new and existing collections; a gRPC `AlreadyExists` or an "already exists" message is success. Nothing is dropped. · Tests: `memory::vector::tests::live_qdrant_filters_by_namespace_and_indexes_the_payload` (`#[ignore]`, reads `QDRANT_TEST_URL` and optional `QDRANT_TEST_API_KEY`: indexes 1 own + 5 foreign points, a filtered search returns only the own point, re-initialising on the existing collection keeps the data and `payload_schema` contains `namespace`; deletes its temporary collection). · Verification: not run: no Qdrant at 127.0.0.1:6334 and the Docker daemon was not running. · Blockers: Run `$env:QDRANT_TEST_URL="http://localhost:6334"; cargo test -p ai-gateway --lib memory::vector::tests::live_qdrant -- --ignored` against a Qdrant instance.
 
 ### F7.5 · High · Tests must inspect actual filters
 - Assessment: None exist.
 - Files/symbols: `memory/vector.rs` tests.
-- Reported: Inspect Qdrant request filters. · Decision: §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: Inspect Qdrant request filters. · Decision: §3.10 · Depends on: F7.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Unit test on the request builder; optional live test against a Qdrant container (`#[ignore]`).
 - Acceptance: Test passes; ignored live test documented.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `search_request` builds the `SearchPoints` the tier sends, so tests inspect the real request. · Tests: `memory::vector::tests::search_request_always_carries_the_namespace_filter` (`request.filter == Some(namespace_filter(..))`, limit and threshold), `namespace_filter_is_a_should_of_keyword_matches` (only `should`, one `FieldCondition` on key `namespace` with `MatchValue::Keyword` per namespace); ignored live test documented under F7.4. · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ---
 
@@ -979,7 +980,7 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Decision: §3.10 (SQLite authoritative), TASK F14 · Depends on: — · Assigned: FEAT-001/005/006/007/008 (per child) · Status: In progress
 - Remediation: all children.
 - Acceptance: TASK §7 F14 criteria.
-- Changes: FEAT-001: F14.4 fixed. FEAT-005: F14.1, F14.8 fixed. FEAT-006: F14.6 fixed. · Tests: see children. · Verification: see children. · Blockers: F14.2, F14.3, F14.5 (FEAT-008), F14.7 (FEAT-007).
+- Changes: FEAT-001: F14.4 fixed. FEAT-005: F14.1, F14.8 fixed. FEAT-006: F14.6 fixed. FEAT-007: F14.7 fixed. · Tests: see children. · Verification: see children. · Blockers: F14.2, F14.3, F14.5 (FEAT-008).
 
 ### F14.1 · Medium · Extractor `store_candidates`
 - Assessment: Confirmed (`find_duplicate`, `store_entry` inline).
@@ -1032,10 +1033,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F14.7 · Medium · Vector fallback loads entries inline (new)
 - Assessment: Confirmed (`store.get_entries_by_ids`).
 - Files/symbols: `memory/injector.rs` `retrieve_with_vector_fallback`.
-- Reported: (Wave 1). · Decision: — · Depends on: F7.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: (Wave 1). · Decision: — · Depends on: F7.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: `spawn_store_task`.
 - Acceptance: Review + vector fallback tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `retrieve_with_vector_fallback(store: Arc<MemoryStore>, …)` loads the matched entries with `spawn_store_task(move || store.get_entries_by_ids(&ids))` (skipped when no match survives); `MemorySystem::process_request` passes `Arc::clone(&self.store)`. A load failure still falls back to the lexical results. · Tests: `memory::injector::tests::hybrid_and_vector_only_retrieval_rank_through_a_fake_tier`, `deleted_superseded_and_foreign_ids_from_the_tier_are_never_injected`, `vector_search_is_scoped_to_the_namespace_pair_and_foreign_hits_cannot_starve_it`, `memory::tests::vector_retrieval_failure_returns_fts_unchanged`. · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F14.8 · Medium · Router compression hook persistence
 - Assessment: Uses `persist_compression_candidates` → `store_candidates` (F14.1).
@@ -1175,50 +1176,50 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: No API key; secured clusters and Qdrant Cloud unusable.
 - Assessment: Confirmed. Children F17.1–F17.5.
 - Files/symbols: `memory/config.rs` `MemoryQdrantConfig`; `memory/vector.rs` `QdrantMemoryVectorTier::new`; `memory/admin.rs` `recreate_qdrant_collection`; `admin/mod.rs`.
-- Decision: §3.10 · Depends on: FEAT-002 · Assigned: FEAT-007 coder · Status: Pending
+- Decision: §3.10 · Depends on: FEAT-002 · Assigned: FEAT-007 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F17 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-007 (see children). Without a key the client connects unauthenticated, so existing local configurations keep working. · Tests: see children. · Verification: every child is Fixed and verified (no live authenticated Qdrant run; see F7.4 for the live test, which also accepts `QDRANT_TEST_API_KEY`). · Blockers: —
 
 ### F17.1 · Medium · No API key configuration
 - Assessment: Confirmed.
 - Files/symbols: `MemoryQdrantConfig`; `QdrantMemoryVectorTier::new`.
-- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-007 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: `api_key` (input only, skip_serializing), `api_key_encrypted`, `api_key_env` mirroring `JevConfig`; client built with `.api_key(..)` (qdrant-client 1.20 builder).
 - Acceptance: Unit test resolves key from each source; builder receives it.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/config.rs` `MemoryQdrantConfig`: `api_key` (`skip_serializing`), `api_key_encrypted` and `api_key_env` (`skip_serializing_if = "Option::is_none"`, so files without a key serialize unchanged), `api_key_configured` (read-only GET echo, accepted on input so a GET → PUT round trip passes `deny_unknown_fields`, never serialized, cleared on save); `resolve_api_key()` (`api_key` → decrypted `api_key_encrypted` → `api_key_env` read as an env var when it is a name, else a literal; an unset variable yields no key, its name is never sent) and `has_api_key_configured()`. `memory/vector.rs` `qdrant_client_config(&MemoryQdrantConfig) -> Result<QdrantConfig, MemoryError>` (normalized URL, `.api_key(resolved)`; rejects a key that is not a valid header value without echoing it, because qdrant-client's interceptor would put the key into its error text; warns when a key goes over non-loopback `http://` and when a configured key does not resolve) and `qdrant_client(&MemoryQdrantConfig) -> Result<Qdrant, MemoryError>`, used by `QdrantMemoryVectorTier::new`. Admin form control in F17.3. · Tests: `memory::vector::tests::client_config_carries_the_key_from_each_source` (none, `api_key`, `api_key_encrypted`, `api_key_env` → `QdrantConfig.api_key`; unset env var → `None`), `unsendable_key_is_rejected_without_echoing_it`, `memory::config::tests::qdrant_debug_and_serialization_never_show_key_material`. · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F17.2 · Medium · Recreate endpoint builds an unauthenticated client
 - Assessment: Confirmed.
 - Files/symbols: `memory/admin.rs` `recreate_qdrant_collection`.
-- Reported: — · Decision: §3.10 · Depends on: F17.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: F17.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Shared client constructor.
 - Acceptance: Review + test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `recreate_qdrant_collection` builds its client with `vector::qdrant_client(&qdrant_config)` (same URL normalization and API key as the tier); its check/delete error messages use `describe_qdrant_error` (fixed text for auth failures). The "reload or restart" message is unchanged (F18.3, FEAT-008). · Tests: `memory::vector::tests::client_config_carries_the_key_from_each_source` covers the shared constructor; review: outside tests, `qdrant_client_config` is the only `Qdrant::from_url` call in `memory/`. · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F17.3 · Medium · Secret handling
 - Assessment: N/A until F17.1.
 - Files/symbols: `admin/mod.rs` `normalize_config_for_storage`, `redact_config_for_response`.
-- Reported: No exposure in responses/forms/logs. · Decision: §3.4 · Depends on: F17.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: No exposure in responses/forms/logs. · Decision: §3.4 · Depends on: F17.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Encrypt plaintext on save, redact in GET (`api_key_configured`), never log.
 - Acceptance: GET never contains the key; log capture test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Storage normalization in F2.7. `admin/mod.rs` `redact_memory_qdrant_credentials` (from `redact_config_for_response`, so GET /admin/config, the PATCH response and config-history redaction): removes `api_key`/`api_key_encrypted`, shows `api_key_env` only when it is an env var name, adds `api_key_configured`. `MemoryQdrantConfig` has a manual `Debug` that prints `[redacted]` for the three key fields. Log lines name no key. `index.html`: `mem-qdrant-api-key` password input (`autocomplete=new-password`, always rendered empty; placeholder "Configured (leave blank to keep)" or "Configured: <ENV_NAME> …" from `api_key_configured`); blank keeps the stored key and is not sent; a typed value goes to `qdrant.api_key_env` and is classified by the backend; "Clear Key" (enabled only when a key is configured, refuses while other memory edits are unsaved, asks for confirmation) sends PATCH `{"qdrant":{"api_key_env":null,"api_key_encrypted":null}}`; `api_key_configured` is stripped from the PATCH baseline and the PUT body; after a global Save the memory section is reloaded from the server (`memRefreshAfterSave`) so the status is correct and no typed key stays in the page. · Tests: `admin::tests::redact_config_for_response_hides_memory_qdrant_credentials`, `admin::tests::memory_qdrant_key_round_trips_through_admin_saves_without_exposure` (GET and PATCH bodies never contain the key or `api_key_encrypted`; the YAML has no plaintext), `memory::config::tests::qdrant_debug_and_serialization_never_show_key_material`, `memory::vector::tests::client_setup_logs_never_contain_the_key` (TRACE-level capture of the TLS, unresolved-key, undecryptable-key and invalid-key paths). · Verification: `cargo test -p ai-gateway --lib admin::` 165 passed / 0 failed; `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored; `cargo test -p ai-gateway --test suite xss_lint::` 6 passed. chrome-devtools (debug build, temp config, flows listed under F2.7): the input is `type=password`, empty after load and save; the placeholder and Clear Key state follow `api_key_configured`; an env var name showed as "Configured: FEAT007_QDRANT_KEY_ENV (leave blank to keep)"; console errors were only the temp config's unreachable provider (`POST providers/models` 400) and disabled-memory endpoints (503). · Blockers: —
 
 ### F17.4 · Low · TLS
 - Assessment: `https://` URLs use TLS in the gRPC client; untested here.
 - Files/symbols: `vector.rs`.
-- Reported: Support TLS. · Decision: §3.10 · Depends on: F23 · Assigned: FEAT-007 · Status: Pending
+- Reported: Support TLS. · Decision: §3.10 · Depends on: F23 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Document; URL validation keeps `https`.
 - Acceptance: Normalization test keeps https.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `normalize_qdrant_url` and validation accept `https` unchanged (including Qdrant Cloud hosts); a key sent over non-loopback `http://` logs a warning. Documented in the `memory/vector.rs` module docs and the admin form hint ("Use https:// for TLS"); wiki text is D07 (FEAT-010). · Tests: `memory::vector::tests::qdrant_url_rewrites_only_the_exact_rest_port` (`https://qdrant.example.com`, `https://…:6333` → `:6334`, `https://abc-123.eu-central.aws.cloud.qdrant.io:6334` unchanged), `client_setup_logs_never_contain_the_key` (TLS warning). · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F17.5 · Low · Actionable auth errors
 - Assessment: Errors are `Qdrant … failed: {error}`; may include server text but no key.
 - Files/symbols: `vector.rs`.
-- Reported: Content-safe errors. · Decision: §3.10 · Depends on: F18.4 · Assigned: FEAT-007 · Status: Pending
+- Reported: Content-safe errors. · Decision: §3.10 · Depends on: F18.4 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Classify Unauthenticated/PermissionDenied as `auth_failed` with a fixed message.
 - Acceptance: Classification unit test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/vector.rs` `pub enum VectorErrorClass {Unavailable, AuthFailed, NotFound, DimensionMismatch, InvalidConfig, Other}`; `classify_qdrant_error(&QdrantError)` (gRPC 16/7 → `AuthFailed`, 5 → `NotFound`, 14/4/1, resource exhausted and IO → `Unavailable`, invalid URI → `InvalidConfig`; codes compared as `i32`, so no new `tonic` dependency); `describe_qdrant_error` replaces the server text of auth failures with "Qdrant rejected the credentials (authentication failed); check memory.qdrant.api_key_env or store a new API key"; every Qdrant call in the tier maps errors through it (`Qdrant <operation> failed: …`, same prefix as before). · Tests: `memory::vector::tests::grpc_auth_failures_classify_as_auth_failed_with_a_fixed_message`. · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ---
 
@@ -1525,34 +1526,34 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Substring `:6333` replacement.
 - Assessment: Confirmed. Children F23.1–F23.3.
 - Files/symbols: `memory/vector.rs` `normalize_qdrant_url`; `memory/config.rs` `validate_http_url`.
-- Decision: §3.10 · Depends on: — · Assigned: FEAT-007 coder · Status: Pending
+- Decision: §3.10 · Depends on: — · Assigned: FEAT-007 coder · Status: Implemented; verification incomplete
 - Remediation: all children.
 - Acceptance: TASK §7 F23 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: FEAT-007 (see children). · Tests: see children. · Verification: F23.1 and F23.3 Fixed and verified; F23.2 code and in-product docs done. · Blockers: "Connection behavior matches the documentation" needs the wiki Qdrant section (D07, FEAT-010).
 
 ### F23.1 · Low · `:63330` → `:63340`
 - Assessment: Confirmed.
 - Files/symbols: `normalize_qdrant_url`.
-- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-007 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: — · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Parse with `reqwest::Url`; rewrite only when the port equals exactly 6333.
 - Acceptance: 63330, 16333, 6333 tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `memory/vector.rs` `normalize_qdrant_url(&str) -> Result<String, MemoryError>` parses with `reqwest::Url` and rewrites only `parsed.port() == Some(6333)` (via `set_port`, keeping the operator's trailing-slash form); any other URL is returned as given (trimmed). · Tests: `memory::vector::tests::qdrant_url_rewrites_only_the_exact_rest_port` (`:6333` → `:6334`; `:63330`, `:16333`, `:9999`, `:6334` unchanged). · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ### F23.2 · Low · Silent 6333→6334
 - Assessment: The client is gRPC (6334); conversion is compatibility.
 - Files/symbols: `normalize_qdrant_url`.
-- Reported: — · Decision: §3.10 · Depends on: F23.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: F23.1 · Assigned: FEAT-007 · Status: Implemented; verification incomplete
 - Remediation: Keep exact-port conversion with an info log; document.
 - Acceptance: Test + docs.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: The exact-port rewrite logs at info ("memory Qdrant URL uses the REST port 6333; connecting to the gRPC port 6334"). Documented in the `normalize_qdrant_url` and `memory/vector.rs` module docs, the `MemoryQdrantConfig` doc comment and an admin form hint under the Qdrant URL. · Tests: `memory::vector::tests::qdrant_url_rewrites_only_the_exact_rest_port`, `client_setup_logs_never_contain_the_key` (runs the rewrite under a log capture). · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: wiki text (D07, FEAT-010).
 
 ### F23.3 · Low · URL variants and errors
 - Assessment: No-port, https, IPv6, hosted, malformed untested.
 - Files/symbols: `normalize_qdrant_url`, `validate_http_url`.
-- Reported: — · Decision: §3.10 · Depends on: F23.1 · Assigned: FEAT-007 · Status: Pending
+- Reported: — · Decision: §3.10 · Depends on: F23.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Return `Result`; malformed → actionable error.
 - Acceptance: Table test.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: `normalize_qdrant_url` returns `MemoryError::Config` naming `memory.qdrant.qdrant_url`, the reason (not a valid URL with the parser's reason, wrong scheme, no host, credentials in the URL) and the expected form `http(s)://host[:port]` with examples; the URL itself is not echoed. Client construction fails with that error instead of connecting to a corrupted endpoint. `memory/config.rs` `validate_http_url` additionally rejects strings `reqwest::Url` cannot parse (for example port 99999), so config saves catch them first. · Tests: `memory::vector::tests::qdrant_url_rewrites_only_the_exact_rest_port` (no port, https, Qdrant Cloud host, `http://[::1]:6333` → `http://[::1]:6334`, `[::1]:6334`, surrounding spaces), `malformed_qdrant_urls_give_actionable_errors` (empty, no scheme, `grpc://`, no host, port 99999, credentials; the password is not echoed), `memory::config::tests::qdrant_urls_the_client_cannot_parse_are_rejected`. · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: —
 
 ---
 

@@ -713,8 +713,8 @@ async fn recreate_qdrant_collection(State(state): State<MemoryAdminState>) -> Re
             )
         }
     };
-    let qdrant_url = super::vector::normalize_qdrant_url(&qdrant_config.qdrant_url);
-    let qdrant = match qdrant_client::Qdrant::from_url(&qdrant_url).build() {
+    // The same authenticated client the vector tier uses.
+    let qdrant = match super::vector::qdrant_client(&qdrant_config) {
         Ok(client) => client,
         Err(error) => {
             return error_response(
@@ -731,7 +731,10 @@ async fn recreate_qdrant_collection(State(state): State<MemoryAdminState>) -> Re
                 if let Err(error) = qdrant.delete_collection(collection).await {
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("Failed to delete Qdrant collection: {error}"),
+                        &format!(
+                            "Failed to delete Qdrant collection: {}",
+                            super::vector::describe_qdrant_error(&error)
+                        ),
                         "qdrant_delete_error",
                     );
                 }
@@ -740,7 +743,10 @@ async fn recreate_qdrant_collection(State(state): State<MemoryAdminState>) -> Re
         Err(error) => {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Failed to check Qdrant collection: {error}"),
+                &format!(
+                    "Failed to check Qdrant collection: {}",
+                    super::vector::describe_qdrant_error(&error)
+                ),
                 "qdrant_check_error",
             );
         }

@@ -286,9 +286,13 @@ pub(crate) fn embedding_query(query: &str, max_chars: usize) -> &str {
     }
 }
 
+/// Hybrid retrieval: vector matches limited to the caller's namespace pair
+/// (server-side filter), revalidated against SQLite, merged with `lexical`.
+/// SQLite is the authority: entries that are missing (deleted), superseded
+/// or outside `namespace` are dropped even when the tier returns them.
 #[allow(clippy::too_many_arguments)]
 pub async fn retrieve_with_vector_fallback(
-    store: &MemoryStore,
+    store: Arc<MemoryStore>,
     tier: &dyn MemoryVectorTier,
     namespace: &ResolvedNamespace,
     query: &str,
@@ -297,7 +301,13 @@ pub async fn retrieve_with_vector_fallback(
     vector_weight: f32,
     timeout: std::time::Duration,
 ) -> Vec<ScoredMemory> {
-    let matches = match tokio::time::timeout(timeout, tier.search(query, 50)).await {
+    let mut scopes = vec![namespace.user_scope.clone()];
+    if let Some(context_scope) = namespace.context_scope.as_ref() {
+        if *context_scope != namespace.user_scope {
+            scopes.push(context_scope.clone());
+        }
+    }
+    let matches = match tokio::time::timeout(timeout, tier.search(query, &scopes, 50)).await {
         Ok(Ok(matches)) => matches,
         Ok(Err(error)) => {
             tracing::warn!(error = %error, "memory vector retrieval failed; using FTS5 results");
@@ -314,10 +324,23 @@ pub async fn retrieve_with_vector_fallback(
     let scores = matches
         .into_iter()
         .filter(|matched| matched.score.is_finite())
+        // A payload namespace outside the request is never loaded.
+        .filter(|matched| {
+            matched
+                .namespace
+                .as_ref()
+                .is_none_or(|payload| scopes.contains(payload))
+        })
         .map(|matched| (matched.id, matched.score))
         .collect::<HashMap<_, _>>();
     let ids = scores.keys().copied().collect::<Vec<_>>();
-    let entries = match store.get_entries_by_ids(&ids) {
+    // A blocking SQLite read: keep it off the async workers.
+    let loaded = if ids.is_empty() {
+        Ok(Vec::new())
+    } else {
+        super::spawn_store_task(move || store.get_entries_by_ids(&ids)).await
+    };
+    let entries = match loaded {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(error = %error, "memory vector candidates could not be loaded; using FTS5 results");
@@ -860,15 +883,164 @@ fn injector() -> MemoryInjector {
         async fn search(
             &self,
             _query: &str,
+            _namespaces: &[String],
             _limit: usize,
         ) -> Result<Vec<crate::memory::VectorMatch>, MemoryError> {
             Ok(self.0.clone())
         }
     }
 
+    /// Behaves like Qdrant with the namespace filter: keeps points whose
+    /// namespace is requested, best score first, `limit` at most. Records
+    /// the requested namespaces.
+    struct FilteringVectorTier {
+        points: Vec<(Uuid, String, f32)>,
+        requested: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MemoryVectorTier for FilteringVectorTier {
+        async fn index(&self, _entry: &MemoryEntry) -> Result<(), MemoryError> {
+            Ok(())
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            namespaces: &[String],
+            limit: usize,
+        ) -> Result<Vec<crate::memory::VectorMatch>, MemoryError> {
+            self.requested.lock().unwrap().push(namespaces.to_vec());
+            let mut hits = self
+                .points
+                .iter()
+                .filter(|(_, namespace, _)| namespaces.contains(namespace))
+                .map(|(id, namespace, score)| crate::memory::VectorMatch {
+                    id: *id,
+                    score: *score,
+                    namespace: Some(namespace.clone()),
+                })
+                .collect::<Vec<_>>();
+            hits.sort_by(|left, right| right.score.total_cmp(&left.score));
+            hits.truncate(limit);
+            Ok(hits)
+        }
+    }
+
+    fn fact(store: &MemoryStore, namespace: &str, content: &str) -> MemoryEntry {
+        store
+            .store_entry(
+                NewMemoryEntry {
+                    namespace: namespace.to_owned(),
+                    content: content.to_owned(),
+                    memory_type: MemoryType::Fact,
+                    source_request_id: None,
+                },
+                None,
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn vector_search_is_scoped_to_the_namespace_pair_and_foreign_hits_cannot_starve_it() {
+        let store = Arc::new(MemoryStore::new(Path::new(":memory:")).unwrap());
+        let mine = fact(&store, "user::vk-alpha", "Releases go out gradually to a small cohort");
+        let project = fact(
+            &store,
+            "project::vk-alpha::repo",
+            "The repository uses the canary pipeline for deploys",
+        );
+        // 100 better-scoring foreign points would fill a top-50 unfiltered search.
+        let mut points = (0..100)
+            .map(|index| (Uuid::new_v4(), format!("user::vk-other-{index}"), 0.99))
+            .collect::<Vec<_>>();
+        points.push((mine.id, mine.namespace.clone(), 0.8));
+        points.push((project.id, project.namespace.clone(), 0.75));
+        let tier = FilteringVectorTier {
+            points,
+            requested: std::sync::Mutex::new(Vec::new()),
+        };
+        let namespace = ResolvedNamespace {
+            user_scope: "user::vk-alpha".to_owned(),
+            context_scope: Some("project::vk-alpha::repo".to_owned()),
+        };
+
+        let merged = retrieve_with_vector_fallback(
+            Arc::clone(&store),
+            &tier,
+            &namespace,
+            "gradual release",
+            Vec::new(),
+            0.4,
+            0.6,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(
+            *tier.requested.lock().unwrap(),
+            vec![vec![
+                "user::vk-alpha".to_owned(),
+                "project::vk-alpha::repo".to_owned()
+            ]]
+        );
+        let mut ids = merged.iter().map(|memory| memory.entry.id).collect::<Vec<_>>();
+        ids.sort();
+        let mut expected = vec![mine.id, project.id];
+        expected.sort();
+        assert_eq!(ids, expected);
+    }
+
+    #[tokio::test]
+    async fn deleted_superseded_and_foreign_ids_from_the_tier_are_never_injected() {
+        let store = Arc::new(MemoryStore::new(Path::new(":memory:")).unwrap());
+        let eligible = fact(&store, "user::vk-alpha", "Deploys use the canary pipeline first");
+        let deleted = fact(&store, "user::vk-alpha", "Deploys used the legacy pipeline before");
+        assert!(store.delete_entry(deleted.id).unwrap());
+        let superseded = fact(&store, "user::vk-alpha", "Deploys go straight to production");
+        store.mark_superseded(&[superseded.id], eligible.id).unwrap();
+        let foreign = fact(&store, "user::vk-other", "Another tenant deploys with the canary pipeline");
+        let foreign_payload = fact(&store, "user::vk-other", "Another tenant keeps canary notes");
+        let matched = |id: Uuid, namespace: Option<&str>| crate::memory::VectorMatch {
+            id,
+            score: 0.9,
+            namespace: namespace.map(str::to_owned),
+        };
+        // A misbehaving or legacy index that ignores the filter.
+        let tier = FixedVectorTier(vec![
+            matched(eligible.id, Some("user::vk-alpha")),
+            matched(deleted.id, Some("user::vk-alpha")),
+            matched(superseded.id, Some("user::vk-alpha")),
+            matched(foreign.id, None),
+            matched(foreign_payload.id, Some("user::vk-other")),
+            matched(Uuid::new_v4(), Some("user::vk-alpha")),
+        ]);
+        let namespace = ResolvedNamespace {
+            user_scope: "user::vk-alpha".to_owned(),
+            context_scope: None,
+        };
+
+        let merged = retrieve_with_vector_fallback(
+            Arc::clone(&store),
+            &tier,
+            &namespace,
+            "canary pipeline",
+            Vec::new(),
+            0.4,
+            0.6,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(
+            merged.iter().map(|memory| memory.entry.id).collect::<Vec<_>>(),
+            vec![eligible.id]
+        );
+    }
+
     #[tokio::test]
     async fn hybrid_and_vector_only_retrieval_rank_through_a_fake_tier() {
-        let store = MemoryStore::new(Path::new(":memory:")).expect("store must open");
+        let store = Arc::new(MemoryStore::new(Path::new(":memory:")).expect("store must open"));
         let new_entry = |namespace: &str, content: &str| {
             store
                 .store_entry(
@@ -893,7 +1065,11 @@ fn injector() -> MemoryInjector {
             FixedVectorTier(
                 pairs
                     .iter()
-                    .map(|(id, score)| crate::memory::VectorMatch { id: *id, score: *score })
+                    .map(|(id, score)| crate::memory::VectorMatch {
+                        id: *id,
+                        score: *score,
+                        namespace: None,
+                    })
                     .collect(),
             )
         };
@@ -905,7 +1081,7 @@ fn injector() -> MemoryInjector {
         assert_eq!(lexical.len(), 1);
         let tier = matches(&[(semantic.id, 0.82), (lexical_hit.id, 0.74), (foreign.id, 0.95)]);
         let merged = retrieve_with_vector_fallback(
-            &store,
+            Arc::clone(&store),
             &tier,
             &namespace,
             "canary pipeline rollout",
@@ -928,7 +1104,7 @@ fn injector() -> MemoryInjector {
         // Vector-only: no lexical candidates; similarity alone ranks.
         let tier = matches(&[(lexical_hit.id, 0.74), (semantic.id, 0.82)]);
         let vector_only = retrieve_with_vector_fallback(
-            &store,
+            Arc::clone(&store),
             &tier,
             &namespace,
             "gradual release",

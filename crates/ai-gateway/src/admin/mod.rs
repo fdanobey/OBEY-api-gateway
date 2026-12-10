@@ -485,6 +485,17 @@ pub(crate) fn redact_config_for_response(config: &Config) -> serde_json::Value {
  redact_laya_credentials(smart_routing, config.smart_routing.laya.as_ref());
  }
 
+    if let Some(qdrant) = body
+        .get_mut("memory")
+        .and_then(|memory| memory.get_mut("qdrant"))
+        .and_then(|qdrant| qdrant.as_object_mut())
+    {
+        redact_memory_qdrant_credentials(
+            qdrant,
+            config.memory.as_ref().and_then(|memory| memory.qdrant.as_ref()),
+        );
+    }
+
 // Web-search API key (spec provider-agnostic-web-search-injection):
 // classified deterministically, not by secret-shape heuristics. A value
 // matching the env-var-name pattern is a reference (the field resolves
@@ -575,6 +586,39 @@ fn redact_jev_credentials(
             .unwrap_or(serde_json::Value::Null),
     );
     jev.insert(
+        "api_key_configured".to_string(),
+        serde_json::Value::Bool(configured),
+    );
+}
+
+/// True when a memory Qdrant `api_key_env` value names an environment
+/// variable (rather than holding a literal key).
+fn is_qdrant_key_env_reference(value: &str) -> bool {
+    secrets::is_env_var_reference(value) && !secrets::looks_like_plaintext_secret(value)
+}
+
+/// Strip memory Qdrant credentials from a serialized `memory.qdrant` object:
+/// no key material, the env var name only when it is one, and the
+/// `api_key_configured` status.
+fn redact_memory_qdrant_credentials(
+    qdrant: &mut serde_json::Map<String, serde_json::Value>,
+    qdrant_config: Option<&crate::memory::MemoryQdrantConfig>,
+) {
+    let configured = qdrant_config.is_some_and(|qdrant| qdrant.has_api_key_configured());
+    let visible_env = qdrant_config
+        .and_then(|qdrant| qdrant.api_key_env.as_deref())
+        .map(str::trim)
+        .filter(|value| is_qdrant_key_env_reference(value))
+        .map(str::to_owned);
+    qdrant.remove("api_key");
+    qdrant.remove("api_key_encrypted");
+    qdrant.insert(
+        "api_key_env".to_string(),
+        visible_env
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
+    );
+    qdrant.insert(
         "api_key_configured".to_string(),
         serde_json::Value::Bool(configured),
     );
@@ -838,7 +882,70 @@ preserve_masked_web_search_key(&mut config.web_search, existing_config);
         existing_config.map(|config| &config.smart_routing),
     )?;
 
+    normalize_memory_qdrant_credentials(
+        config.memory.as_mut().and_then(|memory| memory.qdrant.as_mut()),
+        existing_config
+            .and_then(|config| config.memory.as_ref())
+            .and_then(|memory| memory.qdrant.as_ref()),
+    )?;
+
     Ok(config)
+}
+
+/// Normalize the memory Qdrant API key for storage (Jev classifier rules):
+/// a literal key (`api_key`, or a non-env-var value in `api_key_env`) is
+/// encrypted into `api_key_encrypted`; an env var name is kept and clears a
+/// stale encrypted key; with no new input the stored encrypted key from
+/// `existing` is preserved. Blank values and the `[configured]` mask count
+/// as no input and are never stored.
+fn normalize_memory_qdrant_credentials(
+    qdrant: Option<&mut crate::memory::MemoryQdrantConfig>,
+    existing: Option<&crate::memory::MemoryQdrantConfig>,
+) -> Result<(), String> {
+    let Some(qdrant) = qdrant else {
+        return Ok(());
+    };
+    qdrant.api_key_configured = None;
+    let input = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty() && value != crate::webhooks::admin::SECRET_MASK)
+    };
+    let encrypt = |key: &str| {
+        secrets::encrypt_provider_secret(key)
+            .map_err(|error| format!("Failed to encrypt memory Qdrant API key: {error}"))
+    };
+    let literal = input(qdrant.api_key.take());
+    let reference = input(qdrant.api_key_env.take());
+    if let Some(key) = literal {
+        qdrant.api_key_encrypted = Some(encrypt(&key)?);
+        return Ok(());
+    }
+    if let Some(value) = reference {
+        if is_qdrant_key_env_reference(&value) {
+            qdrant.api_key_env = Some(value);
+            qdrant.api_key_encrypted = None;
+        } else {
+            qdrant.api_key_encrypted = Some(encrypt(&value)?);
+        }
+        return Ok(());
+    }
+    // No new input: keep the stored key so GET → PUT round trips (which
+    // never carry it) do not delete it. A value that is not an encrypted
+    // secret is never stored as one.
+    if !qdrant
+        .api_key_encrypted
+        .as_deref()
+        .is_some_and(secrets::is_encrypted_secret)
+    {
+        qdrant.api_key_encrypted = existing.and_then(|existing| {
+            existing
+                .api_key_encrypted
+                .clone()
+                .filter(|stored| secrets::is_encrypted_secret(stored))
+        });
+    }
+    Ok(())
 }
 
 /// Mask-preserve rule for `opentelemetry.headers`: an incoming value
@@ -1615,7 +1722,12 @@ async fn patch_memory_config(
     };
     let mut candidate = current_config.clone();
     candidate.memory = Some(memory);
-    let mut candidate = match normalize_config_for_storage(candidate, Some(&current_config)) {
+    // The merge base already carries every stored memory credential, so one
+    // missing after the merge was removed on purpose (`null`, the "Clear
+    // key" action): do not restore it from the live memory section.
+    let mut existing = current_config;
+    existing.memory = None;
+    let mut candidate = match normalize_config_for_storage(candidate, Some(&existing)) {
         Ok(config) => config,
         Err(error) => {
             return (
@@ -5104,6 +5216,231 @@ retry:
             "sk-round-trip-stored-dummy"
         );
 
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    fn qdrant_section(encrypted: Option<String>, env: Option<&str>) -> crate::memory::MemoryQdrantConfig {
+        crate::memory::MemoryQdrantConfig {
+            qdrant_url: "https://qdrant.example.com:6334".to_string(),
+            embedding_provider: "test".to_string(),
+            embedding_model: "text-embedding-3-small".to_string(),
+            api_key_encrypted: encrypted,
+            api_key_env: env.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn memory_qdrant_key_normalization_encrypts_preserves_and_never_stores_the_mask() {
+        let stored = secrets::encrypt_provider_secret("fake-qdrant-stored-key").unwrap();
+        let existing = qdrant_section(Some(stored.clone()), None);
+
+        // A literal key (either field) is encrypted; nothing plaintext remains.
+        for (api_key, env) in [
+            (Some("fake-qdrant-literal-key"), None),
+            (None, Some("fake-qdrant-literal-key")),
+            (None, Some("ShortKey")),
+        ] {
+            let mut incoming = qdrant_section(None, env);
+            incoming.api_key = api_key.map(str::to_string);
+            normalize_memory_qdrant_credentials(Some(&mut incoming), Some(&existing)).unwrap();
+            assert!(incoming.api_key.is_none());
+            assert!(incoming.api_key_env.is_none());
+            let encrypted = incoming.api_key_encrypted.as_deref().unwrap();
+            assert!(secrets::is_encrypted_secret(encrypted));
+            assert_ne!(encrypted, stored);
+            assert_eq!(
+                incoming.resolve_api_key().as_deref(),
+                Some(api_key.or(env).unwrap())
+            );
+        }
+
+        // Omitted, blank or masked input keeps the stored key; the mask is never stored.
+        for (api_key, env) in [(None, None), (Some(" "), Some("")), (Some("[configured]"), Some("[configured]"))] {
+            let mut incoming = qdrant_section(None, env);
+            incoming.api_key = api_key.map(str::to_string);
+            incoming.api_key_configured = Some(true);
+            normalize_memory_qdrant_credentials(Some(&mut incoming), Some(&existing)).unwrap();
+            assert_eq!(incoming.api_key_encrypted.as_deref(), Some(stored.as_str()));
+            assert!(incoming.api_key.is_none());
+            assert!(incoming.api_key_env.is_none());
+            assert!(incoming.api_key_configured.is_none());
+        }
+
+        // A non-encrypted value in api_key_encrypted is never kept as one.
+        let mut forged = qdrant_section(Some("plain-not-encrypted".to_string()), None);
+        normalize_memory_qdrant_credentials(Some(&mut forged), None).unwrap();
+        assert!(forged.api_key_encrypted.is_none());
+
+        // An env var name is kept verbatim and replaces the stored key.
+        let mut reference = qdrant_section(None, Some("QDRANT_API_KEY"));
+        normalize_memory_qdrant_credentials(Some(&mut reference), Some(&existing)).unwrap();
+        assert_eq!(reference.api_key_env.as_deref(), Some("QDRANT_API_KEY"));
+        assert!(reference.api_key_encrypted.is_none());
+    }
+
+    #[test]
+    fn redact_config_for_response_hides_memory_qdrant_credentials() {
+        let mut config = test_config_with_auth(false);
+        let mut qdrant = qdrant_section(
+            Some(secrets::encrypt_provider_secret("fake-qdrant-redact-key").unwrap()),
+            None,
+        );
+        qdrant.api_key = Some("fake-qdrant-redact-literal".to_string());
+        config.memory = Some(crate::memory::MemoryConfig {
+            qdrant: Some(qdrant),
+            ..Default::default()
+        });
+        let redacted = redact_config_for_response(&config);
+        let section = &redacted["memory"]["qdrant"];
+        assert!(section.get("api_key").is_none());
+        assert!(section.get("api_key_encrypted").is_none());
+        assert!(section["api_key_env"].is_null());
+        assert_eq!(section["api_key_configured"], true);
+        let text = redacted.to_string();
+        assert!(!text.contains("fake-qdrant-redact"), "{text}");
+        assert!(!text.contains("enc-v1"), "{text}");
+
+        // A literal left in api_key_env is hidden; an env var name is shown.
+        for (env, visible) in [
+            ("fake-qdrant-env-literal-0123456789", serde_json::Value::Null),
+            ("QDRANT_API_KEY", json!("QDRANT_API_KEY")),
+        ] {
+            let mut config = test_config_with_auth(false);
+            config.memory = Some(crate::memory::MemoryConfig {
+                qdrant: Some(qdrant_section(None, Some(env))),
+                ..Default::default()
+            });
+            let redacted = redact_config_for_response(&config);
+            assert_eq!(redacted["memory"]["qdrant"]["api_key_env"], visible, "{env}");
+            assert_eq!(redacted["memory"]["qdrant"]["api_key_configured"], true);
+        }
+    }
+
+    /// End-to-end through the admin API: the Qdrant key typed into the memory
+    /// form is stored encrypted, never returned, kept by unrelated PATCH and
+    /// GET → PUT saves, and removed only by the explicit clear.
+    #[tokio::test]
+    async fn memory_qdrant_key_round_trips_through_admin_saves_without_exposure() {
+        let config_dir = std::env::temp_dir().join(format!(
+            "obey-admin-qdrant-key-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("config.yaml");
+        let mut initial = test_config_with_auth(false);
+        initial.server.port = 8080;
+        let embedding_provider = initial.providers[0].name.clone();
+        initial.memory = Some(crate::memory::MemoryConfig {
+            enabled: false,
+            database_path: config_dir.join("memory.db").to_string_lossy().into_owned(),
+            qdrant: Some(crate::memory::MemoryQdrantConfig {
+                embedding_provider,
+                ..qdrant_section(None, None)
+            }),
+            ..Default::default()
+        });
+        let gateway = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+            .await
+            .unwrap();
+        let server = &gateway;
+        let literal = "fake-qdrant-admin-key-0001";
+
+        let get = move || async move {
+            let request = axum::http::Request::get("/admin/config")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = tower::ServiceExt::oneshot(server.build_router(), request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            smart_routing_response_json(response).await
+        };
+        let patch = move |changes: serde_json::Value| async move {
+            let base_revision = get().await["memory_revision"].clone();
+            let response = tower::ServiceExt::oneshot(
+                server.build_router(),
+                smart_routing_json_request(
+                    "PATCH",
+                    "/admin/config/memory",
+                    json!({"base_revision": base_revision, "changes": changes}),
+                ),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let body = smart_routing_response_json(response).await;
+            assert_eq!(status, StatusCode::OK, "PATCH failed: {body}");
+            body
+        };
+        let live_key = move || async move {
+            server
+                .state
+                .config
+                .read()
+                .await
+                .memory
+                .as_ref()
+                .and_then(|memory| memory.qdrant.as_ref())
+                .and_then(|qdrant| qdrant.resolve_api_key())
+        };
+        let saved_qdrant = || {
+            let text = std::fs::read_to_string(&config_path).unwrap();
+            assert!(!text.contains(literal), "YAML holds the plaintext key");
+            let saved: Config = serde_yaml::from_str(&text).unwrap();
+            saved.memory.and_then(|memory| memory.qdrant).unwrap()
+        };
+
+        assert_eq!(get().await["memory"]["qdrant"]["api_key_configured"], false);
+
+        // The form sends the typed key in api_key_env.
+        let body = patch(json!({"qdrant": {"api_key_env": literal}})).await;
+        assert_eq!(body["memory"]["qdrant"]["api_key_configured"], true);
+        assert!(!body.to_string().contains(literal));
+        let config = get().await;
+        let text = config.to_string();
+        assert!(!text.contains(literal), "GET leaked the key: {text}");
+        assert!(!text.contains("api_key_encrypted"), "{text}");
+        assert_eq!(config["memory"]["qdrant"]["api_key_configured"], true);
+        assert!(config["memory"]["qdrant"]["api_key_env"].is_null());
+        assert_eq!(live_key().await.as_deref(), Some(literal));
+        assert!(saved_qdrant()
+            .api_key_encrypted
+            .as_deref()
+            .is_some_and(secrets::is_encrypted_secret));
+
+        // An unrelated PATCH keeps the key.
+        patch(json!({"max_injection_tokens": 7})).await;
+        assert_eq!(live_key().await.as_deref(), Some(literal));
+
+        // GET → PUT of the redacted body (with api_key_configured) keeps it.
+        let response = tower::ServiceExt::oneshot(
+            server.build_router(),
+            smart_routing_json_request("PUT", "/admin/config", get().await),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let body = smart_routing_response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "PUT failed: {body}");
+        assert_eq!(live_key().await.as_deref(), Some(literal));
+        let saved = saved_qdrant();
+        assert_eq!(saved.resolve_api_key().as_deref(), Some(literal));
+        assert!(saved.api_key_configured.is_none());
+
+        // "Clear key" removes it.
+        let body = patch(json!({"qdrant": {"api_key_env": null, "api_key_encrypted": null}})).await;
+        assert_eq!(body["memory"]["qdrant"]["api_key_configured"], false);
+        assert_eq!(live_key().await, None);
+        assert!(saved_qdrant().api_key_encrypted.is_none());
+
+        // An env var name is stored and shown as such.
+        patch(json!({"qdrant": {"api_key_env": "FAKE_QDRANT_ADMIN_KEY_ENV"}})).await;
+        let config = get().await;
+        assert_eq!(config["memory"]["qdrant"]["api_key_env"], "FAKE_QDRANT_ADMIN_KEY_ENV");
+        assert_eq!(config["memory"]["qdrant"]["api_key_configured"], true);
+
+        drop(gateway);
         let _ = std::fs::remove_dir_all(&config_dir);
     }
 

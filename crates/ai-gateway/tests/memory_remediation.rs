@@ -977,7 +977,12 @@ impl MemoryVectorTier for RecordingTier {
         Ok(())
     }
 
-    async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<VectorMatch>, MemoryError> {
+    async fn search(
+        &self,
+        _query: &str,
+        _namespaces: &[String],
+        _limit: usize,
+    ) -> Result<Vec<VectorMatch>, MemoryError> {
         Ok(Vec::new())
     }
 

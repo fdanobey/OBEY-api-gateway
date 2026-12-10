@@ -2767,6 +2767,18 @@ body.sec-banner-active{padding-top:3.2rem}
           <input type="text" id="mem-qdrant-collection" placeholder="obey_memories" autocomplete="off">
         </div>
       </div>
+      <p class="hint" style="margin-bottom:.75rem">The client uses gRPC: use port 6334 (an exact :6333 is changed to :6334; other ports are kept). Use https:// for TLS, for example Qdrant Cloud.</p>
+      <div class="form-row">
+        <div class="form-group">
+          <label for="mem-qdrant-api-key">API Key / Env Name</label>
+          <input type="password" id="mem-qdrant-api-key" autocomplete="new-password" placeholder="QDRANT_API_KEY">
+          <div class="hint" id="mem-qdrant-api-key-hint">Optional. An environment variable name (for example QDRANT_API_KEY) or the key itself; keys are stored encrypted and never shown. Leave blank to keep the current setting.</div>
+        </div>
+        <div class="form-group" style="display:flex;align-items:flex-end">
+          <button class="btn btn-secondary btn-sm" id="mem-qdrant-api-key-clear" type="button">Clear Key</button>
+          <div class="hint" style="margin-left:.5rem">Removes the stored key or variable name and saves immediately.</div>
+        </div>
+      </div>
       <div class="form-row">
         <div class="form-group">
           <label for="mem-qdrant-embed-provider">Embedding Provider</label>
@@ -5959,7 +5971,7 @@ if(!validateAllPages()){setStatus('Validation failed — fix highlighted errors'
     if(config&&config.memory_revision){putHeaders['X-Obey-Memory-Revision']=config.memory_revision;}
     fetch(apiUrl('config'),{method:'PUT',headers:putHeaders,body:JSON.stringify(cfg),signal:controller.signal})
       .then(function(r){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}if(!r.ok)throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));return data;});})
-      .then(function(data){if(data&&data.memory_revision){cfg.memory_revision=data.memory_revision;}delete cfg.memory_reload_error;config=cfg;populateFromConfig(cfg);setStatus('Configuration saved');showToast('Configuration saved to file');refreshWebSearchReadiness();})
+      .then(function(data){if(data&&data.memory_revision){cfg.memory_revision=data.memory_revision;}delete cfg.memory_reload_error;config=cfg;populateFromConfig(cfg);setStatus('Configuration saved');showToast('Configuration saved to file');refreshWebSearchReadiness();memRefreshAfterSave();})
       .catch(function(err){var message=err.name==='AbortError'?'request timed out after 15 seconds':err.message;setStatus('Save failed: '+message);showToast('Save failed: '+message,true);})
       .finally(function(){clearTimeout(timeoutId);});
   }
@@ -8772,6 +8784,8 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
   function populateMemory(mem) {
     if (!mem) mem = {};
     memBaseline = JSON.parse(JSON.stringify(mem));
+    // api_key_configured is a read-only GET status, never a setting.
+    if (memIsObject(memBaseline.qdrant)) delete memBaseline.qdrant.api_key_configured;
     memRenderReloadError(config && config.memory_reload_error);
     document.getElementById('mem-enabled').checked = !!mem.enabled;
     document.getElementById('mem-db-path').value = mem.database_path || './memory.db';
@@ -8833,6 +8847,13 @@ document.getElementById('mem-qdrant-retrieval-timeout').value = memValue(q.retri
 document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retrieval_query_max_chars, 4096);
     var vdEl = document.getElementById('mem-qdrant-vector-dimension');
     vdEl.value = q.vector_dimension != null ? q.vector_dimension : '';
+    // The key itself is never returned: show only whether one is configured.
+    var qKeyEl = document.getElementById('mem-qdrant-api-key');
+    qKeyEl.value = '';
+    qKeyEl.placeholder = q.api_key_configured
+      ? (q.api_key_env ? 'Configured: ' + q.api_key_env + ' (leave blank to keep)' : 'Configured (leave blank to keep)')
+      : 'QDRANT_API_KEY';
+    document.getElementById('mem-qdrant-api-key-clear').disabled = !q.api_key_configured;
     memLoadStats();
     memLoadProjects();
     memLoadConsolidationStatus();
@@ -8875,6 +8896,10 @@ document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retriev
       return mem;
     }
     var q = memIsObject(mem.qdrant) ? mem.qdrant : {};
+    delete q.api_key_configured;
+    // Blank keeps the stored key; a value (key or env var name) replaces it.
+    var qKey = document.getElementById('mem-qdrant-api-key').value.trim();
+    if (qKey) q.api_key_env = qKey;
     q.qdrant_url = qUrl;
     q.qdrant_collection = document.getElementById('mem-qdrant-collection').value.trim() || q.qdrant_collection || 'obey_memories';
     q.embedding_provider = document.getElementById('mem-qdrant-embed-provider').value.trim();
@@ -9610,11 +9635,34 @@ document.getElementById('mem-qdrant-recreate').addEventListener('click', functio
       .then(function(cfg) { memApplyServerState(cfg); setStatus(message); showToast(message, true); })
       .catch(function(err) { setStatus('Failed to reload memory settings: ' + err.message); showToast('Failed to reload memory settings: ' + err.message, true); });
   }
+  // After a full-config Save the cached memory section is the form copy: it
+  // has no Qdrant key status and may hold a typed key. Replace it with the
+  // server's redacted section.
+  function memRefreshAfterSave() {
+    fetch(apiUrl('config'))
+      .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(memApplyServerState)
+      .catch(function(err) { setStatus('Failed to reload memory settings: ' + err.message); });
+  }
   // The tab Save sends only the changed keys (null = reset to default) with
   // the revision the form was loaded from; hidden settings are never sent.
   document.getElementById('mem-save-btn').addEventListener('click', function() {
     var changes = memChanges(memBaseline || {}, collectMemory());
     if (!Object.keys(changes).length) { setStatus('No memory changes to save'); showToast('No memory changes to save'); return; }
+    memSendPatch(changes, 'Memory config saved', 'Memory settings saved');
+  });
+  // Clear Key removes the stored Qdrant key or variable name at once. Other
+  // unsaved edits must be saved or reset first so none are lost.
+  document.getElementById('mem-qdrant-api-key-clear').addEventListener('click', function() {
+    if (Object.keys(memChanges(memBaseline || {}, collectMemory())).length) {
+      setStatus('Save or reset the other memory changes before clearing the Qdrant key');
+      showToast('Save or reset the other memory changes before clearing the Qdrant key', true);
+      return;
+    }
+    if (!confirm('Remove the stored Qdrant API key? Qdrant calls are unauthenticated until a new key is saved.')) return;
+    memSendPatch({ qdrant: { api_key_env: null, api_key_encrypted: null } }, 'Qdrant API key cleared', 'Qdrant API key cleared');
+  });
+  function memSendPatch(changes, statusText, toastText) {
     setStatus('Saving memory config…');
     fetch(apiUrl('config/memory'), {
       method: 'PATCH',
@@ -9626,7 +9674,7 @@ document.getElementById('mem-qdrant-recreate').addEventListener('click', functio
         var err = (res.data && res.data.error) || {};
         if (res.ok) {
           memApplyServerState({ memory: res.data.memory, memory_revision: res.data.memory_revision });
-          setStatus('Memory config saved'); showToast('Memory settings saved');
+          setStatus(statusText); showToast(toastText);
           return;
         }
         if (res.status === 409 && err.type === 'revision_conflict') {
@@ -9636,7 +9684,7 @@ document.getElementById('mem-qdrant-recreate').addEventListener('click', functio
         throw new Error(((err.details || []).join(' ') || err.message) || res.text || ('HTTP ' + res.status));
       })
       .catch(function(err) { setStatus('Failed: ' + err.message); showToast('Save failed: ' + err.message, true); });
-  });
+  }
   document.getElementById('mem-reset-btn').addEventListener('click', function() {
     if (config) populateMemory(config.memory);
   });

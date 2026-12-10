@@ -1173,6 +1173,7 @@ mod tests {
         async fn search(
             &self,
             _query: &str,
+            _namespaces: &[String],
             _limit: usize,
         ) -> Result<Vec<VectorMatch>, MemoryError> {
             Ok(Vec::new())

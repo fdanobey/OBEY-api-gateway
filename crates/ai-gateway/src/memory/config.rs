@@ -512,10 +512,34 @@ impl MemoryConfig {
 }
 
 /// Optional Qdrant vector retrieval settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `qdrant_url` is the gRPC endpoint (`http://` or `https://`; only an exact
+/// port 6333 is rewritten to 6334). The API key follows the Jev classifier
+/// convention: `api_key` is input only and is encrypted into
+/// `api_key_encrypted` by the admin save path; `api_key_env` names an
+/// environment variable. No key keeps unauthenticated local deployments
+/// working. `Debug` output redacts all three key fields.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryQdrantConfig {
     pub qdrant_url: String,
+    /// Plaintext API key (YAML or admin input). Never serialized; the admin
+    /// save path encrypts it into `api_key_encrypted`.
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    /// Encrypted API key written by the admin save path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_encrypted: Option<String>,
+    /// Environment variable holding the API key (for example
+    /// `QDRANT_API_KEY`). A literal key typed here is encrypted on the next
+    /// admin save; read as a literal until then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Read-only status that `GET /admin/config` adds. Accepted and ignored
+    /// on input so a GET → PUT round trip passes `deny_unknown_fields`;
+    /// never serialized and cleared by the admin save path.
+    #[serde(skip_serializing)]
+    pub api_key_configured: Option<bool>,
     pub qdrant_collection: String,
     pub similarity_threshold: f32,
     pub embedding_provider: String,
@@ -545,6 +569,10 @@ impl Default for MemoryQdrantConfig {
     fn default() -> Self {
         Self {
             qdrant_url: String::new(),
+            api_key: None,
+            api_key_encrypted: None,
+            api_key_env: None,
+            api_key_configured: None,
             qdrant_collection: "obey_memories".to_owned(),
             similarity_threshold: 0.7,
             embedding_provider: String::new(),
@@ -558,7 +586,81 @@ impl Default for MemoryQdrantConfig {
     }
 }
 
+impl fmt::Debug for MemoryQdrantConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = |value: &Option<String>| value.as_ref().map(|_| "[redacted]");
+        formatter
+            .debug_struct("MemoryQdrantConfig")
+            .field("qdrant_url", &self.qdrant_url)
+            .field("api_key", &redacted(&self.api_key))
+            .field("api_key_encrypted", &redacted(&self.api_key_encrypted))
+            .field("api_key_env", &redacted(&self.api_key_env))
+            .field("api_key_configured", &self.api_key_configured)
+            .field("qdrant_collection", &self.qdrant_collection)
+            .field("similarity_threshold", &self.similarity_threshold)
+            .field("embedding_provider", &self.embedding_provider)
+            .field("embedding_model", &self.embedding_model)
+            .field("fts_weight", &self.fts_weight)
+            .field("vector_weight", &self.vector_weight)
+            .field("retrieval_timeout_seconds", &self.retrieval_timeout_seconds)
+            .field("retrieval_query_max_chars", &self.retrieval_query_max_chars)
+            .field("vector_dimension", &self.vector_dimension)
+            .finish()
+    }
+}
+
 impl MemoryQdrantConfig {
+    /// The Qdrant API key: `api_key`, then the decrypted `api_key_encrypted`,
+    /// then `api_key_env` (an environment variable when it looks like one,
+    /// otherwise a literal key not yet encrypted by an admin save). An unset
+    /// variable yields `None`; its name is never sent as a key.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let non_empty = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        if let Some(key) = self.api_key.as_deref().and_then(non_empty) {
+            return Some(key);
+        }
+        if let Some(encrypted) = self.api_key_encrypted.as_deref() {
+            match crate::secrets::decrypt_provider_secret(encrypted) {
+                Ok(key) => {
+                    if let Some(key) = non_empty(&key) {
+                        return Some(key);
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "memory Qdrant API key could not be decrypted"
+                ),
+            }
+        }
+        let reference = self.api_key_env.as_deref().and_then(non_empty)?;
+        if crate::secrets::is_env_var_reference(&reference)
+            && !crate::secrets::looks_like_plaintext_secret(&reference)
+        {
+            std::env::var(&reference).ok().as_deref().and_then(non_empty)
+        } else {
+            Some(reference)
+        }
+    }
+
+    /// True when any API-key input is configured (it may still fail to
+    /// resolve, for example an unset environment variable).
+    pub fn has_api_key_configured(&self) -> bool {
+        let present = |value: &Option<String>| {
+            value
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        present(&self.api_key)
+            || self
+                .api_key_encrypted
+                .as_deref()
+                .is_some_and(crate::secrets::is_encrypted_secret)
+            || present(&self.api_key_env)
+    }
+
     /// Validates URL, collection, threshold, embedding, and weight fields.
     pub fn validate(&self) -> MemoryValidationResult<()> {
         let mut errors = Vec::new();
@@ -842,6 +944,14 @@ fn validate_http_url(field: &str, value: &str, errors: &mut Vec<MemoryConfigErro
             format!(
                 "has value {value:?}; expected an HTTP or HTTPS URL with a host and no credentials"
             ),
+        ));
+        return;
+    }
+    // The same parser the client connection uses (`normalize_qdrant_url`).
+    if let Err(error) = reqwest::Url::parse(value) {
+        errors.push(MemoryConfigError::new(
+            field,
+            format!("has value {value:?}; expected a valid HTTP or HTTPS URL ({error})"),
         ));
     }
 }
@@ -1508,6 +1618,60 @@ consolidation_model_group: consolidation
                 "HTTP or HTTPS URL"
             ));
         }
+    }
+
+    #[test]
+    fn qdrant_urls_the_client_cannot_parse_are_rejected() {
+        for url in ["http://localhost:99999", "http://localhost:6334x"] {
+            let mut qdrant = qdrant_config();
+            qdrant.qdrant_url = url.to_owned();
+            let errors = qdrant.validate().unwrap_err();
+            assert!(
+                has_error(&errors, "qdrant.qdrant_url", "expected a valid HTTP or HTTPS URL"),
+                "{url}: {errors:?}"
+            );
+        }
+        for url in ["http://localhost:63330", "http://[::1]:6333", "https://qdrant.example.com"] {
+            let mut qdrant = qdrant_config();
+            qdrant.qdrant_url = url.to_owned();
+            assert!(qdrant.validate().is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn qdrant_debug_and_serialization_never_show_key_material() {
+        let config = MemoryConfig {
+            qdrant: Some(MemoryQdrantConfig {
+                api_key: Some("fake-qdrant-debug-literal".to_owned()),
+                api_key_encrypted: Some("enc-v1:fake-debug-nonce:fake-debug-cipher".to_owned()),
+                api_key_env: Some("fake-qdrant-env-literal-key".to_owned()),
+                ..qdrant_config()
+            }),
+            ..MemoryConfig::default()
+        };
+        let debug = format!("{config:?}");
+        for secret in [
+            "fake-qdrant-debug-literal",
+            "fake-debug-cipher",
+            "fake-qdrant-env-literal-key",
+        ] {
+            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+        }
+        assert!(debug.contains("[redacted]"));
+
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(!yaml.contains("fake-qdrant-debug-literal"), "{yaml}");
+        assert!(!yaml.contains("api_key:"), "{yaml}");
+        // Unset key fields are not written, so existing files stay unchanged.
+        let plain = serde_yaml::to_string(&qdrant_config()).unwrap();
+        assert!(!plain.contains("api_key"), "{plain}");
+        // The GET status flag is accepted on input and never written back.
+        let echoed: MemoryQdrantConfig = serde_json::from_value(serde_json::json!({
+            "qdrant_url": "http://localhost:6334",
+            "api_key_configured": true
+        }))
+        .unwrap();
+        assert!(!serde_json::to_string(&echoed).unwrap().contains("api_key_configured"));
     }
 
     #[test]

@@ -1265,7 +1265,7 @@ impl MemorySystem {
                 self.config.read().await.qdrant.clone(),
             ) {
                 retrieve_with_vector_fallback(
-                    &self.store,
+                    Arc::clone(&self.store),
                     tier.as_ref(),
                     &namespace,
                     injector::embedding_query(query, qdrant.retrieval_query_max_chars),
@@ -1711,10 +1711,12 @@ pub(crate) mod test_support {
 
     use super::{MemoryEntry, MemoryError, MemoryVectorTier, VectorMatch};
 
-    /// Records index/delete calls for sequencing assertions.
+    /// Records index/delete calls for sequencing assertions, and the
+    /// namespaces of every search separately.
     pub(crate) struct RecordingVectorTier {
         pub fail_deletes: bool,
         pub events: Mutex<Vec<String>>,
+        pub searches: Mutex<Vec<Vec<String>>>,
     }
 
     impl RecordingVectorTier {
@@ -1722,11 +1724,16 @@ pub(crate) mod test_support {
             Self {
                 fail_deletes: false,
                 events: Mutex::new(Vec::new()),
+                searches: Mutex::new(Vec::new()),
             }
         }
 
         pub fn events(&self) -> Vec<String> {
             self.events.lock().unwrap().clone()
+        }
+
+        pub fn searches(&self) -> Vec<Vec<String>> {
+            self.searches.lock().unwrap().clone()
         }
     }
 
@@ -1743,8 +1750,10 @@ pub(crate) mod test_support {
         async fn search(
             &self,
             _query: &str,
+            namespaces: &[String],
             _limit: usize,
         ) -> Result<Vec<VectorMatch>, MemoryError> {
+            self.searches.lock().unwrap().push(namespaces.to_vec());
             Ok(Vec::new())
         }
 
@@ -1790,6 +1799,7 @@ mod tests {
         async fn search(
             &self,
             _query: &str,
+            _namespaces: &[String],
             _limit: usize,
         ) -> Result<Vec<VectorMatch>, MemoryError> {
             Err(MemoryError::Qdrant("mock search failure".to_owned()))
@@ -1807,6 +1817,7 @@ mod tests {
         async fn search(
             &self,
             _query: &str,
+            _namespaces: &[String],
             _limit: usize,
         ) -> Result<Vec<VectorMatch>, MemoryError> {
             Ok(Vec::new())
@@ -2563,7 +2574,7 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
     async fn admin_edit_survives_vector_delete_failure() {
         let tier = Arc::new(RecordingVectorTier {
             fail_deletes: true,
-            events: Mutex::new(Vec::new()),
+            ..RecordingVectorTier::new()
         });
         let system = MemorySystem::new_with_vector(
             vector_config(),
@@ -2605,6 +2616,7 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
             async fn search(
                 &self,
                 _query: &str,
+                _namespaces: &[String],
                 _limit: usize,
             ) -> Result<Vec<VectorMatch>, MemoryError> {
                 Ok(Vec::new())
@@ -2658,6 +2670,46 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
         assert_eq!(events[3], "delete_namespace:user::purge");
     }
 
+    #[tokio::test]
+    async fn request_vector_search_uses_the_sqlite_namespace_pair() {
+        let tier = Arc::new(RecordingVectorTier::new());
+        let system = MemorySystem::new_with_vector(
+            vector_config(),
+            None,
+            None,
+            Some(tier.clone() as Arc<dyn MemoryVectorTier>),
+        )
+        .await
+        .unwrap();
+        let identity = MemoryIdentity {
+            virtual_key_id: Some("vk-filter".to_owned()),
+            explicit_project: Some("filter-repo".to_owned()),
+        };
+        let mut outgoing = request("canary deploy steps");
+        let result = system
+            .process_request(
+                &mut outgoing,
+                "canary deploy steps",
+                128_000,
+                100,
+                enabled_effective(),
+                &identity,
+                MemoryMode::Configured,
+            )
+            .await
+            .unwrap()
+            .expect("a keyed request gets memory");
+        let context_scope = result
+            .namespace
+            .context_scope
+            .clone()
+            .expect("an explicit project sets the context scope");
+        assert_eq!(
+            tier.searches(),
+            vec![vec![result.namespace.user_scope.clone(), context_scope]]
+        );
+    }
+
     #[test]
     fn normalized_merge_uses_normalized_weight_sum() {
         let first = sample_entry();
@@ -2690,7 +2742,7 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
 
     #[tokio::test]
     async fn vector_retrieval_failure_returns_fts_unchanged() {
-        let store = MemoryStore::new(Path::new(":memory:")).unwrap();
+        let store = Arc::new(MemoryStore::new(Path::new(":memory:")).unwrap());
         let lexical = vec![ScoredMemory {
             entry: sample_entry(),
             final_score: 0.75,
@@ -2703,7 +2755,7 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
             context_scope: None,
         };
         let returned = retrieve_with_vector_fallback(
-            &store,
+            store,
             &FailingVectorTier,
             &namespace,
             "query",
