@@ -69,6 +69,7 @@ mod loop_detection_session;
 mod loop_detection_signals;
 mod loop_detection_simhash;
 mod loop_detection_vk_overrides;
+mod memory_docs_examples;
 mod memory_enhancement_integration;
 mod memory_remediation;
 mod mock_providers;

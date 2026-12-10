@@ -1061,6 +1061,55 @@ mod tests {
         }
     }
 
+    /// F8.2 / F8.3: the four documented types are accepted; `correction`
+    /// (formerly documented) is rejected with a message naming every
+    /// accepted value, on create and on edit.
+    #[tokio::test]
+    async fn supported_memory_types_are_accepted_and_correction_is_rejected() {
+        let app = routes(system().await);
+        let accepted = ["preference", "fact", "context", "decision"];
+        let mut last_id = String::new();
+        for memory_type in accepted {
+            let (status, created) = request(
+                app.clone(),
+                "POST",
+                "/entries",
+                Some(entry(
+                    "user::types",
+                    &format!("documented {memory_type} type entry"),
+                    memory_type,
+                )),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{memory_type}");
+            assert_eq!(created["memory_type"], memory_type);
+            last_id = created["id"].as_str().unwrap().to_owned();
+        }
+        let edit = json!({"content": "corrected entry text here", "memory_type": "correction"});
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/entries".to_owned(),
+                entry("user::types", "a correction entry text", "correction"),
+            ),
+            ("PATCH", format!("/entries/{last_id}"), edit),
+        ] {
+            let (status, body) = request(app.clone(), method, &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+            assert_eq!(body["error"]["type"], "invalid_request");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("correction"), "{message}");
+            for memory_type in accepted {
+                assert!(message.contains(&format!("`{memory_type}`")), "{message}");
+            }
+        }
+        let (_, page) = request(app, "GET", "/entries?namespace=user%3A%3Atypes", None).await;
+        assert_eq!(
+            page["total_count"], 4,
+            "the rejected requests stored nothing"
+        );
+    }
+
     #[tokio::test]
     async fn sensitive_content_is_rejected_before_storage() {
         let app = routes(system().await);

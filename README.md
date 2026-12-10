@@ -64,7 +64,7 @@ OBEY API Gateway sits between your application and your AI providers. Point your
 - **TLS support** — optional HTTPS with certificate configuration
 - **Windows system tray** — double-click desktop app with splash screen and tray menu
 - **Structured output validation** — JSON Schema validation of model responses with automatic retry on schema violations, per-model-group policies, and Prometheus metrics (see [Structured Output Validation](#structured-output-validation))
-- **Persistent memory store** — cross-session memory extraction, namespace-scoped storage with decay scheduling, context-aware injection, sensitive data filtering, and Qdrant-backed retrieval
+- **Persistent memory store** — cross-session memory for Chat Completions, Responses, Anthropic and Gemini requests: four memory types (preference, fact, context, decision), per-virtual-key namespaces with project/agent scopes (no memory for keyless requests unless `anonymous_access: shared`), explicit trigger phrases plus optional routed LLM extraction with a bounded queue, best-effort sensitive-content screening (built-in categories, custom patterns, optional guardrail PII provider), bounded lexical retrieval with optional namespace-filtered Qdrant search, inactivity decay and capacity eviction. See the [Persistent Memory wiki page](https://github.com/fdanobey/OBEY-api-gateway/wiki/Persistent-Memory)
 - **Token compression** — 9 multi-engine compression strategies (lite, standard, aggressive, ultra, RTK, stacked, tool_def, language_pack, perplexity) with hierarchical configuration, protection rules, cache-aware downgrades, and Prometheus observability (see [Token Compression](#token-compression))
 - **Tool definition compression** — 12-stage pipeline for reducing token waste from large `tools` arrays: schema minification, description truncation, deduplication with `$ref`, frequency-based pruning, progressive disclosure with namespace grouping, semantic retrieval (TF-IDF + embeddings), canonical text rewriting, cache-aware placement, and adaptive feedback loop with auto-tuning; provider-aware, per-model-group overrides, zero overhead when disabled (see [Tool Definition Compression](#tool-definition-compression))
 - **Hot config reload** — change settings through the admin UI without restarting
@@ -988,7 +988,7 @@ Caching: exact and semantic cache lookups run **after** pre-call enforcement, ca
 
 Reasoning output: textual reasoning fields in responses receive post-call inspection, and while a post-call pipeline is bound the reasoning progress relay forwards keep-alive comments only — reasoning content is never streamed to the client before post-call approval.
 
-Recalled memory: injected memory is scanned by a second pre-call pass after assembly, so memory content cannot bypass pre-call enforcement.
+Recalled memory: on Chat Completions, Anthropic and Gemini the request is scanned by a second pre-call pass after the `[Recalled memories]` block is injected; on Responses (including Codex) the block is injected before the single pre-call pass. Memory content cannot bypass pre-call enforcement on any of these paths.
 
 Refusal failover operates on Chat Completions (streaming and non-streaming). Responses and native Anthropic/Gemini paths do not perform refusal failover; a refusal there is returned as-is.
 ### Streaming Support
@@ -1385,12 +1385,22 @@ All `/v1/*` endpoints are OpenAI-compatible. Requests include an `x-trace-id` re
 | `GET` | `/admin/loop-detection/sessions/{id}` | Session detail with signal history |
 | `POST` | `/admin/loop-detection/sessions/{id}/reset` | Reset session enforcement state |
 | `GET` | `/admin/loop-detection/stats` | Aggregate loop detection stats |
-| `GET` | `/admin/memory/entries?namespace=...` | List memory entries for a namespace |
-| `POST` | `/admin/memory/entries` | Create a memory entry |
+| `PATCH` | `/admin/config/memory` | Change memory settings (merge patch with `base_revision`) |
+| `GET` | `/admin/memory/entries?namespace=...` | List memory entries for a namespace (paginated, sortable) |
+| `POST` | `/admin/memory/entries` | Create a memory entry (`preference`, `fact`, `context` or `decision`) |
+| `PATCH` | `/admin/memory/entries/{id}` | Edit an entry's content and type |
 | `DELETE` | `/admin/memory/entries/{id}` | Delete a memory entry |
-| `DELETE` | `/admin/memory/namespaces/{namespace}` | Clear all entries in a namespace |
-| `GET` | `/admin/memory/stats` | Memory store statistics |
-| `GET` | `/admin/memory/projects` | List detected project namespaces |
+| `POST` | `/admin/memory/entries/{id}/supersede` | Mark an entry superseded by another entry |
+| `GET` | `/admin/memory/search` | Full-text search across namespaces with filters |
+| `GET` | `/admin/memory/export` | Export every entry, superseded ones included |
+| `DELETE` | `/admin/memory/namespaces/{namespace}` | Clear all entries in one exact namespace |
+| `GET` | `/admin/memory/namespaces` | List namespaces that hold entries |
+| `GET` | `/admin/memory/projects` | Alias of `/admin/memory/namespaces` (same response; not limited to projects) |
+| `GET` | `/admin/memory/stats` | Store statistics, sensitive-protection and vector tier status |
+| `POST` | `/admin/memory/consolidate` | Start a consolidation pass |
+| `GET` | `/admin/memory/consolidation/status` | Latest consolidation job status |
+| `POST` | `/admin/memory/qdrant/reconcile` | Run one Qdrant reconciliation pass |
+| `DELETE` | `/admin/memory/qdrant/collection` | Delete the Qdrant collection and re-index every entry |
 | `GET` | `/health` | Health check — reports `shutting_down` during drain |
 | `GET` | `/ping` | Minimal liveness probe — always `200 pong` while the process can schedule work |
 | `GET` | `/metrics` | Prometheus metrics |

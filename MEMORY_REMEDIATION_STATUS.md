@@ -33,6 +33,7 @@ Parent entries (F1–F25) roll up their children: a parent closes only when ever
 | 2026-12-10 | FEAT-007 (namespace-filtered, authenticated Qdrant, URL handling) | F7.1–F7.3, F7.5, F17, F17.1–F17.5, F23.1, F23.3, F2.7, F4.6, F14.7 Fixed and verified; F2 parent Fixed and verified; F7.4 Implemented; verification incomplete (live `#[ignore]` Qdrant test not run: no Qdrant, Docker daemon down); F7 parent Implemented; verification incomplete (F7.4); F23.2 and F23 parent Implemented; verification incomplete until the wiki documents endpoint/port behavior (D07, FEAT-010); F14 parent In progress (F14.2/F14.3/F14.5 → FEAT-008). |
 | 2026-12-10 | FEAT-008 (vector lifecycle sync, recovery, bounded retries) | F14.2, F14.3, F14.5, F16.1–F16.5, F16.7, F16.8, F18.1–F18.5, F19.1–F19.6 Fixed and verified; F14 parent Fixed and verified; F16.6 Implemented; verification incomplete (live `#[ignore]` Qdrant scroll not run: no Qdrant, Docker daemon down); F16, F18, F19 parents Implemented; verification incomplete until F16.6 runs live and FEAT-010 documents retry, recovery and reconciliation (D07/D12). |
 | 2026-12-10 | FEAT-009 (Responses API and front-door parity, protocol-safe feedback) | F5 and F5.1–F5.8, F22.1, F22.2, F22.4, F22.5, F22.7 Fixed and verified; F22.6 and F22.8 In progress (kept and tested, wiki → FEAT-010 D08); F22 parent In progress (F22.3 → FEAT-010). |
+| 2026-12-10 | FEAT-010 (documentation and executable doc checks) | D01–D12, F8 and F8.1–F8.3, F4.5, F4.8, F11.5, F15.4, F22.3, F22.6, F22.8, F23.2, F25.2 Fixed and verified; parents closed by the docs: F1, F3, F4, F6, F9, F11, F15, F18, F19, F20, F22, F23, F25 Fixed and verified. Still outstanding: F7/F7.4 and F16/F16.6 (live `#[ignore]` Qdrant test not run), F13 parent (all children Fixed and verified; parent status left for the convergence step). |
 
 ## Summary counts (Wave 1)
 
@@ -47,10 +48,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Wiki promises email/phone/SSN/card rejection; gateway passes `pii_provider: None`; only 4 built-in secret patterns plus custom patterns.
 - Assessment: Confirmed. Children F1.1–F1.11. Three new defects found in Wave 1 (F1.6 reload, F1.7 validation, F1.8 raw-content log, F1.11 provider timeout).
 - Files/symbols: `memory/sensitive.rs` `SECRET_PATTERNS`, `SensitiveContentScanner`; `memory/mod.rs` `MemorySystem::new_with_vector`, `reload`; `gateway/mod.rs` `build_memory_system`, `apply_runtime_config_update`; `memory/extractor.rs` `store_candidates`.
-- Decision: §3.1, §3.2, §3.3 · Depends on: F2/F20/F21 lifecycle wiring (FEAT-002) · Assigned: FEAT-003 coder · Status: Implemented; verification incomplete
+- Decision: §3.1, §3.2, §3.3 · Depends on: F2/F20/F21 lifecycle wiring (FEAT-002) · Assigned: FEAT-003 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F1 criteria; all children closed.
-- Changes: F1.1–F1.11 (FEAT-003 commit). · Tests: see children. · Verification: every child Fixed and verified (FEAT-003). · Blockers: TASK §7 F1 "intentional sensitive-storage configuration remains explicit and documented": the explicit choice (admin `confirm()`, stats block) is done; the wiki text (D02) belongs to FEAT-010.
+- Changes: F1.1–F1.11 (FEAT-003 commit); FEAT-010 wiki "Sensitive-Content Protection" (D02): categories, custom patterns, provider selection, failure policy, `allow_sensitive_storage`, best-effort caveat and limitations. · Tests: see children; FEAT-010 `memory_docs_examples::every_wiki_memory_yaml_example_parses_and_validates` validates the wiki's `pii_provider` + presidio example as a full `Config`. · Verification: every child Fixed and verified (FEAT-003); wiki text checked against `sensitive.rs` `BUILTIN_DETECTORS`, `config.rs` `select_pii_provider`, `gateway/mod.rs` `resolve_memory_pii_provider` (FEAT-010). · Blockers: —
 
 ### F1.1 · Critical · Built-in detection lacks email, phone, SSN, payment card
 - Reported: Documented PII categories are persistable under defaults.
@@ -275,10 +276,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Historical messages re-extracted each turn; read-only messages extracted later.
 - Assessment: Confirmed, plus a compression-heuristic path (F3.7). Children F3.1–F3.7.
 - Files/symbols: `memory/extractor.rs` `extract_explicit`, `spawn_after_delivery`, `store_candidates`; `memory/store.rs` `find_duplicate`; `gateway/handlers.rs` `extraction_messages`; `router/router.rs` `run_memory_compression_hook`.
-- Decision: §3.5 · Depends on: FEAT-001, FEAT-004 · Assigned: FEAT-001 (store) + FEAT-005 (extraction) · Status: Implemented; verification incomplete
+- Decision: §3.5 · Depends on: FEAT-001, FEAT-004 · Assigned: FEAT-001 (store) + FEAT-005 (extraction) · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F3 criteria.
-- Changes: FEAT-001 store part (F3.4; F3.5/F3.6 store APIs); FEAT-005 extraction part (F3.1–F3.3, F3.5 wiring, F3.6 capture/check, F3.7). · Tests: see children. · Verification: see children. · Blockers: TASK §3.5 requires the semantics to be documented (new-turn-only extraction, accepted trade-offs, no tombstones): FEAT-010 (D10/D12).
+- Changes: FEAT-001 store part (F3.4; F3.5/F3.6 store APIs); FEAT-005 extraction part (F3.1–F3.3, F3.5 wiring, F3.6 capture/check, F3.7); FEAT-010 wiki "Which messages are extracted", "Deletion, Editing and Supersession", "Duplicates", "`auto_extract_min_turns`" (current-turn-only extraction, generation check, no tombstones, first-exchange trade-off). · Tests: see children. · Verification: see children; wiki checked against `extractor.rs` `new_turn_start`/`conversation_turns` and the generation semantics (FEAT-010). · Blockers: —
 
 ### F3.1 · High · Explicit triggers scan every historical user message
 - Assessment: Confirmed. `extract_explicit` filters all caller user messages.
@@ -344,10 +345,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Wiki namespace examples wrong; callers without virtual keys share `user::default`.
 - Assessment: Confirmed, plus a cross-tenant write path (F4.3). Children F4.1–F4.9.
 - Files/symbols: `memory/namespace.rs` `ResolvedNamespace::resolve`; `gateway/handlers.rs` `preprocess_memory_request`; `router/router.rs` `run_memory_compression_hook`; wiki.
-- Decision: §3.6 · Depends on: FEAT-002 · Assigned: FEAT-004 coder (code), FEAT-010 (docs) · Status: In progress
+- Decision: §3.6 · Depends on: FEAT-002 · Assigned: FEAT-004 coder (code), FEAT-010 (docs) · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F4 criteria.
-- Changes: F4.1–F4.4 and the admin-form part of F4.5 (FEAT-004 commit); F4.6 vector namespace filter (FEAT-007 commit). · Tests: see children. · Verification: F4.1–F4.4 Fixed and verified, F4.7 re-verified (FEAT-004); F4.6 Fixed and verified (FEAT-007). · Blockers: F4.5 wiki examples and F4.8 migration guidance (FEAT-010).
+- Changes: F4.1–F4.4 and the admin-form part of F4.5 (FEAT-004 commit); F4.6 vector namespace filter (FEAT-007 commit); F4.5 wiki examples and F4.8 migration guidance (FEAT-010). · Tests: see children. · Verification: F4.1–F4.4 Fixed and verified, F4.7 re-verified (FEAT-004); F4.6 Fixed and verified (FEAT-007); F4.5, F4.8 Fixed and verified (FEAT-010). · Blockers: —
 
 ### F4.1 · Critical · Unidentified callers share `user::default` by default
 - Assessment: Confirmed. `virtual_keys` enforcement defaults to disabled; `vk_id: None` → `user::default`.
@@ -392,11 +393,12 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F4.5 · High · Wrong namespace examples (wiki and admin form)
 - Assessment: Confirmed. Wiki `user::project::myapp`, `user_abc123::project::my-web-app`; admin create placeholder `user::project::abc123`.
 - Files/symbols: `wiki/Persistent-Memory.md`; `index.html` `mem-create-ns`.
-- Reported: Misleading examples. · Decision: §3.6 · Depends on: F4.1 · Assigned: FEAT-004 (UI) + FEAT-010 (wiki, D03) · Status: In progress
+- Reported: Misleading examples. · Decision: §3.6 · Depends on: F4.1 · Assigned: FEAT-004 (UI) + FEAT-010 (wiki, D03) · Status: Fixed and verified
 - Remediation: Use `user::{vk_uuid}`, `user::{vk_uuid}::project::{16-hex}`, `user::{vk_uuid}::agent::{16-hex}`.
 - Acceptance: Examples match `ResolvedNamespace::resolve` output.
 - Changes: (UI, FEAT-004) `index.html` `mem-create-ns` placeholder `user::<virtual-key-id>`; the anonymous-access hint names `user::<virtual-key-id>` and `user::default`. Explicit projects (`X-Obey-Memory-Project`) produce `user::{vk}::project::{16-hex of "project-id:" + id}`.
-- Tests: — (static text). · Verification: chrome-devtools: placeholder reads `user::<virtual-key-id>`. · Blockers: wiki examples (D03) are FEAT-010.
+- (Wiki, FEAT-010) "Namespaces and Isolation" table: `user::{virtual_key_id}`, `user::{virtual_key_id}::project::{16 hex}`, `user::{virtual_key_id}::agent::{16 hex}`, `user::default` only with `anonymous_access: shared`; worked example with the pinned hash `/srv/gateway/` → `8c491a291c881605` (`context_detector` test); all old `user::project::myapp` / `user_abc123::…` examples removed (README table too).
+- Tests: — (static text); the pinned hash comes from `context_detector::tests` (FEAT-004). · Verification: chrome-devtools: placeholder reads `user::<virtual-key-id>`; wiki formats checked against `namespace.rs` `resolve_for`/`with_user_scope` and `explicit_project_context` (FEAT-010). · Blockers: —
 
 ### F4.6 · Critical · Vector retrieval isolation
 - Assessment: Confirmed; tracked as F7.
@@ -419,10 +421,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F4.8 · High · Migration guidance for `user::default`
 - Assessment: Missing.
 - Files/symbols: wiki.
-- Reported: Provide guidance; no automatic redistribution. · Decision: §3.6 · Depends on: F4.2 · Assigned: FEAT-010 · Status: Pending
+- Reported: Provide guidance; no automatic redistribution. · Decision: §3.6 · Depends on: F4.2 · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Document `anonymous_access: shared`, exporting/clearing `user::default`, and that no automatic reassignment happens.
 - Acceptance: Wiki section present and accurate.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Migrating existing `user::default` memories": entries stay but are no longer recalled under the `disabled` default; no automatic reassignment; options `anonymous_access: shared` or export → recreate under `user::<virtual-key-id>` → clear `user::default` (curl with `-u "$ADMIN_USER:$ADMIN_PASS"`); clearing removes only the exact namespace. · Tests: the wiki `anonymous_access: shared` block is validated by `memory_docs_examples::every_wiki_memory_yaml_example_parses_and_validates`. · Verification: checked against `admin.rs` `clear_namespace` (exact match, test `clear_uses_percent_decoded_exact_namespace_and_rejects_wildcards`) and `namespace.rs` `resolve_for`. · Blockers: —
 
 ### F4.9 · High · Admin memory endpoints keep parent authentication
 - Assessment: Already correct. Routes are nested under `/admin` (`admin/mod.rs` `.nest("/memory", memory_api)`); test `memory_admin_routes_share_parent_authentication` passes in baseline.
@@ -517,10 +519,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Direct Bearer POST; no failover/limits/logging; serial, uncapped, full conversations.
 - Assessment: Confirmed. Children F6.1–F6.8.
 - Files/symbols: `memory/extraction_adapter.rs` `GatewayExtractionAdapter`; `gateway/memory_dispatch.rs` `RoutedMemoryAdapter::extract`; `memory/extractor.rs` `spawn_after_delivery`.
-- Decision: §3.7 · Depends on: FEAT-001, FEAT-003, FEAT-004 · Assigned: FEAT-005 coder · Status: Implemented; verification incomplete
+- Decision: §3.7 · Depends on: FEAT-001, FEAT-003, FEAT-004 · Assigned: FEAT-005 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F6 criteria.
-- Changes: see children (FEAT-005). · Tests: see children. · Verification: see children. · Blockers: every child is Fixed and verified; the queue settings, routing, drop behavior and metrics still need user documentation (FEAT-010, D12).
+- Changes: see children (FEAT-005); FEAT-010 wiki "Automatic Extraction" (payload, routing, internal `memory_extraction` requests, queue capacity/concurrency/per-caller limit/duplicates/drops/timeout, `obey_memory_extraction_*` metrics) with a model-group YAML example. · Tests: see children; the wiki routing example is validated as a full `Config` by `memory_docs_examples::every_wiki_memory_yaml_example_parses_and_validates`. · Verification: see children; wiki checked against `extractor.rs` constants and `MemoryConfig` docs (FEAT-010). · Blockers: —
 
 ### F6.1 · High · Direct Bearer POST breaks non-static auth
 - Assessment: Confirmed. Non-consolidation requests go to `GatewayExtractionAdapter::extract` (reqwest bearer).
@@ -647,34 +649,34 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Wiki lists Correction; enum is preference/fact/context/decision.
 - Assessment: Confirmed. Children F8.1–F8.3.
 - Files/symbols: `memory/mod.rs` `MemoryType`; `memory/store.rs` CHECK constraint; `memory/extraction_adapter.rs` `EXTRACTION_SYSTEM_PROMPT`; `index.html` `mem-create-type`; wiki.
-- Decision: — · Depends on: — · Assigned: FEAT-010 coder · Status: Pending
+- Decision: — · Depends on: — · Assigned: FEAT-010 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F8 criteria.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: F8.1–F8.3 (FEAT-010). · Tests: see children. · Verification: every child Fixed and verified (FEAT-010). · Blockers: —
 
 ### F8.1 · High · Wiki type table wrong
 - Assessment: Confirmed (wiki "Correction" row; "Create Memory Entry — … or corrections").
 - Files/symbols: `wiki/Persistent-Memory.md`.
-- Reported: Correction listed. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Reported: Correction listed. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Document the four types; explain correction via PATCH edit and supersede.
 - Acceptance: Wiki matches enum.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Memory Types" lists `preference`, `fact`, `context`, `decision` (namespace placement, decay multiplier) and states that `correction` is rejected; new "Correcting a memory" (PATCH edit, supersede, delete); the "Create Memory Entry … or corrections" text is gone; README feature bullet and `POST /admin/memory/entries` row name the four types. · Tests: `memory::admin::tests::supported_memory_types_are_accepted_and_correction_is_rejected`. · Verification: wiki checked against `MemoryType` (mod.rs) and `namespace_for_type`/`apply_decay`; `cargo test -p ai-gateway --lib memory::admin` 29 passed. · Blockers: —
 
 ### F8.2 · Medium · Type consistency across layers
 - Assessment: Enum, CHECK constraint, prompt, admin form options, search filter, `update_entry` agree on four types. `parse_response` maps unknown provider types to `Fact` (lenient parsing, non-regression list).
 - Files/symbols: see parent.
-- Reported: Verify consistency. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Reported: Verify consistency. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Retained test enumerating the four types through admin create.
 - Acceptance: Test passes.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: New retained test (no product change): each of the four types is created through `POST /admin/memory/entries` (201, `memory_type` echoed) and the listing holds exactly those four afterwards. · Tests: `memory::admin::tests::supported_memory_types_are_accepted_and_correction_is_rejected`. · Verification: `cargo test -p ai-gateway --lib memory::admin` 29 passed / 0 failed. · Blockers: —
 
 ### F8.3 · Medium · Unsupported type error is actionable
 - Assessment: Likely correct (serde `unknown variant` via `JsonRejection::body_text`); needs a retained test.
 - Files/symbols: `memory/admin.rs` `create_entry`, `edit_entry`.
-- Reported: `correction` → 400. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Reported: `correction` → 400. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Test asserts 400 and message lists accepted values.
 - Acceptance: Test passes.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Behavior already correct (serde `unknown variant` through `JsonRejection::body_text`); retained test added. · Tests: `memory::admin::tests::supported_memory_types_are_accepted_and_correction_is_rejected` asserts, for `POST /admin/memory/entries` and `PATCH /admin/memory/entries/{id}` with `memory_type: "correction"`: 400 `invalid_request`, message contains `correction` and each of `` `preference` ``, `` `fact` ``, `` `context` ``, `` `decision` ``, nothing stored. · Verification: `cargo test -p ai-gateway --lib memory::admin` 29 passed / 0 failed. · Blockers: —
 
 ---
 
@@ -684,10 +686,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: `retrieval_query_max_chars` only via Qdrant; whole conversation → FTS MATCH with unbounded OR terms.
 - Assessment: Confirmed. Children F9.1–F9.5.
 - Files/symbols: `gateway/handlers.rs` `preprocess_memory_request`, `truncate_query_tail`; `memory/store.rs` `fts_query_from_user_text`.
-- Decision: §3.9 · Depends on: FEAT-004 · Assigned: FEAT-006 coder · Status: Implemented; verification incomplete
+- Decision: §3.9 · Depends on: FEAT-004 · Assigned: FEAT-006 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F9 criteria.
-- Changes: F9.1–F9.5 fixed (FEAT-006). · Tests: see children. · Verification: children Fixed and verified; the field precedence is documented in doc comments and the admin form, the wiki (D07/D12) follows in FEAT-010. · Blockers: wiki documentation of `memory.retrieval_query_max_chars` vs `qdrant.retrieval_query_max_chars` (FEAT-010).
+- Changes: F9.1–F9.5 fixed (FEAT-006); FEAT-010 wiki "Lexical retrieval" (newest-user-first query bounded by `memory.retrieval_query_max_chars`, term/stopword/byte caps) and "Vector retrieval" (embedding query = leading `qdrant.retrieval_query_max_chars` of the same text; the smaller limit governs). · Tests: see children. · Verification: children Fixed and verified; wiki checked against `handlers.rs` `build_retrieval_query`, `store.rs` `fts_query_from_user_text`, `injector.rs` `embedding_query` (FEAT-010). · Blockers: —
 
 ### F9.1 · Medium · Cap is 0 without Qdrant
 - Assessment: Confirmed (`map_or(0, …)`).
@@ -782,10 +784,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Recency × fixed 0.25 cutoff blocks old memories; decay lowers all entries.
 - Assessment: Confirmed. Children F11.1–F11.6.
 - Files/symbols: `memory/store.rs` `retrieve`, `run_decay_cycle`; `memory/decay.rs` `spawn_scheduler`; `memory/scoring.rs`.
-- Decision: §3.9 · Depends on: F10 · Assigned: FEAT-006 · Status: Implemented; verification incomplete
+- Decision: §3.9 · Depends on: F10 · Assigned: FEAT-006 · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F11 criteria.
-- Changes: F11.1–F11.4 and F11.6 fixed; F11.5 code comments done (FEAT-006). · Tests: see children. · Verification: every code criterion verified; "Namespace capacity behavior is documented" needs the wiki section (F11.5, FEAT-010). · Blockers: F11.5 wiki documentation (FEAT-010).
+- Changes: F11.1–F11.4 and F11.6 fixed; F11.5 code comments (FEAT-006) and wiki "Aging, Decay and Capacity" (FEAT-010). · Tests: see children. · Verification: every code criterion verified (FEAT-006); capacity behavior documented (F11.5, FEAT-010). · Blockers: —
 
 ### F11.1 · Medium · ~31-day cutoff
 - Assessment: Confirmed. Rank ≈1, relevance 1.0: `1/(1+0.1d) < 0.25` for d > 30.
@@ -822,10 +824,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F11.5 · Low · Capacity and eviction policy undocumented
 - Assessment: Unreachable rows still count toward `max_memories_per_namespace`; eviction orders by relevance/last access.
 - Files/symbols: `memory/store.rs` `store_entry`, `run_decay_cycle`.
-- Reported: Document capacity. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 (code comments/tests) + FEAT-010 (docs) · Status: In progress
+- Reported: Document capacity. · Decision: §3.9 · Depends on: — · Assigned: FEAT-006 (code comments/tests) + FEAT-010 (docs) · Status: Fixed and verified
 - Remediation: Keep eviction policy; document separate ranking/decay/eviction policies.
 - Acceptance: Wiki section; eviction tests unchanged.
-- Changes: Eviction policy unchanged. Code comments now state the separate policies: `memory/scoring.rs` module docs (eligibility, ranking, decay), `MemoryStore::run_decay_cycle` docs (decay at most once per period on inactive rows; capacity eviction every cycle by lowest `relevance_score`, then least recent access, oldest, id; ranking never deletes or hides entries), `DEFAULT_MIN_RELEVANCE_THRESHOLD` docs. No expiration/retention policy exists; age alone never deletes. · Tests: eviction tests unchanged and passing (`eviction_uses_all_deterministic_ties`, `checked_insert_returns_capacity_evictions`, `property_namespace_eviction_maintains_cap`); `back_to_back_decay_cycles_decay_once_and_keep_evicting` shows eviction on a skipped cycle. · Verification: `cargo test -p ai-gateway --lib memory` 365 passed. · Blockers: wiki section (FEAT-010).
+- Changes: Eviction policy unchanged. Code comments now state the separate policies: `memory/scoring.rs` module docs (eligibility, ranking, decay), `MemoryStore::run_decay_cycle` docs (decay at most once per period on inactive rows; capacity eviction every cycle by lowest `relevance_score`, then least recent access, oldest, id; ranking never deletes or hides entries), `DEFAULT_MIN_RELEVANCE_THRESHOLD` docs. No expiration/retention policy exists; age alone never deletes. · Tests: eviction tests unchanged and passing (`eviction_uses_all_deterministic_ties`, `checked_insert_returns_capacity_evictions`, `property_namespace_eviction_maintains_cap`); `back_to_back_decay_cycles_decay_once_and_keep_evicting` shows eviction on a skipped cycle. · Verification: `cargo test -p ai-gateway --lib memory` 365 passed (FEAT-006). FEAT-010: wiki "Aging, Decay and Capacity" documents decay of inactive rows at most once per period (restart anchor), the per-type multipliers, no age-based deletion, eviction order (lowest `relevance_score`, oldest `last_accessed_at`, oldest `created_at`, id), superseded rows counting toward capacity, eviction on insert and every cycle, and Qdrant point removal; checked against `store.rs` `evict_over_capacity` and `run_decay_cycle` SQL; `cargo test -p ai-gateway --lib memory` 413 passed / 3 ignored. · Blockers: —
 
 ### F11.6 · Low · Frequently used memories not penalized
 - Assessment: `update_access_metadata` refreshes `last_accessed_at` and +0.1 relevance; with F11.3 they are not decayed.
@@ -1056,10 +1058,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Create accepts `Hello`; edit rejects it.
 - Assessment: Confirmed. Children F15.1–F15.4.
 - Files/symbols: `memory/mod.rs` `admin_create`, `admin_edit`, `validate_memory_content_words`; `memory/consolidation.rs` `validate_merge`; `memory/extractor.rs` constants.
-- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: In progress
+- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F15 criteria.
-- Changes: FEAT-001: F15.1–F15.3 fixed, F15.4 UI text done. · Tests: see children. · Verification: see children. · Blockers: F15.4 wiki text belongs to FEAT-010.
+- Changes: FEAT-001: F15.1–F15.3 fixed, F15.4 UI text done; FEAT-010: F15.4 wiki text. · Tests: see children. · Verification: see children. · Blockers: —
 
 ### F15.1 · Medium · Create lacks the 3-word rule
 - Assessment: Confirmed.
@@ -1088,10 +1090,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F15.4 · Low · Admin form/doc text disagree
 - Assessment: Confirmed (placeholder "5–4096 characters").
 - Files/symbols: `index.html` `mem-create-content`.
-- Reported: Forms agree with backend. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 (UI) + FEAT-010 (docs) · Status: In progress
+- Reported: Forms agree with backend. · Decision: — · Depends on: F15.2 · Assigned: FEAT-001 (UI) + FEAT-010 (docs) · Status: Fixed and verified
 - Remediation: Text "5–4096 characters, at least 3 words".
 - Acceptance: UI text updated.
-- Changes: (FEAT-001, UI) `index.html` `mem-create-content` placeholder is "Memory content (5–4096 characters, at least 3 words)". · Tests: — (static text; no DOM-write change). · Verification: chrome-devtools against a local `target\debug\ai-gateway.exe` (loopback, temp config and data dir): placeholder attribute reads "Memory content (5–4096 characters, at least 3 words)"; `POST /admin/memory/entries` with `Hello` → 400 "content must be at least 3 words"; a 4-word create → 201 with `updated_at` absent. Only console error was a 400 from `POST /admin/providers/models` for the unreachable dummy provider in the temp config (unrelated). · Blockers: wiki wording belongs to FEAT-010.
+- Changes: (FEAT-001, UI) `index.html` `mem-create-content` placeholder is "Memory content (5–4096 characters, at least 3 words)". · Tests: — (static text; no DOM-write change). · Verification: chrome-devtools against a local `target\debug\ai-gateway.exe` (loopback, temp config and data dir): placeholder attribute reads "Memory content (5–4096 characters, at least 3 words)"; `POST /admin/memory/entries` with `Hello` → 400 "content must be at least 3 words"; a 4-word create → 201 with `updated_at` absent. Only console error was a 400 from `POST /admin/providers/models` for the unreachable dummy provider in the temp config (unrelated). FEAT-010: wiki "Create an entry"/"Edit an entry" state the same rule ("5-4096 characters and at least 3 words", same validation and scan for edit), matching `validation.rs` `MIN_MEMORY_CHARS`/`MAX_MEMORY_CHARS`/`MIN_MEMORY_WORDS` and the extraction rule. · Blockers: —
 
 ---
 
@@ -1231,10 +1233,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Vector search disabled until restart; misleading recreate message.
 - Assessment: Confirmed. Children F18.1–F18.5.
 - Files/symbols: `gateway/mod.rs` `build_memory_vector_tier`, `apply_runtime_config_update`; `memory/admin.rs` `recreate_qdrant_collection`.
-- Decision: §3.10 · Depends on: FEAT-007 · Assigned: FEAT-008 coder · Status: Implemented; verification incomplete
+- Decision: §3.10 · Depends on: FEAT-007 · Assigned: FEAT-008 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F18 criteria.
-- Changes: A connection supervisor in `memory/vector_worker.rs`; see children (all Fixed and verified). · Tests: see children. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored; `cargo test -p ai-gateway --lib gateway::tests::gateway_qdrant` 2 passed. · Blockers: FEAT-010 must document the recovery behavior, the `vector_status` states and error classes, and the recreate behavior (D07, D12 "Degraded operation and recovery").
+- Changes: A connection supervisor in `memory/vector_worker.rs`; see children (all Fixed and verified). · Tests: see children. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored; `cargo test -p ai-gateway --lib gateway::tests::gateway_qdrant` 2 passed. FEAT-010: wiki "Background indexing, retries and recovery", the `vector_status` table (states and error classes), "Reconciliation and collection management" (recreate message quoted verbatim from `admin.rs` `recreate_message`) and "Degraded Operation". · Blockers: —
 
 ### F18.1 · Medium · Startup failure is permanent
 - Assessment: Confirmed (tier `None`, never retried).
@@ -1284,10 +1286,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Each response requeues every pending entry; ~5-minute delay reset.
 - Assessment: Confirmed. Children F19.1–F19.6.
 - Files/symbols: `memory/mod.rs` `schedule_unindexed_entries`, `schedule_vector_index_task`, `mark_vector_retry`; `memory/store.rs` `mark_vector_pending`, `list_pending_vector_retries`.
-- Decision: §3.10 · Depends on: FEAT-001 · Assigned: FEAT-008 coder · Status: Implemented; verification incomplete
+- Decision: §3.10 · Depends on: FEAT-001 · Assigned: FEAT-008 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F19 criteria.
-- Changes: Retries are deduplicated and bounded in the vector worker. Durable state uses the existing `memories.vector_*` columns (status, retry count, last attempt, next retry, last error) plus `memory_vector_pending_deletes`; the in-flight set lives in memory (interpretation 8). See children (all Fixed and verified). · Tests: see children. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. · Blockers: FEAT-010 must document the retry schedule (30 s doubling to 1 h, ±10 % jitter), the 60 s due scan and the pending deletes (D07 "Retry behavior", D12 "Background indexing").
+- Changes: Retries are deduplicated and bounded in the vector worker. Durable state uses the existing `memories.vector_*` columns (status, retry count, last attempt, next retry, last error) plus `memory_vector_pending_deletes`; the in-flight set lives in memory (interpretation 8). See children (all Fixed and verified). · Tests: see children. · Verification: `cargo test -p ai-gateway --lib memory` 408 passed / 0 failed / 3 ignored. FEAT-010: wiki documents the index retry schedule (30 s doubling to 1 h, ±10 % jitter), connect backoff (5 s doubling to 10 min, 60 s per attempt), the 60 s due scan, persisted pending deletes, the 256-job queue with 4 concurrent calls and the disabled-state behavior, matching `vector_worker.rs` constants. · Blockers: —
 
 ### F19.1 · Medium · Response path requeues all pending
 - Assessment: Confirmed (`extract_explicit_response` → `schedule_unindexed_entries`).
@@ -1345,10 +1347,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Path change drops the other memory settings of the save.
 - Assessment: Confirmed. Children F20.1–F20.6.
 - Files/symbols: `gateway/mod.rs` `apply_runtime_config_update`; `admin/mod.rs` `update_config`, `reload_config`; `gateway/handlers.rs` `reload_config`; `config_history/admin.rs` restore; `prompt_library/admin.rs`; `webhooks/admin.rs`.
-- Decision: §3.11 · Depends on: — · Assigned: FEAT-002 coder · Status: Implemented; verification incomplete
+- Decision: §3.11 · Depends on: — · Assigned: FEAT-002 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F20 criteria.
-- Changes: F20.1–F20.6 closed by FEAT-002 (see children). · Tests: see children. · Verification: see children. · Blockers: the TASK §7 F20 criterion "Required restart behavior is documented" needs the wiki/README text (FEAT-010, D05/D12): `memory.database_path` changes require a restart and are rejected with 409 `restart_required`; `GET /admin/config` shows the active config plus `memory_reload_error`.
+- Changes: F20.1–F20.6 closed by FEAT-002 (see children); FEAT-010 wiki "Hot Reload" (all-or-nothing apply, `database_path` → 409 `restart_required` field `memory.database_path`, rejected reload keeps the previous config and sets `memory_reload_error`) and "Memory settings" (`PATCH /admin/config/memory` status codes). · Tests: see children. · Verification: see children; wiki checked against `gateway/mod.rs` `ConfigApplyRejection` and `admin/mod.rs` `patch_memory_config` (FEAT-010). · Blockers: —
 
 ### F20.1 · Medium · Memory changes dropped while live config shows them
 - Assessment: Confirmed. Old system kept; `state.config` already holds the new config.
@@ -1451,10 +1453,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: `show_feedback` appends text; wiki says headers.
 - Assessment: Confirmed. Children F22.1–F22.8.
 - Files/symbols: `memory/config.rs` `MemoryConfig::default`; `memory/mod.rs` `format_feedback_suffix`; `gateway/handlers.rs` `finalize_memory_response`, `memory_feedback_chunk`, `relay_passthrough_producer`; `index.html`.
-- Decision: §3.8 · Depends on: — · Assigned: FEAT-009 coder · Status: In progress
+- Decision: §3.8 · Depends on: — · Assigned: FEAT-009 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F22 criteria.
-- Changes: FEAT-009: F22.1, F22.2, F22.4, F22.5, F22.7 Fixed and verified; F22.6 and F22.8 In progress (code kept and tested, wiki → FEAT-010 D08); F22.3 Pending (FEAT-010). · Tests: see children. · Verification: see children. · Blockers: — (closes when FEAT-010 documents default, placement, exclusions, streaming limits and counts).
+- Changes: FEAT-009: F22.1, F22.2, F22.4, F22.5, F22.7; FEAT-010: F22.3, F22.6, F22.8 wiki "Memory Feedback". · Tests: see children. · Verification: every child Fixed and verified. · Blockers: —
 
 ### F22.1 · Medium · Default true
 - Assessment: Confirmed.
@@ -1475,10 +1477,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F22.3 · Medium · Wiki says headers
 - Assessment: Confirmed.
 - Files/symbols: wiki.
-- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-010 (D08) · Status: Pending
+- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-010 (D08) · Status: Fixed and verified
 - Remediation: Document response-text placement.
 - Acceptance: Wiki.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: The fields-table claim "Include memory metadata in response headers" is gone. Wiki "Memory Feedback": default `false`, response text only ("never an HTTP header"), appended to the first choice; buffered streams send it as its own chunk before the `finish_reason` chunk; exact line format from `format_feedback_suffix`; exclusions; migration (`show_feedback: true`). · Tests: wiki opt-in block validated by `memory_docs_examples::every_wiki_memory_yaml_example_parses_and_validates`; behavior covered by FEAT-009 tests (`memory_feedback_is_off_by_default_and_opt_in_marks_plain_text_replies`, `opted_in_streaming_feedback_precedes_the_finish_chunk`). · Verification: wiki checked against `mod.rs` `format_feedback_suffix`, `handlers.rs` `finalize_memory_response`/`insert_feedback_before_finish` (FEAT-010). · Blockers: —
 
 ### F22.4 · Medium · Buffered streaming: feedback after the finish chunk
 - Assessment: Likely by code reading (`streaming_chunks_after_early_event` chunks then feedback chunk, then `[DONE]`); verify in FEAT-009.
@@ -1499,10 +1501,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F22.6 · Low · Streaming feedback injection-only at thread start
 - Assessment: Confirmed; intentional.
 - Files/symbols: `gateway/handlers.rs` (stream `memory_suffix`).
-- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 (keep) + FEAT-010 (docs) · Status: In progress
+- Reported: — · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 (keep) + FEAT-010 (docs) · Status: Fixed and verified
 - Remediation: Keep; document.
 - Acceptance: Existing tests.
-- Changes: Kept: buffered chat streams compute the suffix from the injection count at thread start only (extraction runs after the replay). · Tests: `memory_remediation::opted_in_streaming_feedback_precedes_the_finish_chunk` (single-turn stream gets the injection-only line). · Verification: `cargo test -p ai-gateway --test suite memory_` 69 passed. · Blockers: — (wiki → FEAT-010 D08).
+- Changes: Kept: buffered chat streams compute the suffix from the injection count at thread start only (extraction runs after the replay). · Tests: `memory_remediation::opted_in_streaming_feedback_precedes_the_finish_chunk` (single-turn stream gets the injection-only line). · Verification: `cargo test -p ai-gateway --test suite memory_` 69 passed (FEAT-009). FEAT-010: wiki states that streaming responses report injection only and that injection-only feedback appears at thread start (at most one user message, `is_thread_start` in handlers.rs). · Blockers: —
 
 ### F22.7 · Medium · Structured/tool exclusions complete
 - Assessment: `requests_structured_output` (json_object/json_schema) and tool-call turn checks exist on chat paths.
@@ -1515,10 +1517,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F22.8 · Low · Count semantics
 - Assessment: Non-stream counts injection + explicit stores; automatic extraction not counted.
 - Files/symbols: `format_feedback_suffix`.
-- Reported: Accurate counts. · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 + FEAT-010 · Status: In progress
+- Reported: Accurate counts. · Decision: §3.8 · Depends on: — · Assigned: FEAT-009 + FEAT-010 · Status: Fixed and verified
 - Remediation: Document; unit test.
 - Acceptance: Test.
-- Changes: Semantics unchanged: non-stream = injected + explicitly stored (+ sensitive rejections); automatic extraction is never counted; buffered streams = injection only at thread start. · Tests: `memory::tests::feedback_suffix_formats_activity_and_sensitive_rejections` (existing unit test); `memory_remediation::memory_feedback_is_off_by_default_and_opt_in_marks_plain_text_replies` (exact end-to-end counts `1 memories injected | 1 memories stored`). · Verification: `cargo test -p ai-gateway --lib memory` 411 passed / 3 ignored; `--test suite memory_` 69 passed. · Blockers: — (wiki → FEAT-010 D08).
+- Changes: Semantics unchanged: non-stream = injected + explicitly stored (+ sensitive rejections); automatic extraction is never counted; buffered streams = injection only at thread start. · Tests: `memory::tests::feedback_suffix_formats_activity_and_sensitive_rejections` (existing unit test); `memory_remediation::memory_feedback_is_off_by_default_and_opt_in_marks_plain_text_replies` (exact end-to-end counts `1 memories injected | 1 memories stored`). · Verification: `cargo test -p ai-gateway --lib memory` 411 passed / 3 ignored; `--test suite memory_` 69 passed (FEAT-009). FEAT-010: wiki "Counts" bullet: injected = memories in the block; stored/rejected = explicit-trigger memories of this request; automatic extraction never counted; streams report injection only. · Blockers: —
 
 ---
 
@@ -1528,10 +1530,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Substring `:6333` replacement.
 - Assessment: Confirmed. Children F23.1–F23.3.
 - Files/symbols: `memory/vector.rs` `normalize_qdrant_url`; `memory/config.rs` `validate_http_url`.
-- Decision: §3.10 · Depends on: — · Assigned: FEAT-007 coder · Status: Implemented; verification incomplete
+- Decision: §3.10 · Depends on: — · Assigned: FEAT-007 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F23 criteria.
-- Changes: FEAT-007 (see children). · Tests: see children. · Verification: F23.1 and F23.3 Fixed and verified; F23.2 code and in-product docs done. · Blockers: "Connection behavior matches the documentation" needs the wiki Qdrant section (D07, FEAT-010).
+- Changes: FEAT-007 (see children); FEAT-010 wiki "Endpoint, TLS and port". · Tests: see children. · Verification: F23.1–F23.3 Fixed and verified. · Blockers: —
 
 ### F23.1 · Low · `:63330` → `:63340`
 - Assessment: Confirmed.
@@ -1544,10 +1546,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F23.2 · Low · Silent 6333→6334
 - Assessment: The client is gRPC (6334); conversion is compatibility.
 - Files/symbols: `normalize_qdrant_url`.
-- Reported: — · Decision: §3.10 · Depends on: F23.1 · Assigned: FEAT-007 · Status: Implemented; verification incomplete
+- Reported: — · Decision: §3.10 · Depends on: F23.1 · Assigned: FEAT-007 · Status: Fixed and verified
 - Remediation: Keep exact-port conversion with an info log; document.
 - Acceptance: Test + docs.
-- Changes: The exact-port rewrite logs at info ("memory Qdrant URL uses the REST port 6333; connecting to the gRPC port 6334"). Documented in the `normalize_qdrant_url` and `memory/vector.rs` module docs, the `MemoryQdrantConfig` doc comment and an admin form hint under the Qdrant URL. · Tests: `memory::vector::tests::qdrant_url_rewrites_only_the_exact_rest_port`, `client_setup_logs_never_contain_the_key` (runs the rewrite under a log capture). · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored. · Blockers: wiki text (D07, FEAT-010).
+- Changes: The exact-port rewrite logs at info ("memory Qdrant URL uses the REST port 6333; connecting to the gRPC port 6334"). Documented in the `normalize_qdrant_url` and `memory/vector.rs` module docs, the `MemoryQdrantConfig` doc comment and an admin form hint under the Qdrant URL. · Tests: `memory::vector::tests::qdrant_url_rewrites_only_the_exact_rest_port`, `client_setup_logs_never_contain_the_key` (runs the rewrite under a log capture). · Verification: `cargo test -p ai-gateway --lib memory` 382 passed / 0 failed / 3 ignored (FEAT-007). FEAT-010: wiki "Endpoint, TLS and port": gRPC endpoint, exact `6333` → `6334` with an info log, every other port and port-less URLs unchanged, `https://` = TLS, Qdrant Cloud `https://<cluster-host>:6334`, URL errors never echo the URL; wiki Qdrant YAML example validated by `memory_docs_examples`. · Blockers: —
 
 ### F23.3 · Low · URL variants and errors
 - Assessment: No-port, https, IPv6, hosted, malformed untested.
@@ -1594,10 +1596,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 - Reported: Only the main file is measured.
 - Assessment: Confirmed. Children F25.1–F25.2.
 - Files/symbols: `memory/store.rs` `stats`.
-- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: In progress
+- Decision: — · Depends on: — · Assigned: FEAT-001 coder · Status: Fixed and verified
 - Remediation: all children.
 - Acceptance: TASK §7 F25 criteria.
-- Changes: FEAT-001: F25.1 fixed, F25.2 doc comment done. · Tests: see children. · Verification: see children. · Blockers: F25.2 wiki text belongs to FEAT-010.
+- Changes: FEAT-001: F25.1 fixed, F25.2 doc comment done; FEAT-010: F25.2 wiki text. · Tests: see children. · Verification: see children. · Blockers: —
 
 ### F25.1 · Low · Sidecars excluded
 - Assessment: Confirmed.
@@ -1610,10 +1612,10 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 ### F25.2 · Low · Metric scope documented
 - Assessment: Undocumented.
 - Files/symbols: `store.rs` `MemoryStats`; wiki.
-- Reported: — · Decision: — · Depends on: F25.1 · Assigned: FEAT-001 (doc comment) + FEAT-010 · Status: In progress
+- Reported: — · Decision: — · Depends on: F25.1 · Assigned: FEAT-001 (doc comment) + FEAT-010 · Status: Fixed and verified
 - Remediation: Doc comment and wiki: bytes, files included, no checkpoint.
 - Acceptance: Docs.
-- Changes: (FEAT-001) doc comment on `MemoryStats.storage_size_bytes`: bytes on disk of the SQLite main file plus `-wal`/`-shm` when present, no checkpoint forced, `None` for `:memory:`. · Tests: — (doc). · Verification: review. · Blockers: wiki text belongs to FEAT-010.
+- Changes: (FEAT-001) doc comment on `MemoryStats.storage_size_bytes`: bytes on disk of the SQLite main file plus `-wal`/`-shm` when present, no checkpoint forced, `None` for `:memory:`. (FEAT-010) wiki "Statistics": the same scope, that the value can drop after a WAL checkpoint, and that Qdrant storage is not included. · Tests: — (doc); behavior covered by FEAT-001 store tests. · Verification: wiki text checked against `store.rs` `MemoryStats` and `stats()`. · Blockers: —
 
 ---
 
@@ -1622,61 +1624,61 @@ Already correct with evidence: F4.7, F4.9. Everything else: Pending.
 All D items: Assigned FEAT-010 coder; Depends on the listed implementation FEATs (docs describe verified behavior only). Severity follows the linked finding.
 
 ### D01 · High · Supported memory types
-- Reported: Wiki lists Correction. · Assessment: Confirmed (wiki "Memory Types" table). · Files/symbols: `wiki/Persistent-Memory.md`, README. · Decision: — · Depends on: F8 · Assigned: FEAT-010 · Status: Pending
+- Reported: Wiki lists Correction. · Assessment: Confirmed (wiki "Memory Types" table). · Files/symbols: `wiki/Persistent-Memory.md`, README. · Decision: — · Depends on: F8 · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Four types; correction via PATCH edit / supersede. · Acceptance: Matches `MemoryType`.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Memory Types" and "Correcting a memory" (see F8.1); README feature bullet and admin table name the four types. · Tests: `memory::admin::tests::supported_memory_types_are_accepted_and_correction_is_rejected`. · Verification: `cargo test -p ai-gateway --lib memory::admin` 29 passed. · Blockers: —
 
 ### D02 · Critical · Sensitive-content protection
-- Reported: Promises unimplemented PII protection. · Assessment: Confirmed. · Files/symbols: wiki "Sensitive Content Protection". · Decision: §3.1–3.3 · Depends on: FEAT-003 · Assigned: FEAT-010 · Status: Pending
+- Reported: Promises unimplemented PII protection. · Assessment: Confirmed. · Files/symbols: wiki "Sensitive Content Protection". · Decision: §3.1–3.3 · Depends on: FEAT-003 · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Categories, custom patterns, provider selection, failure policy, `allow_sensitive_storage`, limits, synthetic examples. · Acceptance: Matches FEAT-003 behavior.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Sensitive-Content Protection": every write path inspected; best-effort caveat (no claim of complete detection); the seven built-in categories with what each detects; synthetic rejected examples; custom patterns (validation by index, hot apply); PII provider selection (explicit presidio/regex/custom_http, single presidio automatic, several = ambiguous/none, none = built-ins only), call order and timeout, `fail_closed`/`fail_open` with the metric and the admin 500; `allow_sensitive_storage` (disables all checks, confirm dialog, stats block); limitations (formats not covered, `git@host:org/repo` false positive, images never stored); README bullet says "best-effort". · Tests: the wiki custom-pattern and `pii_provider` + presidio examples are validated (`memory_docs_examples`, the latter as a full `Config`). · Verification: checked against `sensitive.rs` `BUILTIN_DETECTORS`/`scan_with_options`, `config.rs` `select_pii_provider`, `gateway/mod.rs` `resolve_memory_pii_provider`; `cargo test -p ai-gateway --test suite memory_docs_examples::` 2 passed. · Blockers: —
 
 ### D03 · Critical · Namespaces, isolation, project detection
-- Reported: Wrong examples. · Assessment: Confirmed. · Files/symbols: wiki "Namespaces". · Decision: §3.6 · Depends on: FEAT-004, FEAT-007 · Assigned: FEAT-010 · Status: Pending
+- Reported: Wrong examples. · Assessment: Confirmed. · Files/symbols: wiki "Namespaces". · Decision: §3.6 · Depends on: FEAT-004, FEAT-007 · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Formats, trusted identity, `anonymous_access`, `X-Obey-Memory-Project`, detection rules, migration. · Acceptance: Examples match code.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Namespaces and Isolation": format table with 16-hex hash explanation; trusted identity (virtual key only, sanitization, keys reducing to empty/`default` get no memory); `anonymous_access` disabled/shared with the skip metric; scope precedence (header → detected project → detected agent → user); `X-Obey-Memory-Project` rules; project detection rules (roles, URLs, ignored OS/dependency paths, marker roots, two-path support, ties, Windows first, 256-path bound); agent detection (>200 chars, `default_prompts`, first 500 chars); worked example with the pinned hash; `user::default` migration (F4.8); README bullet. · Tests: wiki `anonymous_access: shared` block validated (`memory_docs_examples`). · Verification: checked against `namespace.rs`, `context_detector.rs` constants and FEAT-004 tests. · Blockers: —
 
 ### D04 · Medium · Injection envelope
-- Reported: `[Recalled context …]` vs `[Recalled memories]`. · Assessment: Confirmed (`injector.rs` `RECALLED_MEMORIES_HEADER/FOOTER`, `- [type] content`). · Files/symbols: wiki "Injection Strategies". · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Reported: `[Recalled context …]` vs `[Recalled memories]`. · Assessment: Confirmed (`injector.rs` `RECALLED_MEMORIES_HEADER/FOOTER`, `- [type] content`). · Files/symbols: wiki "Injection Strategies". · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Document the real envelope and both strategies. · Acceptance: Verified against `format_memories` output in a test fixture.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Injection": the `[Recalled memories]` / `- [type] content` / `[End memories]` envelope (highest rank first), `system_prompt_prefix` (blank-line separator; new system message when none or array content) and `synthetic_message` (before the first user message), the budget rule, access-metadata updates, guardrail inspection order and native/Codex placement; the old `[Recalled context from previous conversations]` and `[Memory context]` examples are gone. README guardrail note corrected per path. Envelope unchanged. · Tests: new `memory::injector::tests::documented_envelope_matches_a_two_memory_fixture` asserts the exact wiki text for a two-memory fixture (rank order) and both placements. · Verification: `cargo test -p ai-gateway --lib memory::injector` 16 passed. · Blockers: —
 
 ### D05 · Medium · Admin API
-- Reported: Five endpoints documented. · Assessment: Confirmed; router has 13 routes plus new ones. · Files/symbols: `memory/admin.rs` `routes`; wiki; README table. · Decision: — · Depends on: FEAT-002, FEAT-008 · Assigned: FEAT-010 · Status: Pending
+- Reported: Five endpoints documented. · Assessment: Confirmed; router has 13 routes plus new ones. · Files/symbols: `memory/admin.rs` `routes`; wiki; README table. · Decision: — · Depends on: FEAT-002, FEAT-008 · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Every route, method, schema, status codes, auth placeholders in curl. · Acceptance: Each example checked against the router.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Admin API": authentication (admin panel auth, no per-namespace authorization), error shape and shared statuses, a table of all 15 `/admin/memory` routes plus `PATCH /admin/config/memory`, entry schema, and per-route request/response schemas, pagination (limit 1-200, offset ≤ 1,000,000), sort fields, filters, status codes, edit/supersede semantics, export, consolidation job and status fields, reconcile and recreate, memory-settings merge patch with revision; every curl uses `-u "$ADMIN_USER:$ADMIN_PASS"`. README admin endpoint table lists every route. · Tests: route set and responses are covered by the existing `memory::admin::tests` (29 passed). · Verification: each route, method and status checked against `memory/admin.rs` `routes` and handlers and `admin/mod.rs` `admin_routes`/`patch_memory_config`/`revision_conflict_response`. · Blockers: —
 
 ### D06 · Medium · Memory modes and trigger phrases
-- Reported: Undocumented. · Assessment: `X-Obey-Memory-Mode` values `off`, `read-only` (case-insensitive; others → configured); triggers `my preference is`, `remember this`, `always use`, `never use`, `save this`, `i prefer` (`extractor.rs` `TRIGGER_RE`). · Files/symbols: wiki. · Decision: §3.5 · Depends on: FEAT-005 · Assigned: FEAT-010 · Status: Pending
+- Reported: Undocumented. · Assessment: `X-Obey-Memory-Mode` values `off`, `read-only` (case-insensitive; others → configured); triggers `my preference is`, `remember this`, `always use`, `never use`, `save this`, `i prefer` (`extractor.rs` `TRIGGER_RE`). · Files/symbols: wiki. · Decision: §3.5 · Depends on: FEAT-005 · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Document modes, precedence, historical-message semantics, exact triggers and their type classification. · Acceptance: Matches code.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Memory Modes and Trigger Phrases": mode table (absent, `off`, `read-only`), parsing rules, the header only restricts configuration, coverage of all four APIs; current-turn-only extraction and stale-generation skip; the six phrases with their types from `TRIGGER_RE`/`classify_trigger` (`i prefer`, `my preference is`, `always use`, `never use` → preference; `remember this` → fact; `save this` → context), what text is stored, that other phrasings do not trigger, timing (buffered vs streaming); the compression heuristic. · Tests: behavior covered by FEAT-005 tests (`explicit_triggers_are_case_insensitive_and_classified`, `read_only_trigger_turn_is_not_stored_by_the_next_writable_turn`). · Verification: checked against `extractor.rs` `TRIGGER_RE`, `explicit_candidates`, `classify_trigger`, `handlers.rs` `memory_mode`. · Blockers: —
 
 ### D07 · Medium · Qdrant configuration
-- Reported: Incomplete. · Assessment: Confirmed. · Files/symbols: wiki "Vector Search". · Decision: §3.10 · Depends on: FEAT-006–FEAT-008 · Assigned: FEAT-010 · Status: Pending
+- Reported: Incomplete. · Assessment: Confirmed. · Files/symbols: wiki "Vector Search". · Decision: §3.10 · Depends on: FEAT-006–FEAT-008 · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: All fields, auth, TLS, URL/port rules, filtering, retries, recovery, reconciliation, lexical limits and precedence. · Acceptance: Matches config structs.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Vector Search (Qdrant)": field table for every `MemoryQdrantConfig` field with defaults and ranges (`similarity_threshold`, `retrieval_timeout_seconds`, `retrieval_query_max_chars`, `vector_dimension`, weights, collection, embedding provider/model); endpoint/TLS/port rule; API key (`api_key_env` env-var rule incl. unset → no key, literal encryption on save, redaction, Clear Key, http warning); namespace payload index and filtering; background indexing, retry/connect backoff, failure states, `vector_status`; reconciliation and recreate (embedding-model change guidance). Lexical limits and precedence in "Retrieval and Ranking". · Tests: wiki Qdrant block validated as `MemoryConfig` (`memory_docs_examples`). · Verification: checked against `config.rs` `MemoryQdrantConfig` (+ `Default`, `validate_into`, `resolve_api_key`), `vector.rs` `normalize_qdrant_url`, `vector_worker.rs` constants. Live Qdrant behavior remains covered only by the `#[ignore]` test (not run; see F7.4/F16.6). · Blockers: —
 
 ### D08 · Medium · Feedback
-- Reported: Header claim. · Assessment: Confirmed. · Files/symbols: wiki fields table. · Decision: §3.8 · Depends on: FEAT-009 · Assigned: FEAT-010 · Status: Pending
+- Reported: Header claim. · Assessment: Confirmed. · Files/symbols: wiki fields table. · Decision: §3.8 · Depends on: FEAT-009 · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Default false, placement, exclusions, streaming, counts, migration. · Acceptance: Matches code.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki "Memory Feedback" (see F22.3, F22.6, F22.8): default `false`, opt-in globally or by override, exact line, placement, when shown, counts, exclusions (structured output, tool calls, pass-through relays, Responses/Anthropic/Gemini), "never an HTTP header", migration snippet. Fields table entry corrected. · Tests: wiki opt-in block validated (`memory_docs_examples`); behavior covered by FEAT-009 tests. · Verification: checked against `format_feedback_suffix`, `finalize_memory_response`, `MemoryConfig::default`. · Blockers: —
 
 ### D09 · Medium · Invalid YAML example
-- Reported: Three keys not under `memory:`. · Assessment: Confirmed (`auto_extract_min_turns`, `auto_extract_timeout_seconds`, `decay_schedule_hours` at column 0). · Files/symbols: wiki "Configuration". · Decision: — · Depends on: all config FEATs · Assigned: FEAT-010 · Status: Pending
+- Reported: Three keys not under `memory:`. · Assessment: Confirmed (`auto_extract_min_turns`, `auto_extract_timeout_seconds`, `decay_schedule_hours` at column 0). · Files/symbols: wiki "Configuration". · Decision: — · Depends on: all config FEATs · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Fix; add a test that extracts the wiki's memory YAML blocks, parses them into `Config`, and validates. · Acceptance: Test passes.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Every wiki YAML example rewritten with all keys under `memory:` and current field names (8 blocks: full config, overrides, anonymous shared, extraction routing, custom patterns, PII provider, Qdrant, feedback). New `crates/ai-gateway/tests/memory_docs_examples.rs` (declared in `tests/suite.rs`): reads the wiki with `include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../wiki/Persistent-Memory.md"))`, extracts every ```yaml block containing `memory:`, asserts the root holds only `memory`/`providers`/`model_groups`/`guardrails`/`virtual_keys`, deserializes `memory` into `MemoryConfig` (`deny_unknown_fields`) and runs `validate()`; blocks with other sections are parsed as a full `Config` (a `server` stanza, and a fixture provider/model group when absent, are added) and run `Config::validate()`; requires ≥ 6 blocks and ≥ 5 memory sections; a second test proves a column-0 `auto_extract_min_turns` is caught. · Tests: `memory_docs_examples::every_wiki_memory_yaml_example_parses_and_validates`, `memory_docs_examples::block_scanner_rejects_mis_indented_memory_keys`. · Verification: `cargo test -p ai-gateway --test suite memory_docs_examples::` 2 passed; `every_test_file_is_compiled` passed. · Blockers: —
 
 ### D10 · Low · `auto_extract_min_turns` semantics
-- Reported: Counts messages. · Assessment: Confirmed (`spawn_after_delivery` counts caller user+assistant messages incl. the current response). · Files/symbols: `extractor.rs` `spawn_after_delivery`. · Decision: §3.5 · Depends on: FEAT-005 (keeps semantics) · Assigned: FEAT-010 · Status: Pending
+- Reported: Counts messages. · Assessment: Confirmed (`spawn_after_delivery` counts caller user+assistant messages incl. the current response). · Files/symbols: `extractor.rs` `spawn_after_delivery`. · Decision: §3.5 · Depends on: FEAT-005 (keeps semantics) · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Document counting with examples and interaction with new-message-only extraction (threshold over whole conversation; candidates only new messages). · Acceptance: Matches code.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Semantics kept (no new field). Wiki "`auto_extract_min_turns`": counts messages (caller user + assistant messages plus one for the response, `conversation_turns(messages) + 1`), whole conversation vs current-turn extraction, example table (2 / 4 / 6), first exchange never extracted with the default and `auto_extract_min_turns: 2` to include it, system/tool messages excluded, explicit triggers unaffected; fields-table row says "messages". · Tests: behavior covered by FEAT-005 `min_turns_count_the_conversation_and_provider_candidates_use_namespaces`. · Verification: checked against `extractor.rs` `conversation_turns`, `try_enqueue` and `mod.rs` `schedule_automatic_extraction`. · Blockers: —
 
 ### D11 · Low · `/projects` semantics
-- Reported: Returns every namespace. · Assessment: Confirmed (`projects` and `namespaces` both call `list_namespaces`); admin UI `memLoadProjects` consumes it as a namespace list. · Files/symbols: `memory/admin.rs` `projects`. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Pending
+- Reported: Returns every namespace. · Assessment: Confirmed (`projects` and `namespaces` both call `list_namespaces`); admin UI `memLoadProjects` consumes it as a namespace list. · Files/symbols: `memory/admin.rs` `projects`. · Decision: — · Depends on: — · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Keep behavior (consumer relies on it); document as alias of `/namespaces`. · Acceptance: Docs.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Behavior unchanged. Wiki "Namespaces and projects" and the routes table document `/projects` as an alias of `/namespaces` (same array, all context kinds, kept for the admin panel; filter on `context_kind`); README row says "Alias of `/admin/memory/namespaces` (same response; not limited to projects)". · Tests: existing `memory::admin::tests::stats_and_projects_reflect_stored_entries`. · Verification: checked against `admin.rs` `namespaces`/`projects` (both `list_namespaces`) and `store.rs` `list_namespaces`. · Blockers: —
 
 ### D12 · Medium · Retrieval, aging, lifecycle, operations
-- Reported: Remaining behavior undocumented. · Assessment: Confirmed. · Files/symbols: wiki, README. · Decision: §3.5–3.11 · Depends on: FEAT-001–FEAT-009 · Assigned: FEAT-010 · Status: Pending
+- Reported: Remaining behavior undocumented. · Assessment: Confirmed. · Files/symbols: wiki, README. · Decision: §3.5–3.11 · Depends on: FEAT-001–FEAT-009 · Assigned: FEAT-010 · Status: Fixed and verified
 - Remediation: Every D12 bullet in TASK §8. · Acceptance: Each claim traceable to code/tests.
-- Changes: — · Tests: — · Verification: — · Blockers: —
+- Changes: Wiki sections, one per D12 bullet: lexical limits and lexical/vector ranking with the formulas and floors, importance/recency, long-term retrieval and the relative-bm25 limitation ("Retrieval and Ranking"); inactivity decay, capacity and eviction ("Aging, Decay and Capacity"); "Duplicates"; deleted-memory behavior and supersession ("Deletion, Editing and Supersession"); extraction routing, queue limits and overload ("Automatic Extraction", "Consolidation"); Responses coverage and the exact-cache limitation ("API Coverage"); background indexing (Qdrant section); storage size ("Statistics"); RFC 3339 timestamps and the `updated_at` change ("Entry object"); atomic reload and restart-required fields ("Hot Reload"); dashboard events and metrics ("Dashboard"); "Degraded Operation"; schema v5 migration ("Storage"). · Tests: YAML examples validated by `memory_docs_examples`. · Verification: claims checked against `scoring.rs`, `store.rs` (`evict_over_capacity`, `update_access_metadata`, `MemoryStats`, `list_namespaces`), `injector.rs`, `extractor.rs`, `vector_worker.rs`, `consolidation.rs`, `dashboard/mod.rs` `MemoryEventType`/`hashed_namespace`, `metrics.rs` names, `gateway/mod.rs` reload, `handlers.rs` exact-cache order; `cargo test -p ai-gateway --lib memory` 413 passed / 3 ignored, `--test suite memory_` 71 passed. · Blockers: —

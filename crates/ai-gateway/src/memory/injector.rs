@@ -729,6 +729,60 @@ fn injector() -> MemoryInjector {
         );
     }
 
+    /// D04: the envelope and both placements exactly as documented in
+    /// `wiki/Persistent-Memory.md` ("Injection"), highest rank first.
+    #[test]
+    fn documented_envelope_matches_a_two_memory_fixture() {
+        let selected = injector().select_within_budget(
+            "gpt-4o-mini",
+            vec![
+                scored(
+                    1,
+                    MemoryType::Fact,
+                    "The deployment target is Kubernetes 1.30.",
+                    1.0,
+                ),
+                scored(
+                    2,
+                    MemoryType::Preference,
+                    "User prefers TypeScript over JavaScript.",
+                    2.0,
+                ),
+            ],
+            10_000,
+        );
+        let block = format_memories(&selected).unwrap();
+        assert_eq!(
+            block,
+            "[Recalled memories]\n- [preference] User prefers TypeScript over JavaScript.\n- [fact] The deployment target is Kubernetes 1.30.\n[End memories]"
+        );
+
+        let mut prefixed = request(vec![
+            message("system", json!("You are a helpful coding assistant.")),
+            message("user", json!("Question")),
+        ]);
+        inject_formatted(
+            &mut prefixed,
+            InjectionStrategy::SystemPromptPrefix,
+            block.clone(),
+        );
+        assert_eq!(prefixed.messages.len(), 2);
+        assert_eq!(
+            prefixed.messages[0].content,
+            json!(format!("{block}\n\nYou are a helpful coding assistant."))
+        );
+
+        let mut synthetic = request(vec![message("user", json!("Question"))]);
+        inject_formatted(
+            &mut synthetic,
+            InjectionStrategy::SyntheticMessage,
+            block.clone(),
+        );
+        assert_eq!(synthetic.messages[0].role, "system");
+        assert_eq!(synthetic.messages[0].content, json!(block));
+        assert_eq!(synthetic.messages[1].role, "user");
+    }
+
     #[test]
     fn system_prefix_prepends_strings_and_preserves_array_content() {
         let block = format_memories(&[scored(1, MemoryType::Fact, "Remember this.", 1.0)]).unwrap();
