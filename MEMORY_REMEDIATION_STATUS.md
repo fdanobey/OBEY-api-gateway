@@ -36,6 +36,7 @@ Parent entries (F1–F25) roll up their children: a parent closes only when ever
 | 2026-12-10 | FEAT-010 (documentation and executable doc checks) | D01–D12, F8 and F8.1–F8.3, F4.5, F4.8, F11.5, F15.4, F22.3, F22.6, F22.8, F23.2, F25.2 Fixed and verified; parents closed by the docs: F1, F3, F4, F6, F9, F11, F15, F18, F19, F20, F22, F23, F25 Fixed and verified. Still outstanding: F7/F7.4 and F16/F16.6 (live `#[ignore]` Qdrant test not run), F13 parent (all children Fixed and verified; parent status left for the convergence step). |
 | 2026-12-10 | Integration pass 1 (cross-FEAT verification) | Full suite 5439 passed / 0 failed / 25 ignored (baseline 5234 / 0 / 23) after a test-only fix of the pre-existing flaky guardrail proptest `prop_guardrail_config_validation_iff`; `--ignored` latency gates 22 passed / 0 failed; F13 parent Fixed and verified. Still outstanding: F7/F7.4 and F16/F16.6 (live Qdrant test not run: `QDRANT_TEST_URL` unset, Docker daemon not running). See "Integration verification". |
 | 2026-12-10 | Integration pass 2 (review findings R1–R7, `verdict.json` iteration 1) | R1: live Qdrant test run against `qdrant/qdrant` 1.16.1 (Docker) and passed; F7, F7.4, F16, F16.6 Fixed and verified. R2: Responses extraction snapshot retaken after pre-call (F5.3, F5.4, F1.9). R3: reconciliation deletes orphans only in namespaces this store has held (F16.6, F16.7). R4: wiki reconciliation text corrected (F16.6, D07). R5: consolidation checks its batch snapshot in the write transaction (F3.6). R6: hashes recomputed when `user_version` < 5, downgrade documented (F13.2). R7: exact-cache limitation corrected (D12). Full suite 5443 / 0 / 25. No entry remains outstanding. |
+| 2026-12-10 | Final validation (review iteration 2 APPROVED, `verdict.json`) | On `002a79d`: `-D warnings` check clean; full suite 5443 / 0 / 25 (baseline 5234 / 0 / 23). Ledger reconciled: 185 IDs closed (183 Fixed and verified, 2 Already correct; verified with evidence). Two minor review observations of iteration 2 stay open without reopening an ID (see "Final validation"). No code change. |
 
 ## Integration verification
 
@@ -69,10 +70,22 @@ Commands and results:
 5. `$env:QDRANT_TEST_URL="http://localhost:6334"; cargo test -p ai-gateway --no-fail-fast -- --ignored --skip semantic_live_qdrant_query_path` → lib 5 passed (`memory::vector::tests::live_qdrant_filters_by_namespace_and_indexes_the_payload`, `memory::store::tests::duplicate_lookup_timing_100k`, `memory::consolidation::tests::wall_time_reduces_with_bounded_parallelism`, both `device_flow` cadence tests); suite 18 passed (all `performance::` gates incl. `consolidation_wall_time_reduces_at_concurrency_four`, `guardrail_timing::` ×3, `guardrail_indirect_injection::unicode_stego_provider_100k_chars_under_5ms`, `jev_performance::`, `decisions_front_door::mean_gateway_overhead_under_budget`, `failover_effectiveness::failover_effectiveness_overhead_median_under_10ms`); 0 failed. The doc-test binary again reports the pre-existing illustrative `ignore` block in `virtual_keys/admin.rs` (line 59) as failed when forced; it is not a latency gate and is unchanged since 6aa4bf1.
    - Skipped: `guardrail_semantic::semantic_live_qdrant_query_path` (guardrail semantic provider, outside memory scope; needs a seeded live collection and embedding setup).
 
-## Summary counts (Wave 1)
+Final validation (2026-12-10), after review iteration 2 (`verdict.json`: APPROVED, review `2026-12-10-084648-review.md`), run from the worktree on `002a79d` with a clean working tree:
 
-185 tracked IDs: 25 findings (F1–F25), 148 subfindings, 12 documentation items (D01–D12).
-Already correct with evidence: F4.7, F4.9. Everything else: Pending.
+1. `$env:RUSTFLAGS="-D warnings"; cargo check -p ai-gateway --all-targets` → `Finished`, 0 warnings, 0 errors.
+2. `Remove-Item Env:RUSTFLAGS; cargo test -p ai-gateway` → **5443 passed / 0 failed / 25 ignored** (baseline 5234 / 0 / 23): lib 4582/0/5, main 3/0/0, github_copilot_admin 6/0/0, github_copilot_dispatch 10/0/0, github_copilot_oauth_login 9/0/0, suite 833/0/19, doc-tests 0/0/1. Same counts as integration pass 2; no new failure.
+3. Ledger: every entry carries a closing status. No entry is Pending, In progress, Implemented; verification incomplete, or Blocked.
+
+Open review observations of iteration 2 (minor; the reviewer approved and kept every ID closed):
+
+- Iteration 2 R1 (relates to F5.2, F5.3, F1.9): `retake_extraction_snapshot` (`gateway/handlers.rs`) has no unit test, and its Codex-arm call site has no coverage; only the non-Codex arm is tested (`memory_remediation::responses_extraction_stores_and_sends_the_pre_call_redacted_text`). Minimum action: a unit test on the helper with a redacted recalled block and redacted user text, asserting the block is excluded, the redacted text is kept and `new_turn_start` is correct.
+- Iteration 2 R2 (relates to F3.6): `ConsolidationCounts.stale_decisions` is reported only by `GET /admin/memory/consolidation/status` and the pass log. Minimum action: add it to the `/admin/memory/stats` last-pass summary and the admin panel tooltip, add an `obey_memory_consolidation_stale_decisions_total` counter, and list it in the wiki metrics line.
+
+## Summary counts
+
+Wave 1: 185 tracked IDs: 25 findings (F1–F25), 148 subfindings, 12 documentation items (D01–D12). Already correct with evidence: F4.7, F4.9. Everything else: Pending.
+
+Final (`002a79d`): 185 of 185 closed. 183 Fixed and verified; 2 Already correct; verified with evidence (F4.7, F4.9); 0 Disproven; 0 outstanding.
 
 ---
 
