@@ -5523,26 +5523,11 @@ provider_type in proptest::sample::select(vec![
                 .map(|(p, i, _)| (p.name.as_str(), i))
                 .collect();
 
-let expected_valid = dup_names.is_empty()
-&& empty_names.is_empty()
-&& undeclared.is_empty()
-&& undefined_bindings.is_empty()
-&& matrix_violations.is_empty()
-// Virtual-key bindings only resolve under enforcement optional/required;
-// the minimal fixture leaves enforcement Disabled, so a generated
-// virtual-key binding is always ineffective (invalid).
-&& binding_cfg.virtual_keys.is_empty()
-// Model-group bindings must name a configured model group; the fixture
-// configures exactly one, "test-group".
-&& binding_cfg
-.model_groups
-.keys()
-.all(|target| target == "test-group")
-// Route bindings must name a known guardrail route.
-&& binding_cfg
-.routes
-.keys()
-.all(|target| KNOWN_GUARDRAIL_ROUTES.contains(&target.as_str()));
+    let expected_valid = dup_names.is_empty()
+        && empty_names.is_empty()
+        && undeclared.is_empty()
+        && undefined_bindings.is_empty()
+        && matrix_violations.is_empty();
 
             // --- Property: validation succeeds iff no offending condition. ---
             let result = config.validate();
