@@ -52,6 +52,7 @@ use crate::smart_routing::{
     PinnedRoutingContext, RoutingDiagnostics, RoutingPlanOutcome, RoutingPlanningError,
     SmartRouter, SmartRoutingInput,
 };
+use crate::virtual_keys::{BillableUsage, UsageOutcome, UsageSource};
 use dashmap::DashMap;
 use futures::stream::Stream;
 use std::collections::HashSet;
@@ -1351,11 +1352,90 @@ pub struct Router {
         Arc<crate::logger::RequestLogger>,
         Arc<crate::webhooks::delivery::WebhookNotifier>,
     )>,
-    /// Per-`provider:model` cooldowns from Electron Hub DevPass
-    /// `model_slots_exceeded` refusals (see [`crate::router::model_slots`]).
-    /// Kept across config hot-reload: the refusal is an upstream account
-    /// state that a local config save does not change.
-    model_slot_cooldowns: Arc<ModelSlotCooldowns>,
+ /// Per-`provider:model` cooldowns from Electron Hub DevPass
+ /// `model_slots_exceeded` refusals (see [`crate::router::model_slots`]).
+ /// Kept across config hot-reload: the refusal is an upstream account
+ /// state that a local config save does not change.
+ model_slot_cooldowns: Arc<ModelSlotCooldowns>,
+    /// Per-request billable-attempt ledgers keyed by the gateway-internal
+    /// request-handle identity (the `Arc` address of the handle's
+    /// `ActiveRequestInfo` — one per registered request, never
+    /// client-controllable), spec `virtual-keys-enterprise-readiness`
+    /// task 4 / review finding 1. Holds the monotonic billable-send
+    /// ordinal and the emit-once guard; see
+    /// [`BillableAttemptLedger`].
+    billable_ledgers: Arc<DashMap<usize, Arc<BillableAttemptLedger>>>,
+ /// Settlement seam for normalized [`BillableUsage`] events (task 6
+ /// wiring attaches `DurableKeyPolicyAdmission::settle` here). See
+ /// [`Self::set_billable_usage_sink`].
+ billable_usage_sink: Option<BillableUsageSink>,
+}
+
+/// Callback seam receiving every normalized [`BillableUsage`] event the
+/// router emits (one per billable upstream attempt / cache outcome).
+///
+/// Task 6 attaches the consumer that joins the event with the request's
+/// [`crate::virtual_keys::AdmissionPermit`] and calls
+/// `KeyPolicyAdmission::settle`. The router invokes the sink on a detached
+/// task after the emit-once guard is claimed, so no key-store mutex, config
+/// guard, or DashMap guard is held while the sink runs; the sink may do
+/// blocking store work via `spawn_blocking` without stalling the response
+/// path. Client JSON/SSE is produced independently of this seam.
+pub type BillableUsageSink = Arc<dyn Fn(BillableUsage) + Send + Sync>;
+
+/// Router-side billable-attempt ledger for one client request, keyed by the
+/// logical request id. This is the accounting view of the existing attempt
+/// ledger (`#attempt` rows / [`ActiveRequestHandle`]), not a second ledger:
+/// the trace id comes from [`ActiveRequestInfo::trace_id`] and the ordinal
+/// is the monotonic count of billable upstream sends started for that
+/// request.
+///
+/// Identity rule (frozen contract, `virtual_keys::contracts`):
+/// `attempt_id = "{trace_id}#{ordinal}"`, equal to the settlement
+/// `event_id`. The ordinal is allocated once when the send starts and
+/// re-read at emission, so buffered replay, SSE reassembly, and stream
+/// resumption can never mint a second identity for the same upstream work.
+/// Emission is claimed per ordinal (`claim_emission`), so a replayed or
+/// resumed delivery cannot emit twice; the store's unique `event_id` is the
+/// idempotency backstop.
+#[derive(Debug)]
+struct BillableAttemptLedger {
+    /// Logical request id (trace id) this ledger belongs to. Kept ONLY as
+    /// the attempt-id string prefix (`"{trace_id}#{ordinal}"`); never a
+    /// map key (review finding 1).
+    trace_id: String,
+    /// Creation time, for the bounded sweep of finished requests.
+    created_at: std::time::Instant,
+    /// Billable-send state; the send order that allocates ordinals runs
+    /// under this ONE lock acquisition (review finding 5).
+    state: std::sync::Mutex<BillableLedgerState>,
+}
+
+#[derive(Debug, Default)]
+struct BillableLedgerState {
+ /// Ordinals allocated so far (index = ordinal - 1). `unbilled` marks a
+ /// send that provably did no billable upstream work (local skip, 429,
+ /// client 4xx) and must not become an unknown liability.
+ sends: Vec<BillableSendState>,
+ /// Ordinals already emitted to the sink.
+ emitted: HashSet<u64>,
+ /// Admission context stashed by the permit owner (task 6): the permit
+ /// being settled and the window selected at admission.
+ permit_id: Option<uuid::Uuid>,
+ window_id: Option<crate::virtual_keys::BudgetWindowId>,
+}
+
+#[derive(Debug, Clone)]
+struct BillableSendState {
+ model: String,
+ /// Provably no billable upstream work (local skip, 429, client 4xx):
+ /// never surfaced as an unknown liability.
+ unbilled: bool,
+ /// Usage and authoritative cost the router observed for this send when
+ /// the attempt completed with a response that was NOT delivered
+ /// (superseded truncated / reasoning-only candidate). Deferred so the
+ /// finalize pass can emit it with known usage instead of unknown.
+ completed_usage: Option<(Usage, f64)>,
 }
 
 /// Result of [`Router::route_request_streaming`].
@@ -1772,11 +1852,13 @@ impl Router {
             decision_discovery: Arc::new(DashMap::new()),
             deprecation_state: None,
             deprecation_emission: None,
-            model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
-        }
-    }
+ model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
+ billable_ledgers: Arc::new(DashMap::new()),
+ billable_usage_sink: None,
+ }
+ }
 
-    /// Create a new Router with explicit context configuration
+ /// Create a new Router with explicit context configuration
     #[allow(dead_code)]
     pub fn with_context_config(
         config: Arc<RwLock<Config>>,
@@ -1832,21 +1914,462 @@ impl Router {
             decision_discovery: Arc::new(DashMap::new()),
             deprecation_state: None,
             deprecation_emission: None,
-            model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
-        }
-    }
+ model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
+ billable_ledgers: Arc::new(DashMap::new()),
+ billable_usage_sink: None,
+ }
+ }
 
-    /// Attach the shared [`VirtualKeyManager`] so the ADR 0002 admission
+ /// Attach the shared [`VirtualKeyManager`] so the ADR 0002 admission
     /// gate can resolve the authenticated key's priority class
     /// (virtual-key-priority-classes, Task 4). Called once at gateway
     /// startup, mirroring [`Self::set_oauth_manager`]; config hot-reload
     /// never reconstructs the manager.
-    pub fn set_virtual_key_manager(
-        &mut self,
-        manager: Arc<crate::virtual_keys::VirtualKeyManager>,
-    ) {
-        self.virtual_key_manager = Some(manager);
+ pub fn set_virtual_key_manager(
+ &mut self,
+ manager: Arc<crate::virtual_keys::VirtualKeyManager>,
+ ) {
+ self.virtual_key_manager = Some(manager);
+ }
+
+ /// Attach the settlement consumer for normalized [`BillableUsage`]
+ /// events (spec `virtual-keys-enterprise-readiness`, task 4 seam).
+ ///
+ /// Called once at gateway startup by the task 6 wiring, which hands the
+ /// consumer that joins each event with the request's
+ /// [`crate::virtual_keys::AdmissionPermit`] and calls
+ /// `KeyPolicyAdmission::settle`. Events are emitted from router-internal
+ /// usage (never by re-parsing the client body), exactly once per billable
+ /// attempt identity, on a detached task — the sink never runs while a
+ /// config read lock, DashMap guard, or key-store lock is held.
+ pub fn set_billable_usage_sink(&mut self, sink: BillableUsageSink) {
+ self.billable_usage_sink = Some(sink);
+ }
+
+ /// Stash the admission context for a keyed request so emitted
+ /// [`BillableUsage`] events carry the permit being settled and the window
+ /// selected at admission (frozen contract fields). Called by the task 6
+ /// admission wiring right after `authorize_and_reserve` succeeds; without
+ /// it, events still carry the trace-derived `attempt_id`, `key_id` (from
+ /// the in-flight registry), zero `permit_id`, and an epoch window, so an
+ /// unwired sink can observe but must not settle them.
+ pub fn stash_billable_admission(
+ &self,
+ active: Option<&ActiveRequestHandle>,
+ permit_id: uuid::Uuid,
+ window_id: crate::virtual_keys::BudgetWindowId,
+ ) {
+ let Some(ledger) = self.billable_ledger(active) else {
+ return;
+ };
+ let mut state = ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+ state.permit_id = Some(permit_id);
+ state.window_id = Some(window_id);
+ }
+
+ /// Maximum finished-request ledgers kept before the creation-time sweep
+ /// runs (a request that never hits a router terminal path — e.g. client
+ /// disconnect mid-stream — is reclaimed here instead of leaking).
+ const BILLABLE_LEDGER_SWEEP_THRESHOLD: usize = 4096;
+ /// Ledgers older than this are swept; comfortably longer than the
+ /// gateway's maximum request lifetime.
+ const BILLABLE_LEDGER_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
+ /// Stable billable-attempt identity (frozen contract): the logical
+ /// request id plus the billable-send ordinal.
+ pub fn billable_attempt_id(trace_id: &str, ordinal: u64) -> String {
+ format!("{trace_id}#{ordinal}")
+ }
+
+/// Ledger for the request behind `active`, created on first billable
+/// send. `None` when the request is not registered (bare/test callers) —
+/// no identity can be derived, so nothing is emitted for such requests.
+///
+/// Keyed by the gateway-internal identity of the request handle (the
+/// `Arc` address of its `ActiveRequestInfo`), NEVER the client
+/// `x-request-id` trace id: two concurrent requests sharing a header
+/// value get two independent ledgers, one request's finalize can never
+/// remove the other's mid-flight, and `permit_id` cannot leak across
+/// requests (review finding 1). The trace id survives only inside the
+/// ledger as the attempt-id prefix (`"{trace_id}#{ordinal}"`).
+fn billable_ledger(
+    &self,
+    active: Option<&ActiveRequestHandle>,
+) -> Option<Arc<BillableAttemptLedger>> {
+    let handle = active?;
+    let key = Arc::as_ptr(&handle.0) as usize;
+    if let Some(existing) = self.billable_ledgers.get(&key) {
+        return Some(Arc::clone(existing.value()));
     }
+    let trace_id = handle
+        .0
+        .lock()
+        .ok()
+        .map(|info| info.trace_id.clone())?;
+    self.sweep_stale_billable_ledgers();
+    let ledger = Arc::new(BillableAttemptLedger {
+        trace_id,
+        created_at: std::time::Instant::now(),
+        state: std::sync::Mutex::new(BillableLedgerState::default()),
+    });
+    Some(Arc::clone(
+        self.billable_ledgers
+            .entry(key)
+            .or_insert_with(|| Arc::clone(&ledger))
+            .value(),
+    ))
+}
+
+/// Drop the ledger once the request reached a router terminal outcome
+/// (buffered response returned / all providers failed / pass-through
+/// relay accounted). Safe to call more than once. The map key IS the
+/// owning request handle's identity, so removal can only ever touch the
+/// request's own ledger — a concurrent request sharing an
+/// `x-request-id` value is unreachable here (review finding 1).
+fn release_billable_ledger(&self, active: Option<&ActiveRequestHandle>) {
+    let Some(handle) = active else {
+        return;
+    };
+    let key = Arc::as_ptr(&handle.0) as usize;
+    let _ = self.billable_ledgers.remove(&key);
+}
+
+ fn sweep_stale_billable_ledgers(&self) {
+ if self.billable_ledgers.len() < Self::BILLABLE_LEDGER_SWEEP_THRESHOLD {
+ return;
+ }
+ let cutoff = std::time::Instant::now()
+ .checked_sub(Self::BILLABLE_LEDGER_SWEEP_AGE)
+ .unwrap_or_else(std::time::Instant::now);
+ self.billable_ledgers
+ .retain(|_, ledger| ledger.created_at > cutoff);
+ }
+
+ /// Allocate the next billable-attempt ordinal for the request behind
+/// `active`, recording which `provider`/`model` the send targets. Called
+/// when a billable upstream send starts — once per real send, never per
+/// delivery — so the identity is minted before any response exists and
+/// stays the same through buffered replay, SSE reassembly, and stream
+/// resumption.
+fn start_billable_send(
+    &self,
+    active: Option<&ActiveRequestHandle>,
+    _provider: &str,
+    model: &str,
+) -> Option<u64> {
+    let ledger = self.billable_ledger(active)?;
+    // Allocate the ordinal AND push the send record under ONE lock
+    // acquisition: `sends.len() + 1` is the ordinal, so `sends` stays in
+    // ordinal order and `sends.get(ordinal - 1)` always refers to the
+    // matching send even when concurrent sends interleave (review
+    // finding 5).
+    let mut state = ledger
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ordinal = state.sends.len() as u64 + 1;
+    state.sends.push(BillableSendState {
+        model: model.to_string(),
+        unbilled: false,
+        completed_usage: None,
+    });
+    drop(state);
+    Some(ordinal)
+}
+
+ /// Park the observed usage/cost of a send whose response was completed
+ /// but superseded (kept as a truncated / reasoning-only fallback
+ /// candidate). If the candidate is later returned to the client it is
+ /// emitted under its ordinal with this known usage; if the request ends
+ /// without it, the finalize pass reports it as known-usage `failed`.
+ fn record_completed_usage(
+ &self,
+ active: Option<&ActiveRequestHandle>,
+ ordinal: Option<u64>,
+ usage: &Usage,
+ cost_usd: f64,
+ ) {
+ let Some(ledger) = self.billable_ledger(active) else {
+ return;
+ };
+ let mut state = ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+ let index = match ordinal {
+ Some(ordinal) => ordinal as usize - 1,
+ None => state.sends.len().saturating_sub(1),
+ };
+ if let Some(send) = state.sends.get_mut(index) {
+ send.completed_usage = Some((usage.clone(), cost_usd));
+ }
+ }
+
+ /// Mark the most recent started send as provably unbilled (local skip
+ /// before the wire, 429, client 4xx): it must never surface as an
+ /// unknown-usage liability.
+ fn mark_last_send_unbilled(&self, active: Option<&ActiveRequestHandle>) {
+ let Some(ledger) = self.billable_ledger(active) else {
+ return;
+ };
+ let mut state = ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+ if let Some(send) = state.sends.last_mut() {
+ send.unbilled = true;
+ }
+ }
+
+ /// Most recent started send's ordinal for the request, if any. Callers
+ /// capture this right after a dispatch returns, before any follow-up
+ /// send (reasoning nudge) can allocate the next ordinal.
+ fn last_billable_ordinal(&self, active: Option<&ActiveRequestHandle>) -> Option<u64> {
+ let ledger = self.billable_ledger(active)?;
+ let state = ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+ (!state.sends.is_empty()).then_some(state.sends.len() as u64)
+ }
+
+ /// Deliver one normalized event to the attached sink. The emit-once
+ /// claim happens synchronously before this spawn, so a replayed or
+ /// resumed delivery is dropped at the claim, not here. Runs on a
+ /// detached task so a slow sink (store I/O) never delays the response;
+ /// without a Tokio runtime (bare sync callers/tests) it runs inline.
+ fn dispatch_billable_usage(&self, event: BillableUsage) {
+ let Some(sink) = self.billable_usage_sink.clone() else {
+ return;
+ };
+ match tokio::runtime::Handle::try_current() {
+ Ok(_) => {
+ tokio::spawn(async move { sink(event) });
+ }
+ Err(_) => sink(event),
+ }
+ }
+
+ /// Build and emit the [`BillableUsage`] event for `ordinal` (or the most
+ /// recent send when `None`), exactly once. Returns the emitted event when
+ /// the emit-once claim succeeded, `None` when it was already emitted (a
+ /// replayed or resumed delivery) or the request carries no virtual key.
+ #[allow(clippy::too_many_arguments)]
+ fn emit_billable_usage(
+ &self,
+ active: Option<&ActiveRequestHandle>,
+ group: &str,
+ responded_model: &str,
+ usage: &Usage,
+ cost_usd: f64,
+ source: crate::virtual_keys::UsageSource,
+ outcome: crate::virtual_keys::UsageOutcome,
+ ordinal: Option<u64>,
+ ) -> Option<BillableUsage> {
+ let ledger = self.billable_ledger(active)?;
+ let key_id = active?.0.lock().ok()?.virtual_key_id.clone()?;
+ // Only keyed (virtual-key) traffic is settled through this seam;
+ // anonymous requests have no permit to close.
+ let (ordinal, event) = {
+ let mut state = ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+ let ordinal = match ordinal {
+ Some(ordinal) => ordinal,
+ None if !state.sends.is_empty() => state.sends.len() as u64,
+ None => return None,
+ };
+ if state.sends.get(ordinal as usize - 1).is_none() {
+ return None;
+ }
+ // Emit-once per attempt identity: claim before dispatch so buffered
+ // replays, SSE reassembly, and stream resumption cannot double-emit.
+ // The store's unique event_id is the idempotency backstop.
+ if !state.emitted.insert(ordinal) {
+ return None;
+ }
+ let event = BillableUsage {
+ request_id: ledger.trace_id.clone(),
+ attempt_id: Self::billable_attempt_id(&ledger.trace_id, ordinal),
+ key_id,
+ group: group.to_string(),
+ responded_model: responded_model.to_string(),
+ input_tokens: u64::from(usage.prompt_tokens),
+ output_tokens: u64::from(usage.completion_tokens),
+ cost_usd: crate::virtual_keys::budget::round_six(cost_usd),
+ known_usage: Self::usage_is_known(usage),
+ window_id: state.window_id.clone().unwrap_or(crate::virtual_keys::BudgetWindowId {
+ anchor: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+ generation: 0,
+ }),
+ source,
+ outcome,
+ permit_id: state.permit_id.unwrap_or_else(uuid::Uuid::nil),
+ };
+ (ordinal, event)
+ };
+ let _ = ordinal;
+ self.dispatch_billable_usage(event.clone());
+ Some(event)
+ }
+
+ /// Token counts are authoritative only when the provider actually
+ /// reported a nonzero usage block. An all-zero usage block means the
+ /// provider omitted usage; it is an unknown liability, never a silent
+ /// zero charge.
+ fn usage_is_known(usage: &Usage) -> bool {
+ usage.total_tokens > 0 || usage.prompt_tokens > 0 || usage.completion_tokens > 0
+ }
+
+ /// Terminal failure emission: every started billable send that has no
+ /// event yet becomes one `outcome: Failed` event. A send whose response
+ /// was completed but superseded (parked via
+ /// [`Self::record_completed_usage`]) is emitted with its known usage and
+ /// the router's authoritative cost; every other unresolved send may have
+ /// been billed upstream after a 5xx/timeout, so it is reported as
+ /// `known_usage: false, source: Unknown` — an explicit liability, never
+ /// a silent zero. Sends marked unbilled never surface here. Returns the
+ /// number of events emitted.
+ fn emit_billable_failures(
+ &self,
+ active: Option<&ActiveRequestHandle>,
+ group: &str,
+ ) -> usize {
+ self.emit_billable_unresolved(active, group, UsageOutcome::Failed)
+ }
+
+ /// Shared body of the terminal-failure and disconnect emissions.
+ fn emit_billable_unresolved(
+ &self,
+ active: Option<&ActiveRequestHandle>,
+ group: &str,
+ outcome: UsageOutcome,
+ ) -> usize {
+ let Some(ledger) = self.billable_ledger(active) else {
+ return 0;
+ };
+ let pending: Vec<(u64, String, Option<(Usage, f64)>)> = {
+ let state = ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+ state
+ .sends
+ .iter()
+ .enumerate()
+ .filter(|(index, send)| {
+ !send.unbilled && !state.emitted.contains(&(*index as u64 + 1))
+ })
+ .map(|(index, send)| {
+ (
+ index as u64 + 1,
+ send.model.clone(),
+ send.completed_usage.clone(),
+ )
+ })
+ .collect()
+ };
+ let mut emitted = 0;
+ for (ordinal, model, completed) in pending {
+ let (usage, cost, source) = match completed {
+ Some((usage, cost)) => (usage, cost, UsageSource::Upstream),
+ None => (Usage::default(), 0.0, UsageSource::Unknown),
+ };
+ if self
+ .emit_billable_usage(
+ active,
+ group,
+ &model,
+ &usage,
+ cost,
+ source,
+ outcome,
+ Some(ordinal),
+ )
+ .is_some()
+ {
+ emitted += 1;
+ }
+ }
+ emitted
+ }
+
+ /// Close the request's billable ledger. Emits the terminal-failure events
+ /// for any started billable send without one, then drops the ledger.
+ ///
+ /// Public seam (task 6): the handler calls this with
+ /// [`UsageOutcome::Disconnected`] when it observes a client disconnect
+ /// after upstream work (the `RequestCompleteGuard` 499 path), so the
+ /// unresolved send is reported as a disconnect liability instead of
+ /// waiting for the permit lease to expire. Router-internal terminal
+ /// paths call it with [`UsageOutcome::Failed`].
+ pub fn finalize_billable_request(
+ &self,
+ active: Option<&ActiveRequestHandle>,
+ group: &str,
+ outcome: UsageOutcome,
+ ) {
+ // Unresolved sends of a request that ultimately completed were failed
+ // or superseded attempts, not delivered ones.
+ let unresolved_outcome = match outcome {
+ UsageOutcome::Completed | UsageOutcome::Reconciled => UsageOutcome::Failed,
+ other => other,
+ };
+ self.emit_billable_unresolved(active, group, unresolved_outcome);
+ self.release_billable_ledger(active);
+ }
+
+ /// Emit the `source = Cache` event for a response served from a gateway
+ /// cache (exact or semantic). Public seam (task 6): the handler owns the
+ /// cache hit, so it calls this with the cached response and the
+ /// cache-adjusted cost; the event gets its own billable ordinal under the
+ /// same trace id, so a cache hit and any upstream send of the same
+ /// request never collide. No-op without a virtual key or attached sink.
+ pub fn emit_cached_billable_usage(
+ &self,
+ active: Option<&ActiveRequestHandle>,
+ group: &str,
+ responded_model: &str,
+ usage: &Usage,
+ cost_usd: f64,
+ ) -> Option<BillableUsage> {
+ if self.billable_ledger(active).is_none() {
+ return None;
+ }
+ let ordinal = self.start_billable_send(active, "cache", responded_model)?;
+ self.emit_billable_usage(
+ active,
+ group,
+ responded_model,
+ usage,
+ cost_usd,
+ UsageSource::Cache,
+ UsageOutcome::Completed,
+ Some(ordinal),
+ )
+ }
+
+/// Buffered success path: one normalized event for the attempt that
+/// produced `response`, before any client-response metadata stripping.
+/// `cost_usd` is the authoritative router cost (`compute_actual_cost`
+/// with cache and reasoning adjustments, or the copilot zero-cost path);
+/// `default_responded_model` is the provider model that was sent, used
+/// when the response carries no `gateway_responded_model` annotation.
+fn emit_completed_attempt(
+    &self,
+    active: Option<&ActiveRequestHandle>,
+    group: &str,
+    default_responded_model: &str,
+    response: &OpenAIResponse,
+    cost_usd: f64,
+    ordinal: Option<u64>,
+    outcome: UsageOutcome,
+) -> Option<BillableUsage> {
+    let usage = response.usage.clone();
+    let responded_model = response
+        .extra
+        .get("gateway_responded_model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_responded_model)
+        .to_string();
+    self.emit_billable_usage(
+        active,
+        group,
+        &responded_model,
+        &usage,
+        cost_usd,
+        UsageSource::Upstream,
+        outcome,
+        ordinal,
+    )
+}
+
 
     /// Resolve the request's admission priority class: the authenticated
     /// virtual key's `priority` when one is known (class 0 default when the
@@ -2711,29 +3234,71 @@ pub async fn set_web_search_test_backend(
         Ok(provider_cfg.map(|p| (p, first)))
     }
 
-    /// Find the model group containing the requested model
-    ///
-    /// Returns the model group if found, or an error if the model is not configured
-    pub async fn find_model_group(&self, model: &str) -> Result<ModelGroup, GatewayError> {
-        let config = self.config.read().await;
-
-        for group in &config.model_groups {
-            // Match by group name first (allows clients to use group names directly)
-            if group.name == model {
-                return Ok(group.clone());
-            }
-            for provider_model in &group.models {
-                if provider_model.model == model {
-                    return Ok(group.clone());
-                }
-            }
-        }
-
-        Err(GatewayError::InvalidRequest(format!(
+/// Resolve a model name to its effective model group — the router-side
+/// counterpart of `virtual_keys::access::resolve_effective_model_group`
+/// (spec virtual-keys-enterprise-readiness, design "Admission and
+/// reservation policy" item 2).
+///
+/// Shared canonical mapping: a group-name match resolves directly; a member
+/// match resolves only when exactly one group lists the model. A member
+/// name listed by more than one group returns `Err(GatewayError::InvalidRequest)`
+/// naming the candidate groups — the gateway never guesses (the caller must
+/// name an explicit group or an unambiguous model).
+pub(crate) fn resolve_model_group_from_config<'a>(
+    config: &'a Config,
+    model: &str,
+) -> Result<&'a ModelGroup, GatewayError> {
+    if let Some(group) = config.model_groups.iter().find(|g| g.name == model) {
+        return Ok(group);
+    }
+    let mut matches = config
+        .model_groups
+        .iter()
+        .filter(|g| g.models.iter().any(|pm| pm.model == model));
+    let Some(first) = matches.next() else {
+        return Err(GatewayError::InvalidRequest(format!(
             "Model '{}' not found in any model group",
             model
-        )))
+        )));
+    };
+    if matches.next().is_some() {
+        let groups: Vec<String> = config
+            .model_groups
+            .iter()
+            .filter(|g| g.models.iter().any(|pm| pm.model == model))
+            .map(|g| g.name.clone())
+            .collect();
+        return Err(GatewayError::InvalidRequest(format!(
+            "Model '{}' is ambiguous across model groups {:?}; request an explicit group or an unambiguous model",
+            model, groups
+        )));
     }
+    Ok(first)
+}
+
+/// Find the model group containing the requested model
+///
+/// Returns the model group if found, or an error if the model is not configured
+pub async fn find_model_group(&self, model: &str) -> Result<ModelGroup, GatewayError> {
+    let config = self.config.read().await;
+    Self::resolve_model_group_from_config(&config, model).cloned()
+}
+
+/// Resolve the effective model group for `model` from the router's current
+/// configuration snapshot, through the same canonical mapping used by the
+/// virtual-key policy layer
+/// (`virtual_keys::access::resolve_effective_model_group`).
+///
+/// Errors on unknown models and — deliberately — on ambiguous provider-model
+/// names (member of more than one group): callers must request an explicit
+/// group or an unambiguous model rather than letting the gateway guess.
+pub async fn resolve_effective_model_group(
+    &self,
+    model: &str,
+) -> Result<ModelGroup, GatewayError> {
+    let config = self.config.read().await;
+    Self::resolve_model_group_from_config(&config, model).cloned()
+}
 
     async fn smart_routing_plan(
         &self,
@@ -3398,11 +3963,88 @@ let deprecation_ok = self
         let Some(max_tokens) = max_tokens else {
             return false;
         };
-        let completion_tokens = response.usage.completion_tokens;
-        completion_tokens > 0 && completion_tokens < max_tokens.saturating_sub(50)
-    }
+ let completion_tokens = response.usage.completion_tokens;
+ completion_tokens > 0 && completion_tokens < max_tokens.saturating_sub(50)
+ }
 
-    /// Get or create circuit breaker for a provider
+ /// Pass-through streaming success with normalized usage emission (spec
+ /// `virtual-keys-enterprise-readiness`, task 4). Same accounting as
+ /// [`Self::record_streaming_success`], and additionally emits exactly one
+ /// [`BillableUsage`] event for the relayed attempt — taken from the
+ /// relay's reassembled router-internal usage, never by re-parsing the
+ /// client body, and only when the sink consumer claims the attempt's
+ /// emit-once identity first.
+ ///
+ /// Task 6 wiring replaces the handler's `record_streaming_success` call
+ /// with this method and passes the request's [`ActiveRequestHandle`]; the
+ /// ordinal was already allocated when the pass-through send started in
+ /// [`Self::route_request_streaming_excluding`], so a resumed relay
+ /// re-delivering the same usage cannot emit a second event. Closes the
+ /// request's billable ledger.
+pub async fn record_streaming_success_billed(
+    &self,
+    request: &OpenAIRequest,
+    active: Option<&ActiveRequestHandle>,
+    provider: &str,
+    model: &str,
+    duration: std::time::Duration,
+    usage: &Usage,
+) -> f64 {
+    let cost = self
+        .record_streaming_success(request, provider, model, duration, usage)
+        .await;
+    let (group, price_resolved) = {
+        let config = self.config.read().await;
+        let group = config
+            .model_groups
+            .iter()
+            .find(|group| group.name == request.model)
+            .map(|group| group.name.clone())
+            .unwrap_or_else(|| request.model.clone());
+        // Fail-closed group pricing (Wave 2 finding 2): the relay's
+        // usage is priced from the config's provider:model rate entry.
+        // When that entry cannot be resolved the cost is unknowable, so
+        // the event must close the permit as an explicit unknown
+        // liability (`source: Unknown`, `known_usage: false` in
+        // `emit_billable_usage`) — never as a priced zero-debit row.
+        let price_resolved = config.model_groups.iter().any(|group| {
+            group
+                .models
+                .iter()
+                .any(|m| m.provider == provider && m.model == model)
+        });
+        (group, price_resolved)
+    };
+    let source = if price_resolved {
+        UsageSource::Upstream
+    } else {
+        UsageSource::Unknown
+    };
+    // `known_usage` is token-derived, so an unresolvable price must
+    // report no usage: the event then closes the permit as an explicit
+    // Unknown liability (reservation stays outstanding) instead of a
+    // known-usage row debited at zero. Token counts remain visible in
+    // the provider metrics `record_streaming_success` already recorded.
+    let usage_for_event = if price_resolved {
+        usage
+    } else {
+        &Usage::default()
+    };
+    self.emit_billable_usage(
+        active,
+        &group,
+        model,
+        usage_for_event,
+        cost,
+        source,
+        UsageOutcome::Completed,
+        None,
+    );
+    self.release_billable_ledger(active);
+    cost
+}
+
+ /// Get or create circuit breaker for a provider
     pub async fn get_circuit_breaker(&self, provider: &str) -> Arc<CircuitBreaker> {
         if let Some(cb) = self.circuit_breakers.get(provider) {
             return cb.value().clone();
@@ -5586,14 +6228,20 @@ return Ok(response);
                     ))
                 })?
         };
-        let _concurrency_permit = match concurrency_permit {
-            Some(permit) => permit,
-            None => {
-                self.acquire_provider_slot_or_reject(&provider_cfg, &provider_model.model)
-                    .await?
-            }
-        };
-        self.dispatch_attempts_under_permit(
+ let _concurrency_permit = match concurrency_permit {
+ Some(permit) => permit,
+ None => {
+ self.acquire_provider_slot_or_reject(&provider_cfg, &provider_model.model)
+ .await?
+ }
+ };
+ // Billable-attempt identity (task 4): the ordinal is allocated when the
+ // upstream send starts, before any response exists, so the usage event
+ // emitted later keeps the same identity through buffered replay and
+ // stream resumption.
+ let _billable_ordinal =
+ self.start_billable_send(active.as_ref(), provider_name, &provider_model.model);
+ self.dispatch_attempts_under_permit(
             provider_name,
             request,
             provider_model,
@@ -7570,10 +8218,10 @@ return Ok(response);
                         break;
                     }
                 }
-            } else {
-                None
-            };
-            if attempt > 0 && !skip_backoff_this_attempt {
+ } else {
+ None
+ };
+ if attempt > 0 && !skip_backoff_this_attempt {
                 // Defense-in-depth: never burn backoff time on a
                 // rate-limit-class error from the previous attempt. The
                 // explicit branches above already short-circuit, but if a
@@ -7677,9 +8325,16 @@ return Ok(response);
             } else {
                 rate_limiter.debit().await;
             }
-            let request_start = std::time::Instant::now();
-            let result =
-                tokio::time::timeout(ttfb_timeout, req_builder.json(&outgoing).send()).await;
+ let request_start = std::time::Instant::now();
+ // Billable-attempt identity (task 4): a same-provider retry is a new
+ // real upstream send (ADR 0002 debits it), so it gets its own ordinal
+ // at send start. The first attempt's ordinal was allocated by
+ // `attempt_with_retry_with_permit` before this call.
+ if attempt > 0 {
+ self.start_billable_send(active.as_ref(), provider_name, &provider_model.model);
+ }
+ let result =
+ tokio::time::timeout(ttfb_timeout, req_builder.json(&outgoing).send()).await;
 
             let send_result = match result {
                 Ok(inner) => inner,
@@ -8407,14 +9062,17 @@ return Ok(response);
                         // bounded cooldown window so subsequent requests
                         // skip it via select_provider_order without
                         // re-issuing.
-                        if Self::is_rate_limited(status_code, &body_text) {
-                            let cooldown = self
-                                .parse_rate_limit_cooldown(
-                                    provider_name,
-                                    Some(&response_headers),
-                                    &body_text,
-                                )
-                                .await;
+ if Self::is_rate_limited(status_code, &body_text) {
+ // Rejected before generation: this send carries no billable work
+ // (task 4), even when the loop retries after a Retry-After wait.
+ self.mark_last_send_unbilled(active.as_ref());
+ let cooldown = self
+ .parse_rate_limit_cooldown(
+ provider_name,
+ Some(&response_headers),
+ &body_text,
+ )
+ .await;
                             // R4: only a real upstream Retry-After signal may drive the
                             // bounded wait; a hint-less 429 (parser fell back to the
                             // configured default cooldown) fails over per Req 3.1.
@@ -8509,13 +9167,15 @@ return Ok(response);
                                 cooldown_ms = cooldown.as_millis() as u64,
                                 "Rate limited, failing over and cooling down provider"
                             );
-                        } else {
-                            warn!(
-                                provider = provider_name,
-                                status = status_code,
-                                "Non-retryable client error, failing over"
-                            );
-                        }
+ } else {
+ warn!(
+ provider = provider_name,
+ status = status_code,
+ "Non-retryable client error, failing over"
+ );
+ // Client 4xx (and 429 above): no billable upstream work.
+ self.mark_last_send_unbilled(active.as_ref());
+ }
                         // Tag thinking-validation 400s with the reasoning_compat
                         // diagnostic so the aggregated per-attempt record shows why
                         // the provider was skipped (Req 6.2).
@@ -9273,16 +9933,20 @@ return Ok(response);
         // Running count of provider attempts across the whole request, surfaced
         // to the dashboard's in-flight view.
         let mut attempt_counter: usize = 0;
-        // Partial responses kept when a provider truncates (finish_reason=length
-        // well below max_tokens). Task 7.2 returns the longest of these instead
-        // of an error when every provider truncates (Req 6.2).
-        let mut truncated_candidates: Vec<OpenAIResponse> = Vec::new();
-        // Turns that carried only reasoning — no answer text, no tool call.
-        // These fail over (see the success arm below) because a tool-using
-        // client cannot act on them, but they are kept so a request where every
-        // provider stops after thinking still returns something rather than a
-        // hard error.
-        let mut reasoning_only_candidates: Vec<OpenAIResponse> = Vec::new();
+ // Partial responses kept when a provider truncates (finish_reason=length
+ // well below max_tokens). Task 7.2 returns the longest of these instead
+ // of an error when every provider truncates (Req 6.2). Each candidate
+ // carries the billable-attempt ordinal of the send that produced it, so
+ // the chosen candidate emits its usage event under that identity
+ // (task 4).
+ let mut truncated_candidates: Vec<(u64, OpenAIResponse)> = Vec::new();
+ // Turns that carried only reasoning â€” no answer text, no tool call.
+ // These fail over (see the success arm below) because a tool-using
+ // client cannot act on them, but they are kept so a request where every
+ // provider stops after thinking still returns something rather than a
+ // hard error. Ordinal carried for the same reason as truncated
+ // candidates.
+ let mut reasoning_only_candidates: Vec<(u64, OpenAIResponse)> = Vec::new();
         // One-shot guard for the reasoning continuation nudge (see the
         // reasoning-only branch in the success arm below): per request, a
         // single stalled turn whose thinking announces an action ("let me
@@ -9667,12 +10331,16 @@ return Ok(response);
                 active.clone(),
                 attempt_counter,
                 FirstSendToken::Prepaid,
-                is_primary_candidate,
-                compression_restore.clone(),
-            )
-            .await
-        };
-            match dispatch_result {
+ is_primary_candidate,
+ compression_restore.clone(),
+ )
+ .await
+ };
+ // Billable-attempt identity (task 4): pin the ordinal of the send that
+ // produced `dispatch_result` before a follow-up send (reasoning nudge,
+ // search round) allocates the next one.
+ let dispatch_ordinal = self.last_billable_ordinal(active.as_ref());
+ match dispatch_result {
                 Ok(mut response) => {
                     // ---- Repair the turn before judging it ----------------
                     // Order matters here. Each of these steps can turn what
@@ -9768,15 +10436,27 @@ return Ok(response);
                                 .then_some(resumed)
                         });
 
-                        if let Some(resumed) = revived {
-                            info!(
-                                provider = %provider_model.provider,
-                                model = %provider_model.model,
-                                "Continuation nudge revived the reasoning-only turn"
-                            );
-                            response = resumed;
-                            // Fall through to the normal success path below.
-                        } else {
+ if let Some(resumed) = revived {
+ info!(
+ provider = %provider_model.provider,
+ model = %provider_model.model,
+ "Continuation nudge revived the reasoning-only turn"
+ );
+ // The superseded reasoning-only send did complete and report
+ // usage: emit its event under its own ordinal (task 4) before
+ // the resumed response replaces it.
+ self.emit_completed_attempt(
+ active.as_ref(),
+ &model_group.name,
+ &provider_model.model,
+ &response,
+ compute_actual_cost(&provider_model, &response.usage),
+ dispatch_ordinal,
+ UsageOutcome::Failed,
+ );
+ response = resumed;
+ // Fall through to the normal success path below.
+ } else {
                             warn!(
                                 provider = %provider_model.provider,
                                 model = %provider_model.model,
@@ -9826,15 +10506,24 @@ return Ok(response);
                                 "gateway_cost".to_string(),
                                 serde_json::json!(candidate_cost),
                             );
-                            candidate.extra.insert(
-                                "gateway_compression".to_string(),
-                                serde_json::to_value(&compression)
-                                    .expect("CompressionStats serialization must succeed"),
-                            );
-                            reasoning_only_candidates.push(candidate);
-                            continue;
-                        }
-                    }
+ candidate.extra.insert(
+ "gateway_compression".to_string(),
+ serde_json::to_value(&compression)
+ .expect("CompressionStats serialization must succeed"),
+ );
+ // Park the completed usage: emitted under this ordinal if the candidate
+ // is returned to the client, or as known-usage `failed` at finalize
+ // (task 4).
+ self.record_completed_usage(
+ active.as_ref(),
+ dispatch_ordinal,
+ &candidate.usage,
+ candidate_cost,
+ );
+ reasoning_only_candidates.push((dispatch_ordinal.unwrap_or(0), candidate));
+ continue;
+ }
+ }
 
                     // With no tools in play there is no agent loop to stall, so
                     // surfacing the reasoning beats returning nothing at all.
@@ -9874,11 +10563,22 @@ return Ok(response);
                                     .to_string(),
                                 Some(200),
                             )
-                            .with_duration(start.elapsed())
-                            .with_error_class("empty_response"),
-                        );
-                        continue;
-                    }
+ .with_duration(start.elapsed())
+ .with_error_class("empty_response"),
+ );
+ // A 200 with no usable content still did upstream work; emit the
+ // attempt's event as failed (task 4) before failing over.
+ self.emit_completed_attempt(
+ active.as_ref(),
+ &model_group.name,
+ &provider_model.model,
+ &response,
+ compute_actual_cost(&provider_model, &response.usage),
+ dispatch_ordinal,
+ UsageOutcome::Failed,
+ );
+ continue;
+ }
 
                     // A turn whose whole answer is a bare numbered run such as
                     // `(1) 0 (2) 0 (3) 0` is garbage, not a reply: the agent
@@ -9910,11 +10610,20 @@ return Ok(response);
                                 "Provider answered with a degenerate numbered list".to_string(),
                                 Some(200),
                             )
-                            .with_duration(start.elapsed())
-                            .with_error_class("degenerate_response"),
-                        );
-                        continue;
-                    }
+ .with_duration(start.elapsed())
+ .with_error_class("degenerate_response"),
+ );
+ self.emit_completed_attempt(
+ active.as_ref(),
+ &model_group.name,
+ &provider_model.model,
+ &response,
+ compute_actual_cost(&provider_model, &response.usage),
+ dispatch_ordinal,
+ UsageOutcome::Failed,
+ );
+ continue;
+ }
 
         // --- Codex Search agent loop (any provider) ---
         // When the buffered response contains gateway-injected search
@@ -10053,14 +10762,20 @@ return Ok(response);
                             "gateway_cost".to_string(),
                             serde_json::json!(candidate_cost),
                         );
-                        candidate.extra.insert(
-                            "gateway_compression".to_string(),
-                            serde_json::to_value(&compression)
-                                .expect("CompressionStats serialization must succeed"),
-                        );
-                        truncated_candidates.push(candidate);
-                        continue;
-                    }
+ candidate.extra.insert(
+ "gateway_compression".to_string(),
+ serde_json::to_value(&compression)
+ .expect("CompressionStats serialization must succeed"),
+ );
+ self.record_completed_usage(
+ active.as_ref(),
+ dispatch_ordinal,
+ &candidate.usage,
+ candidate_cost,
+ );
+ truncated_candidates.push((dispatch_ordinal.unwrap_or(0), candidate));
+ continue;
+ }
 
                     // Record success
                     let duration = start.elapsed();
@@ -10241,10 +10956,35 @@ return Ok(response);
                         );
                     }
 
-                    // Failed attempts this request skipped past are in the
-                    // request's attempt ledger; the handler logs them.
-                    return Ok(response);
-                }
+ // Failed attempts this request skipped past are in the
+ // request's attempt ledger; the handler logs them.
+ // Normalized usage event (task 4): emitted from router-internal usage
+ // BEFORE the handler strips gateway_* metadata, with the authoritative
+ // cost (`total_cost`: cache and reasoning adjustments included, or the
+ // Copilot zero-cost path) and the real responded model. Exactly once
+ // per attempt identity. The ledger itself stays open: the smart-routing
+ // escalation cascade may dispatch this request again at a higher tier
+ // before the request reaches its terminal outcome.
+ let event = self.emit_completed_attempt(
+ active.as_ref(),
+ &model_group.name,
+ &provider_model.model,
+ &response,
+ total_cost,
+ dispatch_ordinal,
+ UsageOutcome::Completed,
+ );
+ if event.is_none() {
+ // Not emitted (already claimed by a replay, or anonymous request):
+ // nothing further to settle for this attempt.
+ debug!(
+ provider = %provider_model.provider,
+ model = %provider_model.model,
+ "Billable usage event already emitted for this attempt or request is anonymous"
+ );
+ }
+ return Ok(response);
+ }
                 Err(e) => {
                     // Proactive context-gate skip (task 4.2): the candidate's
                     // budget cannot fit the request. No token was consumed
@@ -10277,10 +11017,13 @@ return Ok(response);
                                     Some(413),
                                 )
                                 .with_duration(start.elapsed())
-                                .with_error_class(CONTEXT_WINDOW_EXCEEDED_CLASS),
-                            );
-                            return Err(e);
-                        }
+ .with_error_class(CONTEXT_WINDOW_EXCEEDED_CLASS),
+ );
+ // Nothing was sent, so the ordinal allocated at dispatch entry
+ // carries no billable work (task 4).
+ self.mark_last_send_unbilled(active.as_ref());
+ return Err(e);
+ }
                         let rate_limiter = self.get_rate_limiter(&provider_model.provider).await;
                         rate_limiter.refund().await;
                         info!(
@@ -10304,14 +11047,17 @@ return Ok(response);
                             .with_duration(start.elapsed())
                             .with_error_class(CONTEXT_WINDOW_EXCEEDED_CLASS),
                         );
-                        context_skip_estimates.push(u64::from(*estimated_requirement));
-                        if first_context_skip.is_none() {
-                            first_context_skip = Some(provider_model.clone());
-                        }
-                        largest_skipped_context =
-                            largest_skipped_context.max(largest_supported_context.unwrap_or(0));
-                        continue;
-                    }
+ context_skip_estimates.push(u64::from(*estimated_requirement));
+ if first_context_skip.is_none() {
+ first_context_skip = Some(provider_model.clone());
+ }
+ largest_skipped_context =
+ largest_skipped_context.max(largest_supported_context.unwrap_or(0));
+ // Nothing was sent, so the ordinal allocated at dispatch entry
+ // carries no billable work (task 4).
+ self.mark_last_send_unbilled(active.as_ref());
+ continue;
+ }
                     // Record failure — except rate-limit-class errors (HTTP 429
                     // and rate-limit-shaped error-in-200 envelopes). Those are
                     // governed exclusively by the dedicated upstream cooldown
@@ -10331,14 +11077,24 @@ return Ok(response);
                     }
 
                     // Extract status code from the error when available
-                    let attempt_status = match &e {
-                        GatewayError::Provider { status_code, .. } => *status_code,
-                        _ => None,
-                    };
-                    let raw_message = match &e {
-                        GatewayError::Provider { message, .. } => message.clone(),
-                        _ => e.to_string(),
-                    };
+ let attempt_status = match &e {
+ GatewayError::Provider { status_code, .. } => *status_code,
+ _ => None,
+ };
+ let raw_message = match &e {
+ GatewayError::Provider { message, .. } => message.clone(),
+ _ => e.to_string(),
+ };
+ // Billable-work classification for the attempt-usage event (task 4):
+ // a rejected send (rate limit, client 4xx other than 408, request
+ // validation) never reached generation and must not become an
+ // unknown-usage liability; 5xx, 408, timeouts, and transport errors
+ // may have billed upstream and stay billable.
+ if Self::is_rate_limit_class_error(&e)
+ || matches!(attempt_status, Some(400..=407 | 409..=499))
+ {
+ self.mark_last_send_unbilled(active.as_ref());
+ }
 
                     // Apply upstream rate-limit cooldown for 429 responses
                     // that arrive without a cooldown already set (i.e., from
@@ -10473,58 +11229,97 @@ return Ok(response);
         // error. These candidates already carry gateway_provider/responded_model/
         // cost metadata and their finish_reason=length is preserved verbatim, so
         // the client sees the partial content and the truncation reason.
-        if let Some(longest) = truncated_candidates
-            .into_iter()
-            .max_by_key(|r| r.usage.completion_tokens)
-        {
-            let chosen_provider = longest
-                .extra
-                .get("gateway_provider")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            info!(
-                provider = %chosen_provider,
-                completion_tokens = longest.usage.completion_tokens,
-                "All providers truncated (finish_reason=length); returning longest partial response"
-            );
-            return Ok(longest);
-        }
+ if let Some((ordinal, longest)) = truncated_candidates
+ .into_iter()
+ .max_by_key(|(_, r)| r.usage.completion_tokens)
+ {
+ let chosen_provider = longest
+ .extra
+ .get("gateway_provider")
+ .and_then(serde_json::Value::as_str)
+ .unwrap_or("unknown")
+ .to_string();
+ info!(
+ provider = %chosen_provider,
+ completion_tokens = longest.usage.completion_tokens,
+ "All providers truncated (finish_reason=length); returning longest partial response"
+ );
+ // The partial response is delivered to the client: emit its usage
+ // event under the send's own ordinal (task 4) before returning.
+ self.emit_completed_attempt(
+ active.as_ref(),
+ &model_group.name,
+ // Candidate carries gateway_responded_model already.
+ "",
+ &longest,
+ Self::candidate_gateway_cost(&longest),
+ Some(ordinal),
+ UsageOutcome::Completed,
+ );
+ return Ok(longest);
+ }
         // Every provider stopped after its reasoning block. Failing over was
         // worth trying — usually another provider completes the turn — but once
         // the chain is exhausted, surfacing the model's thinking beats returning
         // a hard error, which is what the client saw before this fallback
         // existed. The reasoning is promoted into `content` so the harness has
         // something to render.
-        if let Some(mut best) = reasoning_only_candidates
-            .into_iter()
-            .max_by_key(|response| {
-                response
-                    .choices
-                    .first()
-                    .and_then(Self::reasoning_text)
-                    .map(str::len)
-                    .unwrap_or(0)
-            })
-        {
-            let chosen_provider = best
-                .extra
-                .get("gateway_provider")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            Self::promote_reasoning_to_content(&mut best);
-            warn!(
-                provider = %chosen_provider,
-                "All providers returned reasoning without an answer or tool call; returning the longest reasoning as content"
-            );
-            return Ok(best);
-        }
+ if let Some((ordinal, mut best)) = reasoning_only_candidates
+ .into_iter()
+ .max_by_key(|(_, response)| {
+ response
+ .choices
+ .first()
+ .and_then(Self::reasoning_text)
+ .map(str::len)
+ .unwrap_or(0)
+ })
+ {
+ let chosen_provider = best
+ .extra
+ .get("gateway_provider")
+ .and_then(serde_json::Value::as_str)
+ .unwrap_or("unknown")
+ .to_string();
+ Self::promote_reasoning_to_content(&mut best);
+ warn!(
+ provider = %chosen_provider,
+ "All providers returned reasoning without an answer or tool call; returning the longest reasoning as content"
+ );
+ self.emit_completed_attempt(
+ active.as_ref(),
+ &model_group.name,
+ // Candidate carries gateway_responded_model already.
+ "",
+ &best,
+ Self::candidate_gateway_cost(&best),
+ Some(ordinal),
+ UsageOutcome::Completed,
+ );
+ return Ok(best);
+ }
 
-        Err(GatewayError::AllProvidersFailed(AggregatedError::new(
-            attempts,
-        )))
-    }
+ // Terminal failure of this routing pass: every started billable send
+ // with no event yet becomes one `known_usage: false, source: Unknown,
+ // outcome: Failed` event (task 4). A 5xx/timeout after generation may
+ // still have been billed upstream, so it is surfaced as an explicit
+ // liability, never silently zero. Sends marked unbilled never appear.
+ self.emit_billable_failures(active.as_ref(), &model_group.name);
+ Err(GatewayError::AllProvidersFailed(AggregatedError::new(
+ attempts,
+ )))
+}
+
+/// `gateway_cost` a last-resort candidate (truncated / reasoning-only) was
+/// annotated with — the cache-adjusted `compute_actual_cost` figure — or
+/// 0.0 when absent.
+fn candidate_gateway_cost(candidate: &OpenAIResponse) -> f64 {
+ candidate
+ .extra
+ .get("gateway_cost")
+ .and_then(serde_json::Value::as_f64)
+ .unwrap_or(0.0)
+ }
 
     /// The non-empty reasoning carrier on a choice, if any.
     ///
@@ -12773,15 +13568,27 @@ pub async fn route_request_pinned(
                 "No available providers for model".to_string(),
             ));
         }
-        self.route_with_failover_for_group(
-            request,
-            &group,
-            providers,
-            active,
-            ActivePhase::Primary,
-            ToolCompressionRestore::default(),
-        )
-        .await
+ let outcome = self
+ .route_with_failover_for_group(
+ request,
+ &group,
+ providers,
+ active.clone(),
+ ActivePhase::Primary,
+ ToolCompressionRestore::default(),
+ )
+ .await;
+ // Terminal outcome for a pinned route: finalize the billable ledger.
+ self.finalize_billable_request(
+ active.as_ref(),
+ &group.name,
+ if outcome.is_ok() {
+ UsageOutcome::Completed
+ } else {
+ UsageOutcome::Failed
+ },
+ );
+ outcome
 }
 
     /// Like [`Self::route_request`], but removes any `provider:model` entry
@@ -12793,13 +13600,39 @@ pub async fn route_request_pinned(
     /// window is near zero. Smart-routing cascade escalation re-derives its
     /// own candidates and is not filtered.
 pub(crate) async fn route_request_with_exclusions(
-    &self,
-    request: &OpenAIRequest,
-    active: Option<ActiveRequestHandle>,
-    exclude: &[String],
-    compression_restore: ToolCompressionRestore,
+ &self,
+ request: &OpenAIRequest,
+ active: Option<ActiveRequestHandle>,
+ exclude: &[String],
+ compression_restore: ToolCompressionRestore,
 ) -> Result<OpenAIResponse, GatewayError> {
-        let prepared_request = request.clone();
+ let outcome = self
+ .route_request_with_exclusions_inner(request, active.clone(), exclude, compression_restore)
+ .await;
+ // Billable ledger lifecycle (task 4): this is the buffered request's
+ // terminal outcome (including the smart-routing escalation cascade
+ // inside the inner call). Sends that did billable work but were not
+ // delivered (failed candidates, superseded partials) still emit their
+ // event — known usage when the router observed it, `Unknown` otherwise —
+ // then the per-request ledger is dropped.
+ self.finalize_billable_request(
+ active.as_ref(),
+ &self.find_model_group(&request.model).await.map(|g| g.name).unwrap_or_default(),
+ UsageOutcome::Completed,
+ );
+ outcome
+}
+
+/// Body of [`Self::route_request_with_exclusions`] without the billable
+/// ledger finalization wrapper.
+async fn route_request_with_exclusions_inner(
+ &self,
+ request: &OpenAIRequest,
+ active: Option<ActiveRequestHandle>,
+ exclude: &[String],
+ compression_restore: ToolCompressionRestore,
+) -> Result<OpenAIResponse, GatewayError> {
+ let prepared_request = request.clone();
 
         // Find model group
         let model_group = self.find_model_group(&prepared_request.model).await?;
@@ -13512,9 +14345,9 @@ if is_codex
         let attempt_rows_at_dispatch = active.as_ref().map_or(0, |h| h.attempt_rows_total());
         tracing::info!(provider = %provider_model.provider, %url, model = %provider_model.model, ttfb_timeout_secs, pre_dispatch_ms, "Calling provider (streaming pass-through)");
 
-        let mut response = None;
-        for attempt in 0..=max_retries {
-            // Concurrent-retry budget (retry-failover-core-overhaul, Req
+ let mut response = None;
+ for attempt in 0..=max_retries {
+ // Concurrent-retry budget (retry-failover-core-overhaul, Req
             // 4.1-4.5), mirroring the buffered loop: retry iterations
             // (=11) are admitted before scheduling — before the backoff
             // sleep and the rate-limit re-entry — while first attempts
@@ -13648,10 +14481,19 @@ if is_codex
             // inter-chunk timeout is applied to the body by the relay loop (5.3).
             // The permit acquired during candidate selection moves with the live
             // response so it remains held until the downstream relay finishes.
-            let request_start = std::time::Instant::now();
-            let send_result =
-                tokio::time::timeout(ttfb_timeout, req_builder.json(&outgoing).send()).await;
-            let resp = match send_result {
+ let request_start = std::time::Instant::now();
+ // Billable-attempt identity (task 4): every send of this loop is a real
+ // upstream request, so each gets its own ordinal at send start. The
+ // relay's completion hook (`record_streaming_success_billed`) emits
+ // under the most recent one.
+ self.start_billable_send(
+ active.as_ref(),
+ &provider_model.provider,
+ &provider_model.model,
+ );
+ let send_result =
+ tokio::time::timeout(ttfb_timeout, req_builder.json(&outgoing).send()).await;
+ let resp = match send_result {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(e)) => {
                     warn!(provider = %provider_model.provider, error = %e, "Streaming pass-through send failed");
@@ -13698,9 +14540,15 @@ if is_codex
     }
     };
 
-    let status = resp.status();
-            if !status.is_success() {
-                let status_code = status.as_u16();
+ let status = resp.status();
+ if !status.is_success() {
+ let status_code = status.as_u16();
+ // Billable-work classification (task 4): a rejected streaming send
+ // (rate limit, client 4xx) never reached generation; it must not
+ // become an unknown-usage liability on the fallback's ledger.
+ if Self::is_rate_limited(status_code, "") || (400..500).contains(&status_code) {
+ self.mark_last_send_unbilled(active.as_ref());
+ }
                 // Capture headers before draining so Retry-After style signals
                 // can feed the cooldown parser.
                 let response_headers = resp.headers().clone();
@@ -15138,9 +15986,9 @@ mod tests {
         precompressed::{metadata_path_for, PrecompressedMetadata},
         token_counter::TokenCounter,
     };
-    use crate::config::{CircuitBreakerConfig, ExactCacheConfig, ModelGroup, ProviderModel};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration as StdDuration;
+ use crate::config::{CircuitBreakerConfig, ExactCacheConfig, ModelGroup, ProviderModel};
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration as StdDuration;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -18203,9 +19051,182 @@ updates: Default::default(),
         )
     }
 
-    #[tokio::test]
-    async fn ttfb_timeout_attempt_records_duration_and_error_class() {
-        use wiremock::matchers::{method, path};
+/// Build a request handle whose trace id is exactly `trace_id` (used to
+/// prove client-controllable trace ids never key billable state).
+pub(super) fn ledger_handle_with_trace(trace_id: &str) -> ActiveRequestHandle {
+crate::active_requests::ActiveRequestRegistry::new().register(
+crate::active_requests::ActiveRequestInfo {
+trace_id: trace_id.to_string(),
+requested_model: "test-group".to_string(),
+model_group: None,
+provider: None,
+model: None,
+attempt: 0,
+phase: ActivePhase::Pending,
+stall_reason: None,
+last_error: None,
+virtual_key_id: None,
+started_at_ms: SystemTime::now()
+.duration_since(UNIX_EPOCH)
+.map(|d| d.as_millis() as i64)
+.unwrap_or(0),
+kind: crate::active_requests::RequestKind::Chat,
+origin: None,
+smart_routing_logged: false,
+failed_attempts: Vec::new(),
+attempt_rows_total: 0,
+rate_limit_wait_done: false,
+outcome_logged: false,
+breaker_skips_recorded: false,
+reasoning_relay: None,
+suppress_reasoning_content_relay: false,
+},
+)
+}
+
+/// Review finding 1 regression: two concurrent requests sharing one
+/// client-controllable trace id (`x-request-id`) must hold INDEPENDENT
+/// billable ledgers — finalizing one request must not remove or settle
+/// the other's ledger mid-flight, and stashed permits must not leak
+/// across the two requests.
+#[test]
+fn billable_ledgers_are_isolated_per_request_not_per_trace_id() {
+let router = Router::new(
+Arc::new(RwLock::new(create_test_config())),
+test_metrics(),
+);
+let first = ledger_handle_with_trace("shared-trace");
+let second = ledger_handle_with_trace("shared-trace");
+
+// Same client trace id, two distinct request handles → two ledgers.
+let first_ledger = router
+.billable_ledger(Some(&first))
+.expect("first request must get a ledger");
+let second_ledger = router
+.billable_ledger(Some(&second))
+.expect("second request must get a ledger");
+assert!(
+!Arc::ptr_eq(&first_ledger, &second_ledger),
+"two requests sharing a trace id must never share one billable ledger"
+);
+
+// Stash distinct permits; each must stay on its own request's ledger.
+router.stash_billable_admission(
+Some(&first),
+uuid::Uuid::from_u128(1),
+crate::virtual_keys::BudgetWindowId {
+anchor: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+generation: 1,
+},
+);
+router.stash_billable_admission(
+Some(&second),
+uuid::Uuid::from_u128(2),
+crate::virtual_keys::BudgetWindowId {
+anchor: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+generation: 2,
+},
+);
+let first_permit = first_ledger
+.state
+.lock()
+.unwrap_or_else(|e| e.into_inner())
+.permit_id;
+let second_permit = second_ledger
+.state
+.lock()
+.unwrap_or_else(|e| e.into_inner())
+.permit_id;
+assert_eq!(first_permit, Some(uuid::Uuid::from_u128(1)));
+assert_eq!(second_permit, Some(uuid::Uuid::from_u128(2)));
+
+// Finalizing the first request releases ONLY its own ledger; the
+// second request's ledger (and its stashed permit) survives.
+router.finalize_billable_request(Some(&first), "test-group", UsageOutcome::Failed);
+// The finalized request's map entry (keyed by its handle identity) is
+// gone — removal is reachable only through the owning request's handle.
+let first_key = Arc::as_ptr(&first.0) as usize;
+let second_key = Arc::as_ptr(&second.0) as usize;
+assert!(
+router.billable_ledgers.get(&first_key).is_none(),
+"finalized request's ledger must be removed from the map"
+);
+let surviving = router
+.billable_ledgers
+.get(&second_key)
+.expect("second request's ledger must survive the first request's finalize");
+assert!(Arc::ptr_eq(surviving.value(), &second_ledger));
+assert_eq!(
+surviving
+.state
+.lock()
+.unwrap_or_else(|e| e.into_inner())
+.permit_id,
+Some(uuid::Uuid::from_u128(2)),
+"the surviving request's permit must be untouched"
+);
+}
+
+/// Review finding 5 regression: billable-send ordinals are allocated
+/// and recorded under ONE lock, so `sends` stays in ordinal order and
+/// `sends.get(ordinal - 1)` always refers to the matching send even
+/// when sends interleave.
+#[test]
+fn billable_send_ordinals_stay_aligned_with_send_records() {
+let router = Router::new(
+Arc::new(RwLock::new(create_test_config())),
+test_metrics(),
+);
+let handle = ledger_handle_with_trace("ordinal-trace");
+
+let first = router
+.start_billable_send(Some(&handle), "provider-a", "model-a")
+.expect("ordinal 1");
+let second = router
+.start_billable_send(Some(&handle), "provider-b", "model-b")
+.expect("ordinal 2");
+let third = router
+.start_billable_send(Some(&handle), "provider-c", "model-c")
+.expect("ordinal 3");
+assert_eq!((first, second, third), (1, 2, 3));
+
+let ledger = router
+.billable_ledger(Some(&handle))
+.expect("ledger must exist after the first send");
+let state = ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+assert_eq!(state.sends.len(), 3);
+// `sends.get(ordinal - 1)` must address exactly the send that
+// allocated that ordinal.
+for (index, send) in state.sends.iter().enumerate() {
+let expected_model = format!("model-{}", (b'a' + index as u8) as char);
+assert_eq!(
+send.model, expected_model,
+"send record {} must match its ordinal",
+index + 1
+);
+}
+drop(state);
+
+// Usage recorded against ordinal 2 must land on the second send only.
+router.record_completed_usage(
+Some(&handle),
+Some(second),
+&Usage {
+prompt_tokens: 10,
+completion_tokens: 5,
+..Usage::default()
+},
+0.25,
+);
+let state = ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+assert!(state.sends[0].completed_usage.is_none());
+assert!(state.sends[1].completed_usage.is_some());
+assert!(state.sends[2].completed_usage.is_none());
+}
+
+#[tokio::test]
+async fn ttfb_timeout_attempt_records_duration_and_error_class() {
+use wiremock::matchers::{method, path};
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -23227,13 +24248,393 @@ extra: Default::default(),
                 "priced",
                 "other-model",
                 std::time::Duration::from_millis(10),
-                &usage,
-            )
-            .await;
-        assert_eq!(unpriced, 0.0);
-    }
+ &usage,
+ )
+ .await;
+ assert_eq!(unpriced, 0.0);
+ }
 
-    // Feature: decisions-api, Task 4: family detection + error mapping.
+ // ------------------------------------------------------------------
+ // Spec virtual-keys-enterprise-readiness, Task 4 — normalized
+ // BillableUsage emission: stable identity, emit-once, fallback cost,
+ // cache source, reasoning cost, unknown usage, failed-after-billable.
+ // ------------------------------------------------------------------
+
+ /// Keyed in-flight handle: the emission seam only fires for virtual-key
+ /// traffic, so every test below registers a handle with a key id.
+ fn keyed_ledger_handle(trace_id: &str, key_id: &str) -> ActiveRequestHandle {
+ let handle = ledger_handle();
+ handle.0.lock().unwrap().trace_id = trace_id.to_string();
+ handle.0.lock().unwrap().virtual_key_id = Some(key_id.to_string());
+ handle
+ }
+
+ /// Sink that records every event it receives, in order.
+ fn recording_sink() -> (
+ Arc<std::sync::Mutex<Vec<BillableUsage>>>,
+ crate::router::router::BillableUsageSink,
+ ) {
+ let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+ let sink_events = Arc::clone(&events);
+ (
+ events,
+ Arc::new(move |event| {
+ sink_events.lock().unwrap().push(event);
+ }),
+ )
+ }
+
+ async fn wait_for_events(
+ events: &Arc<std::sync::Mutex<Vec<BillableUsage>>>,
+ count: usize,
+ ) -> Vec<BillableUsage> {
+ for _ in 0..200 {
+ if events.lock().unwrap().len() >= count {
+ break;
+ }
+ tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+ }
+ events.lock().unwrap().clone()
+ }
+
+ /// Frozen identity contract: `event_id == "{trace_id}#{ordinal}"`.
+ #[test]
+ fn billable_attempt_id_is_trace_plus_ordinal() {
+ assert_eq!(
+ Router::billable_attempt_id("trace-1", 1),
+ "trace-1#1"
+ );
+ assert_eq!(
+ Router::billable_attempt_id("trace-1", 7),
+ "trace-1#7"
+ );
+ }
+
+ /// Emit-once per attempt identity: a second delivery of the same
+ /// attempt (buffered replay, SSE reassembly, stream resumption) is
+ /// dropped at the claim, not double-emitted.
+ #[tokio::test]
+ async fn billable_usage_emits_once_per_attempt_identity() {
+ let router = Router::new(
+ Arc::new(RwLock::new(create_test_config())),
+ test_metrics(),
+ );
+ let mut router = router;
+ let (events, sink) = recording_sink();
+ router.set_billable_usage_sink(sink);
+ let handle = keyed_ledger_handle("trace-once", "key-1");
+ let usage = Usage {
+ prompt_tokens: 10,
+ completion_tokens: 5,
+ total_tokens: 15,
+ extra: serde_json::Map::new(),
+ };
+ router.start_billable_send(Some(&handle), "a", "upstream-model");
+
+ let first = router.emit_billable_usage(
+ Some(&handle),
+ "test-group",
+ "upstream-model",
+ &usage,
+ 0.001,
+ UsageSource::Upstream,
+ UsageOutcome::Completed,
+ None,
+ );
+ assert!(first.is_some(), "first delivery must emit");
+ // Re-delivery of the same attempt identity (no new send started).
+ let replay = router.emit_billable_usage(
+ Some(&handle),
+ "test-group",
+ "upstream-model",
+ &usage,
+ 0.001,
+ UsageSource::Upstream,
+ UsageOutcome::Completed,
+ None,
+ );
+ assert!(replay.is_none(), "replay must not emit again");
+ // A resumed delivery that starts a NEW send is a new identity.
+ router.start_billable_send(Some(&handle), "a", "upstream-model");
+ let resumed = router.emit_billable_usage(
+ Some(&handle),
+ "test-group",
+ "upstream-model",
+ &usage,
+ 0.001,
+ UsageSource::Upstream,
+ UsageOutcome::Completed,
+ None,
+ );
+ assert!(resumed.is_some(), "a new send must emit under its own ordinal");
+ assert_eq!(resumed.unwrap().attempt_id, "trace-once#2");
+ let delivered = wait_for_events(&events, 2).await;
+ assert_eq!(
+ delivered.len(),
+ 2,
+ "exactly one event per attempt identity, got {delivered:?}"
+ );
+ assert_eq!(delivered[0].attempt_id, "trace-once#1");
+ assert_eq!(delivered[1].attempt_id, "trace-once#2");
+ }
+
+ /// Missing/unparseable upstream usage emits `known_usage: false` with
+ /// `source: Unknown` — never a silent zero-cost completed event.
+ #[test]
+ fn billable_usage_marks_missing_usage_unknown() {
+ let router = Router::new( Arc::new(RwLock::new(create_test_config())),
+ test_metrics(),
+ );
+ let handle = keyed_ledger_handle("trace-unknown", "key-1");
+ router.start_billable_send(Some(&handle), "a", "upstream-model");
+ let event = router
+ .emit_billable_usage(
+ Some(&handle),
+ "test-group",
+ "upstream-model",
+ &Usage::default(),
+ 0.0,
+ UsageSource::Unknown,
+ UsageOutcome::Failed,
+ None,
+ )
+ .expect("event");
+ assert!(!event.known_usage);
+ assert_eq!(event.source, UsageSource::Unknown);
+ assert_eq!(event.outcome, UsageOutcome::Failed);
+ assert_eq!(event.cost_usd, 0.0);
+ }
+
+ /// A failover landing on provider B emits exactly one event carrying
+ /// B's responded model and B's cost (A produced no billable response).
+ #[tokio::test]
+ async fn billable_usage_carries_fallback_provider_cost() {
+ use wiremock::matchers::{method, path};
+
+ let a = MockServer::start().await;
+ Mock::given(method("POST"))
+ .and(path("/v1/chat/completions"))
+ .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+ .expect(1)
+ .mount(&a)
+ .await;
+ let b = MockServer::start().await;
+ Mock::given(method("POST"))
+ .and(path("/v1/chat/completions"))
+ .respond_with(
+ ResponseTemplate::new(200).set_body_json(serde_json::json!({
+ "id": "chatcmpl-b",
+ "object": "chat.completion",
+ "created": 1,
+ "model": "b-model",
+ "choices": [{
+ "index": 0,
+ "message": {"role": "assistant", "content": "ok"},
+ "finish_reason": "stop"
+ }],
+ "usage": {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500}
+ })),
+ )
+ .expect(1)
+ .mount(&b)
+ .await;
+ let mut config = failover_pair_config(&a, &b);
+ // One send to A only: its 500 fails over immediately (no same-provider
+ // retry), so exactly one unknown-usage failed event is expected.
+ config.retry.max_retries_per_provider = 0;
+ // Only B is priced; A fails with a 500 and reports no usage.
+ for model in &mut config.model_groups[0].models {
+ if model.provider == "b" {
+ model.model = "b-model".to_string();
+ model.cost_per_million_input_tokens = 3.0;
+ model.cost_per_million_output_tokens = 6.0;
+ }
+ }
+ let mut router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+ let (events, sink) = recording_sink();
+ router.set_billable_usage_sink(sink);
+ let handle = keyed_ledger_handle("trace-fallback", "key-1");
+
+ router
+ .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+ .await
+ .expect("provider b answers");
+
+ // B's event (1000 @ $3/M + 500 @ $6/M = 0.003 + 0.003 = 0.006) plus A's
+ // unknown-usage failed event.
+ let events = wait_for_events(&events, 2).await;
+ let completed = events
+ .iter()
+ .find(|e| e.outcome == UsageOutcome::Completed)
+ .expect("completed event");
+ assert_eq!(completed.responded_model, "b-model");
+ assert!((completed.cost_usd - 0.006).abs() < 1e-9, "{completed:?}");
+ assert_eq!(completed.input_tokens, 1000);
+ assert_eq!(completed.output_tokens, 500);
+ assert!(completed.known_usage);
+ let failed = events
+ .iter()
+ .find(|e| e.outcome == UsageOutcome::Failed)
+ .expect("failed event for provider a");
+ assert!(!failed.known_usage);
+ assert_eq!(failed.source, UsageSource::Unknown);
+ }
+
+ /// A failed-after-billable-work request (all providers fail) still
+ /// emits one `outcome: Failed` event per billable send.
+ #[tokio::test]
+ async fn billable_usage_failed_after_billable_work_emits_failed_event() {
+ use wiremock::matchers::{method, path};
+
+ let a = MockServer::start().await;
+ Mock::given(method("POST"))
+ .and(path("/v1/chat/completions"))
+ .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+ .mount(&a)
+ .await;
+ let mut config = failover_pair_config(&a, &a);
+ config.model_groups = vec![test_group(vec![test_model("a", 1)])];
+ let mut router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+ let (events, sink) = recording_sink();
+ router.set_billable_usage_sink(sink);
+ let handle = keyed_ledger_handle("trace-failed", "key-1");
+
+ let result = router
+ .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+ .await;
+ assert!(result.is_err(), "all providers failed");
+
+ let events = wait_for_events(&events, 1).await;
+ assert!(
+ events.iter().any(|e| e.outcome == UsageOutcome::Failed),
+ "expected a failed event, got {events:?}"
+ );
+ }
+
+ /// A gateway cache hit emits `source: Cache` with the cache-adjusted
+ /// cost and no upstream charge.
+ #[tokio::test]
+ async fn billable_usage_cache_hit_uses_cache_source() {
+ let router = Router::new(
+ Arc::new(RwLock::new(create_test_config())),
+ test_metrics(),
+ );
+ let mut router = router;
+ let (events, sink) = recording_sink();
+ router.set_billable_usage_sink(sink);
+ let handle = keyed_ledger_handle("trace-cache", "key-1");
+ let usage = Usage {
+ prompt_tokens: 100,
+ completion_tokens: 50,
+ total_tokens: 150,
+ extra: serde_json::Map::new(),
+ };
+
+ let event = router
+ .emit_cached_billable_usage(
+ Some(&handle),
+ "test-group",
+ "upstream-model",
+ &usage,
+ 0.002,
+ )
+ .expect("cache event");
+ assert_eq!(event.source, UsageSource::Cache);
+ assert!((event.cost_usd - 0.002).abs() < 1e-12);
+ assert_eq!(event.attempt_id, "trace-cache#1");
+ let delivered = wait_for_events(&events, 1).await;
+ assert_eq!(delivered.len(), 1);
+ assert_eq!(delivered[0].source, UsageSource::Cache);
+ }
+
+ /// Reasoning tokens are part of the authoritative cost the event
+ /// carries (same compute_actual_cost path the cost engine uses).
+ #[tokio::test]
+ async fn billable_usage_includes_reasoning_cost() {
+ let mut config = create_test_config();
+ let mut model = test_model_named("priced", "upstream-model", 1);
+ model.cost_per_million_input_tokens = 1.0;
+ model.cost_per_million_output_tokens = 2.0;
+ model.cost_per_million_reasoning_tokens = Some(10.0);
+ config.providers = vec![test_provider("priced", "http://localhost".to_owned())];
+ config.model_groups = vec![test_group(vec![model.clone()])];
+ let router = Router::new(
+ Arc::new(RwLock::new(config)),
+ test_metrics(),
+ );
+ let handle = keyed_ledger_handle("trace-reasoning", "key-1");
+ router.start_billable_send(Some(&handle), "priced", "upstream-model");
+ let mut usage = Usage {
+ prompt_tokens: 1_000_000,
+ completion_tokens: 1_000_000,
+ total_tokens: 2_000_000,
+ extra: serde_json::Map::new(),
+ };
+ usage.extra.insert(
+ "output_tokens_details".to_string(),
+ serde_json::json!({"thinking_tokens": 500_000}),
+ );
+ let cost = compute_actual_cost(&model, &usage);
+ let event = router
+ .emit_billable_usage(
+ Some(&handle),
+ "test-group",
+ "upstream-model",
+ &usage,
+ cost,
+ UsageSource::Upstream,
+ UsageOutcome::Completed,
+ None,
+ )
+ .expect("event");
+ // 1M input @ $1/M + 1M output @ $2/M + 0.5M additive thinking @ $10/M
+ // (Anthropic carrier: thinking is NOT part of completion_tokens)
+ // = 1.0 + 2.0 + 5.0 = 8.0.
+ assert!((event.cost_usd - 8.0).abs() < 1e-9, "{event:?}");
+ }
+
+ /// The sink runs on a detached task; the emit-once claim is made
+ /// before the spawn, so the response path never waits on settlement.
+ #[tokio::test]
+ async fn billable_usage_dispatch_is_fire_and_forget() {
+ let router = Router::new(
+ Arc::new(RwLock::new(create_test_config())),
+ test_metrics(),
+ );
+ let handle = keyed_ledger_handle("trace-async", "key-1");
+ let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+ let gate = Arc::new(tokio::sync::Notify::new());
+ let sink_gate = Arc::clone(&gate);
+ let sink_events = Arc::clone(&events);
+ let blocking_sink: crate::router::router::BillableUsageSink =
+ Arc::new(move |event| {
+ sink_events.lock().unwrap().push(event);
+ sink_gate.notify_one();
+ });
+ let mut router = router;
+ router.set_billable_usage_sink(blocking_sink);
+ router.start_billable_send(Some(&handle), "a", "upstream-model");
+ let before = std::time::Instant::now();
+ router.emit_billable_usage(
+ Some(&handle),
+ "test-group",
+ "upstream-model",
+ &Usage::default(),
+ 0.0,
+ UsageSource::Upstream,
+ UsageOutcome::Completed,
+ None,
+ );
+ tokio::time::timeout(std::time::Duration::from_secs(2), gate.notified())
+ .await
+ .expect("sink must run off-path");
+ assert!(
+ before.elapsed() < std::time::Duration::from_secs(1),
+ "emission must not block the response path"
+ );
+ }
+
+ // Feature: decisions-api, Task 4: family detection + error mapping.
 
     fn decision_provider(
         name: &str,

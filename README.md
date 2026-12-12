@@ -798,9 +798,28 @@ The enforcement pipeline runs in order: **authenticate → model access → budg
 | `budget_window` | `daily` / `weekly` / `monthly` reset window (omit for a lifetime limit) |
 | `budget_carryover` | Opt-in: unspent USD rolls into the next window as credit; effective budget capped at 2× the limit. Overspend yields zero credit, never debt. Requires `budget_limit_usd` + non-lifetime `budget_window`. |
 | `requests_per_minute` | Per-key RPM token-bucket → `429` + `Retry-After` |
-| `tokens_per_minute` | Per-key TPM rolling 60s window → `429` + `Retry-After` |
+| `tokens_per_minute` | Per-key TPM rolling 60s window → `429` + `Retry-After`. `1`–`10,000,000` on create, `1`–`100,000,000` on update, so editing an existing high-TPM key never fails validation; the admin panel applies the same mode-dependent ceiling. |
 | `model_access` | Whitelist of model group names (omit to allow all) → `403` on denial |
 | `expires_in` | `never`, `1_year`, `6_months`, `3_months`, `1_month`, `2_weeks`, `1_week`, `3_days`, `1_day` |
+
+### Enterprise Behaviors
+
+**Expired keys.** A request presented with an expired virtual key returns `403 Forbidden` with a protocol-specific error envelope: OpenAI-style `{ "error": { "message": "...", "type": "invalid_request_error", "code": "expired_key" } }`, Anthropic `{ "error": { "type": "error", "error": { "type": "permission_error", "message": "..." } } }`, or Gemini `{ "error": { "code": 403, "message": "...", "status": "PERMISSION_DENIED" } }`.
+
+**Fine-tuning default-deny.** For any virtual-key-authenticated request, fine-tuning routes are blocked with `403` before upstream dispatch. This covers job create/list/get/cancel/events/checkpoints and fine-tuning-owned files/content, under both the `fine_tuning` and `fine-tuning` path spellings, with or without the `/v1` prefix. Non-key traffic follows the enforcement-mode rules.
+
+**Route accounting matrix.** To set budget expectations, virtual-key route handling is classified:
+
+| Category | Routes | Budget behavior |
+|----------|--------|-----------------|
+| **Billable, bounded** | `/v1/chat/completions`, `/v1/completions`, `/v1/decisions/*`, `/v1/systemone/*`, `/v1/threads/runs`, `/v1/responses`, `/v1/messages` ( Anthropic), `/v1/models/{model}:generateContent`, `/v1/models/{model}:streamGenerateContent` (Gemini) | Spend counts against `budget_limit_usd` / `token_budget` with reservation-based hard-budget enforcement. |
+| **Billable, unbounded** | `/v1/embeddings`, `/v1/images/generations`, `/v1/audio/*` (transcriptions/translations) | Charged to the key after the response, but the gateway cannot reliably predict pricing before upstream dispatch, so no hard-budget reservation is claimed. When no model rate resolves for the responded model, the usage records as an explicit unknown liability rather than a zero charge. |
+| **Non-billable** | `/v1/models` (list/get), `/v1/assistants/*`, `/v1/threads/*`, `/v1/runs/*` (reads/cancel), `/v1/responses/*` (reads/delete), `/v1/messages/count_tokens`, Gemini `:countTokens`, Anthropic events replay | Zero spend attribution; these operations do not consume budget. |
+| **Denied for keys** | All fine-tuning routes (`fine_tuning` and `fine-tuning` spellings, with or without `/v1`) | `403 Forbidden` for any virtual-key request. |
+
+**Budget reservations.** Before forwarding, the gateway reserves an envelope (estimated input + enforced max output × max billable attempts at the highest eligible price). Effective availability = `limit` + `carryover` − `settled spend` − `outstanding reservations`. After upstream usage settles, any cost gap is finalized. The admin API exposes `current_spend_usd` (settled current-window spend); reserved and unknown amounts are tracked internally for enforcement.
+
+**Database path changes require restart.** Updating `virtual_keys.database_path` in the config creates a pending path that activates on the next gateway restart. Until then, the admin config response includes `virtual_keys_database { active_database_path, pending_database_path, restart_required: true }`. The admin panel displays a warning banner while a path change is pending.
 
 ### Admin API
 

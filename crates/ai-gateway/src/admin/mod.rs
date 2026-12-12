@@ -15,6 +15,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 
+use crate::config::validation::{
+virtual_keys_database_path_status, VirtualKeysDatabasePathStatus,
+};
 use crate::config::{load_and_validate_config, save_config, AdminSecurityMode, Config};
 use crate::cost_reporting::csv::render_report_csv;
 use crate::cost_reporting::query::{fetch_reconciliation_async, fetch_report_async};
@@ -1454,23 +1457,114 @@ async fn stop_smart_routing_ab_test() -> Response {
 /// Returns the live config as JSON with API key env var names only (never
 /// resolved values).
 async fn get_config(State(state): State<AppState>) -> Response {
-    let config = state.config.read().await;
-    let body = redact_config_for_response(&config);
-    // Surface the last guardrail engine rebuild failure (if any) so the
-    // operator can tell the active policy from the attempted-but-rejected
-    // configuration (guardrail reload visibility).
-    let reload_error = state.guardrail_reload_error.read().await.clone();
-    let response = match (reload_error, serde_json::to_value(&body)) {
-        (Some(error), Ok(serde_json::Value::Object(mut map))) => {
-            map.insert(
-                "guardrail_reload_error".to_string(),
-                serde_json::Value::String(error),
-            );
-            serde_json::Value::Object(map)
-        }
-        _ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
-    };
-    (StatusCode::OK, Json(response)).into_response()
+let config = state.config.read().await;
+let body = redact_config_for_response(&config);
+// Surface the last guardrail engine rebuild failure (if any) so the
+// operator can tell the active policy from the attempted-but-rejected
+// configuration (guardrail reload visibility).
+let reload_error = state.guardrail_reload_error.read().await.clone();
+// Virtual-key store path status (virtual-keys-enterprise-readiness
+// Req 4.2): distinguish the store the gateway is actually serving from
+// any pending `virtual_keys.database_path` in the config. A changed path
+// is never activated without a restart, so the operator must be able to
+// see active vs pending values here.
+let vk_path_status = virtual_keys_database_path_status(
+state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+&config.virtual_keys.database_path,
+);
+drop(config);
+let response = match (reload_error, serde_json::to_value(&body)) {
+(Some(error), Ok(serde_json::Value::Object(mut map))) => {
+map.insert(
+"guardrail_reload_error".to_string(),
+serde_json::Value::String(error),
+);
+insert_virtual_keys_path_status(&mut map, &vk_path_status);
+serde_json::Value::Object(map)
+}
+(_, Ok(serde_json::Value::Object(mut map))) => {
+insert_virtual_keys_path_status(&mut map, &vk_path_status);
+serde_json::Value::Object(map)
+}
+_ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
+};
+(StatusCode::OK, Json(response)).into_response()
+}
+
+/// Merge the virtual-key store path status into an admin config response
+/// object (virtual-keys-enterprise-readiness Req 4.2). `active` is the
+/// store serving traffic right now; `restart_required` flips to true only
+/// when the pending config names a different path.
+fn insert_virtual_keys_path_status(
+map: &mut serde_json::Map<String, serde_json::Value>,
+status: &VirtualKeysDatabasePathStatus,
+) {
+let (active, pending, restart_required) = path_status_fields(status);
+map.insert(
+"virtual_keys_database".to_string(),
+serde_json::json!({
+"active_database_path": active,
+"pending_database_path": pending,
+"restart_required": restart_required,
+}),
+);
+}
+
+/// Same merge for the save/reload/restore mutation responses, which build
+/// a `serde_json::Value` body rather than a map.
+fn insert_virtual_keys_path_status_into(
+body: &mut serde_json::Value,
+status: &VirtualKeysDatabasePathStatus,
+) {
+let (active, pending, restart_required) = path_status_fields(status);
+if let serde_json::Value::Object(map) = body {
+map.insert(
+"virtual_keys_database".to_string(),
+serde_json::json!({
+"active_database_path": active,
+"pending_database_path": pending,
+"restart_required": restart_required,
+}),
+);
+}
+}
+
+/// Destructure a path status into the `(active, pending, restart_required)`
+/// triple the response surfaces use.
+fn path_status_fields(
+status: &VirtualKeysDatabasePathStatus,
+) -> (String, String, bool) {
+match status {
+VirtualKeysDatabasePathStatus::Active { database_path } => {
+(database_path.clone(), database_path.clone(), false)
+}
+VirtualKeysDatabasePathStatus::RestartRequired {
+active_database_path,
+pending_database_path,
+} => (
+active_database_path.clone(),
+pending_database_path.clone(),
+true,
+),
+}
+}
+
+/// Operator-facing save message override when the saved config changes the
+/// virtual-key database path (Req 4.2): the save succeeds, but the active
+/// store keeps serving until a restart activates the pending path.
+fn restart_required_message(
+saved_config: &Config,
+state: &AppState,
+) -> Option<String> {
+match virtual_keys_database_path_status(
+state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+&saved_config.virtual_keys.database_path,
+) {
+VirtualKeysDatabasePathStatus::Active { .. } => None,
+VirtualKeysDatabasePathStatus::RestartRequired { .. } => Some(
+"Configuration updated successfully; the virtual-key database_path change requires a restart (the active key store is unchanged)".to_string(),
+),
+}
 }
 
 /// PUT /admin/config — validate, persist to YAML, and apply (Req 13.11)
@@ -1582,15 +1676,28 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
         }
     }
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "ok",
-            "message": "Configuration updated successfully",
-            "warnings": warnings
-        })),
-    )
-        .into_response()
+(
+StatusCode::OK,
+{
+let mut body = serde_json::json!({
+"status": "ok",
+"message": "Configuration updated successfully",
+"warnings": warnings
+});
+insert_virtual_keys_path_status_into(
+&mut body,
+&virtual_keys_database_path_status(
+state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+&normalized_config.virtual_keys.database_path,
+),
+);
+if let Some(restart) = restart_required_message(&normalized_config, &state) {
+body["message"] = serde_json::Value::String(restart);
+}
+Json(body)
+}
+)
+.into_response()
 }
 
 /// POST /admin/config/validate — dry-run validation (Req 13.11, 13.16)
@@ -1668,42 +1775,53 @@ async fn reload_config(State(state): State<AppState>) -> Response {
         }
     };
 
- // Config-history safety net (config-change-safety-net, Task 4): on
- // reload-from-disk the bytes being replaced are exactly the on-disk
- // file's PRIOR content vs the incoming loaded config — the same
- // capture_before_overwrite semantics. Snapshot BEFORE apply, then
- // record the applied hash AFTER. Best-effort, never fails the reload.
- crate::config_history::capture_before_overwrite(
- &state,
- crate::config_history::SnapshotSource::Reload,
- &new_config,
- )
- .await;
- apply_runtime_config_update(&state, new_config).await;
- crate::config_history::record_applied_hash_for_current(&state).await;
+// Config-history safety net (config-change-safety-net, Task 4): on
+// reload-from-disk the bytes being replaced are exactly the on-disk
+// file's PRIOR content vs the incoming loaded config — the same
+// capture_before_overwrite semantics. Snapshot BEFORE apply, then
+// record the applied hash AFTER. Best-effort, never fails the reload.
+crate::config_history::capture_before_overwrite(
+&state,
+crate::config_history::SnapshotSource::Reload,
+&new_config,
+)
+.await;
+// Virtual-key store path (Req 4.2): classify the loaded path BEFORE the
+// config swap so the response can distinguish the store still serving
+// (the startup-opened manager is never hot-swapped) from the pending
+// value the swap persists.
+let vk_path_status = virtual_keys_database_path_status(
+state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+&new_config.virtual_keys.database_path,
+);
+let vk_path_restart = matches!(
+vk_path_status,
+VirtualKeysDatabasePathStatus::RestartRequired { .. }
+);
+apply_runtime_config_update(&state, new_config).await;
+crate::config_history::record_applied_hash_for_current(&state).await;
 
- tracing::info!("Configuration reloaded from {}", config_path.display());
+tracing::info!("Configuration reloaded from {}", config_path.display());
 
-    let guardrail_reload_error = state.guardrail_reload_error.read().await.clone();
-    match guardrail_reload_error {
-        Some(error) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ok",
-                "message": "Configuration reloaded, but the guardrail engine rebuild failed; the previous guardrail policy remains active",
-                "guardrail_reload_error": error
-            })),
-        )
-            .into_response(),
-        None => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ok",
-                "message": "Configuration reloaded successfully"
-            })),
-        )
-            .into_response(),
-    }
+let guardrail_reload_error = state.guardrail_reload_error.read().await.clone();
+let mut body = match guardrail_reload_error {
+Some(error) => serde_json::json!({
+"status": "ok",
+"message": "Configuration reloaded, but the guardrail engine rebuild failed; the previous guardrail policy remains active",
+"guardrail_reload_error": error
+}),
+None => serde_json::json!({
+"status": "ok",
+"message": "Configuration reloaded successfully"
+}),
+};
+insert_virtual_keys_path_status_into(&mut body, &vk_path_status);
+if vk_path_restart {
+body["message"] = serde_json::Value::String(
+"Configuration reloaded, but the virtual-key database_path change requires a restart; the active key store is unchanged".to_string(),
+);
+}
+(StatusCode::OK, Json(body)).into_response()
 }
 
 /// POST /admin/metrics/reset-active — reset the active request counter

@@ -60,6 +60,7 @@ use crate::structured_output::{
 };
 use crate::virtual_keys::access::AccessError;
 use crate::virtual_keys::models::AuthenticatedKey;
+use crate::virtual_keys::{AdmissionBounds, AdmissionPermit, KeyIdentity, PolicyError, RouteClass};
 
 use crate::codex::sse::ResponsesEvent as CodexResponsesEvent;
 use crate::anthropic::{
@@ -3529,11 +3530,471 @@ async fn apply_request_output_cap(
     let application = apply_output_cap(request, cap);
 
     (application.originals.is_empty()
-        || application
-            .originals
-            .iter()
-            .any(|(_, original)| *original > application.applied_value))
+    || application
+        .originals
+        .iter()
+        .any(|(_, original)| *original > application.applied_value))
     .then_some(application)
+}
+
+// ---------------------------------------------------------------------------
+// Virtual-key admission seam (spec virtual-keys-enterprise-readiness, task 6)
+// ---------------------------------------------------------------------------
+
+/// Defensive floor for the per-request billable-attempt bound.
+///
+/// Retries (`max_retries_per_provider`), failover candidates, Codex Search
+/// rounds and structured-output/nudge re-dispatches can each produce real
+/// upstream sends under one admission; the bound below derives the envelope
+/// from configuration instead of a fixed constant (review finding 7).
+const VK_MIN_BILLABLE_ATTEMPTS: u32 = 4;
+
+/// Per-request ceiling on billable upstream attempts, derived from the
+/// configured retry/failover/search-round limits so the reservation
+/// envelope covers every send one admission can spawn.
+pub async fn vk_max_billable_attempts(state: &AppState) -> u32 {
+let cfg = state.config.read().await;
+let retry = u64::from(cfg.retry.max_retries_per_provider);
+let model_entries: u64 = cfg
+.model_groups
+.iter()
+.map(|g| g.models.len() as u64)
+.sum();
+let candidates = cfg.providers.len() as u64 + model_entries;
+// Codex Search multiplies the primary send by its configured rounds
+// (1 = feature off / single dispatch).
+let codex_rounds = cfg
+.codex_search
+.as_ref()
+.filter(|c| c.enabled.unwrap_or(false))
+.map(|c| u64::from(c.effective_max_iterations()).max(1))
+.unwrap_or(1);
+let base = (candidates.max(1))
+.saturating_mul(retry.saturating_add(1))
+.saturating_add(1)
+.saturating_mul(codex_rounds);
+u32::try_from(base).unwrap_or(u32::MAX).max(VK_MIN_BILLABLE_ATTEMPTS)
+}
+
+/// Wire shape used to render admission rejections for the current route.
+/// Re-export of the middleware's door shape (`virtual_keys::access::DoorShape`)
+/// so both seams share one enum (review finding: duplicate removed).
+pub use crate::virtual_keys::access::DoorShape as AdmissionDoorShape;
+
+/// Render a [`PolicyError`] as a protocol-shaped error response per the
+/// design error-mapping table: `Denied` → 403, budget/rate → 429 (+ optional
+/// `Retry-After`), `BoundsUnavailable` → 500, `StoreUnavailable` → 503
+/// fail-closed. The door shape picks the envelope; no upstream dispatch
+/// happens after this point.
+pub fn admission_error_response(err: &PolicyError, shape: AdmissionDoorShape) -> Response {
+    use crate::anthropic::errors::{
+        error_response as anthropic_error_response, http_status as anthropic_http_status,
+    };
+    use crate::gemini::errors::{
+        error_response as gemini_error_response, google_status as gemini_google_status,
+        http_status as gemini_http_status,
+    };
+
+    let status = err.status_code();
+    let message = err.to_string();
+    let retry_after = err.retry_after_seconds();
+    let anthropic_kind = match err {
+        PolicyError::Denied { .. } => anthropic_error_types::PERMISSION_ERROR,
+        PolicyError::BudgetExhausted
+        | PolicyError::TokenBudgetExhausted
+        | PolicyError::RateLimited { .. } => anthropic_error_types::RATE_LIMIT_ERROR,
+        PolicyError::BoundsUnavailable { .. } | PolicyError::StoreUnavailable(_) => {
+            anthropic_error_types::API_ERROR
+        }
+    };
+    let gemini_status = match err {
+        PolicyError::Denied { .. } => gemini_google_status::PERMISSION_DENIED,
+        PolicyError::BudgetExhausted
+        | PolicyError::TokenBudgetExhausted
+        | PolicyError::RateLimited { .. } => gemini_google_status::RESOURCE_EXHAUSTED,
+        PolicyError::BoundsUnavailable { .. } | PolicyError::StoreUnavailable(_) => {
+            gemini_google_status::INTERNAL
+        }
+    };
+    let mut response = match shape {
+        AdmissionDoorShape::Anthropic => {
+            let body = anthropic_error_response(anthropic_kind, &message);
+            let status = StatusCode::from_u16(anthropic_http_status(anthropic_kind))
+                .unwrap_or(status);
+            (status, Json(body)).into_response()
+        }
+        AdmissionDoorShape::Gemini => {
+            let body = gemini_error_response(gemini_http_status(gemini_status), gemini_status, &message);
+            let http = StatusCode::from_u16(gemini_http_status(gemini_status)).unwrap_or(status);
+            (http, Json(body)).into_response()
+        }
+        AdmissionDoorShape::Legacy => (status, Json(serde_json::json!({ "error": message }))).into_response(),
+    };
+    if let Some(seconds) = retry_after {
+        if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+    }
+    response
+}
+
+/// Run durable admission for a keyed request on a bounded route.
+///
+/// Resolves the effective group through the router's canonical mapping
+/// (aliases/defaults applied), estimates the input envelope from the
+/// actual request body, and calls `authorize_and_reserve` before any
+/// upstream send.
+///
+/// * `Ok(Some(permit))` — keyed request admitted; stash it on the router
+/// ledger and dispatch.
+/// * `Ok(None)` — no virtual key authenticated (disabled/optional
+/// enforcement): proceed exactly as before, no admission.
+/// * `Err(response)` — protocol-shaped rejection; the caller must return it
+/// WITHOUT dispatching.
+pub async fn authorize_request(
+state: &AppState,
+key_identity: Option<KeyIdentity>,
+requested_model: &str,
+input_tokens: Option<u64>,
+max_output_tokens: u64,
+trace_id: &str,
+shape: AdmissionDoorShape,
+) -> Result<Option<AdmissionPermit>, Response> {
+authorize_request_with_group(
+state,
+key_identity,
+requested_model,
+None,
+input_tokens,
+max_output_tokens,
+trace_id,
+shape,
+)
+.await
+}
+
+/// Estimate the input-token envelope from the ACTUAL request body
+/// (messages, tools, system — review finding 6). Falls back to a small
+/// floor so an unparseable body never admits a zero-token envelope.
+pub fn count_request_input_tokens(model: &str, body: &serde_json::Value) -> u64 {
+let counter = TokenCounter::new();
+let mut total: u64 = 0;
+if let Some(messages) = body.get("messages").and_then(|v| v.as_array()) {
+for message in messages {
+if let Some(content) = message.get("content") {
+total =
+total.saturating_add(u64::from(counter.count_text(model, &content.to_string())));
+}
+if let Some(tool_calls) = message.get("tool_calls") {
+total = total.saturating_add(u64::from(counter.count_text(
+model,
+&tool_calls.to_string(),
+)));
+}
+}
+}
+for field in ["system", "instructions", "tools", "functions", "input"] {
+if let Some(value) = body.get(field) {
+if !value.is_null() {
+total =
+total.saturating_add(u64::from(counter.count_text(model, &value.to_string())));
+}
+}
+}
+// No known content fields (e.g. the decisions payload shape): count
+// the whole body so the envelope never assumes a zero-token request.
+if total == 0 {
+total = u64::from(counter.count_text(model, &body.to_string()));
+}
+total.max(1)
+}
+
+/// Run durable admission with an optional pre-resolved model group.
+///
+/// When `resolved_group` is `Some`, bypasses router group resolution and uses
+/// the provided group name directly (for decision providers and other
+/// non-model-group routes). Otherwise, resolves through the router's canonical
+/// mapping. `input_tokens` carries a caller-precomputed input estimate (from
+/// the actual request body); when `None`, a conservative floor is used so the
+/// envelope never assumes zero input.
+pub async fn authorize_request_with_group(
+state: &AppState,
+key_identity: Option<KeyIdentity>,
+requested_model: &str,
+resolved_group: Option<&str>,
+input_tokens: Option<u64>,
+max_output_tokens: u64,
+trace_id: &str,
+shape: AdmissionDoorShape,
+) -> Result<Option<AdmissionPermit>, Response> {
+authorize_request_with_group_class(
+state,
+key_identity,
+requested_model,
+resolved_group,
+input_tokens,
+max_output_tokens,
+trace_id,
+shape,
+RouteClass::BillableBounded,
+)
+.await
+}
+
+/// [`authorize_request_with_group`] with an explicit [`RouteClass`]
+/// (review finding 9: unbounded routes pass the same door checks minus
+/// the reservation).
+pub async fn authorize_request_with_group_class(
+state: &AppState,
+key_identity: Option<KeyIdentity>,
+requested_model: &str,
+resolved_group: Option<&str>,
+input_tokens: Option<u64>,
+max_output_tokens: u64,
+trace_id: &str,
+shape: AdmissionDoorShape,
+route_class: RouteClass,
+) -> Result<Option<AdmissionPermit>, Response> {
+let Some(identity) = key_identity else {
+// No virtual key (enforcement disabled / optional without key):
+// nothing to admit, no policy error possible.
+return Ok(None);
+};
+let group_name = if let Some(pre_resolved) = resolved_group {
+pre_resolved.to_string()
+} else {
+match state.router.resolve_effective_model_group(requested_model).await {
+Ok(group) => group.name,
+Err(_) => {
+// Unknown model here mirrors the middleware's discovery
+// semantics; the caller already rendered its own 404 shape for
+// unknown models before admission, so this arm is defensive.
+return Err(
+(StatusCode::NOT_FOUND, Json(serde_json::json!({
+"error": format!("model: {requested_model} was not found"),
+})))
+.into_response(),
+);
+}
+}
+};
+let estimated_input = input_tokens.unwrap_or(1).max(1);
+let bounds = AdmissionBounds {
+estimated_input_tokens: estimated_input,
+max_output_tokens,
+max_billable_attempts: vk_max_billable_attempts(state).await,
+};
+let permit = state
+.virtual_key_admission
+.authorize_and_reserve(
+identity,
+&group_name,
+route_class,
+bounds,
+trace_id,
+)
+.await;
+match permit {
+Ok(permit) => Ok(Some(permit)),
+Err(err) => Err(admission_error_response(&err, shape)),
+}
+}
+
+/// Release a permit whose request produced no billable upstream work.
+///
+/// SQLite I/O is parked on the blocking pool (same pattern as the
+/// settlement sink); safe to call with `None` (no-op). A failed release
+/// is logged and retried once — after that the lease-expiry sweeper is the
+/// backstop (review finding 10: never silently strand the reservation).
+pub fn release_unbilled_permit(state: &AppState, permit: Option<AdmissionPermit>) {
+let Some(permit) = permit else {
+return;
+};
+let admission = state.virtual_key_admission.clone();
+tokio::spawn(async move {
+if let Err(error) = admission.release_unbilled(permit.clone()).await {
+tracing::warn!(
+permit_id = %permit.id,
+error = %error,
+"virtual-key permit release failed; retrying once"
+);
+if let Err(error) = admission.release_unbilled(permit.clone()).await {
+tracing::error!(
+permit_id = %permit.id,
+error = %error,
+"virtual-key permit release failed after retry; lease-expiry sweeper will recover the reservation"
+);
+}
+}
+});
+}
+
+/// Cache-hit cost (review finding 5): the cache-sourced billable event
+/// carries the cached response's token usage priced at model rates, with
+/// a cache-read discount when the group's model declares one.
+pub async fn cache_adjusted_cost(state: &AppState, group: &str, response: &OpenAIResponse) -> f64 {
+let cfg = state.config.read().await;
+let input_tokens = u64::from(response.usage.prompt_tokens);
+let output_tokens = u64::from(response.usage.completion_tokens);
+let group_model = cfg
+.model_groups
+.iter()
+.find(|g| g.name == group)
+.and_then(|g| g.models.iter().find(|m| m.model == response.model).or_else(|| g.models.first()));
+match group_model {
+Some(model) => {
+let input_rate = model
+.cost_per_million_cache_read_input_tokens
+.unwrap_or(model.cost_per_million_input_tokens);
+crate::virtual_keys::compute_cost(
+input_tokens,
+output_tokens,
+input_rate,
+model.cost_per_million_output_tokens,
+)
+}
+None => 0.0,
+}
+}
+
+/// Spawn-based release from contexts that cannot borrow `AppState` (e.g.
+/// detached stream producers holding only the admission handle).
+pub fn release_unbilled_permit_arc(
+admission: &std::sync::Arc<dyn crate::virtual_keys::KeyPolicyAdmission>,
+permit: AdmissionPermit,
+) {
+let admission = admission.clone();
+tokio::spawn(async move {
+if let Err(error) = admission.release_unbilled(permit.clone()).await {
+tracing::warn!(
+permit_id = %permit.id,
+error = %error,
+"virtual-key permit release failed; retrying once"
+);
+if let Err(error) = admission.release_unbilled(permit.clone()).await {
+tracing::error!(
+permit_id = %permit.id,
+error = %error,
+"virtual-key permit release failed after retry; lease-expiry sweeper will recover the reservation"
+);
+}
+}
+});
+}
+
+/// RAII admission guard (review findings 3/12): owns the permit from
+/// admission until the request provably produced billable work.
+///
+/// Every early return between admission and dispatch must go through this
+/// guard so the reservation is released exactly once. Call
+/// [`Self::settle_dispatch`] as soon as an upstream send path owns
+/// settlement (permit stashed on the router ledger), and
+/// [`Self::settle_cache`] on cache hits; `Drop` releases anything left.
+pub struct AdmissionGuard<'a> {
+state: &'a AppState,
+permit: Option<AdmissionPermit>,
+}
+
+impl<'a> AdmissionGuard<'a> {
+pub fn new(state: &'a AppState, permit: Option<AdmissionPermit>) -> Self {
+Self { state, permit }
+}
+
+/// The permit is now owned by the router billable ledger (stashed on an
+/// active handle): router events settle it. Disarms the guard.
+pub fn settle_dispatch(mut self) {
+self.permit = None;
+}
+
+/// Hand the permit to a caller-managed settlement path (native Codex
+/// dispatch leaves). Disarms the guard — the caller now owns release
+/// or settlement on every exit.
+pub fn take_permit(mut self) -> Option<AdmissionPermit> {
+self.permit.take()
+}
+
+/// Cache-hit settlement (review finding 5): emit the cache-sourced
+/// billable event with cache-adjusted cost, then disarm.
+pub fn settle_cache(
+mut self,
+active: Option<&crate::active_requests::ActiveRequestHandle>,
+group: &str,
+model: &str,
+usage: &Usage,
+cost_usd: f64,
+) {
+if let Some(permit) = self.permit.take() {
+// The cache event settles under the stashed permit; without an
+// active handle the ledger cannot resolve, so release instead.
+if active.is_some() {
+let _ = self.state.router.emit_cached_billable_usage(
+active,
+group,
+model,
+usage,
+cost_usd,
+);
+} else {
+release_unbilled_permit(self.state, Some(permit));
+}
+}
+}
+
+/// Release the permit (zero-dispatch terminal path) and disarm.
+pub fn release(mut self) {
+let permit = self.permit.take();
+release_unbilled_permit(self.state, permit);
+}
+
+/// Direct settlement for dispatch paths that bypass the router billable
+/// ledger (native Codex Responses dispatch). Builds the BillableUsage
+/// event from the request's own permit and settles it through the
+/// admission seam — the same durable path the router's sink uses.
+pub async fn settle_native(
+mut self,
+trace_id: &str,
+group: &str,
+responded_model: &str,
+usage: &Usage,
+cost_usd: f64,
+outcome: crate::virtual_keys::UsageOutcome,
+) {
+let Some(permit) = self.permit.take() else {
+return;
+};
+let event = crate::virtual_keys::BillableUsage {
+request_id: trace_id.to_string(),
+attempt_id: format!("{trace_id}#1"),
+key_id: permit.key_id.clone(),
+group: group.to_string(),
+responded_model: responded_model.to_string(),
+input_tokens: u64::from(usage.prompt_tokens),
+output_tokens: u64::from(usage.completion_tokens),
+cost_usd,
+known_usage: usage.total_tokens > 0
+|| usage.prompt_tokens > 0
+|| usage.completion_tokens > 0,
+window_id: permit.window_id.clone(),
+source: crate::virtual_keys::UsageSource::Upstream,
+outcome,
+permit_id: permit.id,
+};
+if let Err(error) = self.state.virtual_key_admission.settle(permit, event).await {
+tracing::warn!(
+permit_id = %trace_id,
+error = %error,
+"virtual-key native settlement failed; lease-expiry sweeper will recover the reservation"
+);
+}
+}
+}
+
+impl Drop for AdmissionGuard<'_> {
+fn drop(&mut self) {
+if let Some(permit) = self.permit.take() {
+release_unbilled_permit(self.state, Some(permit));
+}
+}
 }
 
 /// Chat completions handler — streaming and non-streaming.
@@ -3547,6 +4008,7 @@ pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     authenticated_key: Option<Extension<AuthenticatedKey>>,
+    key_identity: Option<Extension<KeyIdentity>>,
     disclosure_resubmit: Option<Extension<crate::tool_compression::ToolDisclosureResubmit>>,
     original_tools_ext: Option<Extension<crate::tool_compression::OriginalToolsExtension>>,
     compression_applied_ext: Option<Extension<crate::tool_compression::ToolCompressionApplied>>,
@@ -3563,23 +4025,46 @@ pub async fn chat_completions(
         Ok(applied) => applied,
         Err(response) => return response,
     };
-            let output_cap_application = apply_request_output_cap(
-                &state,
-                &mut request,
-                authenticated_key.as_ref().map(|Extension(key)| key),
-            )
-            .await;
-            let output_cap_applied_value = output_cap_application.as_ref().map(|a| a.applied_value);
-            let output_cap_metadata = output_cap_application.as_ref().map(|app| {
-                serde_json::json!({
-                    "applied_value": app.applied_value,
-                    "originals": app.originals.iter().map(|(field, value)| {
-                        (field.to_string(), value)
-                    }).collect::<Vec<_>>()
-                })
-            });
-            tracing::info!(model = %request.model, stream = request.stream, "Received chat completion request");
-            let trace_id = trace_id_from_headers(&headers);
+    let output_cap_application = apply_request_output_cap(
+        &state,
+        &mut request,
+        authenticated_key.as_ref().map(|Extension(key)| key),
+    )
+    .await;
+    let output_cap_applied_value = output_cap_application.as_ref().map(|a| a.applied_value);
+    let output_cap_metadata = output_cap_application.as_ref().map(|app| {
+        serde_json::json!({
+            "applied_value": app.applied_value,
+            "originals": app.originals.iter().map(|(field, value)| {
+                (field.to_string(), value)
+            }).collect::<Vec<_>>()
+        })
+    });
+    tracing::info!(model = %request.model, stream = request.stream, "Received chat completion request");
+    let trace_id = trace_id_from_headers(&headers);
+
+// Durable admission (spec virtual-keys-enterprise-readiness, task 6):
+// a keyed request reserves budget before any dispatch; a policy error
+// returns the shaped rejection and never reaches a provider. The
+// KeyIdentity arrives in the request extensions from the auth
+// middleware; without it (no key / disabled mode) this is a no-op.
+// The input estimate counts the ACTUAL request body (messages/tools/
+// system), never the model name (review finding 6).
+let admission_input_tokens = serde_json::to_value(&request)
+.ok()
+.map(|body| count_request_input_tokens(&request.model, &body));
+let admission_permit = match authorize_request(
+&state,
+key_identity.map(|Extension(identity)| identity),
+&request.model,
+admission_input_tokens,
+request.max_tokens.map(u64::from).unwrap_or(4096),
+&trace_id,
+AdmissionDoorShape::Legacy,
+).await {
+Ok(permit) => permit,
+Err(response) => return response,
+};
             if output_cap_application.is_some() {
                 state.metrics.record_output_cap_applied(&trace_id);
             }
@@ -3611,50 +4096,53 @@ pub async fn chat_completions(
         // Req 1.1/1.5): computed once from the ORIGINAL client headers
         // before any dispatch so the outcome row, attempt rows, and the
         // abandon row all share the same token.
-        let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-        RequestOutputCapScope::new(output_cap_applied_value)
-            .with_metadata(output_cap_metadata)
-            .scope(async {
-                if request.stream {
-                    chat_completions_stream(
-                    state,
-                    request,
-                    trace_id,
-                    virtual_key_id,
-                    mode,
-                    tool_disclosure,
-                    compression_restore,
-                    inbound_telemetry,
-                    prompt_meta,
-                    client_tool,
-                )
-                .await
-            } else {
- chat_completions_non_stream(
- state,
- request,
- trace_id,
- virtual_key_id,
- mode,
- tool_disclosure,
- compression_restore,
- inbound_telemetry,
- prompt_meta,
- client_tool,
- None,
- )
- .await
- }
- })
- .await
+    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+    RequestOutputCapScope::new(output_cap_applied_value)
+    .with_metadata(output_cap_metadata)
+    .scope(async {
+        if request.stream {
+        chat_completions_stream(
+            state,
+            request,
+            trace_id,
+            virtual_key_id,
+            admission_permit,
+            mode,
+            tool_disclosure,
+            compression_restore,
+            inbound_telemetry,
+            prompt_meta,
+            client_tool,
+        )
+        .await
+        } else {
+        chat_completions_non_stream(
+            state,
+            request,
+            trace_id,
+            virtual_key_id,
+            admission_permit,
+            mode,
+            tool_disclosure,
+            compression_restore,
+            inbound_telemetry,
+            prompt_meta,
+            client_tool,
+            None,
+        )
+        .await
+        }
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn chat_completions_non_stream(
-    state: AppState,
-    mut request: OpenAIRequest,
-    trace_id: String,
-    virtual_key_id: Option<String>,
+state: AppState,
+mut request: OpenAIRequest,
+trace_id: String,
+virtual_key_id: Option<String>,
+mut admission_permit: Option<AdmissionPermit>,
     memory_mode: MemoryMode,
     tool_disclosure: bool,
     compression_restore: crate::router::router::ToolCompressionRestore,
@@ -3671,15 +4159,29 @@ async fn chat_completions_non_stream(
         virtual_key_id.as_deref(),
         crate::active_requests::RequestKind::Chat,
     ));
-    // Tool-disclosure synthetic resolution resubmission: the entire inner
-    // dispatch produces no client output, so mark it for its lifetime
-    // (nesting-aware scope; inner stalls restore this marker on exit).
-    let _disclosure_stall = tool_disclosure.then(|| {
-        crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-            Some(&active_handle),
-            crate::active_requests::StallReason::ToolDisclosure,
-        )
-    });
+// Stash the admission permit (spec virtual-keys-enterprise-readiness,
+// task 6): every emitted BillableUsage event settles under this permit.
+if let Some(permit) = &admission_permit {
+state.router.stash_billable_admission(
+Some(&active_handle),
+permit.id,
+permit.window_id.clone(),
+);
+}
+// RAII admission guard (review findings 3/5/12): any early return
+// between here and dispatch releases the permit on Drop; cache hits
+// settle through `settle_cache`; `settle_dispatch` disarms it once the
+// router owns settlement.
+let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
+// Tool-disclosure synthetic resolution resubmission: the entire inner
+// dispatch produces no client output, so mark it for its lifetime
+// (nesting-aware scope; inner stalls restore this marker on exit).
+let _disclosure_stall = tool_disclosure.then(|| {
+crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::ToolDisclosure,
+)
+});
     let mut request_guard = RequestCompleteGuard::new(
         state.metrics.clone(),
         start,
@@ -3846,28 +4348,37 @@ PreCallOutcome::InvalidAction => {
  insert_attempt_count_header(&mut response, 0);
  return response;
  }
- state.metrics.record_cache_hit();
- let duration_ms = request_guard.complete();
- let log_context = RequestLogContext::from_response(
- &request,
- trace_id.clone(),
- duration_ms,
- &resp,
- )
- .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &resp))
- .with_client_tool(client_tool.clone());
- log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
- let mut http = openai_json_response(&resp);
- attach_trace_id_header(&mut http, &trace_id);
- // Exact-cache hit: no upstream attempt was made, so the request's
- // ledger count at finalization is 0 (Req 5.1 — every response
- // carries the header; no-try cache hits document "0").
- insert_attempt_count_header(&mut http, 0);
- return http;
- }
- } else if state.exact_cache.is_eligible(&request) {
- state.metrics.record_cache_miss();
- }
+state.metrics.record_cache_hit();
+let duration_ms = request_guard.complete();
+let log_context = RequestLogContext::from_response(
+&request,
+trace_id.clone(),
+duration_ms,
+&resp,
+)
+.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &resp))
+.with_client_tool(client_tool.clone());
+log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+// Cache-hit settlement (review finding 5): emit the cache-sourced
+// billable event with cache-adjusted cost so the permit settles.
+admission_guard.settle_cache(
+Some(&active_handle),
+&request.model,
+&resp.model,
+&resp.usage,
+cache_adjusted_cost(&state, &request.model, &resp).await,
+);
+let mut http = openai_json_response(&resp);
+attach_trace_id_header(&mut http, &trace_id);
+// Exact-cache hit: no upstream attempt was made, so the request's
+// ledger count at finalization is 0 (Req 5.1 — every response
+// carries the header; no-try cache hits document "0").
+insert_attempt_count_header(&mut http, 0);
+return http;
+}
+} else if state.exact_cache.is_eligible(&request) {
+state.metrics.record_cache_miss();
+}
 
  // Tier-2: semantic cache (paraphrase match). Skipped for tool-using
  // requests — semantic similarity across different tool surfaces is too
@@ -3923,23 +4434,31 @@ PreCallOutcome::InvalidAction => {
  insert_attempt_count_header(&mut response, 0);
  return response;
  }
- state.metrics.record_cache_hit();
- let duration_ms = request_guard.complete();
- let log_context = RequestLogContext::from_response(
- &request,
- trace_id.clone(),
- duration_ms,
- &resp,
- )
- .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &resp))
- .with_client_tool(client_tool.clone());
- log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
- let mut response = openai_json_response(&resp);
- attach_trace_id_header(&mut response, &trace_id);
- // Semantic-cache hit: no upstream attempt (see exact-cache).
- insert_attempt_count_header(&mut response, 0);
- return response;
- }
+state.metrics.record_cache_hit();
+let duration_ms = request_guard.complete();
+let log_context = RequestLogContext::from_response(
+&request,
+trace_id.clone(),
+duration_ms,
+&resp,
+)
+.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &resp))
+.with_client_tool(client_tool.clone());
+log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+// Semantic-cache hit: cache-sourced billable event (finding 5).
+admission_guard.settle_cache(
+Some(&active_handle),
+&request.model,
+&resp.model,
+&resp.usage,
+cache_adjusted_cost(&state, &request.model, &resp).await,
+);
+let mut response = openai_json_response(&resp);
+attach_trace_id_header(&mut response, &trace_id);
+// Semantic-cache hit: no upstream attempt (see exact-cache).
+insert_attempt_count_header(&mut response, 0);
+return response;
+}
  Err(_) => {
  tracing::warn!(
  "Failed to parse cached response, falling through to provider"
@@ -4039,16 +4558,19 @@ PreCallOutcome::InvalidAction => {
  }
  }
 
- match state
- .router
- .route_request(&request, Some(active_handle.clone()), compression_restore.clone())
- .await
- {
-        Ok(mut response) => {
-            // Post-call guardrails run on the freshly routed response BEFORE it
-            // is cached or returned, using the SAME ctx so PII re-injection
-            // works (Req 9.5). Caching the post-guardrail response means later
-            // cache replays already reflect redact/replace/re-injection.
+// Dispatch: the router's BillableUsage events now own permit
+// settlement (buffered path finalizes its ledger internally).
+admission_guard.settle_dispatch();
+match state
+.router
+.route_request(&request, Some(active_handle.clone()), compression_restore.clone())
+.await
+{
+Ok(mut response) => {
+// Post-call guardrails run on the freshly routed response BEFORE it
+// is cached or returned, using the SAME ctx so PII re-injection
+// works (Req 9.5). Caching the post-guardrail response means later
+// cache replays already reflect redact/replace/re-injection.
             if let Some(engine) = guardrail_engine.as_ref() {
                 // Build ToolContext from request/response for refusal detection (Req 12.3).
                 let tool_ctx = ToolContext {
@@ -4788,25 +5310,38 @@ attach_trace_id_header(&mut response, &trace_id);
 
 #[allow(clippy::too_many_arguments)]
 async fn chat_completions_stream(
-    state: AppState,
-    mut request: OpenAIRequest,
-    trace_id: String,
-    virtual_key_id: Option<String>,
-    memory_mode: MemoryMode,
-    tool_disclosure: bool,
-    compression_restore: crate::router::router::ToolCompressionRestore,
-    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
-    prompt_meta: Option<PromptResolutionMeta>,
-    client_tool: Option<String>,
+state: AppState,
+mut request: OpenAIRequest,
+trace_id: String,
+virtual_key_id: Option<String>,
+mut admission_permit: Option<AdmissionPermit>,
+memory_mode: MemoryMode,
+tool_disclosure: bool,
+compression_restore: crate::router::router::ToolCompressionRestore,
+inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+prompt_meta: Option<PromptResolutionMeta>,
+client_tool: Option<String>,
 ) -> Response {
-    state.metrics.start_request();
-    let start = Instant::now();
-    let active_handle = state.active_requests.register(build_active_request_info(
-        &trace_id,
-        &request.model,
-        virtual_key_id.as_deref(),
-        crate::active_requests::RequestKind::Stream,
-    ));
+state.metrics.start_request();
+let start = Instant::now();
+let active_handle = state.active_requests.register(build_active_request_info(
+&trace_id,
+&request.model,
+virtual_key_id.as_deref(),
+crate::active_requests::RequestKind::Stream,
+));
+// Stash the admission permit (spec virtual-keys-enterprise-readiness,
+// task 6): every emitted BillableUsage event settles under this permit.
+if let Some(permit) = &admission_permit {
+state.router.stash_billable_admission(
+Some(&active_handle),
+permit.id,
+permit.window_id.clone(),
+);
+}
+// RAII admission guard (review findings 3/5/12): releases the permit
+// on any post-admission return that never dispatched.
+let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
     // Tool-disclosure synthetic resolution resubmission (see the non-stream
     // handler): the entire inner dispatch — including its lazy SSE body —
     // produces no client output. The marker is deliberately NOT scoped: it
@@ -4987,6 +5522,15 @@ duration_ms,
 .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_resp))
 .with_client_tool(client_tool.clone());
 log_outcome(&state, &request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+// Cache-hit settlement (review finding 5, stream door): the replayed
+// response settles the permit with a cache-sourced billable event.
+admission_guard.settle_cache(
+Some(&active_handle),
+&request.model,
+&cached_resp.model,
+&cached_resp.usage,
+cache_adjusted_cost(&state, &request.model, &cached_resp).await,
+);
 let stream_trace_id = trace_id.clone();
 
 // streaming-resume Task 5 (Component 2, cache-hit site): journal the
@@ -5137,9 +5681,11 @@ if let Some(engine) = guardrail_engine.as_ref() {
             .resolve(&selector)
             .iter()
             .any(|s| matches!(s.phase, StagePhase::PostCall | StagePhase::ToolCall));
-        let needs_buffering = post_call_bound || !guardrail_ctx.is_empty();
-        if needs_buffering && !force_eager_structured_stream(&request) {
-            return stream_buffered_with_post_call(
+let needs_buffering = post_call_bound || !guardrail_ctx.is_empty();
+if needs_buffering && !force_eager_structured_stream(&request) {
+// Buffered post-call path: routing events settle the permit.
+admission_guard.settle_dispatch();
+return stream_buffered_with_post_call(
                 state,
                 request,
                 trace_id,
@@ -5162,8 +5708,11 @@ if let Some(engine) = guardrail_engine.as_ref() {
     // A streaming JSON-schema request is always resolved eagerly. This occurs
     // before synthetic early events or construction of a lazy SSE body, so the
     // validation status header is final before the first response byte.
-    if force_eager_structured_stream(&request) {
-        return stream_eager_structured_output(
+if force_eager_structured_stream(&request) {
+// Eager structured output: the buffered reassembly routes through
+// the router, whose events settle the permit.
+admission_guard.settle_dispatch();
+return stream_eager_structured_output(
             state,
             request,
             trace_id,
@@ -5183,14 +5732,18 @@ if let Some(engine) = guardrail_engine.as_ref() {
     // Req 1: resolve the effective streaming settings — done above so all SSE
     // paths share it.
 
-    // Req 1.1/1.2/1.4/1.6: when enabled (cache hits are handled above and skip
-    // this path), emit a synthetic `role: assistant` event BEFORE the provider
-    // responds so the client's idle timer resets within 500ms. route_request()
-    // therefore runs INSIDE the stream, after the early event is flushed.
-    if streaming_config.emit_early_event {
-        // Pre-generate a stable id + timestamp so the early event and every
-        // subsequent chunk can share them (Req 1.3; threaded into downstream
-        // chunks by task 2.2).
+// Req 1.1/1.2/1.4/1.6: when enabled (cache hits are handled above and skip
+// this path), emit a synthetic `role: assistant` event BEFORE the provider
+// responds so the client's idle timer resets within 500ms. route_request()
+// therefore runs INSIDE the stream, after the early event is flushed.
+if streaming_config.emit_early_event {
+// Routing runs inside the stream generator below; its terminal
+// arms emit/finalize the billable ledger (finding 1), so the guard
+// must not release on this frame's drop.
+admission_guard.settle_dispatch();
+// Pre-generate a stable id + timestamp so the early event and every
+// subsequent chunk can share them (Req 1.3; threaded into downstream
+// chunks by task 2.2).
 let response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
 let created = chrono::Utc::now().timestamp();
 let requested_model = request.model.clone();
@@ -5545,19 +6098,24 @@ let stream = async_stream::stream! {
                                                 max_failover_attempts,
                                                 "Streaming failover exceeded safety cap; aborting with aggregated error"
                                             );
-                                            let aggregated = GatewayError::AllProvidersFailed(
-                                                AggregatedError::new(std::mem::take(&mut streaming_attempts)),
-                                            );
-                                            let duration_ms = start.elapsed().as_millis() as u64;
-                                            let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
+let aggregated = GatewayError::AllProvidersFailed(
+AggregatedError::new(std::mem::take(&mut streaming_attempts)),
+);
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
 .with_client_tool(stream_client_tool.clone());
- log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
- let (error_type, message) = classify_stream_error(&aggregated);
- for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
- yield Ok(event);
- }
- break 'failover;
- }
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+state.router.finalize_billable_request(
+_guard.active_handle(),
+&request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+let (error_type, message) = classify_stream_error(&aggregated);
+for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
+yield Ok(event);
+}
+break 'failover;
+}
  // Resolve the chosen provider's effective total timeout
  // for the relay budget (Req 3.11). Short-lived guard,
  // dropped before relaying — never held across `.await`s.
@@ -5627,25 +6185,29 @@ let stream = async_stream::stream! {
                                         drop(relay);
 
                         let final_outcome = { outcome.lock().await.clone() };
-                        match final_outcome {
-                            // Clean finish — relay already emitted `[DONE]`.
-                            RelayOutcome::Completed { usage } => {
-                                let duration = start.elapsed();
-                                // Success accounting for pass-through streams (mirror of the
-                                // buffered path): close/record circuit-breaker success, feed
-                                // the latency tracker, accrue cost from the relay's
-                                // reassembled usage, and clear any upstream-driven cooldown
-                                // so a recovered provider is reselected immediately.
-                                let cost = state
-                                    .router
-                                    .record_streaming_success(
-                                        &request,
-                                        &current_provider,
-                                        &current_model,
-                                        duration,
-                                        &usage,
-                                    )
-                                    .await;
+match final_outcome {
+// Clean finish — relay already emitted `[DONE]`.
+RelayOutcome::Completed { usage } => {
+let duration = start.elapsed();
+// Success accounting for pass-through streams (mirror of the
+// buffered path): close/record circuit-breaker success, feed
+// the latency tracker, accrue cost from the relay's
+// reassembled usage, and clear any upstream-driven cooldown
+// so a recovered provider is reselected immediately. The
+// billed variant emits the BillableUsage event that settles the
+// admission permit (review finding 1; pass-through streams
+// bypass the router's buffered emission).
+let cost = state
+.router
+.record_streaming_success_billed(
+&request,
+_guard.active_handle(),
+&current_provider,
+&current_model,
+duration,
+&usage,
+)
+.await;
                                 let duration_ms = duration.as_millis() as u64;
                                 let log_context = RequestLogContext::from_streaming_success(
                                     &request,
@@ -5685,23 +6247,31 @@ let stream = async_stream::stream! {
                                                     &reason,
                                                     relay_start.elapsed(),
                                                 ));
-                                                log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                                                state
-                                                    .router
-                                                    .record_streaming_failure(
-                                                        &current_provider,
-                                                        &current_model,
-                                                        Some(reason.clone()),
-                                                    )
-                                                    .await;
-                                                tracing::warn!(
-                                                    trace_id = %stream_trace_id,
-                                                    provider = %current_provider,
-                                                    reason = %reason,
-                                                    "Streaming provider failed after content was sent; closing stream (no failover)"
-                                                );
-                                                break 'failover;
-                                            }
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+state
+.router
+.record_streaming_failure(
+&current_provider,
+&current_model,
+Some(reason.clone()),
+)
+.await;
+// Post-content failure closes the billable ledger as failed (review
+// finding 1): unresolved sends emit their terminal event so the
+// permit never waits for lease expiry.
+state.router.finalize_billable_request(
+_guard.active_handle(),
+&request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+tracing::warn!(
+trace_id = %stream_trace_id,
+provider = %current_provider,
+reason = %reason,
+"Streaming provider failed after content was sent; closing stream (no failover)"
+);
+break 'failover;
+}
                                             // Pre-content failure — transparently fail over.
                                             RelayOutcome::FailedBeforeContent(reason) => {
                                                 // Req 4.5: account the failed attempt against the
@@ -5823,30 +6393,35 @@ let stream = async_stream::stream! {
  }
  break 'failover;
  }
- Err(e) => {
- let aggregated = merge_streaming_attempts(
- std::mem::take(&mut streaming_attempts),
- e,
- );
- let duration_ms = start.elapsed().as_millis() as u64;
- let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
- .with_client_tool(stream_client_tool.clone());
- log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
- let (error_type, message) = classify_stream_error(&aggregated);
- for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
- yield Ok(event);
- }
- break 'failover;
- }
- }
- }
- 
- tracing::warn!(
-        trace_id = %stream_trace_id,
-        provider = %current_provider,
-        reason = %reason,
-        "Streaming provider failed before any content; attempting pre-content failover"
-        );
+Err(e) => {
+let aggregated = merge_streaming_attempts(
+std::mem::take(&mut streaming_attempts),
+e,
+);
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
+.with_client_tool(stream_client_tool.clone());
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+state.router.finalize_billable_request(
+_guard.active_handle(),
+&request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+let (error_type, message) = classify_stream_error(&aggregated);
+for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
+yield Ok(event);
+}
+break 'failover;
+}
+}
+}
+
+tracing::warn!(
+trace_id = %stream_trace_id,
+provider = %current_provider,
+reason = %reason,
+"Streaming provider failed before any content; attempting pre-content failover"
+);
                                                 tried_providers.push(current_key);
                                                 // Req 4.3: record this pre-content failure for the
                                                 // aggregated error in case every provider fails.
@@ -5942,31 +6517,43 @@ let stream = async_stream::stream! {
                                                         let duration_ms = start.elapsed().as_millis() as u64;
                                                         let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
 .with_client_tool(stream_client_tool.clone());
- log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
- let (error_type, message) = classify_stream_error(&aggregated);
- for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
- yield Ok(event);
- }
- break 'failover;
- }
- }
- }
- }
- }
- }
- Err(e) => {
- // The early event already put the client in SSE parsing mode,
- // so an HTTP error status is no longer possible. Emit a
- // graceful SSE error event so the client always gets a reason
- // before the stream terminates (Req 5.1, 5.2, 5.4).
- let duration_ms = start.elapsed().as_millis() as u64;
- let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &e)
- .with_client_tool(client_tool.clone());
- log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+state.router.finalize_billable_request(
+_guard.active_handle(),
+&request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+let (error_type, message) = classify_stream_error(&aggregated);
+for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
+yield Ok(event);
+}
+break 'failover;
+}
+}
+}
+}
+}
+}
+Err(e) => {
+// The early event already put the client in SSE parsing mode,
+// so an HTTP error status is no longer possible. Emit a
+// graceful SSE error event so the client always gets a reason
+// before the stream terminates (Req 5.1, 5.2, 5.4).
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &e)
+.with_client_tool(client_tool.clone());
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+// Pre-stream routing failure: close the ledger so any started send
+// is reported failed and the permit settles now, not at lease expiry.
+state.router.finalize_billable_request(
+_guard.active_handle(),
+&request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
 
- // Map the error variant to an SSE error frame. emit_sse_error_event
- // already appends [DONE], so we must NOT yield a separate one.
- let (error_type, message) = classify_stream_error(&e);
+// Map the error variant to an SSE error frame. emit_sse_error_event
+// already appends [DONE], so we must NOT yield a separate one.
+let (error_type, message) = classify_stream_error(&e);
  for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
  yield Ok(event);
  }
@@ -6023,14 +6610,16 @@ return sse;
     // Route the request first (provider always returns non-streaming JSON).
     // Errors here happen BEFORE any SSE chunks are sent, so we return a
     // normal JSON error response with the proper HTTP status code.
-    let response = if !relay_enabled_fallback {
-        match state
-            .router
-            .route_request(&request, Some(active_handle.clone()), compression_restore.clone())
-            .await
-        {
-            Ok(resp) => resp,
-            Err(e) => {
+let response = if !relay_enabled_fallback {
+// Buffered routing: router events settle the permit.
+admission_guard.settle_dispatch();
+match state
+.router
+.route_request(&request, Some(active_handle.clone()), compression_restore.clone())
+.await
+{
+Ok(resp) => resp,
+Err(e) => {
                 let duration_ms = request_guard.complete();
 let log_context =
 RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &e)
@@ -6077,16 +6666,20 @@ attach_trace_id_header(&mut response, &trace_id);
             Routing(Result<OpenAIResponse, GatewayError>),
             Heartbeat,
         }
-        let (relay_handle, mut relay_rx) = RelayHandle::new();
-        active_handle_stream.attach_reasoning_relay(relay_handle.clone());
-        let router = Arc::clone(&state.router);
-        let routed_request = request.clone();
-        let active_for_routing = active_handle_stream.clone();
-        let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
-            router
-                .route_request(&routed_request, Some(active_for_routing), compression_restore.clone())
-                .await
-        })));
+let (relay_handle, mut relay_rx) = RelayHandle::new();
+active_handle_stream.attach_reasoning_relay(relay_handle.clone());
+let router = Arc::clone(&state.router);
+let routed_request = request.clone();
+let active_for_routing = active_handle_stream.clone();
+// Spawned buffered routing: router events settle the permit; the
+// routing task owns the ledger from here (finding 1 terminal arms
+// in the stream below finalize on failure).
+admission_guard.settle_dispatch();
+let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
+router
+.route_request(&routed_request, Some(active_for_routing), compression_restore.clone())
+.await
+})));
 
         // Pre-stream error status regression fix: drive the FIRST step here in
         // the handler, before the SSE response is committed. If routing errors
@@ -10494,6 +11087,7 @@ pub async fn anthropic_create(
     State(state): State<AppState>,
     headers: HeaderMap,
     authenticated_key: Option<Extension<AuthenticatedKey>>,
+    key_identity: Option<Extension<KeyIdentity>>,
     body: axum::body::Bytes,
 ) -> Response {
     if let Some(version) = headers.get("anthropic-version") {
@@ -10538,25 +11132,49 @@ pub async fn anthropic_create(
 
     // Model-group resolution mirrors the chat handler: unknown model → 404
     // not_found_error (Req 1.1).
-    if state.router.find_model_group(&request.model).await.is_err() {
+    let resolved_group = state.router.find_model_group(&request.model).await;
+    if resolved_group.is_err() {
         return anthropic_not_found(format!("model: {} was not found", request.model));
     }
 
-    let (mut chat_request, request_stop_sequences, mut raw_body) = {
-        let mut chat_request = match translate_anthropic(&request) {
-            Ok(translated) => translated,
-            Err(rejection) => {
-                return anthropic_invalid_request(rejection);
-            }
-        };
-        chat_request.stream = request.stream;
-        // Preserve the client JSON for the native Messages adapter, including
-        // fields the translated request does not carry.
-        let raw_body: serde_json::Value =
-            serde_json::from_slice(crate::request_body_limit::bounded_by_request_limit(&body))
-                .unwrap_or_else(|_| serde_json::to_value(&request).unwrap_or_default());
-        (chat_request, request.stop_sequences.clone(), raw_body)
-    };
+// Translation runs BEFORE admission (review finding 4): a translation
+// rejection must never strand a reserved permit, and the translated
+// body gives the input estimate real content to count.
+let (mut chat_request, request_stop_sequences, mut raw_body) = {
+let mut chat_request = match translate_anthropic(&request) {
+Ok(translated) => translated,
+Err(rejection) => {
+return anthropic_invalid_request(rejection);
+}
+};
+chat_request.stream = request.stream;
+// Preserve the client JSON for the native Messages adapter, including
+// fields the translated request does not carry.
+let raw_body: serde_json::Value =
+serde_json::from_slice(crate::request_body_limit::bounded_by_request_limit(&body))
+.unwrap_or_else(|_| serde_json::to_value(&request).unwrap_or_default());
+(chat_request, request.stop_sequences.clone(), raw_body)
+};
+
+// Durable admission (spec virtual-keys-enterprise-readiness, task 6):
+// the Messages door is billable-bounded; a keyed request reserves
+// before dispatch and a policy error renders the Anthropic envelope.
+// Input tokens are counted from the TRANSLATED request body (finding 6).
+let admission_input_tokens = serde_json::to_value(&chat_request)
+.ok()
+.map(|value| count_request_input_tokens(&request.model, &value));
+let admission_permit = match authorize_request(
+&state,
+key_identity.map(|Extension(identity)| identity),
+&request.model,
+admission_input_tokens,
+u64::from(request.max_tokens),
+&trace_id,
+AdmissionDoorShape::Anthropic,
+).await {
+Ok(permit) => permit,
+Err(response) => return response,
+};
         let output_cap_application = apply_request_output_cap(
             &state,
             &mut chat_request,
@@ -10587,71 +11205,85 @@ raw_fields.insert(field.to_owned(), serde_json::json!(application.applied_value)
         });
         let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
 
-        RequestOutputCapScope::new(output_cap_applied_value)
-            .with_metadata(output_cap_metadata)
-            .scope(async {
-            if request.stream {
-                anthropic_create_stream(
-                    state,
-                    request,
-                    chat_request,
-                    request_stop_sequences,
-                    trace_id,
-                    claude_session_id,
-                    virtual_key_id,
-                    raw_body,
-                    headers,
-                    memory_mode,
-                    inbound_telemetry,
-                )
-                .await
-            } else {
-                anthropic_create_buffered(
-                    state,
-                    request,
-                    chat_request,
-                    request_stop_sequences,
-                    trace_id,
-                    claude_session_id,
-                    virtual_key_id,
-                    raw_body,
-                    headers,
-                    memory_mode,
-                    inbound_telemetry,
-                )
-                .await
-            }
-        })
-        .await
+RequestOutputCapScope::new(output_cap_applied_value)
+.with_metadata(output_cap_metadata)
+.scope(async {
+    if request.stream {
+    anthropic_create_stream(
+        state,
+        request,
+        chat_request,
+        request_stop_sequences,
+        trace_id,
+        claude_session_id,
+        virtual_key_id,
+        admission_permit,
+        raw_body,
+        headers,
+        memory_mode,
+        inbound_telemetry,
+    )
+    .await
+    } else {
+    anthropic_create_buffered(
+        state,
+        request,
+        chat_request,
+        request_stop_sequences,
+        trace_id,
+        claude_session_id,
+        virtual_key_id,
+        admission_permit,
+        raw_body,
+        headers,
+        memory_mode,
+        inbound_telemetry,
+    )
+    .await
+    }
+})
+.await
 }
 
 /// Buffered (non-streaming) /v1/messages path.
 #[allow(clippy::too_many_arguments)]
 async fn anthropic_create_buffered(
-	state: AppState,
-	request: AnthropicRequest,
-	mut chat_request: OpenAIRequest,
-	request_stop_sequences: Vec<String>,
-	trace_id: String,
-	claude_session_id: Option<String>,
-	virtual_key_id: Option<String>,
-	mut raw_body: serde_json::Value,
-	headers: HeaderMap,
-	memory_mode: MemoryMode,
-	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+state: AppState,
+request: AnthropicRequest,
+mut chat_request: OpenAIRequest,
+request_stop_sequences: Vec<String>,
+trace_id: String,
+claude_session_id: Option<String>,
+virtual_key_id: Option<String>,
+mut admission_permit: Option<AdmissionPermit>,
+mut raw_body: serde_json::Value,
+headers: HeaderMap,
+memory_mode: MemoryMode,
+inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
-    state.metrics.start_request();
-    let start = std::time::Instant::now();
-    // Coding-tool attribution (Req 1.1/1.5): computed once from the
-    // ORIGINAL client headers before any guardrail or dispatch work.
-    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-    let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
-    let active_handle = state.active_requests.register(build_active_request_info(
-        &trace_id,
-        &request.model,
-        Some(&owner_id),
-        crate::active_requests::RequestKind::Chat,
-    ));
+state.metrics.start_request();
+let start = std::time::Instant::now();
+// Coding-tool attribution (Req 1.1/1.5): computed once from the
+// ORIGINAL client headers before any guardrail or dispatch work.
+let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+let active_handle = state.active_requests.register(build_active_request_info(
+&trace_id,
+&request.model,
+Some(&owner_id),
+crate::active_requests::RequestKind::Chat,
+));
+// Stash the admission permit (spec virtual-keys-enterprise-readiness,
+// task 6): every emitted BillableUsage event settles under this permit.
+if let Some(permit) = &admission_permit {
+state.router.stash_billable_admission(
+Some(&active_handle),
+permit.id,
+permit.window_id.clone(),
+);
+}
+// RAII admission guard (review findings 3/5/12).
+let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
 let mut request_guard = RequestCompleteGuard::new(
 state.metrics.clone(),
 start,
@@ -10811,9 +11443,18 @@ state.telemetry_snapshot.clone(),
  )
  .with_anthropic_protocol(claude_session_id.clone())
  .with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
- log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
- request_guard.complete();
- let synthesis_ctx = AnthropicSynthesisContext {
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+request_guard.complete();
+// Cache-hit settlement (review finding 5, Anthropic door): the cached
+// response settles the permit with a cache-sourced billable event.
+admission_guard.settle_cache(
+Some(&active_handle),
+&chat_request.model,
+&cached_chat.model,
+&cached_chat.usage,
+cache_adjusted_cost(&state, &chat_request.model, &cached_chat).await,
+);
+let synthesis_ctx = AnthropicSynthesisContext {
  request_model: &request.model,
  stop_sequences: &request_stop_sequences,
  };
@@ -10935,15 +11576,17 @@ state.telemetry_snapshot.clone(),
  }
  }
 
- let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
- let result = passthrough_scope
- .scope(async {
- state
- .router
- .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
- .await
- })
- .await;
+let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
+// Buffered dispatch: router events settle the permit.
+admission_guard.settle_dispatch();
+let result = passthrough_scope
+.scope(async {
+state
+.router
+.route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+.await
+})
+.await;
 
  match result {
  Ok(mut chat_response) => {
@@ -11129,39 +11772,51 @@ state.telemetry_snapshot.clone(),
 /// via `route_request` fallback (see `post_call_forces_buffered`).
 #[allow(clippy::too_many_arguments)]
 async fn anthropic_create_stream(
-	state: AppState,
-	request: AnthropicRequest,
-	mut chat_request: OpenAIRequest,
-	request_stop_sequences: Vec<String>,
-	trace_id: String,
-	claude_session_id: Option<String>,
-	virtual_key_id: Option<String>,
-	mut raw_body: serde_json::Value,
-	headers: HeaderMap,
-	memory_mode: MemoryMode,
-	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+state: AppState,
+request: AnthropicRequest,
+mut chat_request: OpenAIRequest,
+request_stop_sequences: Vec<String>,
+trace_id: String,
+claude_session_id: Option<String>,
+virtual_key_id: Option<String>,
+mut admission_permit: Option<AdmissionPermit>,
+mut raw_body: serde_json::Value,
+headers: HeaderMap,
+memory_mode: MemoryMode,
+inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
-    // Coding-tool attribution (Req 1.1/1.5): recomputed from the original
-    // headers here since the buffered path computed its own copy before
-    // delegating with stream=true.
-    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-    let streaming_config = state
-    .config
-    .read()
-    .await
-    .streaming
-    .clone()
-    .unwrap_or_default();
+// Coding-tool attribution (Req 1.1/1.5): recomputed from the original
+// headers here since the buffered path computed its own copy before
+// delegating with stream=true.
+let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+let streaming_config = state
+.config
+.read()
+.await
+.streaming
+.clone()
+.unwrap_or_default();
 
-    state.metrics.start_request();
-    let start = std::time::Instant::now();
-    let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
-    let active_handle = state.active_requests.register(build_active_request_info(
-        &trace_id,
-        &request.model,
-        Some(&owner_id),
-        crate::active_requests::RequestKind::Chat,
-    ));
+state.metrics.start_request();
+let start = std::time::Instant::now();
+let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+let active_handle = state.active_requests.register(build_active_request_info(
+&trace_id,
+&request.model,
+Some(&owner_id),
+crate::active_requests::RequestKind::Chat,
+));
+// Stash the admission permit (spec virtual-keys-enterprise-readiness,
+// task 6): every emitted BillableUsage event settles under this permit.
+if let Some(permit) = &admission_permit {
+state.router.stash_billable_admission(
+Some(&active_handle),
+permit.id,
+permit.window_id.clone(),
+);
+}
+// RAII admission guard (review findings 3/5/12).
+let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
 let mut request_guard = RequestCompleteGuard::new(
 state.metrics.clone(),
 start,
@@ -11385,8 +12040,11 @@ if let Some(engine) = guardrail_engine.as_ref() {
     // the provider reports usage.
     let input_usage = crate::anthropic::anthropic_input_usage_estimate(&chat_request);
 
-    let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
-    let result = if post_call_forces_buffered {
+let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
+// Dispatch: routing events settle the permit (the PassThrough arm
+// emits its own terminal billable event — finding 1).
+admission_guard.settle_dispatch();
+let result = if post_call_forces_buffered {
         // Buffered dispatch for post-call analysis; the Buffered arm below
         // runs the full post-call pipeline on the assembled response.
         passthrough_scope
@@ -11853,6 +12511,13 @@ duration_ms,
 .with_anthropic_protocol(claude_session_id.clone())
 .with_client_tool(client_tool.clone());
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
+// Mid-stream failure after billable work: close the ledger as failed
+// (review finding 1 — no silently-stranded permit).
+state.router.finalize_billable_request(
+Some(&active_handle),
+&chat_request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
 } else {
 // Estimate output tokens when the provider never sent a
 // usage frame (pass-through dispatch does not inject
@@ -11888,16 +12553,36 @@ handle.mark_terminal();
 }
 }
 let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-let log_context = RequestLogContext::from_streaming_success(
-    &chat_request,
-    stream_trace_id.clone(),
-    duration_ms,
-    provider.clone(),
-    model.clone(),
-    compression.clone(),
+// Pass-through billable settlement (review finding 1, Anthropic SSE):
+// the relay bypasses the router's buffered emission, so emit the
+// completed attempt's BillableUsage event here to settle the permit.
+let billed_usage = Usage {
+prompt_tokens: input_tokens,
+completion_tokens: output_tokens,
+..Default::default()
+};
+let cost = state
+.router
+.record_streaming_success_billed(
+&chat_request,
+Some(&active_handle),
+&provider,
+&model,
+start.elapsed(),
+&billed_usage,
 )
+.await;
+let log_context = RequestLogContext::from_streaming_success(
+&chat_request,
+stream_trace_id.clone(),
+duration_ms,
+provider.clone(),
+model.clone(),
+compression.clone(),
+)
+.with_cost(cost)
 .with_anthropic_protocol(claude_session_id.clone())
-        .with_client_tool(client_tool.clone()).with_usage(input_tokens, output_tokens);
+.with_client_tool(client_tool.clone()).with_usage(input_tokens, output_tokens);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
 }
 };
@@ -11916,24 +12601,32 @@ log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_in
     sse
 }
 Err(err) => {
-    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let log_context = RequestLogContext::from_error(
-        &chat_request,
-        trace_id.clone(),
-        duration_ms,
-        &err,
-    )
-    .with_anthropic_protocol(claude_session_id)
-    .with_client_tool(client_tool.clone());
-    log_outcome(&state, &chat_request, &log_context, Some(&active_handle), inbound_telemetry.as_ref(), None);
-    request_guard.complete();
-    let mut response = anthropic_gateway_error_response(&err);
-    // Streaming routing error: ledger rows as-is (Req 5.3).
-    insert_attempt_count_header(
-        &mut response,
-        attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
-    );
-    response
+let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+let log_context = RequestLogContext::from_error(
+&chat_request,
+trace_id.clone(),
+duration_ms,
+&err,
+)
+.with_anthropic_protocol(claude_session_id)
+.with_client_tool(client_tool.clone());
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), inbound_telemetry.as_ref(), None);
+// Routing failed before any stream: close the ledger (started sends
+// report failed; nothing outstanding is released) so the permit does
+// not wait for lease expiry.
+state.router.finalize_billable_request(
+Some(&active_handle),
+&chat_request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+request_guard.complete();
+let mut response = anthropic_gateway_error_response(&err);
+// Streaming routing error: ledger rows as-is (Req 5.3).
+insert_attempt_count_header(
+&mut response,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+);
+response
 }
 }
 }
@@ -12235,6 +12928,7 @@ pub async fn gemini_generate_content(
     headers: HeaderMap,
     Path(model_action): Path<String>,
     authenticated_key: Option<Extension<AuthenticatedKey>>,
+    key_identity: Option<Extension<KeyIdentity>>,
     body: axum::body::Bytes,
 ) -> Response {
     let Some((model, action)) = gemini_split_model_action(&model_action) else {
@@ -12274,6 +12968,34 @@ pub async fn gemini_generate_content(
         return gemini_not_found(format!("model not found: {model}"));
     }
 
+// Durable admission (spec virtual-keys-enterprise-readiness, task 6):
+// generateContent/streamGenerateContent are billable-bounded; a keyed
+// request reserves before dispatch and a policy error renders the
+// Gemini envelope. countTokens never dispatches → no permit. Input
+// tokens are counted from the parsed request body (finding 6).
+let admission_input_tokens = Some(count_request_input_tokens(model, &raw_body));
+let admission_permit = if action == "countTokens" {
+None
+} else {
+match authorize_request(
+&state,
+key_identity.map(|Extension(identity)| identity),
+model,
+admission_input_tokens,
+request
+.generation_config
+.as_ref()
+.and_then(|config| config.max_output_tokens)
+.map(u64::from)
+.unwrap_or(4096),
+&trace_id,
+AdmissionDoorShape::Gemini,
+).await {
+Ok(permit) => permit,
+Err(response) => return response,
+}
+};
+
     match action {
         "countTokens" => gemini_count_tokens(
             &state,
@@ -12285,37 +13007,39 @@ pub async fn gemini_generate_content(
         )
         .await,
         "generateContent" => {
-            gemini_generate(
-                state,
-                model,
-                request,
-                raw_body,
-                trace_id,
-                authenticated_key.map(|Extension(key)| key),
-                headers,
-                memory_mode,
-                inbound_telemetry,
-                false,
-            )
-            .await
+        gemini_generate(
+            state,
+            model,
+            request,
+            raw_body,
+            trace_id,
+            authenticated_key.map(|Extension(key)| key),
+            admission_permit,
+            headers,
+            memory_mode,
+            inbound_telemetry,
+            false,
+        )
+        .await
         }
         "streamGenerateContent" => {
-            // `alt=sse` is the documented streaming transport (Req 1.2);
-            // it is tolerated in the query (path-only routing) — the
-            // action already decides the streaming arm.
-            gemini_generate(
-                state,
-                model,
-                request,
-                raw_body,
-                trace_id,
-                authenticated_key.map(|Extension(key)| key),
-                headers,
-                memory_mode,
-                inbound_telemetry,
-                true,
-            )
-            .await
+        // `alt=sse` is the documented streaming transport (Req 1.2);
+        // it is tolerated in the query (path-only routing) — the
+        // action already decides the streaming arm.
+        gemini_generate(
+            state,
+            model,
+            request,
+            raw_body,
+            trace_id,
+            authenticated_key.map(|Extension(key)| key),
+            admission_permit,
+            headers,
+            memory_mode,
+            inbound_telemetry,
+            true,
+        )
+        .await
         }
         other => gemini_invalid_request(format!(
             "unsupported action ':{other}': expected generateContent, streamGenerateContent or countTokens"
@@ -12375,6 +13099,7 @@ async fn gemini_generate(
     mut raw_body: serde_json::Value,
     trace_id: String,
     authenticated_key: Option<AuthenticatedKey>,
+    admission_permit: Option<AdmissionPermit>,
     headers: HeaderMap,
     memory_mode: MemoryMode,
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
@@ -12430,83 +13155,99 @@ if let Some(application) = &output_cap_application {
         GEMINI_LOG_PATH_GENERATE
     };
 
-    RequestOutputCapScope::new(output_cap_applied_value)
-        .with_metadata(output_cap_metadata)
-        .scope(async {
-            if stream {
-                gemini_generate_stream(
-                    state,
-                    model,
-                    chat_request,
-                    raw_body,
-                    trace_id,
-                    log_path,
-                    virtual_key_id,
-                    headers,
-                    memory_mode,
-                    inbound_telemetry,
-                )
-                .await
-            } else {
-                gemini_generate_buffered(
-                    state,
-                    model,
-                    chat_request,
-                    raw_body,
-                    trace_id,
-                    log_path,
-                    virtual_key_id,
-                    headers,
-                    memory_mode,
-                    inbound_telemetry,
-                )
-                .await
-            }
-        })
-        .await
+RequestOutputCapScope::new(output_cap_applied_value)
+.with_metadata(output_cap_metadata)
+.scope(async {
+    if stream {
+    gemini_generate_stream(
+        state,
+        model,
+        chat_request,
+        raw_body,
+        trace_id,
+        log_path,
+        virtual_key_id,
+        admission_permit,
+        headers,
+        memory_mode,
+        inbound_telemetry,
+    )
+    .await
+    } else {
+    gemini_generate_buffered(
+        state,
+        model,
+        chat_request,
+        raw_body,
+        trace_id,
+        log_path,
+        virtual_key_id,
+        admission_permit,
+        headers,
+        memory_mode,
+        inbound_telemetry,
+    )
+    .await
+    }
+})
+.await
 }
 
 /// Buffered (non-streaming) generateContent path.
 #[allow(clippy::too_many_arguments)]
 async fn gemini_generate_buffered(
-    state: AppState,
-    model: &str,
-    mut chat_request: OpenAIRequest,
-    mut raw_body: serde_json::Value,
-    trace_id: String,
-    log_path: &'static str,
-    virtual_key_id: Option<String>,
-    headers: HeaderMap,
-    memory_mode: MemoryMode,
-    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+state: AppState,
+model: &str,
+mut chat_request: OpenAIRequest,
+mut raw_body: serde_json::Value,
+trace_id: String,
+log_path: &'static str,
+virtual_key_id: Option<String>,
+mut admission_permit: Option<AdmissionPermit>,
+headers: HeaderMap,
+memory_mode: MemoryMode,
+inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
     state.metrics.start_request();
     let start = std::time::Instant::now();
-    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-    let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
-    let active_handle = state.active_requests.register(build_active_request_info(
-        &trace_id,
-        model,
-        Some(&owner_id),
-        crate::active_requests::RequestKind::Chat,
-    ));
-    let mut request_guard = RequestCompleteGuard::new(
-        state.metrics.clone(),
-        start,
-        Some((state.active_requests.clone(), trace_id.clone())),
-    )
-        .with_abandon_logger(
-            AbandonLogger::new(&state, &active_handle)
-                .with_client_tool(client_tool.clone())
-                .with_protocol_path("gemini", log_path),
-        )
-        .with_inbound_telemetry(inbound_telemetry.clone())
-        .with_telemetry(
-            state.telemetry_exporter.clone(),
-            state.telemetry_snapshot.clone(),
-        );
-
- let guardrail_engine = state.guardrail_engine.read().await.clone();
+let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+let active_handle = state.active_requests.register(build_active_request_info(
+    &trace_id,
+    model,
+    Some(&owner_id),
+    crate::active_requests::RequestKind::Chat,
+));
+// Stash the admission permit (spec virtual-keys-enterprise-readiness,
+// task 6): every emitted BillableUsage event settles under this permit.
+if let Some(permit) = &admission_permit {
+state.router.stash_billable_admission(
+Some(&active_handle),
+permit.id,
+permit.window_id.clone(),
+);
+}
+// RAII admission guard (review findings 3/5/12): any early return
+// between here and dispatch releases the permit on Drop; cache hits
+// settle through `settle_cache`; `settle_dispatch` disarms it once the
+// router owns settlement.
+let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
+let mut request_guard = RequestCompleteGuard::new(
+    state.metrics.clone(),
+    start,
+    Some((state.active_requests.clone(), trace_id.clone())),
+)
+.with_abandon_logger(
+    AbandonLogger::new(&state, &active_handle)
+    .with_client_tool(client_tool.clone())
+    .with_protocol_path("gemini", log_path),
+)
+.with_inbound_telemetry(inbound_telemetry.clone())
+.with_telemetry(
+state.telemetry_exporter.clone(),
+state.telemetry_snapshot.clone(),
+);
+let guardrail_engine = state.guardrail_engine.read().await.clone();
 
  // Guardrail pre-call parity (Req 6.1). Pre-call runs BEFORE the cache
  // lookup so a `block` can never be bypassed by a cache hit and the
@@ -12639,11 +13380,19 @@ async fn gemini_generate_buffered(
  .with_gemini_protocol(log_path)
  .with_client_tool(client_tool.clone())
  .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
- log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
- request_guard.complete();
- let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
- request_model: model,
- };
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+request_guard.complete();
+// Cache-hit settlement (review finding 5, Gemini door).
+admission_guard.settle_cache(
+Some(&active_handle),
+model,
+&cached_chat.model,
+&cached_chat.usage,
+cache_adjusted_cost(&state, model, &cached_chat).await,
+);
+let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
+request_model: model,
+};
  let response = crate::gemini::synthesize_response::synthesize_gemini_response(
  &cached_chat,
  &synthesis_ctx,
@@ -12755,15 +13504,17 @@ async fn gemini_generate_buffered(
  }
  }
 
- let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
-    let result = passthrough_scope
-        .scope(async {
-            state
-                .router
-                .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
-                .await
-        })
-        .await;
+let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+// Buffered dispatch: router events settle the permit.
+admission_guard.settle_dispatch();
+let result = passthrough_scope
+.scope(async {
+state
+.router
+.route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+.await
+})
+.await;
 
     match result {
         Ok(mut chat_response) => {
@@ -12922,35 +13673,47 @@ if crate::router::router::Router::should_cache_response(&chat_response) {
 /// the stash key is present.
 #[allow(clippy::too_many_arguments)]
 async fn gemini_generate_stream(
-    state: AppState,
-    model: &str,
-    mut chat_request: OpenAIRequest,
-    mut raw_body: serde_json::Value,
-    trace_id: String,
-    log_path: &'static str,
-    virtual_key_id: Option<String>,
-    headers: HeaderMap,
-    memory_mode: MemoryMode,
-    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+state: AppState,
+model: &str,
+mut chat_request: OpenAIRequest,
+mut raw_body: serde_json::Value,
+trace_id: String,
+log_path: &'static str,
+virtual_key_id: Option<String>,
+mut admission_permit: Option<AdmissionPermit>,
+headers: HeaderMap,
+memory_mode: MemoryMode,
+inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
-    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-    let streaming_config = state
-        .config
-        .read()
-        .await
-        .streaming
-        .clone()
-        .unwrap_or_default();
+let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+let streaming_config = state
+.config
+.read()
+.await
+.streaming
+.clone()
+.unwrap_or_default();
 
-    state.metrics.start_request();
-    let start = std::time::Instant::now();
-    let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
-    let active_handle = state.active_requests.register(build_active_request_info(
-        &trace_id,
-        model,
-        Some(&owner_id),
-        crate::active_requests::RequestKind::Chat,
-    ));
+state.metrics.start_request();
+let start = std::time::Instant::now();
+let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+let active_handle = state.active_requests.register(build_active_request_info(
+&trace_id,
+model,
+Some(&owner_id),
+crate::active_requests::RequestKind::Chat,
+));
+// Stash the admission permit (spec virtual-keys-enterprise-readiness,
+// task 6): every emitted BillableUsage event settles under this permit.
+if let Some(permit) = &admission_permit {
+state.router.stash_billable_admission(
+Some(&active_handle),
+permit.id,
+permit.window_id.clone(),
+);
+}
+// RAII admission guard (review findings 3/5/12).
+let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
     let mut request_guard = RequestCompleteGuard::new(
         state.metrics.clone(),
         start,
@@ -13159,8 +13922,11 @@ async fn gemini_generate_stream(
  // the provider reports none.
  let input_usage = gemini_input_usage_estimate(&chat_request);
 
-    let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
-    let result = if post_call_forces_buffered {
+let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+// Dispatch: routing events settle the permit (the PassThrough arm
+// emits its own terminal billable event — finding 1).
+admission_guard.settle_dispatch();
+let result = if post_call_forces_buffered {
         passthrough_scope
             .scope(async {
                 state
@@ -13508,22 +14274,29 @@ input_usage,
                 )
                 .with_gemini_protocol(stream_log_path)
                 .with_client_tool(client_tool.clone());
-                log_outcome(
-                    &state,
-                    &chat_request,
-                    &log_context,
-                    Some(&active_handle),
-                    stream_inbound_telemetry.as_ref(),
-                    None,
-                );
-                tracing::warn!(
-                    trace_id = %stream_trace_id,
-                    provider = %provider,
-                    error = %err,
-                    "Gemini streaming provider failed after stream start; closing stream (no failover)"
-                );
-                return;
-            }
+log_outcome(
+&state,
+&chat_request,
+&log_context,
+Some(&active_handle),
+stream_inbound_telemetry.as_ref(),
+None,
+);
+// Mid-stream failure after billable work: close the ledger as failed
+// (review finding 1 — no silently-stranded permit).
+state.router.finalize_billable_request(
+Some(&active_handle),
+&chat_request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+tracing::warn!(
+trace_id = %stream_trace_id,
+provider = %provider,
+error = %err,
+"Gemini streaming provider failed after stream start; closing stream (no failover)"
+);
+return;
+}
 // Final chunk: finishReason + usageMetadata only here.
 let mut logged_usage: Option<crate::models::openai::Usage> = None;
 if stream_error.is_none() {
@@ -13547,19 +14320,39 @@ let (input_tokens, output_tokens) = match (&logged_usage, &stream_error) {
 (Some(usage), None) => (usage.prompt_tokens, usage.completion_tokens),
 _ => (0, 0),
 };
-                let log_context = RequestLogContext::from_streaming_success(
-                    &chat_request,
-                    stream_trace_id.clone(),
-                    duration_ms,
-                    provider.clone(),
-                    responded_model.clone(),
-                    compression.clone(),
-                )
+// Pass-through billable settlement (review finding 1, Gemini
+// alt=sse): the relay bypasses the router's buffered emission, so
+// emit the completed attempt's BillableUsage event here.
+let billed_usage = Usage {
+prompt_tokens: input_tokens,
+completion_tokens: output_tokens,
+..Default::default()
+};
+let cost = state
+.router
+.record_streaming_success_billed(
+&chat_request,
+Some(&active_handle),
+&provider,
+&responded_model,
+start.elapsed(),
+&billed_usage,
+)
+.await;
+let log_context = RequestLogContext::from_streaming_success(
+&chat_request,
+stream_trace_id.clone(),
+duration_ms,
+provider.clone(),
+responded_model.clone(),
+compression.clone(),
+)
+.with_cost(cost)
 .with_gemini_protocol(stream_log_path)
 .with_client_tool(client_tool.clone())
 .with_usage(input_tokens, output_tokens);
-                log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
-            };
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
+};
             let mut sse = Sse::new(stream)
                 .keep_alive(build_keepalive(&streaming_config))
                 .into_response();
@@ -13570,26 +14363,33 @@ _ => (0, 0),
             );
             sse
         }
-        Err(err) => {
-            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let log_context = RequestLogContext::from_error(
-                &chat_request,
-                trace_id.clone(),
-                duration_ms,
-                &err,
-            )
-            .with_gemini_protocol(log_path)
-            .with_client_tool(client_tool.clone());
-            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), inbound_telemetry.as_ref(), None);
-            request_guard.complete();
-            let mut response = gemini_gateway_error_response(&err);
-            insert_attempt_count_header(
-                &mut response,
-                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
-            );
-            response
-        }
-    }
+Err(err) => {
+let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+let log_context = RequestLogContext::from_error(
+&chat_request,
+trace_id.clone(),
+duration_ms,
+&err,
+)
+.with_gemini_protocol(log_path)
+.with_client_tool(client_tool.clone());
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), inbound_telemetry.as_ref(), None);
+// Routing failed before any stream: close the ledger so the permit
+// settles now (started sends report failed).
+state.router.finalize_billable_request(
+Some(&active_handle),
+&chat_request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+request_guard.complete();
+let mut response = gemini_gateway_error_response(&err);
+insert_attempt_count_header(
+&mut response,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+);
+response
+}
+}
 }
 
 /// Open the Gemini passthrough scope (task 9b): first provider's resolved
@@ -17235,54 +18035,74 @@ pub async fn completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     authenticated_key: Option<Extension<AuthenticatedKey>>,
+    key_identity: Option<Extension<KeyIdentity>>,
     Json(mut request): Json<OpenAIRequest>,
 ) -> Response {
-// Reuse chat completions routing; the OpenAI completions format is close enough
-// for provider pass-through. Full translation can be refined later.
-let trace_id = trace_id_from_headers(&headers);
-let output_cap_application = apply_request_output_cap(
+    // Reuse chat completions routing; the OpenAI completions format is close enough
+    // for provider pass-through. Full translation can be refined later.
+    let trace_id = trace_id_from_headers(&headers);
+    let output_cap_application = apply_request_output_cap(
+        &state,
+        &mut request,
+        authenticated_key.as_ref().map(|Extension(key)| key),
+    )
+    .await;
+    let output_cap_applied_value = output_cap_application.as_ref().map(|a| a.applied_value);
+    let output_cap_metadata = output_cap_application.as_ref().map(|app| {
+        serde_json::json!({
+            "applied_value": app.applied_value,
+            "originals": app.originals.iter().map(|(field, value)| {
+                (field.to_string(), value)
+            }).collect::<Vec<_>>()
+        })
+    });
+    if output_cap_application.is_some() {
+        state.metrics.record_output_cap_applied(&trace_id);
+    }
+// Durable admission (spec virtual-keys-enterprise-readiness, task 6):
+// same bounded-route envelope as chat, keyed on the middleware-stashed
+// identity; no key → no-op. Input estimate from the actual prompt body.
+let admission_input_tokens = serde_json::to_value(&request)
+.ok()
+.map(|body| count_request_input_tokens(&request.model, &body));
+let admission_permit = match authorize_request(
 &state,
-&mut request,
-authenticated_key.as_ref().map(|Extension(key)| key),
-)
-.await;
-        let output_cap_applied_value = output_cap_application.as_ref().map(|a| a.applied_value);
-        let output_cap_metadata = output_cap_application.as_ref().map(|app| {
-            serde_json::json!({
-                "applied_value": app.applied_value,
-                "originals": app.originals.iter().map(|(field, value)| {
-                    (field.to_string(), value)
-                }).collect::<Vec<_>>()
-            })
-        });
-        if output_cap_application.is_some() {
-            state.metrics.record_output_cap_applied(&trace_id);
-        }
-        let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
-        let memory_mode = memory_mode(&headers);
-        let inbound_telemetry =
-            super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
-        let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
- RequestOutputCapScope::new(output_cap_applied_value)
- .with_metadata(output_cap_metadata)
- .scope(async {
- chat_completions_non_stream(
- state,
- request,
- trace_id,
- virtual_key_id,
- memory_mode,
- false,
- crate::router::router::ToolCompressionRestore::default(),
- inbound_telemetry,
- // Legacy completions bodies carry no prompt-library field.
- None,
- client_tool,
- Some("/v1/completions"),
- )
- .await
- })
- .await
+key_identity.map(|Extension(identity)| identity),
+&request.model,
+admission_input_tokens,
+request.max_tokens.map(u64::from).unwrap_or(4096),
+&trace_id,
+AdmissionDoorShape::Legacy,
+).await {
+Ok(permit) => permit,
+Err(response) => return response,
+};
+    let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
+    let memory_mode = memory_mode(&headers);
+    let inbound_telemetry =
+        super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
+    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+    RequestOutputCapScope::new(output_cap_applied_value)
+    .with_metadata(output_cap_metadata)
+    .scope(async {
+        chat_completions_non_stream(
+        state,
+        request,
+        trace_id,
+        virtual_key_id,
+        admission_permit,
+        memory_mode,
+        false,
+        crate::router::router::ToolCompressionRestore::default(),
+        inbound_telemetry,
+        // Legacy completions bodies carry no prompt-library field.
+        None,
+        client_tool,
+        Some("/v1/completions"),
+        )
+        .await
+    })
+    .await
 }
 // ---------------------------------------------------------------------------
 // Provider pass-through endpoints (Req 2.3-2.5)
@@ -17372,59 +18192,283 @@ fn provider_pass_through_response(upstream: ProviderPassThroughResponse) -> Resp
 }
 
 async fn provider_pass_through(
-    state: AppState,
-    endpoint: ProviderPassThroughEndpoint,
-    content_type: String,
-    model: String,
-    body: Bytes,
+state: AppState,
+endpoint: ProviderPassThroughEndpoint,
+content_type: String,
+model: String,
+body: Bytes,
+authenticated_key: Option<&AuthenticatedKey>,
+key_identity: Option<KeyIdentity>,
 ) -> Response {
-    let started = Instant::now();
-    let trace_id = generate_trace_id(None);
-    let endpoint_label = pass_through_endpoint_label(endpoint);
-    let result = state
-        .router
-        .route_provider_pass_through(endpoint, &model, &content_type, body.to_vec())
-        .await;
-    let duration_ms = started.elapsed().as_millis() as u64;
-    // Root-span emission for pass-through endpoints (Req 2.1): the
-    // pass-through path records no attempt ledger, so a root-only
-    // span (method/route/status/model-group attributes) is emitted
-    // at completion; fail-open by construction.
-    emit_pass_through_telemetry(&state, &trace_id, endpoint, &model, duration_ms, &result);
-    match result {
-        Ok(response) => {
-            tracing::info!(
-                trace_id = %trace_id,
-                endpoint = endpoint_label,
-                model = %model,
-                status = response.status,
-                duration_ms,
-                "Provider pass-through request completed"
-            );
-            provider_pass_through_response(response)
-        }
-        Err(error) => {
-            tracing::warn!(
-                trace_id = %trace_id,
-                endpoint = endpoint_label,
-                model = %model,
-                duration_ms,
-                error = %error,
-                "Provider pass-through request failed"
-            );
-            error.into_response()
-        }
-    }
+let started = Instant::now();
+let trace_id = generate_trace_id(None);
+let endpoint_label = pass_through_endpoint_label(endpoint);
+// Durable admission for unbounded routes (review finding 9): opaque
+// per-image/audio-duration pricing cannot be reserved, but keyed
+// traffic still passes the status/expiry/RPM + exhausted-balance gate
+// before dispatch. No reservation is claimed (RouteClass::BillableUnbounded).
+let unbounded_permit = match authorize_request_with_group_class(
+&state,
+key_identity,
+&model,
+None,
+Some(u64::from(
+TokenCounter::new().count_text(&model, &String::from_utf8_lossy(&body)),
+)),
+0,
+&trace_id,
+AdmissionDoorShape::Legacy,
+RouteClass::BillableUnbounded,
+)
+.await
+{
+Ok(permit) => permit,
+Err(response) => return response,
+};
+// BillableUnbounded claims no hard budget, so a permit here means the
+// key passed the door checks; settlement happens post-response below.
+let result = state
+.router
+.route_provider_pass_through(endpoint, &model, &content_type, body.to_vec())
+.await;
+let duration_ms = started.elapsed().as_millis() as u64;
+// Root-span emission for pass-through endpoints (Req 2.1): the
+// pass-through path records no attempt ledger, so a root-only
+// span (method/route/status/model-group attributes) is emitted
+// at completion; fail-open by construction.
+emit_pass_through_telemetry(&state, &trace_id, endpoint, &model, duration_ms, &result);
+match result {
+Ok(response) => {
+tracing::info!(
+trace_id = %trace_id,
+endpoint = endpoint_label,
+model = %model,
+status = response.status,
+duration_ms,
+"Provider pass-through request completed"
+);
+// Usage recording for unbounded pass-through routes (embeddings/images/audio):
+// the middleware no longer parses response bodies (task 6 removed that),
+// so we record here when a virtual key is authenticated and the response
+// contains token usage (Req 3.5/3.6).
+//
+// Durable settlement (review findings 8/9): the unbounded permit
+// settles with `known_usage` derived from whether provider usage
+// was observed. A missing-usage body settles as an explicit unknown
+// liability (known_usage=false) — never silently dropped.
+let observed_usage = if let Some(key) = authenticated_key {
+build_pass_through_usage(&state, &key.id, &model, &response.body).await
+} else {
+None
+};
+let permit_settled = unbounded_permit.is_some();
+if let Some(permit) = unbounded_permit {
+settle_unbounded_permit(
+&state,
+permit,
+&trace_id,
+&model,
+observed_usage
+.as_ref()
+.map(|(record, _)| Usage {
+prompt_tokens: u32::try_from(record.input_tokens).unwrap_or(u32::MAX),
+completion_tokens: u32::try_from(record.output_tokens).unwrap_or(u32::MAX),
+..Default::default()
+}),
+observed_usage
+.as_ref()
+.map(|(record, _)| record.cost_usd)
+.unwrap_or(0.0),
+)
+.await;
+}
+if let Some((record, _tpm)) = observed_usage {
+// The durable settlement above already wrote the legacy
+// `virtual_key_usage` row and advanced the spend counters (store
+// mirrors both views in one transaction), so the direct record path
+// runs ONLY when no permit settled this request (e.g. admission
+// disabled but a legacy key header is present). Alerts evaluate in
+// both cases.
+let manager = Arc::clone(&state.virtual_key_manager);
+let alerts = Arc::clone(&state.provider_budget_alerts);
+let config = Arc::clone(&state.config);
+let key_id = record.key_id.clone();
+tokio::spawn(async move {
+if !permit_settled {
+if let Err(e) = manager.record_usage(record).await {
+tracing::warn!(error = %e, "failed to record VK usage for pass-through response");
+return;
+}
+}
+manager.evaluate_budget_alerts_after_usage(&alerts, &config, &key_id).await;
+});
+}
+provider_pass_through_response(response)
+}
+Err(error) => {
+tracing::warn!(
+trace_id = %trace_id,
+endpoint = endpoint_label,
+model = %model,
+duration_ms,
+error = %error,
+"Provider pass-through request failed"
+);
+error.into_response()
+}
+}
+}
+
+/// Settle a `RouteClass::BillableUnbounded` permit after the pass-through
+/// response (review findings 8/9).
+///
+/// With observed usage the event carries the provider-reported tokens and
+/// cost; without it the event settles with `known_usage = false` so the
+/// spend stays on record as an explicit unknown liability instead of
+/// vanishing.
+async fn settle_unbounded_permit(
+state: &AppState,
+permit: AdmissionPermit,
+trace_id: &str,
+model: &str,
+usage: Option<Usage>,
+cost_usd: f64,
+) {
+let known_usage = usage.is_some();
+let usage = usage.unwrap_or_default();
+let event = crate::virtual_keys::BillableUsage {
+request_id: trace_id.to_string(),
+attempt_id: format!("{trace_id}#1"),
+key_id: permit.key_id.clone(),
+group: model.to_string(),
+responded_model: model.to_string(),
+input_tokens: u64::from(usage.prompt_tokens),
+output_tokens: u64::from(usage.completion_tokens),
+cost_usd,
+known_usage,
+window_id: permit.window_id.clone(),
+source: crate::virtual_keys::UsageSource::Upstream,
+outcome: crate::virtual_keys::UsageOutcome::Completed,
+permit_id: permit.id,
+};
+if let Err(error) = state.virtual_key_admission.settle(permit, event).await {
+tracing::warn!(
+trace_id = %trace_id,
+error = %error,
+"virtual-key unbounded settlement failed; lease-expiry sweeper will recover the reservation"
+);
+}
 }
 
 /// Log-safe label for a pass-through endpoint (used by tracing only).
 fn pass_through_endpoint_label(endpoint: ProviderPassThroughEndpoint) -> &'static str {
-    match endpoint {
-        ProviderPassThroughEndpoint::Embeddings => "embeddings",
-        ProviderPassThroughEndpoint::ImageGenerations => "images/generations",
-        ProviderPassThroughEndpoint::AudioTranscriptions => "audio/transcriptions",
-        ProviderPassThroughEndpoint::AudioTranslations => "audio/translations",
+match endpoint {
+ProviderPassThroughEndpoint::Embeddings => "embeddings",
+ProviderPassThroughEndpoint::ImageGenerations => "images/generations",
+ProviderPassThroughEndpoint::AudioTranscriptions => "audio/transcriptions",
+ProviderPassThroughEndpoint::AudioTranslations => "audio/translations",
+}
+}
+
+/// Resolve pass-through pricing when the request carried a bare model name
+/// instead of a model-group name (embeddings/images/audio bodies name the
+/// model directly). Scans every group for a member matching the requested or
+/// responded model; the group-name lookup runs first so an explicit group
+/// keeps its own rate table.
+fn pass_through_model_rates(
+    config: &crate::config::Config,
+    model: &str,
+    responded_model: &str,
+) -> Option<(f64, f64)> {
+    config
+        .model_groups
+        .iter()
+        .filter_map(|group| {
+            group
+                .models
+                .iter()
+                .find(|member| member.model == model || member.model == responded_model)
+                .map(|member| {
+                    (
+                        member.cost_per_million_input_tokens,
+                        member.cost_per_million_output_tokens,
+                    )
+                })
+        })
+        .next()
+}
+
+/// Build a usage record from a pass-through JSON response body (Req 3.5/3.6):
+/// OpenAI-shaped counters with input-only tolerance. Returns `None` when the
+/// body is not JSON or carries no positive token usage (skip + warn).
+async fn build_pass_through_usage(
+    state: &AppState,
+    key_id: &str,
+    model_group: &str,
+    body: &[u8],
+) -> Option<(crate::virtual_keys::models::UsageRecord, u64)> {
+    use crate::virtual_keys::auth::lookup_model_rates;
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let usage = value.get("usage");
+    let token_at = |usage: Option<&serde_json::Value>, key: &str| -> Option<u64> {
+    usage
+    .and_then(|u| u.get(key))
+    .and_then(serde_json::Value::as_u64)
+    };
+    let input_tokens = token_at(usage, "prompt_tokens").or_else(|| token_at(usage, "input_tokens"));
+    let output_tokens =
+    token_at(usage, "completion_tokens").or_else(|| token_at(usage, "output_tokens"));
+    let (input_tokens, output_tokens) = match (input_tokens, output_tokens) {
+    (Some(i), Some(o)) if i.saturating_add(o) > 0 => (i, o),
+    (Some(i), None) if i > 0 => (i, 0),
+    (Some(i), Some(0)) if i > 0 => (i, 0),
+    _ => {
+    tracing::warn!(
+        key_id = %key_id,
+        "virtual key usage not recorded: provider response missing token usage"
+    );
+    return None;
     }
+    };
+    let responded_model = value
+    .get("gateway_responded_model")
+    .and_then(serde_json::Value::as_str)
+    .or_else(|| value.get("model").and_then(serde_json::Value::as_str))
+    .unwrap_or(model_group)
+    .to_string();
+    let (input_rate, output_rate) = {
+        let cfg = state.config.read().await;
+        match lookup_model_rates(&cfg, model_group, &responded_model)
+            .or_else(|| pass_through_model_rates(&cfg, model_group, &responded_model))
+        {
+            Some(rates) => rates,
+            None => {
+                tracing::warn!(
+                    key_id = %key_id,
+                    model_group = %model_group,
+                    responded_model = %responded_model,
+                    "virtual key usage priced as unknown liability: no resolvable model rate"
+                );
+                return None;
+            }
+        }
+    };
+    let cost_usd = {
+        let in_cost = input_tokens as f64 * input_rate / 1_000_000.0;
+        let out_cost = output_tokens as f64 * output_rate / 1_000_000.0;
+        in_cost + out_cost
+    };
+    let record = crate::virtual_keys::models::UsageRecord {
+    key_id: key_id.to_string(),
+    model_group: model_group.to_string(),
+    model: responded_model,
+    input_tokens,
+    output_tokens,
+    cost_usd,
+    timestamp: chrono::Utc::now(),
+    };
+    let tpm_tokens = input_tokens + output_tokens;
+    Some((record, tpm_tokens))
 }
 
 /// Route template for a pass-through endpoint's root span (Req 2.1).
@@ -17486,58 +18530,68 @@ fn emit_pass_through_telemetry(
 }
 
 pub async fn embeddings(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+State(state): State<AppState>,
+headers: HeaderMap,
+authenticated_key: Option<Extension<AuthenticatedKey>>,
+key_identity: Option<Extension<KeyIdentity>>,
+body: Bytes,
 ) -> Response {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/json")
-        .to_string();
-    let model = match json_model(&body) {
-        Ok(model) => model,
-        Err(error) => return error.into_response(),
-    };
-    provider_pass_through(
-        state,
-        ProviderPassThroughEndpoint::Embeddings,
-        content_type,
-        model,
-        body,
-    )
-    .await
+let content_type = headers
+.get(header::CONTENT_TYPE)
+.and_then(|value| value.to_str().ok())
+.unwrap_or("application/json")
+.to_string();
+let model = match json_model(&body) {
+Ok(model) => model,
+Err(error) => return error.into_response(),
+};
+provider_pass_through(
+state,
+ProviderPassThroughEndpoint::Embeddings,
+content_type,
+model,
+body,
+authenticated_key.as_ref().map(|Extension(key)| key),
+key_identity.map(|Extension(identity)| identity),
+)
+.await
 }
 
 pub async fn image_generations(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+State(state): State<AppState>,
+headers: HeaderMap,
+authenticated_key: Option<Extension<AuthenticatedKey>>,
+key_identity: Option<Extension<KeyIdentity>>,
+body: Bytes,
 ) -> Response {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/json")
-        .to_string();
-    let model = match json_model(&body) {
-        Ok(model) => model,
-        Err(error) => return error.into_response(),
-    };
-    provider_pass_through(
-        state,
-        ProviderPassThroughEndpoint::ImageGenerations,
-        content_type,
-        model,
-        body,
-    )
-    .await
+let content_type = headers
+.get(header::CONTENT_TYPE)
+.and_then(|value| value.to_str().ok())
+.unwrap_or("application/json")
+.to_string();
+let model = match json_model(&body) {
+Ok(model) => model,
+Err(error) => return error.into_response(),
+};
+provider_pass_through(
+state,
+ProviderPassThroughEndpoint::ImageGenerations,
+content_type,
+model,
+body,
+authenticated_key.as_ref().map(|Extension(key)| key),
+key_identity.map(|Extension(identity)| identity),
+)
+.await
 }
 
 async fn audio_pass_through(
-    state: AppState,
-    headers: HeaderMap,
-    body: Bytes,
-    endpoint: ProviderPassThroughEndpoint,
+state: AppState,
+headers: HeaderMap,
+authenticated_key: Option<AuthenticatedKey>,
+key_identity: Option<KeyIdentity>,
+body: Bytes,
+endpoint: ProviderPassThroughEndpoint,
 ) -> Response {
     let content_type = match headers
         .get(header::CONTENT_TYPE)
@@ -17558,36 +18612,53 @@ async fn audio_pass_through(
     let model = match multipart_model(&content_type, &body) {
         Ok(model) => model,
         Err(error) => return error.into_response(),
-    };
-    provider_pass_through(state, endpoint, content_type, model, body).await
+};
+provider_pass_through(
+state,
+endpoint,
+content_type,
+model,
+body,
+authenticated_key.as_ref(),
+key_identity,
+)
+.await
 }
 
 pub async fn audio_transcriptions(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+State(state): State<AppState>,
+headers: HeaderMap,
+authenticated_key: Option<Extension<AuthenticatedKey>>,
+key_identity: Option<Extension<KeyIdentity>>,
+body: Bytes,
 ) -> Response {
-    audio_pass_through(
-        state,
-        headers,
-        body,
-        ProviderPassThroughEndpoint::AudioTranscriptions,
-    )
-    .await
+audio_pass_through(
+state,
+headers,
+authenticated_key.map(|Extension(key)| key),
+key_identity.map(|Extension(identity)| identity),
+body,
+ProviderPassThroughEndpoint::AudioTranscriptions,
+)
+.await
 }
 
 pub async fn audio_translations(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+State(state): State<AppState>,
+headers: HeaderMap,
+authenticated_key: Option<Extension<AuthenticatedKey>>,
+key_identity: Option<Extension<KeyIdentity>>,
+body: Bytes,
 ) -> Response {
-    audio_pass_through(
-        state,
-        headers,
-        body,
-        ProviderPassThroughEndpoint::AudioTranslations,
-    )
-    .await
+audio_pass_through(
+state,
+headers,
+authenticated_key.map(|Extension(key)| key),
+key_identity.map(|Extension(identity)| identity),
+body,
+ProviderPassThroughEndpoint::AudioTranslations,
+)
+.await
 }
 
 // ---------------------------------------------------------------------------
@@ -17865,6 +18936,7 @@ pub async fn delete_thread(
 // --- Runs (Req 2.9) ---
 pub async fn create_run(
     State(state): State<AppState>,
+    key_identity: Option<Extension<KeyIdentity>>,
     Path(thread_id): Path<String>,
     AssistantsIdentity(authenticated_key): AssistantsIdentity,
     Json(body): Json<serde_json::Value>,
@@ -17890,6 +18962,60 @@ pub async fn create_run(
         }
         return access_denied_response_run(&err);
     }
+
+// Durable admission (spec virtual-keys-enterprise-readiness, task 6):
+// a run dispatches real model work through `route_request`
+// (billable-bounded); a keyed run reserves before dispatch and a
+// policy error fails the run without any model call. The run is
+// created before admission, so a rejected budget fails it explicitly.
+// Input estimate from the actual run request body (finding 6).
+let admission_input_tokens = serde_json::to_value(&execution.request)
+.ok()
+.map(|body| count_request_input_tokens(&effective_model, &body));
+let admission_permit = match authorize_request(
+&state,
+key_identity.map(|Extension(identity)| identity),
+&effective_model,
+admission_input_tokens,
+execution
+.request
+.max_tokens
+.map(u64::from)
+.unwrap_or(4096),
+&run_id,
+AdmissionDoorShape::Legacy,
+)
+.await
+{
+Ok(permit) => permit,
+Err(response) => {
+if let Err(store_error) = state.assistants_store.fail_run(
+&owner,
+&thread_id,
+&run_id,
+"admission rejected by key policy",
+) {
+tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
+}
+return response;
+}
+};
+// Billable settlement (review finding 2): the run registers an
+// ActiveRequestHandle so the router's BillableUsage events settle the
+// permit — no separate legacy cost recording, ever.
+let run_active_handle = state.active_requests.register(build_active_request_info(
+&run_id,
+&effective_model,
+Some(authenticated_key.id.as_str()),
+crate::active_requests::RequestKind::Chat,
+));
+if let Some(permit) = &admission_permit {
+state.router.stash_billable_admission(
+Some(&run_active_handle),
+permit.id,
+permit.window_id.clone(),
+);
+}
 
  let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
  state.active_runs.insert(run_id.clone(), abort_tx);
@@ -17950,31 +19076,43 @@ pub async fn create_run(
  }
  }
 
- let router = Arc::clone(&state.router);
- let route_future = router.route_request(&request, None, crate::router::router::ToolCompressionRestore::default());
+let router = Arc::clone(&state.router);
+let route_future = router.route_request(
+&request,
+Some(run_active_handle.clone()),
+crate::router::router::ToolCompressionRestore::default(),
+);
 
     tokio::pin!(route_future);
 
     let route_outcome = tokio::select! {
-        _ = abort_rx.changed() => {
-            let cancel_msg = "run was cancelled by the client";
-            if let Err(store_error) = state
-                .assistants_store
-                .cancel_run(&owner, &thread_id, &run_id)
-            {
-                tracing::error!(error = %store_error, run_id, "Failed to persist run cancellation");
-            }
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "id": run_id,
-                    "object": "thread.run",
-                    "status": "cancelled",
-                    "message": cancel_msg
-                })),
-            )
-                .into_response();
-        }
+_ = abort_rx.changed() => {
+let cancel_msg = "run was cancelled by the client";
+if let Err(store_error) = state
+.assistants_store
+.cancel_run(&owner, &thread_id, &run_id)
+{
+tracing::error!(error = %store_error, run_id, "Failed to persist run cancellation");
+}
+// Cancel during dispatch: the in-flight route may already have
+// billed upstream work, so close the ledger as a disconnect
+// liability rather than silently releasing the reservation.
+state.router.finalize_billable_request(
+Some(&run_active_handle),
+&effective_model,
+crate::virtual_keys::UsageOutcome::Disconnected,
+);
+return (
+StatusCode::OK,
+Json(serde_json::json!({
+"id": run_id,
+"object": "thread.run",
+"status": "cancelled",
+"message": cancel_msg
+})),
+)
+.into_response();
+}
         result = &mut route_future => result,
     };
 
@@ -17998,74 +19136,81 @@ pub async fn create_run(
  engine.reinject_response(&mut response, &guardrail_ctx);
  }
  }
- PostCallOutcome::Block(block) => {
- if let Err(store_error) = state.assistants_store.fail_run(
- &owner,
- &thread_id,
- &run_id,
- &format!(
- "response blocked by guardrail policy: {}",
- block.entity_label
- ),
- ) {
- tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
- }
- return GatewayError::GuardrailPolicyViolation {
- category: block.entity_label,
- }
- .into_response();
- }
- PostCallOutcome::ServiceFailure => {
- if let Err(store_error) = state.assistants_store.fail_run(
- &owner,
- &thread_id,
- &run_id,
- "guardrail pipeline unavailable",
- ) {
- tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
- }
- return GatewayError::GuardrailUnavailable(
- "guardrail pipeline unavailable".to_string(),
- )
- .into_response();
- }
- }
- }
- let completion_result = state
- .assistants_store
- .complete_run(&owner, &thread_id, &run_id, &response);
-            match &completion_result {
-                Ok(_) => {
-                    extract_run_usage_and_record(
-                        &state,
-                        &authenticated_key,
-                        &effective_model,
-                        &response,
-                    )
-                    .await;
-                }
-                Err(store_err) => {
-                    let err_msg = store_err.to_string();
-                    if let Err(fail_err) = state
-                        .assistants_store
-                        .fail_run(&owner, &thread_id, &run_id, &err_msg)
-                    {
-                        tracing::error!(error = %fail_err, run_id, "Failed to persist run failure after completion error");
-                    }
-                }
-            }
-            assistants_result(completion_result)
-        }
-        Err(error) => {
-            let message = error.to_string();
-            if let Err(store_error) = state
-                .assistants_store
-                .fail_run(&owner, &thread_id, &run_id, &message)
-            {
-                tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
-            }
-            error.into_response()
-        }
+PostCallOutcome::Block(block) => {
+if let Err(store_error) = state.assistants_store.fail_run(
+&owner,
+&thread_id,
+&run_id,
+&format!(
+"response blocked by guardrail policy: {}",
+block.entity_label
+),
+) {
+tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
+}
+// Post-call block AFTER billable upstream work: finalize the ledger
+// (emits unresolved attempts) instead of releasing the reservation.
+state.router.finalize_billable_request(
+Some(&run_active_handle),
+&effective_model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+return GatewayError::GuardrailPolicyViolation {
+category: block.entity_label,
+}
+.into_response();
+}
+PostCallOutcome::ServiceFailure => {
+if let Err(store_error) = state.assistants_store.fail_run(
+&owner,
+&thread_id,
+&run_id,
+"guardrail pipeline unavailable",
+) {
+tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
+}
+state.router.finalize_billable_request(
+Some(&run_active_handle),
+&effective_model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+return GatewayError::GuardrailUnavailable(
+"guardrail pipeline unavailable".to_string(),
+)
+.into_response();
+}
+}
+}
+let completion_result = state
+.assistants_store
+.complete_run(&owner, &thread_id, &run_id, &response);
+if let Err(store_err) = &completion_result {
+let err_msg = store_err.to_string();
+if let Err(fail_err) = state
+.assistants_store
+.fail_run(&owner, &thread_id, &run_id, &err_msg)
+{
+tracing::error!(error = %fail_err, run_id, "Failed to persist run failure after completion error");
+}
+}
+// Billable settlement rides the router's per-attempt BillableUsage
+// events emitted under the stashed permit during `route_request`
+// (finding 2: no legacy duplicate cost recording on this path).
+assistants_result(completion_result)
+}
+Err(error) => {
+let message = error.to_string();
+if let Err(store_error) = state
+.assistants_store
+.fail_run(&owner, &thread_id, &run_id, &message)
+{
+tracing::error!(error = %store_error, run_id, "Failed to persist run failure");
+}
+// route_request finalizes its own ledger on failure; nothing further
+// to release here (the permit was settled by router events or closed
+// as failed/unresolved by the router's terminal path).
+error.into_response()
+}
     }
 }
 
@@ -18217,72 +19362,6 @@ fn access_denied_response_run(err: &AccessError) -> Response {
         })),
     )
         .into_response()
-}
-
-async fn extract_run_usage_and_record(
-    state: &AppState,
-    authenticated_key: &AuthenticatedKey,
-    model_group: &str,
-    response: &OpenAIResponse,
-) -> Option<String> {
-    let input_tokens = response.usage.prompt_tokens as u64;
-    let output_tokens = response.usage.completion_tokens as u64;
-    if input_tokens == 0 && output_tokens == 0 {
-        tracing::warn!(
-            key_id = %authenticated_key.id,
-            "run usage not recorded: response has zero token usage"
-        );
-        return None;
-    }
-
-    let cost_usd = {
-        let cfg = state.config.read().await;
-        crate::virtual_keys::auth::lookup_model_rates(&cfg, model_group, &response.model)
-            .map(|(input_rate, output_rate)| {
-                crate::virtual_keys::compute_cost(
-                    input_tokens,
-                    output_tokens,
-                    input_rate,
-                    output_rate,
-                )
-            })
-            .unwrap_or(0.0)
-    };
-
-    let record = crate::virtual_keys::models::UsageRecord {
-        key_id: authenticated_key.id.clone(),
-        model_group: model_group.to_string(),
-        model: response.model.clone(),
-        input_tokens,
-        output_tokens,
-        cost_usd,
-        timestamp: chrono::Utc::now(),
-    };
-
-    let tpm_tokens = input_tokens + output_tokens;
-    let manager = Arc::clone(&state.virtual_key_manager);
-    manager.record_tpm_usage(&record.key_id, tpm_tokens);
-    let record_clone = record.clone();
-    let manager_clone = Arc::clone(&manager);
-    // Alert evaluation (Req 1.2 gap: assistants-run accruals must emit
-    // like the chat front door): same off-path spawn discipline as the
-    // auth.rs record_usage site — the shared VirtualKeyManager helper
-    // resolves the key's durable budget facts and evaluates after the
-    // usage write, with the same dormancy gating inside the hook.
-    let alerts = Arc::clone(&state.provider_budget_alerts);
-    let config = Arc::clone(&state.config);
-    let key_id_for_alerts = record.key_id.clone();
-    tokio::spawn(async move {
-        if let Err(e) = manager_clone.record_usage(record_clone).await {
-            tracing::warn!(error = %e, "failed to record virtual key run usage");
-            return;
-        }
-        manager_clone
-            .evaluate_budget_alerts_after_usage(&alerts, &config, &key_id_for_alerts)
-            .await;
-    });
-
-    Some(record.key_id)
 }
 
 fn assistants_list_result(
@@ -19314,24 +20393,46 @@ fn codex_event_to_responses_sse(event: &CodexResponsesEvent) -> Vec<ResponsesSse
 
 /// POST /v1/responses — create a model response (buffered or streaming).
 pub async fn responses_create(
- State(state): State<AppState>,
- headers: HeaderMap,
- authenticated_key: Option<Extension<AuthenticatedKey>>,
- Json(request): Json<ResponsesRequest>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    authenticated_key: Option<Extension<AuthenticatedKey>>,
+    key_identity: Option<Extension<KeyIdentity>>,
+    Json(request): Json<ResponsesRequest>,
 ) -> Response {
- if request.extra.contains_key("prompt") {
- return responses_error(
- StatusCode::BAD_REQUEST,
- PROMPT_FIELD_CHAT_ONLY_MESSAGE,
- "invalid_request_error",
- );
- }
- tracing::info!(
+    if request.extra.contains_key("prompt") {
+        return responses_error(
+            StatusCode::BAD_REQUEST,
+            PROMPT_FIELD_CHAT_ONLY_MESSAGE,
+            "invalid_request_error",
+        );
+    }
+    tracing::info!(
         model = %request.model,
         stream = request.stream,
         "Received responses API request"
     );
     let trace_id = trace_id_from_headers(&headers);
+
+// Durable admission (spec virtual-keys-enterprise-readiness, task 6):
+// the Responses door is billable-bounded (buffered, streaming, and
+// native Codex dispatch all settle from router-internal usage); a keyed
+// request reserves before dispatch. Input estimate from the actual
+// Responses payload (finding 6).
+let admission_input_tokens = serde_json::to_value(&request)
+.ok()
+.map(|body| count_request_input_tokens(&request.model, &body));
+let mut admission_permit = match authorize_request(
+&state,
+key_identity.map(|Extension(identity)| identity),
+&request.model,
+admission_input_tokens,
+4096,
+&trace_id,
+AdmissionDoorShape::Legacy,
+).await {
+Ok(permit) => permit,
+Err(response) => return response,
+};
     let owner_id = authenticated_key
         .as_ref()
         .map(|Extension(key)| key.id.clone())
@@ -19345,15 +20446,26 @@ pub async fn responses_create(
         Some(&owner_id),
         crate::active_requests::RequestKind::Chat,
     ));
-    let mut request_guard = RequestCompleteGuard::new(
-        state.metrics.clone(),
-        start,
-        Some((state.active_requests.clone(), trace_id.clone())),
-    )
-    .with_inbound_telemetry(super::telemetry_seam::extract_inbound_context(
-        &headers,
-        state.telemetry_snapshot.enabled(),
-    ))
+// Stash the admission permit (spec virtual-keys-enterprise-readiness,
+// task 6): every emitted BillableUsage event settles under this permit.
+if let Some(permit) = &admission_permit {
+state.router.stash_billable_admission(
+Some(&active_handle),
+permit.id,
+permit.window_id.clone(),
+);
+}
+// RAII admission guard (review findings 3/5/12).
+let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
+let mut request_guard = RequestCompleteGuard::new(
+state.metrics.clone(),
+start,
+Some((state.active_requests.clone(), trace_id.clone())),
+)
+.with_inbound_telemetry(super::telemetry_seam::extract_inbound_context(
+&headers,
+state.telemetry_snapshot.enabled(),
+))
     .with_telemetry(
         state.telemetry_exporter.clone(),
         state.telemetry_snapshot.clone(),
@@ -19564,6 +20676,10 @@ let resolved_model = provider_model.model.clone();
             state.config.read().await.reasoning_models_allowlist.clone(),
         );
 
+// Native Codex dispatch bypasses the router billable ledger, so the
+// permit travels into the leaf and settles directly through the
+// admission seam (see `AdmissionGuard::settle_native`).
+let codex_permit = admission_guard.take_permit();
 if request.stream {
 responses_create_codex_stream(
 state,
@@ -19578,6 +20694,7 @@ request_guard,
 guardrail_engine.clone(),
 selector.clone(),
 guardrail_ctx,
+codex_permit,
 )
 .await
 } else {
@@ -19594,6 +20711,7 @@ request_guard,
 guardrail_engine.clone(),
 selector.clone(),
 guardrail_ctx,
+codex_permit,
 )
 .await
 }
@@ -19703,6 +20821,9 @@ return responses_guardrail_pre_call_error(&mut request_guard, terminal);
 }
 }
 
+// Non-codex leaves route through the router, whose events settle the
+// permit; drop the guard before `state` moves into the leaf.
+admission_guard.settle_dispatch();
 RequestOutputCapScope::new(output_cap_applied_value)
 .with_metadata(output_cap_metadata)
 .scope(async {
@@ -19887,8 +21008,13 @@ mut request_guard: RequestCompleteGuard,
 guardrail_engine: Option<Arc<GuardrailEngine>>,
 selector: BindingSelector,
 mut guardrail_ctx: GuardrailContext,
+admission_permit: Option<AdmissionPermit>,
 ) -> Response {
-    let access_token = match codex_client.oauth().get_access_token().await {
+// Codex native dispatch bypasses the router billable ledger; the
+// permit settles directly through the admission seam on every exit
+// (review findings 3/12: no path may skip release or settle).
+let admission_guard = AdmissionGuard::new(&state, admission_permit);
+let access_token = match codex_client.oauth().get_access_token().await {
         Some(t) => t,
         None => {
             request_guard.complete_responses_outcome(
@@ -20244,13 +21370,48 @@ if request.store {
  .flatten()
  .next(),
  );
- request_guard.complete_responses_outcome(
- StatusCode::OK.as_u16(),
- responses_reported_usage_ctx(response_object.usage.as_ref()),
- None,
- Some(provider_cfg.name.clone()),
- Some(completed.model.clone()),
- );
+request_guard.complete_responses_outcome(
+StatusCode::OK.as_u16(),
+responses_reported_usage_ctx(response_object.usage.as_ref()),
+None,
+Some(provider_cfg.name.clone()),
+Some(completed.model.clone()),
+);
+// Billable settlement for the native Codex dispatch (review finding 1
+// audit — Responses SSE/buffered codex arm): settle the permit with
+// the completed event's usage, priced at the request model's rates.
+let codex_usage = response_object
+.usage
+.as_ref()
+.map(|usage| Usage {
+prompt_tokens: u32::try_from(usage.input_tokens).unwrap_or(u32::MAX),
+completion_tokens: u32::try_from(usage.output_tokens).unwrap_or(u32::MAX),
+..Default::default()
+})
+.unwrap_or_default();
+let codex_cost = {
+let cfg = state.config.read().await;
+crate::virtual_keys::auth::lookup_model_rates(&cfg, &request.model, &completed.model)
+.map(|(input_rate, output_rate)| {
+crate::virtual_keys::compute_cost(
+u64::from(codex_usage.prompt_tokens),
+u64::from(codex_usage.completion_tokens),
+input_rate,
+output_rate,
+)
+})
+.unwrap_or(0.0)
+};
+admission_guard
+.settle_native(
+&trace_id,
+&request.model,
+&completed.model,
+&codex_usage,
+codex_cost,
+crate::virtual_keys::UsageOutcome::Completed,
+)
+.await;
 
         let mut http = Json(&response_object).into_response();
         attach_trace_id_header(&mut http, &trace_id);
@@ -20266,52 +21427,59 @@ if request.store {
 
 /// Streaming create path using native Codex API dispatch.
 async fn responses_create_codex_stream(
-    state: AppState,
-    request: ResponsesRequest,
-    codex_client: crate::codex::client::CodexProviderClient,
-    envelope: serde_json::Value,
-    provider_cfg: crate::config::Provider,
-    trace_id: String,
-    owner_id: String,
-    active_handle: crate::active_requests::ActiveRequestHandle,
-    mut request_guard: RequestCompleteGuard,
-    guardrail_engine: Option<Arc<GuardrailEngine>>,
-    selector: BindingSelector,
-    guardrail_ctx: GuardrailContext,
+state: AppState,
+request: ResponsesRequest,
+codex_client: crate::codex::client::CodexProviderClient,
+envelope: serde_json::Value,
+provider_cfg: crate::config::Provider,
+trace_id: String,
+owner_id: String,
+active_handle: crate::active_requests::ActiveRequestHandle,
+mut request_guard: RequestCompleteGuard,
+guardrail_engine: Option<Arc<GuardrailEngine>>,
+selector: BindingSelector,
+guardrail_ctx: GuardrailContext,
+admission_permit: Option<AdmissionPermit>,
 ) -> Response {
-    // Post-call inspection requires the assembled response (F1): when
-    // any post-call/tool_call stage is bound (or pre-call left pending
-    // re-injection), fall back to the fully-buffered codex path, which
-    // runs post-call before synthesis and emits the stream from the
-    // guarded response.
-    let post_call_bound = guardrail_engine
-        .as_ref()
-        .is_some_and(|engine| {
-            engine
-                .resolver()
-                .resolve(&selector)
-                .iter()
-                .any(|stage| matches!(stage.phase, StagePhase::PostCall | StagePhase::ToolCall))
-        });
-    if post_call_bound || !guardrail_ctx.is_empty() {
-        let mut buffered_request = request;
-        buffered_request.stream = false;
-        return responses_create_codex_buffered(
-            state,
-            buffered_request,
-            codex_client,
-            envelope,
-            provider_cfg,
-            trace_id,
-            owner_id,
-            active_handle,
-            request_guard,
-            guardrail_engine,
-            selector,
-            guardrail_ctx,
-        )
-        .await;
-    }
+// Codex native dispatch bypasses the router billable ledger; the
+// permit settles directly through the admission seam on every exit.
+let admission_guard = AdmissionGuard::new(&state, admission_permit);
+// Post-call inspection requires the assembled response (F1): when
+// any post-call/tool_call stage is bound (or pre-call left pending
+// re-injection), fall back to the fully-buffered codex path, which
+// runs post-call before synthesis and emits the stream from the
+// guarded response.
+let post_call_bound = guardrail_engine
+.as_ref()
+.is_some_and(|engine| {
+engine
+.resolver()
+.resolve(&selector)
+.iter()
+.any(|stage| matches!(stage.phase, StagePhase::PostCall | StagePhase::ToolCall))
+});
+if post_call_bound || !guardrail_ctx.is_empty() {
+let mut buffered_request = request;
+buffered_request.stream = false;
+// Hand the permit to the buffered leaf (owns settlement there).
+let permit = admission_guard.take_permit();
+return responses_create_codex_buffered(
+state,
+buffered_request,
+codex_client,
+envelope,
+provider_cfg,
+trace_id,
+owner_id,
+active_handle,
+request_guard,
+guardrail_engine,
+selector,
+guardrail_ctx,
+permit,
+)
+.await;
+}
 
     let streaming_config = state
         .config
@@ -20447,47 +21615,119 @@ async fn responses_create_codex_stream(
     // disconnect the producer continues journal-only (upstream sequence
     // numbers adopt through the seam) to the terminal event; without a
     // journal handle it stops — today's drop behavior.
-    let journal_registry = state.stream_journal.clone();
-    let journal_owner_id = journal_owner(Some(&owner_id));
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
-    tokio::spawn(async move {
-    let mut _guard = request_guard;
-    let mut buffer = String::new();
-    let mut bytes_stream = byte_stream;
-    let mut parser = crate::codex::sse::SseLineParser::new();
-    let mut terminal_response: Option<ResponseObject> = None;
-    // Lazy journal open: keyed by the `resp_…` id inside the first
-    // id-bearing (usually `response.created`) event.
-    let mut journal: Option<JournalHandle> = None;
-    let mut journal_tried = false;
-    let mut client_attached = true;
-    macro_rules! forward {
-        ($event:expr) => {{
-            if client_attached {
-                let event = $event;
-                match tx.try_send(Ok(event)) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => {
-                        if tx.send(item).await.is_err() {
-                            client_attached = false;
-                            if journal.is_none() && journal_tried {
-                                return;
-                            }
-                        }
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        client_attached = false;
-                        if journal.is_none() && journal_tried {
-                            return;
-                        }
-                    }
-                }
-            }
-        }};
-    }
+let journal_registry = state.stream_journal.clone();
+let journal_owner_id = journal_owner(Some(&owner_id));
+let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+// Native Codex dispatch bypasses the router billable ledger, so the
+// detached producer owns permit settlement: settle with the terminal
+// event's usage, or close as a disconnect liability when the producer
+// exits without one (client gone + no journal). The drop guard covers
+// the macro's early `return` paths (review findings 1/3).
+let producer_admission = state.virtual_key_admission.clone();
+let producer_permit = admission_guard.take_permit();
+let producer_trace_id = trace_id.clone();
+let producer_group = request.model.clone();
+tokio::spawn(async move {
+let mut _guard = request_guard;
+struct ProducerPermitClose {
+admission: std::sync::Arc<dyn crate::virtual_keys::KeyPolicyAdmission>,
+permit: Option<AdmissionPermit>,
+trace_id: String,
+group: String,
+responded_model: Option<String>,
+usage: Option<Usage>,
+settled: bool,
+}
+impl ProducerPermitClose {
+async fn settle(mut self, outcome: crate::virtual_keys::UsageOutcome) {
+let Some(permit) = self.permit.take() else {
+return;
+};
+let usage = self.usage.clone().unwrap_or_default();
+let event = crate::virtual_keys::BillableUsage {
+request_id: self.trace_id.clone(),
+attempt_id: format!("{}#1", self.trace_id),
+key_id: permit.key_id.clone(),
+group: self.group.clone(),
+responded_model: self
+.responded_model
+.clone()
+.unwrap_or_else(|| self.group.clone()),
+input_tokens: u64::from(usage.prompt_tokens),
+output_tokens: u64::from(usage.completion_tokens),
+cost_usd: 0.0,
+known_usage: usage.total_tokens > 0
+|| usage.prompt_tokens > 0
+|| usage.completion_tokens > 0,
+window_id: permit.window_id.clone(),
+source: crate::virtual_keys::UsageSource::Upstream,
+outcome,
+permit_id: permit.id,
+};
+if let Err(error) = self.admission.settle(permit, event).await {
+tracing::warn!(
+trace_id = %self.trace_id,
+error = %error,
+"virtual-key codex stream settlement failed; sweeper will recover"
+);
+}
+self.settled = true;
+}
+}
+impl Drop for ProducerPermitClose {
+fn drop(&mut self) {
+if !self.settled {
+if let Some(permit) = self.permit.take() {
+release_unbilled_permit_arc(&self.admission, permit);
+}
+}
+}
+}
+let mut producer_close = ProducerPermitClose {
+admission: producer_admission,
+permit: producer_permit,
+trace_id: producer_trace_id,
+group: producer_group,
+responded_model: None,
+usage: None,
+settled: false,
+};
+let mut buffer = String::new();
+let mut bytes_stream = byte_stream;
+let mut parser = crate::codex::sse::SseLineParser::new();
+let mut terminal_response: Option<ResponseObject> = None;
+// Lazy journal open: keyed by the `resp_…` id inside the first
+// id-bearing (usually `response.created`) event.
+let mut journal: Option<JournalHandle> = None;
+let mut journal_tried = false;
+let mut client_attached = true;
+macro_rules! forward {
+($event:expr) => {{
+if client_attached {
+let event = $event;
+match tx.try_send(Ok(event)) {
+Ok(()) => {}
+Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => {
+if tx.send(item).await.is_err() {
+client_attached = false;
+if journal.is_none() && journal_tried {
+return;
+}
+}
+}
+Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+client_attached = false;
+if journal.is_none() && journal_tried {
+return;
+}
+}
+}
+}
+}};
+}
 
-        while let Some(chunk_result) = futures::StreamExt::next(&mut bytes_stream).await {
-            match chunk_result {
+while let Some(chunk_result) = futures::StreamExt::next(&mut bytes_stream).await {
+match chunk_result {
                 Ok(bytes) => {
                     buffer.push_str(&String::from_utf8_lossy(&bytes));
                 }
@@ -20525,14 +21765,25 @@ async fn responses_create_codex_stream(
             }
         }
 
-    // Snapshot the terminal telemetry inputs before the store block
-    // takes ownership of the terminal response.
-    let terminal_usage = responses_reported_usage_ctx(
-        terminal_response.as_ref().and_then(|r| r.usage.as_ref()),
-    );
-    let terminal_model = terminal_response.as_ref().map(|r| r.model.clone());
+// Snapshot the terminal telemetry inputs before the store block
+// takes ownership of the terminal response.
+let terminal_usage = responses_reported_usage_ctx(
+terminal_response.as_ref().and_then(|r| r.usage.as_ref()),
+);
+let terminal_model = terminal_response.as_ref().map(|r| r.model.clone());
+// Billable settlement inputs (review finding 1, codex Responses SSE):
+// snapshot before the store block consumes the terminal response.
+producer_close.usage = terminal_response
+.as_ref()
+.and_then(|r| r.usage.as_ref())
+.map(|usage| Usage {
+prompt_tokens: u32::try_from(usage.input_tokens).unwrap_or(u32::MAX),
+completion_tokens: u32::try_from(usage.output_tokens).unwrap_or(u32::MAX),
+..Default::default()
+});
+producer_close.responded_model = terminal_model.clone();
 
-    if store {
+if store {
         if let Some(completed) = terminal_response {
             let input_items = Vec::new();
             let stored = response_object_to_stored(
@@ -20551,17 +21802,18 @@ async fn responses_create_codex_stream(
         }
     }
 
-    // Terminal OTLP emission (Req 2.1/2.3): normal stream completion
-    // emits root + serving spans here; the guard's Drop only emits
-    // when the stream was abandoned before reaching this point.
-    // Identical on the detached path (the producer owns the guard).
-    _guard.complete_responses_outcome(
-        StatusCode::OK.as_u16(),
-        terminal_usage,
-        None,
-        Some(codex_provider_name),
-        terminal_model,
-    );
+// Billable settlement inputs were snapshotted above; the terminal
+// event's usage settles the permit directly.
+_guard.complete_responses_outcome(
+StatusCode::OK.as_u16(),
+terminal_usage,
+None,
+Some(codex_provider_name),
+terminal_model,
+);
+producer_close
+.settle(crate::virtual_keys::UsageOutcome::Completed)
+.await;
 
     forward!(responses_journal_event(&journal, "[DONE]", None, None));
     if let Some(handle) = journal.as_ref() {
@@ -20817,13 +22069,45 @@ async fn responses_create_stream(
             // producer immediately — today's drop behavior (Req 3.5). The
             // producer owns the guard, so its completion accounting is
             // identical attached and detached (same outcome/usage rows).
-            let journal_registry = state.stream_journal.clone();
-            let journal_owner_id = journal_owner(Some(&owner_id));
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
-            tokio::spawn(async move {
-                let mut _guard = request_guard;
+let journal_registry = state.stream_journal.clone();
+let journal_owner_id = journal_owner(Some(&owner_id));
+let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+// Billable settlement for the detached producer (review finding 1,
+// Responses SSE): the relay bypasses the router's buffered emission,
+// so the producer owns the BillableUsage event and ledger close. The
+// drop guard covers the macro's early `return` paths (client gone and
+// no journal to continue into) so the permit never strands.
+let producer_handle = active_handle.clone();
+let producer_request = chat_request.clone();
+let producer_router = state.router.clone();
+let producer_started = std::time::Instant::now();
+tokio::spawn(async move {
+let mut _guard = request_guard;
+struct ProducerBillableClose {
+router: std::sync::Arc<crate::router::router::Router>,
+handle: Option<crate::active_requests::ActiveRequestHandle>,
+model: String,
+settled: bool,
+}
+impl Drop for ProducerBillableClose {
+fn drop(&mut self) {
+if !self.settled {
+self.router.finalize_billable_request(
+self.handle.as_ref(),
+&self.model,
+crate::virtual_keys::UsageOutcome::Disconnected,
+);
+}
+}
+}
+let mut producer_close = ProducerBillableClose {
+router: producer_router,
+handle: Some(producer_handle),
+model: producer_request.model.clone(),
+settled: false,
+};
 
-                let mut translator = ResponsesStreamTranslator::new(
+let mut translator = ResponsesStreamTranslator::new(
                     &model,
                     instructions.as_deref(),
                 );
@@ -20956,16 +22240,40 @@ async fn responses_create_stream(
                     }
                 }
 
-                // Terminal OTLP emission (Req 2.1/2.3): the pass-through stream
-                // completed; the guard's Drop only emits when abandoned earlier.
-                // Identical on the detached path (the producer owns the guard).
-                _guard.complete_responses_outcome(
-                    StatusCode::OK.as_u16(),
-                    responses_reported_usage_ctx(final_usage.as_ref()),
-                    None,
-                    Some(serving_provider),
-                    Some(model),
-                );
+// Terminal OTLP emission (Req 2.1/2.3): the pass-through stream
+// completed; the guard's Drop only emits when abandoned earlier.
+// Identical on the detached path (the producer owns the guard).
+_guard.complete_responses_outcome(
+StatusCode::OK.as_u16(),
+responses_reported_usage_ctx(final_usage.as_ref()),
+None,
+Some(serving_provider.clone()),
+Some(model.clone()),
+);
+// Billable settlement (review finding 1, Responses SSE): emit the
+// relayed attempt's event so the admission permit settles; the usage
+// falls back to the request-side input estimate when the provider
+// stream carried none (known_usage stays false for all-zero usage).
+let producer_usage = final_usage
+.as_ref()
+.map(|usage| Usage {
+prompt_tokens: u32::try_from(usage.input_tokens).unwrap_or(u32::MAX),
+completion_tokens: u32::try_from(usage.output_tokens).unwrap_or(u32::MAX),
+..Default::default()
+})
+.unwrap_or_default();
+producer_close
+.router
+.record_streaming_success_billed(
+&producer_request,
+producer_close.handle.as_ref(),
+&serving_provider,
+&model,
+producer_started.elapsed(),
+&producer_usage,
+)
+.await;
+producer_close.settled = true;
 
                 forward!(responses_journal_event(&journal, "[DONE]", None, None));
                 if let Some(handle) = journal.as_ref() {
@@ -20989,24 +22297,31 @@ async fn responses_create_stream(
             .keep_alive(build_keepalive(&streaming_config))
             .into_response();
         attach_trace_id_header(&mut sse, &trace_id);
-        // Pass-through SSE: headers commit before the upstream stream
-        // resolves; emit the best-known count at header time
-        // (documented timing choice).
-        insert_attempt_count_header(
-            &mut sse,
-            attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
-        );
-        sse
-    }
-    Err(err) => {
-        request_guard.complete_responses_outcome(
-            err.status_code().as_u16(),
-            None,
-            Some(crate::error::error_class_for(&err)),
-            None,
-            None,
-        );
-        let mut response = err.into_response();
+// Pass-through SSE: headers commit before the upstream stream
+// resolves; emit the best-known count at header time
+// (documented timing choice).
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+);
+sse
+}
+Err(err) => {
+request_guard.complete_responses_outcome(
+err.status_code().as_u16(),
+None,
+Some(crate::error::error_class_for(&err)),
+None,
+None,
+);
+// Routing failed before any stream: close the ledger so the permit
+// settles now (started sends report failed, never silent).
+state.router.finalize_billable_request(
+Some(&active_handle),
+&chat_request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+let mut response = err.into_response();
         // Routing error: ledger rows as-is (Req 5.3).
         insert_attempt_count_header(
             &mut response,
