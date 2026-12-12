@@ -6,30 +6,47 @@
 //! uses an injected provider trait rather than recursively calling the public
 //! HTTP API.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use regex::Regex;
-use tokio::sync::Semaphore;
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::compression::protection::{ProtectedRange, ProtectionScanner};
 
-use super::metrics::{MemoryMetrics, StoreMethod};
+use super::config::ConsolidationRoute;
+use super::metrics::{ExtractionJobOutcome, MemoryMetrics, StoreMethod};
 use super::sensitive::{SensitiveContentScanner, SensitiveScanOptions};
-use super::store::{MemoryStore, NewMemoryEntry};
-use super::{MemoryEntry, MemoryError, MemoryType, ResolvedNamespace};
+use super::store::{EvictedEntry, MemoryStore, NewMemoryEntry, StoreOptions, StoreOutcome};
+use super::validation::{
+    validate_memory_content, MemoryContentError, MAX_MEMORY_CHARS, MIN_MEMORY_CHARS,
+};
+use super::{
+    spawn_store_task, MemoryEntry, MemoryError, MemoryType, NamespaceGenerations,
+    ResolvedNamespace,
+};
 
-const MIN_MEMORY_CHARS: usize = 5;
-const MAX_MEMORY_CHARS: usize = 4_096;
-/// Minimum whitespace-separated words for a stored memory. Single words and
-/// bare paths carry no reusable meaning on their own.
-const MIN_MEMORY_WORDS: usize = 3;
 pub const MEMORY_EXTRACTION_INTERNAL_TAG: &str = "memory_extraction";
+
+/// Default bound of the automatic extraction queue (`auto_extract_queue_capacity`).
+pub const DEFAULT_EXTRACTION_QUEUE_CAPACITY: usize = 64;
+
+/// Queued (not yet started) automatic extraction jobs allowed per caller
+/// (`ResolvedNamespace::user_scope`), so one caller cannot fill the queue.
+pub const MAX_QUEUED_JOBS_PER_NAMESPACE: usize = 4;
+
+/// Longest prior assistant message sent to the provider as context.
+pub const EXTRACTION_CONTEXT_MAX_CHARS: usize = 2_000;
+
+/// Marks the prior assistant message the provider may read but must not
+/// extract from.
+pub const EXTRACTION_CONTEXT_PREFIX: &str = "[Context only — do not extract]";
 
 /// Patterns that indicate image or binary content which must never be
 /// persisted as text memories. These match both raw image data URIs and
@@ -131,6 +148,13 @@ pub struct ExtractionCounts {
     pub rejected: u32,
     pub sensitive_rejected: u32,
     pub duplicates_skipped: u32,
+    /// Candidates whose required PII inspection failed (`fail_closed`); the
+    /// rest of that batch was skipped without writing.
+    pub inspection_failures: u32,
+    /// Candidates skipped because their target namespace had a lifecycle
+    /// change (delete, edit, merge, supersede, clear) after the request
+    /// captured its generation.
+    pub stale_skipped: u32,
 }
 
 /// One structured memory returned by an internal extraction provider.
@@ -222,51 +246,200 @@ pub trait MemoryExtractionProvider: Send + Sync {
     }
 }
 
-/// Owned input for an automatic extraction job.
+/// Index of the first message of the current turn: the message after the
+/// last assistant message, or `0` when the conversation has none.
+///
+/// Only caller messages at or after this index are extraction candidates
+/// (TASK §3.5): history was eligible on the turn it was submitted, under the
+/// memory mode of that turn.
+pub fn new_turn_start(messages: &[ExtractionMessage]) -> usize {
+    messages
+        .iter()
+        .rposition(|message| message.role == ExtractionRole::Assistant)
+        .map_or(0, |index| index + 1)
+}
+
+/// Caller user and assistant messages of the whole conversation, the
+/// count `auto_extract_min_turns` is compared against (plus one for the
+/// response).
+pub fn conversation_turns(messages: &[ExtractionMessage]) -> u32 {
+    let turns = messages
+        .iter()
+        .filter(|message| {
+            matches!(message.role, ExtractionRole::User | ExtractionRole::Assistant)
+                && message.origin == ExtractionMessageOrigin::Caller
+        })
+        .count();
+    u32::try_from(turns).unwrap_or(u32::MAX)
+}
+
+/// Caller user messages of the current turn.
+pub fn new_user_messages(
+    messages: &[ExtractionMessage],
+    new_turn_start: usize,
+) -> Vec<ExtractionMessage> {
+    messages
+        .iter()
+        .skip(new_turn_start)
+        .filter(|message| {
+            message.role == ExtractionRole::User
+                && message.origin == ExtractionMessageOrigin::Caller
+        })
+        .cloned()
+        .collect()
+}
+
+/// The assistant message just before the current turn, marked context only
+/// and cut to its last [`EXTRACTION_CONTEXT_MAX_CHARS`] characters (the end
+/// of that message is what the new user message answers). `None` when the
+/// turn has no preceding assistant text.
+pub fn extraction_context(
+    messages: &[ExtractionMessage],
+    new_turn_start: usize,
+) -> Option<ExtractionMessage> {
+    let previous = messages.get(new_turn_start.checked_sub(1)?)?;
+    if previous.role != ExtractionRole::Assistant {
+        return None;
+    }
+    let text = previous.content.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let length = text.chars().count();
+    let text = if length > EXTRACTION_CONTEXT_MAX_CHARS {
+        let tail = text
+            .chars()
+            .skip(length - EXTRACTION_CONTEXT_MAX_CHARS)
+            .collect::<String>();
+        format!("…{tail}")
+    } else {
+        text.to_owned()
+    };
+    Some(ExtractionMessage::injected(
+        ExtractionRole::Assistant,
+        format!("{EXTRACTION_CONTEXT_PREFIX}\n{text}"),
+    ))
+}
+
+/// Owned input for one automatic extraction job: only the turn that was
+/// just answered, never the whole conversation.
 #[derive(Debug, Clone)]
 pub struct AsyncExtractionRequest {
-    pub enabled: bool,
-    pub provider: String,
-    pub model: String,
+    /// Pinned `provider:model` or a model group.
+    pub route: ConsolidationRoute,
     pub minimum_turns: u32,
-    pub messages: Vec<ExtractionMessage>,
+    /// Caller user and assistant messages of the full conversation plus one
+    /// for the response (`auto_extract_min_turns` semantics).
+    pub total_turns: u32,
+    /// Prior assistant message, origin `Injected`, for interpretation only.
+    pub context: Option<ExtractionMessage>,
+    /// Caller user messages of the current turn.
+    pub new_messages: Vec<ExtractionMessage>,
+    /// The assistant reply delivered for this turn.
+    pub response: String,
     pub namespace: ResolvedNamespace,
+    /// Generations captured when the request started; a write whose target
+    /// namespace changed since then is skipped.
+    pub generations: NamespaceGenerations,
     pub source_request_id: Option<Uuid>,
     pub policy: ExtractionPolicy,
 }
 
-/// Reason an automatic extraction job was not queued.
+impl AsyncExtractionRequest {
+    /// Messages sent to the provider: context, new user messages, response.
+    pub fn provider_messages(&self) -> Vec<ExtractionMessage> {
+        self.context
+            .iter()
+            .cloned()
+            .chain(self.new_messages.iter().cloned())
+            .chain(std::iter::once(ExtractionMessage::caller(
+                ExtractionRole::Assistant,
+                self.response.clone(),
+            )))
+            .collect()
+    }
+
+    /// Dedupe key: SHA-256 of the namespace, the new messages and the response.
+    fn dedupe_key(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        field(self.namespace.user_scope.as_bytes());
+        field(
+            self.namespace
+                .context_scope
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        for message in &self.new_messages {
+            field(message.content.as_bytes());
+        }
+        field(self.response.as_bytes());
+        hasher.finalize().into()
+    }
+}
+
+/// Result of [`MemoryExtractor::try_enqueue`]. Only `Queued` runs a job;
+/// nothing is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AsyncExtractionSkipReason {
+pub enum EnqueueOutcome {
+    Queued,
+    /// The same namespace, new messages and response are already queued or running.
+    Duplicate,
+    /// The caller already has [`MAX_QUEUED_JOBS_PER_NAMESPACE`] jobs waiting.
+    NamespaceLimit,
+    /// `auto_extract_queue_capacity` jobs are waiting.
+    Full,
+    /// Memory or automatic extraction is off, or no runtime is available.
     Disabled,
+    /// The conversation is shorter than `auto_extract_min_turns`.
     InsufficientTurns,
 }
 
-/// Completion state of a queued automatic extraction job.
+/// Terminal state of one dequeued job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AsyncExtractionOutcome {
-    Completed(ExtractionCounts),
+enum JobOutcome {
+    Completed,
+    Stale,
     ProviderFailed,
     TimedOut,
 }
 
-/// Scheduling result. Ignoring a spawned handle detaches the owned task.
-pub enum AsyncExtractionSchedule {
-    NotScheduled(AsyncExtractionSkipReason),
-    Spawned(JoinHandle<AsyncExtractionOutcome>),
+impl JobOutcome {
+    fn metric(self) -> ExtractionJobOutcome {
+        match self {
+            Self::Completed => ExtractionJobOutcome::Completed,
+            Self::Stale => ExtractionJobOutcome::Stale,
+            Self::ProviderFailed => ExtractionJobOutcome::ProviderFailed,
+            Self::TimedOut => ExtractionJobOutcome::TimedOut,
+        }
+    }
+}
+
+type StoredEntryCallback = Arc<dyn Fn(MemoryEntry) + Send + Sync>;
+type EvictedEntriesCallback = Arc<dyn Fn(&[EvictedEntry]) + Send + Sync>;
+
+/// Everything a write or a queue worker needs; cloned into workers.
+#[derive(Clone)]
+struct ExtractionContext {
+    store: Arc<MemoryStore>,
+    sensitive_scanner: Arc<SensitiveContentScanner>,
+    provider: Arc<dyn MemoryExtractionProvider>,
+    /// Shared so config hot-reload can retune the provider timeout without
+    /// rebuilding the extractor (and dropping its callbacks).
+    provider_timeout: Arc<std::sync::RwLock<Duration>>,
+    metrics: Arc<MemoryMetrics>,
+    stored_entry_callback: Option<StoredEntryCallback>,
+    evicted_entries_callback: Option<EvictedEntriesCallback>,
 }
 
 /// Extracts and persists explicit or provider-produced memory candidates.
 pub struct MemoryExtractor {
-    store: Arc<MemoryStore>,
-    sensitive_scanner: Arc<SensitiveContentScanner>,
-    provider: Arc<dyn MemoryExtractionProvider>,
-    provider_semaphore: Arc<Semaphore>,
-    /// Shared so config hot-reload can retune the provider timeout without
-    /// rebuilding the extractor (and dropping the stored-entry callback).
-    provider_timeout: std::sync::RwLock<Duration>,
-    metrics: Arc<MemoryMetrics>,
-    stored_entry_callback: Option<Arc<dyn Fn(MemoryEntry) + Send + Sync>>,
+    context: Arc<ExtractionContext>,
+    queue: ExtractionQueue,
 }
 
 impl MemoryExtractor {
@@ -287,6 +460,10 @@ impl MemoryExtractor {
         )
     }
 
+    /// `maximum_concurrent_provider_calls` is the worker count of the
+    /// automatic extraction queue; the queue holds
+    /// [`DEFAULT_EXTRACTION_QUEUE_CAPACITY`] jobs until
+    /// [`Self::configure_queue`] changes it.
     pub(crate) fn with_metrics(
         store: Arc<MemoryStore>,
         sensitive_scanner: Arc<SensitiveContentScanner>,
@@ -306,23 +483,31 @@ impl MemoryExtractor {
             ));
         }
         Ok(Self {
-            store,
-            sensitive_scanner,
-            provider,
-            provider_semaphore: Arc::new(Semaphore::new(maximum_concurrent_provider_calls)),
-            provider_timeout: std::sync::RwLock::new(provider_timeout),
-            metrics,
-            stored_entry_callback: None,
+            queue: ExtractionQueue::new(
+                DEFAULT_EXTRACTION_QUEUE_CAPACITY,
+                maximum_concurrent_provider_calls,
+                metrics.clone(),
+            ),
+            context: Arc::new(ExtractionContext {
+                store,
+                sensitive_scanner,
+                provider,
+                provider_timeout: Arc::new(std::sync::RwLock::new(provider_timeout)),
+                metrics,
+                stored_entry_callback: None,
+                evicted_entries_callback: None,
+            }),
         })
     }
 
     /// Retune the per-call provider timeout, e.g. on config hot-reload.
     ///
-    /// Returns the previous value. In-flight extraction calls keep the
-    /// timeout they captured at spawn. Zero durations are ignored because
-    /// construction-time validation excludes them.
+    /// Returns the previous value. A job reads the timeout when a worker
+    /// starts it. Zero durations are ignored because construction-time
+    /// validation excludes them.
     pub(crate) fn set_provider_timeout(&self, provider_timeout: Duration) -> Duration {
         let mut guard = self
+            .context
             .provider_timeout
             .write()
             .expect("memory extraction timeout lock poisoned");
@@ -333,38 +518,57 @@ impl MemoryExtractor {
         previous
     }
 
-    pub(crate) fn with_stored_entry_callback(
-        mut self,
-        callback: Arc<dyn Fn(MemoryEntry) + Send + Sync>,
-    ) -> Self {
-        self.stored_entry_callback = Some(callback);
+    /// Resize the automatic extraction queue (capacity and worker count,
+    /// both at least 1). A change closes the current channel: its workers
+    /// finish the jobs already queued and exit, and the next job starts a
+    /// new channel and workers with the new settings.
+    pub(crate) fn configure_queue(&self, capacity: usize, max_concurrent: usize) {
+        self.queue.configure(capacity.max(1), max_concurrent.max(1));
+    }
+
+    pub(crate) fn with_stored_entry_callback(mut self, callback: StoredEntryCallback) -> Self {
+        Arc::make_mut(&mut self.context).stored_entry_callback = Some(callback);
         self
     }
 
-    /// Scan caller-authored user messages for all defined explicit triggers.
+    /// Receives the entries a write evicted for namespace capacity.
+    pub(crate) fn with_evicted_entries_callback(
+        mut self,
+        callback: EvictedEntriesCallback,
+    ) -> Self {
+        Arc::make_mut(&mut self.context).evicted_entries_callback = Some(callback);
+        self
+    }
+
+    /// Scan caller-authored user messages of the current turn (index
+    /// `new_turn_start` and later) for all defined explicit triggers.
     ///
-    /// Sensitive scanning always completes before the synchronous SQLite write.
+    /// Sensitive scanning completes before each write; every write is one
+    /// checked insert on the blocking pool (duplicate and generation checks
+    /// in its transaction).
     pub async fn extract_explicit(
         &self,
         messages: &[ExtractionMessage],
+        new_turn_start: usize,
         namespace: &ResolvedNamespace,
+        generations: NamespaceGenerations,
         source_request_id: Option<Uuid>,
         policy: ExtractionPolicy,
     ) -> Result<ExtractionCounts, MemoryError> {
-        let candidates = messages
+        let candidates = new_user_messages(messages, new_turn_start)
             .iter()
-            .filter(|message| {
-                message.role == ExtractionRole::User
-                    && message.origin == ExtractionMessageOrigin::Caller
-            })
             .flat_map(|message| explicit_candidates(&message.content))
             .collect::<Vec<_>>();
 
-        self.store_candidates(
+        store_candidates(
+            &self.context,
             candidates,
-            namespace,
-            source_request_id,
-            policy,
+            &WriteTarget {
+                namespace,
+                generations,
+                source_request_id,
+                policy,
+            },
             StoreMethod::Explicit,
         )
         .await
@@ -389,128 +593,308 @@ impl MemoryExtractor {
         &self,
         candidates: Vec<StructuredMemoryCandidate>,
         namespace: &ResolvedNamespace,
+        generations: NamespaceGenerations,
         source_request_id: Option<Uuid>,
         policy: ExtractionPolicy,
     ) -> Result<ExtractionCounts, MemoryError> {
-        self.store_candidates(
+        store_candidates(
+            &self.context,
             candidates,
-            namespace,
-            source_request_id,
-            policy,
+            &WriteTarget {
+                namespace,
+                generations,
+                source_request_id,
+                policy,
+            },
             StoreMethod::Heuristic,
         )
         .await
     }
 
-    /// Queue owned automatic extraction work after response delivery.
-    ///
-    /// The caller controls ordering by invoking this method only after delivery.
-    /// The returned handle is optional for production callers and useful to tests.
-    pub fn spawn_after_delivery(
-        &self,
-        mut request: AsyncExtractionRequest,
-    ) -> AsyncExtractionSchedule {
-        if !request.enabled {
-            return AsyncExtractionSchedule::NotScheduled(AsyncExtractionSkipReason::Disabled);
+    /// Queue an automatic extraction job without waiting. Call only after
+    /// the response was delivered. Every outcome except `Disabled` and
+    /// `InsufficientTurns` is counted in `obey_memory_extraction_jobs_total`;
+    /// a failed job is not retried.
+    pub fn try_enqueue(&self, job: AsyncExtractionRequest) -> EnqueueOutcome {
+        if job.total_turns < job.minimum_turns {
+            return EnqueueOutcome::InsufficientTurns;
         }
-
-        request.messages.retain(|message| {
-            matches!(
-                message.role,
-                ExtractionRole::User | ExtractionRole::Assistant
-            ) && message.origin == ExtractionMessageOrigin::Caller
-        });
-        let qualifying_turns = request.messages.len() as u32;
-        if qualifying_turns < request.minimum_turns {
-            return AsyncExtractionSchedule::NotScheduled(
-                AsyncExtractionSkipReason::InsufficientTurns,
-            );
-        }
-
-        let store = self.store.clone();
-        let scanner = self.sensitive_scanner.clone();
-        let provider = self.provider.clone();
-        let metrics = self.metrics.clone();
-        let stored_entry_callback = self.stored_entry_callback.clone();
-        let semaphore = self.provider_semaphore.clone();
-        let provider_timeout = *self
-            .provider_timeout
-            .read()
-            .expect("memory extraction timeout lock poisoned");
-
-        AsyncExtractionSchedule::Spawned(tokio::spawn(async move {
-            let permit = match semaphore.acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => {
-                    tracing::warn!("memory extraction semaphore closed");
-                    return AsyncExtractionOutcome::ProviderFailed;
-                }
-            };
-            let provider_request = MemoryExtractionProviderRequest {
-                provider: request.provider,
-                model: request.model,
-                messages: request.messages,
-                internal_tag: MEMORY_EXTRACTION_INTERNAL_TAG,
-                bypass_memory: true,
-            };
-            let provider_result =
-                tokio::time::timeout(provider_timeout, provider.extract(provider_request)).await;
-            drop(permit);
-
-            let candidates = match provider_result {
-                Err(_) => {
-                    tracing::warn!("memory extraction provider timed out");
-                    return AsyncExtractionOutcome::TimedOut;
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(error = %error, "memory extraction provider failed");
-                    return AsyncExtractionOutcome::ProviderFailed;
-                }
-                Ok(Ok(candidates)) => candidates,
-            };
-
-            match store_candidates(
-                &store,
-                &scanner,
-                &metrics,
-                candidates,
-                &request.namespace,
-                request.source_request_id,
-                request.policy,
-                StoreMethod::AsyncLlm,
-                stored_entry_callback.as_deref(),
-            )
-            .await
-            {
-                Ok(counts) => AsyncExtractionOutcome::Completed(counts),
-                Err(error) => {
-                    tracing::warn!(error = %error, "memory extraction storage failed");
-                    AsyncExtractionOutcome::ProviderFailed
-                }
-            }
-        }))
+        self.queue.try_enqueue(job, &self.context)
     }
 
-    async fn store_candidates(
-        &self,
-        candidates: Vec<StructuredMemoryCandidate>,
-        namespace: &ResolvedNamespace,
-        source_request_id: Option<Uuid>,
-        policy: ExtractionPolicy,
-        method: StoreMethod,
-    ) -> Result<ExtractionCounts, MemoryError> {
-        store_candidates(
-            &self.store,
-            &self.sensitive_scanner,
-            &self.metrics,
-            candidates,
-            namespace,
-            source_request_id,
-            policy,
-            method,
-            self.stored_entry_callback.as_deref(),
-        )
+    /// Wait until no job is queued or running (tests only).
+    #[cfg(test)]
+    pub(crate) async fn wait_for_idle(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.queue.is_idle() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
+        .expect("memory extraction queue never became idle");
+    }
+}
+
+/// Bounded automatic extraction queue: one tokio mpsc channel and a fixed
+/// worker pool, started on the first job. Duplicate jobs and a full caller
+/// share are rejected before the channel; nothing waits for room.
+struct ExtractionQueue {
+    shared: Arc<QueueShared>,
+    control: std::sync::Mutex<QueueControl>,
+}
+
+struct QueueControl {
+    capacity: usize,
+    max_concurrent: usize,
+    /// Present while workers of the current channel run.
+    sender: Option<mpsc::Sender<QueuedJob>>,
+    /// Current and draining workers, aborted when the queue drops.
+    workers: Vec<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    /// Dedupe keys of queued and running jobs.
+    pending: HashSet<[u8; 32]>,
+    /// Queued (not yet started) jobs per caller namespace.
+    queued_per_namespace: HashMap<String, usize>,
+    queued: usize,
+    running: usize,
+}
+
+struct QueueShared {
+    state: std::sync::Mutex<QueueState>,
+    metrics: Arc<MemoryMetrics>,
+}
+
+struct QueuedJob {
+    key: [u8; 32],
+    caller: String,
+    request: AsyncExtractionRequest,
+}
+
+impl ExtractionQueue {
+    fn new(capacity: usize, max_concurrent: usize, metrics: Arc<MemoryMetrics>) -> Self {
+        Self {
+            shared: Arc::new(QueueShared {
+                state: std::sync::Mutex::new(QueueState::default()),
+                metrics,
+            }),
+            control: std::sync::Mutex::new(QueueControl {
+                capacity,
+                max_concurrent,
+                sender: None,
+                workers: Vec::new(),
+            }),
+        }
+    }
+
+    fn configure(&self, capacity: usize, max_concurrent: usize) {
+        let mut control = lock(&self.control);
+        if control.capacity == capacity && control.max_concurrent == max_concurrent {
+            return;
+        }
+        control.capacity = capacity;
+        control.max_concurrent = max_concurrent;
+        // Dropping the only sender lets the current workers drain the
+        // channel and exit.
+        control.sender = None;
+    }
+
+    fn try_enqueue(
+        &self,
+        job: AsyncExtractionRequest,
+        context: &Arc<ExtractionContext>,
+    ) -> EnqueueOutcome {
+        let mut control = lock(&self.control);
+        if control.sender.is_none() {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return EnqueueOutcome::Disabled;
+            };
+            let (sender, receiver) = mpsc::channel(control.capacity);
+            let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
+            control.workers.retain(|worker| !worker.is_finished());
+            for _ in 0..control.max_concurrent {
+                control.workers.push(runtime.spawn(run_worker(
+                    receiver.clone(),
+                    context.clone(),
+                    self.shared.clone(),
+                )));
+            }
+            control.sender = Some(sender);
+        }
+        let capacity = control.capacity;
+        let Some(sender) = control.sender.as_ref() else {
+            return EnqueueOutcome::Disabled;
+        };
+
+        let key = job.dedupe_key();
+        let caller = job.namespace.user_scope.clone();
+        let metrics = &self.shared.metrics;
+        // The state lock is held across `try_send`, so a worker cannot
+        // dequeue the job before it is counted.
+        let mut state = lock(&self.shared.state);
+        if state.pending.contains(&key) {
+            metrics.record_extraction_job(ExtractionJobOutcome::Duplicate);
+            return EnqueueOutcome::Duplicate;
+        }
+        if state.queued_per_namespace.get(&caller).copied().unwrap_or(0)
+            >= MAX_QUEUED_JOBS_PER_NAMESPACE
+        {
+            metrics.record_extraction_job(ExtractionJobOutcome::NamespaceLimit);
+            tracing::debug!(
+                limit = MAX_QUEUED_JOBS_PER_NAMESPACE,
+                "memory extraction job dropped: caller already has the maximum queued jobs"
+            );
+            return EnqueueOutcome::NamespaceLimit;
+        }
+        // Also bounds jobs still draining from a channel replaced by a resize.
+        if state.queued >= capacity {
+            return queue_full(metrics, capacity);
+        }
+        match sender.try_send(QueuedJob {
+            key,
+            caller: caller.clone(),
+            request: job,
+        }) {
+            Ok(()) => {
+                state.pending.insert(key);
+                *state.queued_per_namespace.entry(caller).or_default() += 1;
+                state.queued += 1;
+                metrics.record_extraction_job(ExtractionJobOutcome::Queued);
+                metrics.set_extraction_queue_depth(state.queued);
+                EnqueueOutcome::Queued
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => queue_full(metrics, capacity),
+            Err(mpsc::error::TrySendError::Closed(_)) => EnqueueOutcome::Disabled,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_idle(&self) -> bool {
+        let state = lock(&self.shared.state);
+        state.queued == 0 && state.running == 0
+    }
+}
+
+impl Drop for ExtractionQueue {
+    fn drop(&mut self) {
+        let control = self
+            .control
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for worker in &control.workers {
+            worker.abort();
+        }
+    }
+}
+
+fn queue_full(metrics: &MemoryMetrics, capacity: usize) -> EnqueueOutcome {
+    metrics.record_extraction_job(ExtractionJobOutcome::QueueFull);
+    tracing::warn!(
+        capacity,
+        "memory extraction queue is full; dropping the job"
+    );
+    EnqueueOutcome::Full
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl QueueShared {
+    fn started(&self, caller: &str) {
+        let mut state = lock(&self.state);
+        state.queued = state.queued.saturating_sub(1);
+        if let Some(count) = state.queued_per_namespace.get_mut(caller) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.queued_per_namespace.remove(caller);
+            }
+        }
+        state.running += 1;
+        self.metrics.set_extraction_queue_depth(state.queued);
+    }
+
+    fn finished(&self, key: &[u8; 32], outcome: JobOutcome) {
+        let mut state = lock(&self.state);
+        state.pending.remove(key);
+        state.running = state.running.saturating_sub(1);
+        self.metrics.record_extraction_job(outcome.metric());
+    }
+}
+
+async fn run_worker(
+    receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<QueuedJob>>>,
+    context: Arc<ExtractionContext>,
+    shared: Arc<QueueShared>,
+) {
+    loop {
+        let next = receiver.lock().await.recv().await;
+        let Some(job) = next else {
+            return;
+        };
+        shared.started(&job.caller);
+        let outcome = run_job(&context, job.request).await;
+        shared.finished(&job.key, outcome);
+    }
+}
+
+/// One provider call bounded by `auto_extract_timeout_seconds`, then the
+/// checked writes. Failures are logged without content and never retried.
+async fn run_job(context: &ExtractionContext, job: AsyncExtractionRequest) -> JobOutcome {
+    let (provider, model) = job.route.request_target();
+    let provider_request = MemoryExtractionProviderRequest {
+        provider,
+        model,
+        messages: job.provider_messages(),
+        internal_tag: MEMORY_EXTRACTION_INTERNAL_TAG,
+        bypass_memory: true,
+    };
+    let timeout = *context
+        .provider_timeout
+        .read()
+        .expect("memory extraction timeout lock poisoned");
+    let candidates =
+        match tokio::time::timeout(timeout, context.provider.extract(provider_request)).await {
+            Err(_) => {
+                tracing::warn!(
+                    timeout_seconds = timeout.as_secs(),
+                    "memory extraction provider timed out"
+                );
+                return JobOutcome::TimedOut;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    error = %error,
+                    error_class = error.error_class.as_deref().unwrap_or("other"),
+                    "memory extraction provider failed"
+                );
+                return JobOutcome::ProviderFailed;
+            }
+            Ok(Ok(candidates)) => candidates,
+        };
+    match store_candidates(
+        context,
+        candidates,
+        &WriteTarget {
+            namespace: &job.namespace,
+            generations: job.generations,
+            source_request_id: job.source_request_id,
+            policy: job.policy,
+        },
+        StoreMethod::AsyncLlm,
+    )
+    .await
+    {
+        Ok(counts) if counts.stale_skipped > 0 => JobOutcome::Stale,
+        Ok(_) => JobOutcome::Completed,
+        Err(error) => {
+            tracing::warn!(error = %error, "memory extraction storage failed");
+            JobOutcome::ProviderFailed
+        }
     }
 }
 
@@ -742,42 +1126,64 @@ fn namespace_for_type<'a>(namespace: &'a ResolvedNamespace, memory_type: MemoryT
     }
 }
 
-async fn store_candidates(
-    store: &MemoryStore,
-    scanner: &SensitiveContentScanner,
-    metrics: &MemoryMetrics,
-    candidates: Vec<StructuredMemoryCandidate>,
-    namespace: &ResolvedNamespace,
+/// Where one extraction batch is written and under which checks.
+struct WriteTarget<'a> {
+    namespace: &'a ResolvedNamespace,
+    generations: NamespaceGenerations,
     source_request_id: Option<Uuid>,
     policy: ExtractionPolicy,
+}
+
+impl WriteTarget<'_> {
+    /// Generation captured for `target_namespace`: the context generation
+    /// for the context scope (unchecked when it was not captured), the user
+    /// generation otherwise.
+    fn expected_generation(&self, target_namespace: &str) -> Option<u64> {
+        if self.namespace.context_scope.as_deref() == Some(target_namespace) {
+            self.generations.context
+        } else {
+            Some(self.generations.user)
+        }
+    }
+}
+
+async fn store_candidates(
+    context: &ExtractionContext,
+    candidates: Vec<StructuredMemoryCandidate>,
+    target: &WriteTarget<'_>,
     method: StoreMethod,
-    stored_entry_callback: Option<&(dyn Fn(MemoryEntry) + Send + Sync)>,
 ) -> Result<ExtractionCounts, MemoryError> {
+    let namespace = target.namespace;
+    let policy = target.policy;
     let mut counts = ExtractionCounts::default();
 
     let candidates = {
         let mut below_minimum_word_count = 0u32;
         let mut kept = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            let content = candidate.content.trim();
-            let character_count = content.chars().count();
-            if !(MIN_MEMORY_CHARS..=MAX_MEMORY_CHARS).contains(&character_count) {
-                counts.rejected = counts.rejected.saturating_add(1);
-                tracing::warn!(
-                    character_count,
-                    "discarding memory extraction outside content length limits"
-                );
-                continue;
+            match validate_memory_content(candidate.content.trim()) {
+                Ok(()) => kept.push(candidate),
+                Err(
+                    MemoryContentError::TooShort {
+                        length: character_count,
+                        ..
+                    }
+                    | MemoryContentError::TooLong {
+                        length: character_count,
+                        ..
+                    },
+                ) => {
+                    counts.rejected = counts.rejected.saturating_add(1);
+                    tracing::warn!(
+                        character_count,
+                        "discarding memory extraction outside content length limits"
+                    );
+                }
+                Err(MemoryContentError::TooFewWords { .. }) => {
+                    counts.rejected = counts.rejected.saturating_add(1);
+                    below_minimum_word_count = below_minimum_word_count.saturating_add(1);
+                }
             }
-
-            let word_count = content.split_whitespace().count();
-            if word_count < MIN_MEMORY_WORDS {
-                counts.rejected = counts.rejected.saturating_add(1);
-                below_minimum_word_count = below_minimum_word_count.saturating_add(1);
-                continue;
-            }
-
-            kept.push(candidate);
         }
         if below_minimum_word_count > 0 {
             tracing::warn!(
@@ -794,29 +1200,39 @@ async fn store_candidates(
 	// index and cause issues when re-injected into non-vision models.
 	if looks_like_image_or_binary(content) {
 		counts.rejected = counts.rejected.saturating_add(1);
+		// Metadata only: candidate text never reaches the logs.
 		tracing::warn!(
-			content_preview = %content.chars().take(100).collect::<String>(),
+			character_count = content.chars().count(),
+			reason = "image_or_binary",
 			"discarding memory extraction that looks like encoded image or binary data"
 		);
 		continue;
 	}
 
 	let target_namespace = namespace_for_type(namespace, candidate.memory_type);
-        if store.find_duplicate(target_namespace, content)?.is_some() {
-            counts.duplicates_skipped = counts.duplicates_skipped.saturating_add(1);
-            continue;
-        }
-
-        let scan = scanner
+        let scan = match context
+            .sensitive_scanner
             .scan_with_options(
                 content,
                 SensitiveScanOptions {
                     allow_sensitive_storage: policy.allow_sensitive_storage,
-                    ..SensitiveScanOptions::default()
                 },
             )
             .await
-            .map_err(|error| MemoryError::Extraction(error.to_string()))?;
+        {
+            Ok(scan) => scan,
+            Err(error) => {
+                // Required inspection failed (fail_closed): nothing that was
+                // not inspected is written. The client response is unaffected.
+                counts.inspection_failures = counts.inspection_failures.saturating_add(1);
+                tracing::warn!(
+                    namespace = target_namespace,
+                    error = %error,
+                    "memory PII inspection failed; skipping the rest of this extraction batch"
+                );
+                break;
+            }
+        };
         if scan.contains_sensitive {
             counts.rejected = counts.rejected.saturating_add(1);
             counts.sensitive_rejected = counts.sensitive_rejected.saturating_add(1);
@@ -829,20 +1245,45 @@ async fn store_candidates(
             continue;
         }
 
-        let entry = store.store_entry(
-            NewMemoryEntry {
-                namespace: target_namespace.to_owned(),
-                content: content.to_owned(),
-                memory_type: candidate.memory_type,
-                source_request_id,
-            },
-            Some(policy.max_memories_per_namespace),
-        )?;
-        if let Some(callback) = stored_entry_callback {
-            callback(entry);
+        // One checked insert per candidate on the blocking pool: generation,
+        // duplicate (superseded rows included) and capacity in one
+        // transaction, and no connection lock held across an await.
+        let store = Arc::clone(&context.store);
+        let input = NewMemoryEntry {
+            namespace: target_namespace.to_owned(),
+            content: content.to_owned(),
+            memory_type: candidate.memory_type,
+            source_request_id: target.source_request_id,
+        };
+        let options = StoreOptions {
+            max_memories_per_namespace: policy.max_memories_per_namespace,
+            expected_generation: target.expected_generation(target_namespace),
+            skip_duplicates: true,
+        };
+        match spawn_store_task(move || store.store_entry_checked(input, options)).await? {
+            StoreOutcome::Stored { entry, evicted } => {
+                if !evicted.is_empty() {
+                    if let Some(callback) = &context.evicted_entries_callback {
+                        callback(&evicted);
+                    }
+                }
+                if let Some(callback) = &context.stored_entry_callback {
+                    callback(entry);
+                }
+                counts.stored = counts.stored.saturating_add(1);
+                context.metrics.record_store(method);
+            }
+            StoreOutcome::Duplicate { .. } => {
+                counts.duplicates_skipped = counts.duplicates_skipped.saturating_add(1);
+            }
+            StoreOutcome::StaleGeneration => {
+                counts.stale_skipped = counts.stale_skipped.saturating_add(1);
+                tracing::debug!(
+                    namespace = target_namespace,
+                    "memory extraction skipped: the namespace changed after the request started"
+                );
+            }
         }
-        counts.stored = counts.stored.saturating_add(1);
-        metrics.record_store(method);
     }
 
     Ok(counts)
@@ -864,6 +1305,8 @@ mod tests {
         maximum_active: AtomicUsize,
         entered: Notify,
         release: Notify,
+        /// Messages of every provider request, in call order.
+        requests: std::sync::Mutex<Vec<Vec<ExtractionMessage>>>,
     }
 
     enum MockResponse {
@@ -881,7 +1324,12 @@ mod tests {
                 maximum_active: AtomicUsize::new(0),
                 entered: Notify::new(),
                 release: Notify::new(),
+                requests: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn requests(&self) -> Vec<Vec<ExtractionMessage>> {
+            self.requests.lock().unwrap().clone()
         }
 
         fn record_active(&self, active: usize) {
@@ -908,12 +1356,20 @@ mod tests {
         ) -> Result<Vec<StructuredMemoryCandidate>, MemoryExtractionProviderError> {
             assert_eq!(request.internal_tag, MEMORY_EXTRACTION_INTERNAL_TAG);
             assert!(request.bypass_memory);
-            assert!(request.messages.iter().all(|message| {
-                matches!(
+            // Caller user/assistant messages, plus at most a leading
+            // context-only prior assistant message.
+            assert!(request.messages.iter().enumerate().all(|(index, message)| {
+                let caller = matches!(
                     message.role,
                     ExtractionRole::User | ExtractionRole::Assistant
-                ) && message.origin == ExtractionMessageOrigin::Caller
+                ) && message.origin == ExtractionMessageOrigin::Caller;
+                let context = index == 0
+                    && message.role == ExtractionRole::Assistant
+                    && message.origin == ExtractionMessageOrigin::Injected
+                    && message.content.starts_with(EXTRACTION_CONTEXT_PREFIX);
+                caller || context
             }));
+            self.requests.lock().unwrap().push(request.messages.clone());
             self.calls.fetch_add(1, Ordering::SeqCst);
             match &self.response {
                 MockResponse::Candidates(candidates) => Ok(candidates.clone()),
@@ -951,26 +1407,76 @@ mod tests {
         (extractor, store)
     }
 
-    fn async_request(messages: Vec<ExtractionMessage>) -> AsyncExtractionRequest {
+    /// Automatic job for `messages` (whole conversation) answered by
+    /// `response`, built the way `MemorySystem` builds it.
+    fn job_for(
+        messages: &[ExtractionMessage],
+        response: &str,
+        namespace: ResolvedNamespace,
+    ) -> AsyncExtractionRequest {
+        let start = new_turn_start(messages);
         AsyncExtractionRequest {
-            enabled: true,
-            provider: "internal-provider".to_owned(),
-            model: "extractor-model".to_owned(),
+            route: ConsolidationRoute::Pinned {
+                provider: "internal-provider".to_owned(),
+                model: "extractor-model".to_owned(),
+            },
             minimum_turns: 2,
-            messages,
-            namespace: namespace(),
+            total_turns: conversation_turns(messages) + 1,
+            context: extraction_context(messages, start),
+            new_messages: new_user_messages(messages, start),
+            response: response.to_owned(),
+            namespace,
+            generations: NamespaceGenerations::default(),
             source_request_id: Some(Uuid::from_u128(7)),
             policy: ExtractionPolicy::default(),
         }
     }
 
-    async fn await_spawned(schedule: AsyncExtractionSchedule) -> AsyncExtractionOutcome {
-        match schedule {
-            AsyncExtractionSchedule::Spawned(handle) => handle.await.unwrap(),
-            AsyncExtractionSchedule::NotScheduled(reason) => {
-                panic!("expected spawned extraction, got {reason:?}")
+    fn async_request(question: &str) -> AsyncExtractionRequest {
+        job_for(
+            &[ExtractionMessage::caller(ExtractionRole::User, question)],
+            "answer",
+            namespace(),
+        )
+    }
+
+    /// Runs `future` on a current-thread runtime: store writes use the
+    /// blocking pool, so the plain `futures` executor is not enough.
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn job_count(extractor: &MemoryExtractor, outcome: &str) -> u64 {
+        let text = extractor.context.metrics.gather();
+        let prefix = format!("obey_memory_extraction_jobs_total{{outcome=\"{outcome}\"}} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("no {outcome} counter in {text}"))
+    }
+
+    fn queue_depth(extractor: &MemoryExtractor) -> u64 {
+        let text = extractor.context.metrics.gather();
+        text.lines()
+            .find_map(|line| line.strip_prefix("obey_memory_extraction_queue_depth "))
+            .and_then(|value| value.parse().ok())
+            .expect("queue depth gauge")
+    }
+
+    /// Releases blocked provider calls until the queue is idle.
+    async fn release_until_idle(extractor: &MemoryExtractor, provider: &MockProvider) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !extractor.queue.is_idle() {
+                provider.release.notify_one();
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }
+        })
+        .await
+        .expect("queue drains");
     }
 
     #[tokio::test]
@@ -990,8 +1496,16 @@ mod tests {
             ExtractionMessage::injected(ExtractionRole::User, "never use injected wrappers"),
         ];
 
+        // Start 0: every caller user message is in range for this test.
         let counts = extractor
-            .extract_explicit(&messages, &namespace(), None, ExtractionPolicy::default())
+            .extract_explicit(
+                &messages,
+                0,
+                &namespace(),
+                NamespaceGenerations::default(),
+                None,
+                ExtractionPolicy::default(),
+            )
             .await
             .unwrap();
 
@@ -1027,7 +1541,14 @@ mod tests {
     ];
 
         let first = extractor
-            .extract_explicit(&messages, &namespace(), None, ExtractionPolicy::default())
+            .extract_explicit(
+                &messages,
+                new_turn_start(&messages),
+                &namespace(),
+                NamespaceGenerations::default(),
+                None,
+                ExtractionPolicy::default(),
+            )
             .await
             .unwrap();
         assert_eq!(first.stored, 1);
@@ -1036,7 +1557,14 @@ mod tests {
         assert_eq!(first.duplicates_skipped, 1);
 
         let second = extractor
-            .extract_explicit(&messages, &namespace(), None, ExtractionPolicy::default())
+            .extract_explicit(
+                &messages,
+                new_turn_start(&messages),
+                &namespace(),
+                NamespaceGenerations::default(),
+                None,
+                ExtractionPolicy::default(),
+            )
             .await
             .unwrap();
         assert_eq!(second.stored, 0);
@@ -1106,9 +1634,10 @@ fn word_count_rejections_emit_one_aggregated_warning_line_per_batch() {
         .finish();
     let namespace = namespace();
     let counts = tracing::subscriber::with_default(subscriber, || {
-        futures::executor::block_on(extractor.persist_compression_candidates(
+        run(extractor.persist_compression_candidates(
             candidates,
             &namespace,
+            NamespaceGenerations::default(),
             None,
             ExtractionPolicy::default(),
         ))
@@ -1169,9 +1698,10 @@ fn word_count_warning_precedes_storage_errors_and_preserves_length_priority() {
         .with_writer(move || capture.clone())
         .finish();
     let result = tracing::subscriber::with_default(subscriber, || {
-        futures::executor::block_on(extractor.persist_compression_candidates(
+        run(extractor.persist_compression_candidates(
             candidates,
             &namespace(),
+            NamespaceGenerations::default(),
             None,
             ExtractionPolicy {
                 max_memories_per_namespace: 0,
@@ -1217,9 +1747,10 @@ fn batches_without_word_count_rejections_emit_no_warning() {
         .with_writer(move || capture.clone())
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        futures::executor::block_on(extractor.persist_compression_candidates(
+        run(extractor.persist_compression_candidates(
             candidates,
             &namespace(),
+            NamespaceGenerations::default(),
             None,
             ExtractionPolicy::default(),
         ))
@@ -1248,9 +1779,10 @@ fn empty_batches_emit_no_word_count_warning() {
         .with_writer(move || capture.clone())
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        futures::executor::block_on(extractor.persist_compression_candidates(
+        run(extractor.persist_compression_candidates(
             Vec::new(),
             &namespace(),
+            NamespaceGenerations::default(),
             None,
             ExtractionPolicy::default(),
         ))
@@ -1261,8 +1793,11 @@ fn empty_batches_emit_no_word_count_warning() {
     assert_eq!(warning_count, 0);
 }
 
+    /// D10: `auto_extract_min_turns` counts caller user and assistant
+    /// messages of the whole conversation plus the response; system and
+    /// injected messages do not count.
     #[tokio::test]
-    async fn async_threshold_filters_roles_and_provider_candidates_use_namespaces() {
+    async fn min_turns_count_the_conversation_and_provider_candidates_use_namespaces() {
         let provider = Arc::new(MockProvider::new(MockResponse::Candidates(vec![
             StructuredMemoryCandidate {
                 content: "Prefer concise diagnostics".to_owned(),
@@ -1274,29 +1809,31 @@ fn empty_batches_emit_no_word_count_warning() {
             },
         ])));
         let (extractor, store) = test_extractor(provider.clone(), 1, Duration::from_secs(1));
-        let mut request = async_request(vec![
+        let mut messages = vec![
             ExtractionMessage::caller(ExtractionRole::Other, "system wrapper"),
             ExtractionMessage::injected(ExtractionRole::User, "memory wrapper"),
             ExtractionMessage::caller(ExtractionRole::User, "question"),
-        ]);
-        assert!(matches!(
-            extractor.spawn_after_delivery(request.clone()),
-            AsyncExtractionSchedule::NotScheduled(AsyncExtractionSkipReason::InsufficientTurns)
-        ));
+        ];
+        let mut request = job_for(&messages, "answer", namespace());
+        request.minimum_turns = 4;
+        assert_eq!(request.total_turns, 2);
+        assert_eq!(extractor.try_enqueue(request), EnqueueOutcome::InsufficientTurns);
 
-        request.messages.push(ExtractionMessage::caller(
-            ExtractionRole::Assistant,
-            "answer",
-        ));
-        let outcome = await_spawned(extractor.spawn_after_delivery(request)).await;
-        assert_eq!(
-            outcome,
-            AsyncExtractionOutcome::Completed(ExtractionCounts {
-                stored: 2,
-                ..ExtractionCounts::default()
-            })
+        messages.splice(
+            0..0,
+            [
+                ExtractionMessage::caller(ExtractionRole::User, "earlier question"),
+                ExtractionMessage::caller(ExtractionRole::Assistant, "earlier answer"),
+            ],
         );
+        let mut request = job_for(&messages, "answer", namespace());
+        request.minimum_turns = 4;
+        assert_eq!(request.total_turns, 4);
+        assert_eq!(extractor.try_enqueue(request), EnqueueOutcome::Queued);
+        extractor.wait_for_idle().await;
+
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(job_count(&extractor, "completed"), 1);
         assert_eq!(store.namespace_count("user::test").unwrap(), 1);
         assert_eq!(
             store.namespace_count("user::test::project::abc").unwrap(),
@@ -1308,66 +1845,416 @@ fn empty_batches_emit_no_word_count_warning() {
     async fn async_provider_failure_and_timeout_are_non_fatal() {
         let failure = Arc::new(MockProvider::new(MockResponse::Failure));
         let (failure_extractor, _) = test_extractor(failure, 1, Duration::from_secs(1));
-        let messages = vec![
-            ExtractionMessage::caller(ExtractionRole::User, "question"),
-            ExtractionMessage::caller(ExtractionRole::Assistant, "answer"),
-        ];
         assert_eq!(
-            await_spawned(failure_extractor.spawn_after_delivery(async_request(messages.clone())))
-                .await,
-            AsyncExtractionOutcome::ProviderFailed
+            failure_extractor.try_enqueue(async_request("question")),
+            EnqueueOutcome::Queued
         );
+        failure_extractor.wait_for_idle().await;
+        assert_eq!(job_count(&failure_extractor, "provider_failed"), 1);
+        assert_eq!(job_count(&failure_extractor, "completed"), 0);
 
         let blocked = Arc::new(MockProvider::new(MockResponse::Block));
-        let (timeout_extractor, _) = test_extractor(blocked, 1, Duration::from_millis(20));
+        let (timeout_extractor, _) = test_extractor(blocked.clone(), 1, Duration::from_millis(20));
         assert_eq!(
-            await_spawned(timeout_extractor.spawn_after_delivery(async_request(messages))).await,
-            AsyncExtractionOutcome::TimedOut
+            timeout_extractor.try_enqueue(async_request("question")),
+            EnqueueOutcome::Queued
         );
+        timeout_extractor.wait_for_idle().await;
+        assert_eq!(job_count(&timeout_extractor, "timed_out"), 1);
+        // No automatic retry.
+        assert_eq!(blocked.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn automatic_extraction_is_background_owned_and_concurrency_bounded() {
         let provider = Arc::new(MockProvider::new(MockResponse::Block));
         let (extractor, _) = test_extractor(provider.clone(), 1, Duration::from_secs(2));
-        let messages = vec![
-            ExtractionMessage::caller(ExtractionRole::User, "question"),
-            ExtractionMessage::caller(ExtractionRole::Assistant, "answer"),
-        ];
 
-        let first = match extractor.spawn_after_delivery(async_request(messages.clone())) {
-            AsyncExtractionSchedule::Spawned(handle) => handle,
-            AsyncExtractionSchedule::NotScheduled(reason) => panic!("not spawned: {reason:?}"),
-        };
-        let second = match extractor.spawn_after_delivery(async_request(messages)) {
-            AsyncExtractionSchedule::Spawned(handle) => handle,
-            AsyncExtractionSchedule::NotScheduled(reason) => panic!("not spawned: {reason:?}"),
-        };
+        assert_eq!(extractor.try_enqueue(async_request("first")), EnqueueOutcome::Queued);
+        assert_eq!(extractor.try_enqueue(async_request("second")), EnqueueOutcome::Queued);
 
-        tokio::time::timeout(Duration::from_millis(200), provider.entered.notified())
+        tokio::time::timeout(Duration::from_millis(500), provider.entered.notified())
             .await
             .unwrap();
         tokio::task::yield_now().await;
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.maximum_active.load(Ordering::SeqCst), 1);
+        assert_eq!(queue_depth(&extractor), 1);
 
         provider.release.notify_one();
-        tokio::time::timeout(Duration::from_millis(200), provider.entered.notified())
+        tokio::time::timeout(Duration::from_millis(500), provider.entered.notified())
             .await
             .unwrap();
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
         assert_eq!(provider.maximum_active.load(Ordering::SeqCst), 1);
         provider.release.notify_one();
 
-	assert!(matches!(
-		first.await.unwrap(),
-		AsyncExtractionOutcome::Completed(_)
-	));
-	assert!(matches!(
-		second.await.unwrap(),
-		AsyncExtractionOutcome::Completed(_)
-	));
-}
+        extractor.wait_for_idle().await;
+        assert_eq!(job_count(&extractor, "completed"), 2);
+        assert_eq!(queue_depth(&extractor), 0);
+    }
+
+    #[test]
+    fn new_turn_start_is_the_index_after_the_last_assistant_message() {
+        let user = |text: &str| ExtractionMessage::caller(ExtractionRole::User, text);
+        let assistant = |text: &str| ExtractionMessage::caller(ExtractionRole::Assistant, text);
+        let tool = |text: &str| ExtractionMessage::caller(ExtractionRole::Other, text);
+        assert_eq!(new_turn_start(&[]), 0);
+        assert_eq!(new_turn_start(&[user("a")]), 0);
+        assert_eq!(new_turn_start(&[user("a"), assistant("b")]), 2);
+        assert_eq!(
+            new_turn_start(&[user("a"), assistant("b"), user("c"), user("d")]),
+            2
+        );
+        assert_eq!(
+            new_turn_start(&[user("a"), assistant("b"), tool("c"), assistant("d"), user("e")]),
+            4
+        );
+        let messages = [tool("system"), user("a"), assistant("b"), user("c")];
+        assert_eq!(new_user_messages(&messages, 3), vec![user("c")]);
+        assert_eq!(conversation_turns(&messages), 3);
+    }
+
+    #[test]
+    fn context_message_is_marked_injected_and_bounded() {
+        let long = format!("{}{}", "x".repeat(4_000), "final question?");
+        let messages = [
+            ExtractionMessage::caller(ExtractionRole::User, "start"),
+            ExtractionMessage::caller(ExtractionRole::Assistant, long),
+            ExtractionMessage::caller(ExtractionRole::User, "Use SQLite"),
+        ];
+        let context = extraction_context(&messages, 2).expect("context message");
+        assert_eq!(context.role, ExtractionRole::Assistant);
+        assert_eq!(context.origin, ExtractionMessageOrigin::Injected);
+        let body = context
+            .content
+            .strip_prefix(&format!("{EXTRACTION_CONTEXT_PREFIX}\n…"))
+            .expect("prefix and truncation marker");
+        assert_eq!(body.chars().count(), EXTRACTION_CONTEXT_MAX_CHARS);
+        assert!(body.ends_with("final question?"));
+
+        assert_eq!(extraction_context(&messages, 0), None);
+        let short = [
+            ExtractionMessage::caller(ExtractionRole::Assistant, "Which database?"),
+            ExtractionMessage::caller(ExtractionRole::User, "SQLite"),
+        ];
+        assert_eq!(
+            extraction_context(&short, 1).unwrap().content,
+            format!("{EXTRACTION_CONTEXT_PREFIX}\nWhich database?")
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_extraction_ignores_history_before_the_last_assistant_message() {
+        let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+        let (extractor, store) = test_extractor(provider, 1, Duration::from_secs(1));
+        let messages = vec![
+            ExtractionMessage::caller(ExtractionRole::User, "Remember this the old staging host is gone."),
+            ExtractionMessage::caller(ExtractionRole::Assistant, "Noted."),
+            ExtractionMessage::caller(ExtractionRole::User, "Remember this the new staging host is quartz."),
+        ];
+
+        let counts = extractor
+            .extract_explicit(
+                &messages,
+                new_turn_start(&messages),
+                &namespace(),
+                NamespaceGenerations::default(),
+                None,
+                ExtractionPolicy::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(counts.stored, 1);
+        let entries = store.export_all().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, messages[2].content);
+    }
+
+    /// F3.3: turn 1 was read-only (no extraction ran); turn 2 is writable
+    /// and carries turn 1 as history. Neither path stores or sends it.
+    #[tokio::test]
+    async fn read_only_turn_trigger_is_not_extracted_on_the_next_writable_turn() {
+        let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+        let (extractor, store) = test_extractor(provider.clone(), 1, Duration::from_secs(1));
+        let read_only_turn = "Remember this the production database password rotates monthly.";
+        let messages = vec![
+            ExtractionMessage::caller(ExtractionRole::User, read_only_turn),
+            ExtractionMessage::caller(ExtractionRole::Assistant, "Understood."),
+            ExtractionMessage::caller(ExtractionRole::User, "What should we build next?"),
+        ];
+
+        let counts = extractor
+            .extract_explicit(
+                &messages,
+                new_turn_start(&messages),
+                &namespace(),
+                NamespaceGenerations::default(),
+                None,
+                ExtractionPolicy::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts, ExtractionCounts::default());
+
+        assert_eq!(
+            extractor.try_enqueue(job_for(&messages, "Build the exporter.", namespace())),
+            EnqueueOutcome::Queued
+        );
+        extractor.wait_for_idle().await;
+        assert_eq!(store.stats().unwrap().total_count, 0);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]
+            .iter()
+            .all(|message| !message.content.contains("password rotates")));
+        let context = format!("{EXTRACTION_CONTEXT_PREFIX}\nUnderstood.");
+        assert_eq!(
+            requests[0]
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                context.as_str(),
+                "What should we build next?",
+                "Build the exporter.",
+            ]
+        );
+    }
+
+    /// F3.6: a lifecycle change after the request captured its generation
+    /// makes explicit and automatic writes stale.
+    #[tokio::test]
+    async fn stale_generation_skips_explicit_and_automatic_writes() {
+        let provider = Arc::new(MockProvider::new(MockResponse::Candidates(vec![
+            StructuredMemoryCandidate {
+                content: "The team ships releases on Tuesdays".to_owned(),
+                memory_type: MemoryType::Fact,
+            },
+        ])));
+        let (extractor, store) = test_extractor(provider, 1, Duration::from_secs(1));
+        let captured = NamespaceGenerations {
+            user: store.namespace_generation("user::test").unwrap(),
+            context: Some(store.namespace_generation("user::test::project::abc").unwrap()),
+        };
+        let doomed = store
+            .store_entry(
+                NewMemoryEntry {
+                    namespace: "user::test::project::abc".to_owned(),
+                    content: "The team ships releases on Tuesdays".to_owned(),
+                    memory_type: MemoryType::Fact,
+                    source_request_id: None,
+                },
+                None,
+            )
+            .unwrap();
+        // The admin deletes it while the request is in flight.
+        assert!(store.delete_entry(doomed.id).unwrap());
+
+        let messages = vec![ExtractionMessage::caller(
+            ExtractionRole::User,
+            "Remember this the team ships releases on Tuesdays.",
+        )];
+        let counts = extractor
+            .extract_explicit(
+                &messages,
+                0,
+                &namespace(),
+                captured,
+                None,
+                ExtractionPolicy::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.stale_skipped, 1);
+        assert_eq!(counts.stored, 0);
+
+        let mut job = job_for(&messages, "Noted.", namespace());
+        job.generations = captured;
+        assert_eq!(extractor.try_enqueue(job), EnqueueOutcome::Queued);
+        extractor.wait_for_idle().await;
+        assert_eq!(job_count(&extractor, "stale"), 1);
+        assert_eq!(store.stats().unwrap().total_count, 0);
+
+        // A user-scope write still checks the user generation, which did
+        // not move.
+        let preference = vec![ExtractionMessage::caller(
+            ExtractionRole::User,
+            "I prefer short commit messages always.",
+        )];
+        let counts = extractor
+            .extract_explicit(
+                &preference,
+                0,
+                &namespace(),
+                captured,
+                None,
+                ExtractionPolicy::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.stored, 1);
+    }
+
+    #[tokio::test]
+    async fn queue_rejects_duplicates_caller_overflow_and_a_full_queue() {
+        let provider = Arc::new(MockProvider::new(MockResponse::Block));
+        let (extractor, _) = test_extractor(provider.clone(), 1, Duration::from_secs(5));
+        extractor.configure_queue(5, 1);
+        let caller = |name: &str| ResolvedNamespace {
+            user_scope: format!("user::{name}"),
+            context_scope: None,
+        };
+        let job = |name: &str, question: &str| {
+            job_for(
+                &[ExtractionMessage::caller(ExtractionRole::User, question)],
+                "answer",
+                caller(name),
+            )
+        };
+
+        assert_eq!(extractor.try_enqueue(job("a", "running")), EnqueueOutcome::Queued);
+        tokio::time::timeout(Duration::from_millis(500), provider.entered.notified())
+            .await
+            .unwrap();
+        // Same namespace, new messages and response: queued or running.
+        assert_eq!(extractor.try_enqueue(job("a", "running")), EnqueueOutcome::Duplicate);
+        for index in 0..MAX_QUEUED_JOBS_PER_NAMESPACE {
+            assert_eq!(
+                extractor.try_enqueue(job("a", &format!("queued {index}"))),
+                EnqueueOutcome::Queued
+            );
+        }
+        assert_eq!(extractor.try_enqueue(job("a", "one more")), EnqueueOutcome::NamespaceLimit);
+        assert_eq!(extractor.try_enqueue(job("a", "queued 0")), EnqueueOutcome::Duplicate);
+        // A different namespace with the same text is not a duplicate.
+        assert_eq!(extractor.try_enqueue(job("b", "queued 0")), EnqueueOutcome::Queued);
+        assert_eq!(queue_depth(&extractor), 5);
+        assert_eq!(extractor.try_enqueue(job("c", "no room")), EnqueueOutcome::Full);
+        assert_eq!(queue_depth(&extractor), 5);
+
+        release_until_idle(&extractor, &provider).await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 6);
+        assert_eq!(job_count(&extractor, "queued"), 6);
+        assert_eq!(job_count(&extractor, "duplicate"), 2);
+        assert_eq!(job_count(&extractor, "namespace_limit"), 1);
+        assert_eq!(job_count(&extractor, "queue_full"), 1);
+        assert_eq!(job_count(&extractor, "completed"), 6);
+        assert_eq!(queue_depth(&extractor), 0);
+        // Finished jobs release their dedupe key.
+        assert_eq!(extractor.try_enqueue(job("a", "running")), EnqueueOutcome::Queued);
+        release_until_idle(&extractor, &provider).await;
+    }
+
+    /// F3.2/F6.4: the provider payload is the same size for 2 and 200
+    /// history messages (both numbers are printed for the FEAT findings).
+    #[tokio::test]
+    async fn provider_payload_size_does_not_grow_with_history() {
+        fn conversation(history: usize) -> Vec<ExtractionMessage> {
+            let mut messages = (0..history - 1)
+                .map(|index| {
+                    let role = if index % 2 == 0 {
+                        ExtractionRole::User
+                    } else {
+                        ExtractionRole::Assistant
+                    };
+                    ExtractionMessage::caller(
+                        role,
+                        format!("History message {index} about the reporting pipeline and its batch windows."),
+                    )
+                })
+                .collect::<Vec<_>>();
+            messages.push(ExtractionMessage::caller(
+                ExtractionRole::Assistant,
+                "Which database should the cache layer use?",
+            ));
+            messages.push(ExtractionMessage::caller(
+                ExtractionRole::User,
+                "Use SQLite for the cache layer.",
+            ));
+            messages
+        }
+
+        let mut sizes = Vec::new();
+        for history in [2, 200] {
+            let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+            let (extractor, _) = test_extractor(provider.clone(), 1, Duration::from_secs(1));
+            let messages = conversation(history);
+            let full_body = crate::memory::GatewayExtractionAdapter::build_request_body(
+                "extractor-model",
+                &messages,
+            )
+            .to_string()
+            .len();
+            assert_eq!(
+                extractor.try_enqueue(job_for(&messages, "Done: the cache uses SQLite.", namespace())),
+                EnqueueOutcome::Queued
+            );
+            extractor.wait_for_idle().await;
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1);
+            let sent = crate::memory::GatewayExtractionAdapter::build_request_body(
+                "extractor-model",
+                &requests[0],
+            )
+            .to_string()
+            .len();
+            println!(
+                "history messages: {history}; extraction payload bytes: {sent}; full-conversation payload bytes: {full_body}"
+            );
+            sizes.push(sent);
+        }
+        assert_eq!(sizes[0], sizes[1]);
+    }
+
+    /// F14.1: extraction writes run on the blocking pool, so a held store
+    /// lock does not stall other tasks on the runtime thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn extraction_waits_for_a_held_store_lock_without_blocking_the_runtime() {
+        let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+        let (extractor, store) = test_extractor(provider, 1, Duration::from_secs(1));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = store.clone();
+        let lock_thread = std::thread::spawn(move || {
+            let _guard = holder.connection().unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        locked_rx.recv().unwrap();
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker_ticks = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ticker_ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let messages = vec![ExtractionMessage::caller(
+            ExtractionRole::User,
+            "Remember this the nightly build runs at midnight.",
+        )];
+        let counts = extractor
+            .extract_explicit(
+                &messages,
+                0,
+                &namespace(),
+                NamespaceGenerations::default(),
+                None,
+                ExtractionPolicy::default(),
+            )
+            .await
+            .unwrap();
+        ticker.abort();
+        lock_thread.join().unwrap();
+
+        assert_eq!(counts.stored, 1);
+        assert!(
+            ticks.load(Ordering::SeqCst) >= 10,
+            "the runtime thread was blocked while the store lock was held"
+        );
+    }
 
 #[test]
 fn looks_like_image_or_binary_detects_image_patterns() {
@@ -1397,10 +2284,6 @@ fn looks_like_image_or_binary_detects_image_patterns() {
 async fn provider_timeout_is_retunable_after_construction() {
     let blocked = Arc::new(MockProvider::new(MockResponse::Block));
     let (extractor, _) = test_extractor(blocked, 1, Duration::from_secs(60));
-    let messages = vec![
-        ExtractionMessage::caller(ExtractionRole::User, "question"),
-        ExtractionMessage::caller(ExtractionRole::Assistant, "answer"),
-    ];
 
     assert_eq!(
         extractor.set_provider_timeout(Duration::from_millis(20)),
@@ -1412,13 +2295,130 @@ async fn provider_timeout_is_retunable_after_construction() {
         "zero timeout must be rejected without changing the current value"
     );
     assert_eq!(
-        await_spawned(extractor.spawn_after_delivery(async_request(messages))).await,
-        AsyncExtractionOutcome::TimedOut
+        extractor.try_enqueue(async_request("question")),
+        EnqueueOutcome::Queued
     );
+    extractor.wait_for_idle().await;
+    assert_eq!(job_count(&extractor, "timed_out"), 1);
     assert_eq!(
+
         extractor.set_provider_timeout(Duration::from_secs(60)),
         Duration::from_millis(20)
     );
+}
+
+#[test]
+fn image_candidate_warning_logs_metadata_only() {
+    let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+    let (extractor, store) = test_extractor(provider, 1, Duration::from_secs(1));
+    let candidates = vec![StructuredMemoryCandidate {
+        content: "data:image/png;base64,zebracanaryPAYLOAD with several more words".to_owned(),
+        memory_type: MemoryType::Fact,
+    }];
+    let output = captured_warnings();
+    let capture = LogCapture(output.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || capture.clone())
+        .finish();
+    let counts = tracing::subscriber::with_default(subscriber, || {
+        run(extractor.persist_compression_candidates(
+            candidates,
+            &namespace(),
+            NamespaceGenerations::default(),
+            None,
+            ExtractionPolicy::default(),
+        ))
+    })
+    .unwrap();
+
+    assert_eq!(counts.rejected, 1);
+    assert_eq!(store.namespace_count("user::test::project::abc").unwrap(), 0);
+    let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("reason=\"image_or_binary\""), "{text}");
+    assert!(!text.contains("zebracanary"), "{text}");
+    assert!(!text.contains("data:image"), "{text}");
+}
+
+struct FailingPiiProvider;
+
+#[async_trait]
+impl crate::guardrail::provider::GuardrailProvider for FailingPiiProvider {
+    async fn analyze(
+        &self,
+        _content: &str,
+    ) -> Result<Vec<crate::guardrail::provider::Finding>, crate::guardrail::provider::GuardrailProviderError>
+    {
+        Err(crate::guardrail::provider::GuardrailProviderError::UpstreamStatus {
+            status: 500,
+            message: "pii backend down".to_owned(),
+        })
+    }
+
+    fn provider_type(&self) -> &'static str {
+        "mock_pii"
+    }
+}
+
+#[tokio::test]
+async fn fail_closed_inspection_failure_stops_the_batch_without_writing() {
+    let store = Arc::new(MemoryStore::new(Path::new(":memory:")).unwrap());
+    let metrics = Arc::new(MemoryMetrics::new());
+    let scanner = Arc::new(
+        SensitiveContentScanner::new(
+            &[],
+            Some(crate::memory::sensitive::ResolvedPiiProvider {
+                name: "memory-pii".to_owned(),
+                provider_type: "mock_pii",
+                provider: Arc::new(FailingPiiProvider),
+                timeout: Duration::from_secs(1),
+                failure_policy: crate::memory::config::PiiProviderFailureMode::FailClosed,
+                selection: crate::memory::sensitive::PiiProviderSelection::Explicit,
+            }),
+        )
+        .unwrap()
+        .with_metrics(metrics.clone()),
+    );
+    let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+    let extractor = MemoryExtractor::with_metrics(
+        store.clone(),
+        scanner,
+        provider,
+        1,
+        Duration::from_secs(1),
+        metrics.clone(),
+    )
+    .unwrap();
+    let messages = vec![
+        ExtractionMessage::caller(
+            ExtractionRole::User,
+            "Remember this the release train leaves Monday.",
+        ),
+        ExtractionMessage::caller(
+            ExtractionRole::User,
+            "Remember this the staging freeze starts Friday.",
+        ),
+    ];
+
+    let counts = extractor
+        .extract_explicit(
+            &messages,
+            0,
+            &namespace(),
+            NamespaceGenerations::default(),
+            None,
+            ExtractionPolicy::default(),
+        )
+        .await
+        .expect("an inspection failure is not an extraction error");
+
+    assert_eq!(counts.inspection_failures, 1);
+    assert_eq!(counts.stored, 0);
+    assert_eq!(store.namespace_count("user::test::project::abc").unwrap(), 0);
+    assert!(metrics
+        .gather()
+        .contains("obey_memory_pii_inspection_failures_total{policy=\"fail_closed\"} 1\n"));
 }
 }
 

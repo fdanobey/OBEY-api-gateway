@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 
+use super::config::PiiProviderFailureMode;
 use super::consolidation::ConsolidationCounts;
 
 const RETRIEVALS_METRIC: &str = "obey_memory_retrievals_total";
@@ -19,6 +20,12 @@ const CONSOLIDATION_KEPT_METRIC: &str = "obey_memory_consolidation_kept_total";
 const CONSOLIDATION_SKIPPED_METRIC: &str = "obey_memory_consolidation_skipped_batches_total";
 const CONSOLIDATION_PROVIDER_ERRORS_METRIC: &str =
     "obey_memory_consolidation_provider_errors_total";
+const PII_INSPECTION_FAILURES_METRIC: &str = "obey_memory_pii_inspection_failures_total";
+const REQUESTS_SKIPPED_METRIC: &str = "obey_memory_requests_skipped_total";
+const EXTRACTION_JOBS_METRIC: &str = "obey_memory_extraction_jobs_total";
+const EXTRACTION_QUEUE_DEPTH_METRIC: &str = "obey_memory_extraction_queue_depth";
+const PII_FAILURE_POLICIES: [PiiProviderFailureMode; 2] =
+    [PiiProviderFailureMode::FailClosed, PiiProviderFailureMode::FailOpen];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NamespaceType {
@@ -64,6 +71,61 @@ impl StoreMethod {
     }
 }
 
+/// Automatic extraction job outcomes, the `outcome` label of
+/// `obey_memory_extraction_jobs_total`: enqueue results (`queued`,
+/// `duplicate`, `namespace_limit`, `queue_full`) and terminal states of
+/// dequeued jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtractionJobOutcome {
+    Queued,
+    Duplicate,
+    NamespaceLimit,
+    QueueFull,
+    Completed,
+    ProviderFailed,
+    TimedOut,
+    Stale,
+}
+
+impl ExtractionJobOutcome {
+    const ALL: [Self; 8] = [
+        Self::Queued,
+        Self::Duplicate,
+        Self::NamespaceLimit,
+        Self::QueueFull,
+        Self::Completed,
+        Self::ProviderFailed,
+        Self::TimedOut,
+        Self::Stale,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Duplicate => "duplicate",
+            Self::NamespaceLimit => "namespace_limit",
+            Self::QueueFull => "queue_full",
+            Self::Completed => "completed",
+            Self::ProviderFailed => "provider_failed",
+            Self::TimedOut => "timed_out",
+            Self::Stale => "stale",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Queued => 0,
+            Self::Duplicate => 1,
+            Self::NamespaceLimit => 2,
+            Self::QueueFull => 3,
+            Self::Completed => 4,
+            Self::ProviderFailed => 5,
+            Self::TimedOut => 6,
+            Self::Stale => 7,
+        }
+    }
+}
+
 /// Counters and completion timestamp for the most recent consolidation pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsolidationLastPass {
@@ -84,6 +146,14 @@ pub struct MemoryMetrics {
     consolidation_kept: AtomicU64,
     consolidation_skipped_batches: AtomicU64,
     consolidation_provider_errors: AtomicU64,
+    /// PII provider failures, indexed fail_closed / fail_open.
+    pii_inspection_failures: [AtomicU64; 2],
+    /// Requests that got no memory because the caller has no namespace.
+    requests_skipped_no_trusted_identity: AtomicU64,
+    /// Automatic extraction jobs by [`ExtractionJobOutcome`].
+    extraction_jobs: [AtomicU64; 8],
+    /// Automatic extraction jobs waiting for a worker (gauge).
+    extraction_queue_depth: AtomicU64,
     last_consolidation_pass: Mutex<Option<ConsolidationLastPass>>,
 }
 
@@ -110,6 +180,27 @@ impl MemoryMetrics {
 
     pub(crate) fn record_decay_evictions(&self, count: u64) {
         saturating_add(&self.decay_evictions, count);
+    }
+
+    /// One PII provider call that failed or timed out during a memory write.
+    pub(crate) fn record_pii_inspection_failure(&self, policy: PiiProviderFailureMode) {
+        saturating_add(&self.pii_inspection_failures[pii_policy_index(policy)], 1);
+    }
+
+    /// One request without a virtual key while `anonymous_access` is `disabled`.
+    pub(crate) fn record_request_skipped_no_trusted_identity(&self) {
+        saturating_add(&self.requests_skipped_no_trusted_identity, 1);
+    }
+
+    /// One automatic extraction enqueue result or finished job.
+    pub(crate) fn record_extraction_job(&self, outcome: ExtractionJobOutcome) {
+        saturating_add(&self.extraction_jobs[outcome.index()], 1);
+    }
+
+    /// Current number of queued automatic extraction jobs.
+    pub(crate) fn set_extraction_queue_depth(&self, depth: usize) {
+        self.extraction_queue_depth
+            .store(u64::try_from(depth).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     /// Merge one consolidation pass into the counters and last-pass summary.
@@ -253,6 +344,63 @@ impl MemoryMetrics {
             CONSOLIDATION_PROVIDER_ERRORS_METRIC,
             load(&self.consolidation_provider_errors),
         );
+
+        output.push_str(
+            "# HELP obey_memory_pii_inspection_failures_total Memory-write PII provider failures by failure policy\n",
+        );
+        output.push_str("# TYPE obey_memory_pii_inspection_failures_total counter\n");
+        for policy in PII_FAILURE_POLICIES {
+            write_labeled_counter(
+                output,
+                PII_INSPECTION_FAILURES_METRIC,
+                "policy",
+                policy.label(),
+                load(&self.pii_inspection_failures[pii_policy_index(policy)]),
+            );
+        }
+
+        output.push_str(
+            "# HELP obey_memory_requests_skipped_total Requests that received no memory processing, by reason\n",
+        );
+        output.push_str("# TYPE obey_memory_requests_skipped_total counter\n");
+        write_labeled_counter(
+            output,
+            REQUESTS_SKIPPED_METRIC,
+            "reason",
+            "no_trusted_identity",
+            load(&self.requests_skipped_no_trusted_identity),
+        );
+
+        output.push_str(
+            "# HELP obey_memory_extraction_jobs_total Automatic memory extraction jobs by outcome\n",
+        );
+        output.push_str("# TYPE obey_memory_extraction_jobs_total counter\n");
+        for outcome in ExtractionJobOutcome::ALL {
+            write_labeled_counter(
+                output,
+                EXTRACTION_JOBS_METRIC,
+                "outcome",
+                outcome.label(),
+                load(&self.extraction_jobs[outcome.index()]),
+            );
+        }
+
+        output.push_str(
+            "# HELP obey_memory_extraction_queue_depth Automatic memory extraction jobs waiting for a worker\n",
+        );
+        output.push_str("# TYPE obey_memory_extraction_queue_depth gauge\n");
+        write_counter(
+            output,
+            EXTRACTION_QUEUE_DEPTH_METRIC,
+            load(&self.extraction_queue_depth),
+        );
+    }
+}
+
+fn pii_policy_index(policy: PiiProviderFailureMode) -> usize {
+    match policy {
+        PiiProviderFailureMode::FailClosed => 0,
+        PiiProviderFailureMode::FailOpen => 1,
     }
 }
 
@@ -343,6 +491,41 @@ mod tests {
     assert!(output.contains("obey_memory_project_detections_total{context_type=\"agent\"} 1\n"));
     assert!(output.contains("obey_memory_project_detections_total{context_type=\"user\"} 1\n"));
     assert!(output.contains("obey_memory_decay_evictions_total 5\n"));
+    assert!(output
+        .contains("obey_memory_pii_inspection_failures_total{policy=\"fail_closed\"} 0\n"));
+    assert!(output.contains("obey_memory_pii_inspection_failures_total{policy=\"fail_open\"} 0\n"));
+    assert!(output
+        .contains("obey_memory_requests_skipped_total{reason=\"no_trusted_identity\"} 0\n"));
+    metrics.record_request_skipped_no_trusted_identity();
+    assert!(metrics
+        .gather()
+        .contains("obey_memory_requests_skipped_total{reason=\"no_trusted_identity\"} 1\n"));
+    for label in [
+        "queued",
+        "duplicate",
+        "namespace_limit",
+        "queue_full",
+        "completed",
+        "provider_failed",
+        "timed_out",
+        "stale",
+    ] {
+        assert!(
+            output.contains(&format!(
+                "obey_memory_extraction_jobs_total{{outcome=\"{label}\"}} 0\n"
+            )),
+            "{label}"
+        );
+    }
+    assert!(output.contains("# TYPE obey_memory_extraction_queue_depth gauge\n"));
+    assert!(output.contains("obey_memory_extraction_queue_depth 0\n"));
+    metrics.record_extraction_job(ExtractionJobOutcome::QueueFull);
+    metrics.record_extraction_job(ExtractionJobOutcome::QueueFull);
+    metrics.set_extraction_queue_depth(3);
+    let updated = metrics.gather();
+    assert!(updated.contains("obey_memory_extraction_jobs_total{outcome=\"queue_full\"} 2\n"));
+    assert!(updated.contains("obey_memory_extraction_queue_depth 3\n"));
+    assert_eq!(output.matches("outcome=").count(), 8);
     assert_eq!(output.matches("namespace_type=").count(), 3);
     assert_eq!(output.matches("extraction_method=").count(), 3);
     assert_eq!(output.matches("context_type=").count(), 3);
@@ -357,6 +540,7 @@ fn consolidation_passes_accumulate_counters_and_last_pass_summary() {
         kept: 5,
         skipped_batches: 1,
         provider_errors: 0,
+        stale_decisions: 0,
     });
     metrics.record_consolidation_pass(ConsolidationCounts {
         merged: 1,
@@ -364,6 +548,7 @@ fn consolidation_passes_accumulate_counters_and_last_pass_summary() {
         kept: 7,
         skipped_batches: 0,
         provider_errors: 4,
+        stale_decisions: 0,
     });
 
     let output = metrics.gather();
@@ -382,6 +567,7 @@ fn consolidation_passes_accumulate_counters_and_last_pass_summary() {
             kept: 7,
             skipped_batches: 0,
             provider_errors: 4,
+            stale_decisions: 0,
         }
     );
     assert!(last.completed_at <= Utc::now());

@@ -1,18 +1,16 @@
-//! Routes memory consolidation batches through the gateway router so they
-//! behave like normal requests: model-group routing or a pinned
-//! `provider:model`, failover, rate limits, circuit breakers, the attempt
-//! ledger, request log rows and an in-flight dashboard entry.
-//!
-//! Auto-extract requests keep using the direct [`GatewayExtractionAdapter`].
+//! Routes memory consolidation batches and automatic extraction requests
+//! through the gateway router so they behave like normal requests:
+//! model-group routing or a pinned `provider:model`, provider
+//! authentication (static keys, OAuth, Copilot/Codex, Bedrock, Azure),
+//! failover, rate limits, circuit breakers, the attempt ledger, request log
+//! rows and an in-flight dashboard entry.
 
 use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
-use tokio::sync::RwLock;
 
 use super::AppState;
 use crate::active_requests::{ActiveRequestRegistry, RequestOrigin};
-use crate::config::Config;
 use crate::logger::RequestLogger;
 use crate::memory::{
     ConsolidationRoute, GatewayExtractionAdapter, MemoryExtractionProvider,
@@ -55,19 +53,17 @@ pub struct InternalDispatchFailure {
     pub trace_id: Option<String>,
 }
 
-/// Memory extraction provider that sends consolidation batches through the
-/// router and delegates every other request to the direct adapter.
+/// Memory extraction provider that sends every consolidation batch and
+/// automatic extraction request through the router. The dispatch runs in
+/// the router's internal-request scope, so it gets no memory retrieval,
+/// injection, compression heuristic or extraction of its own.
 pub struct RoutedMemoryAdapter {
-    direct: GatewayExtractionAdapter,
     dispatch: Arc<OnceLock<InternalDispatchContext>>,
 }
 
 impl RoutedMemoryAdapter {
-    pub fn new(config: Arc<RwLock<Config>>, dispatch: Arc<OnceLock<InternalDispatchContext>>) -> Self {
-        Self {
-            direct: GatewayExtractionAdapter::new(config),
-            dispatch,
-        }
+    pub fn new(dispatch: Arc<OnceLock<InternalDispatchContext>>) -> Self {
+        Self { dispatch }
     }
 }
 
@@ -77,9 +73,12 @@ impl MemoryExtractionProvider for RoutedMemoryAdapter {
         &self,
         request: MemoryExtractionProviderRequest,
     ) -> Result<Vec<StructuredMemoryCandidate>, MemoryExtractionProviderError> {
-        if !GatewayExtractionAdapter::is_consolidation_request(&request.messages) {
-            return self.direct.extract(request).await;
-        }
+        let consolidation = GatewayExtractionAdapter::is_consolidation_request(&request.messages);
+        let (origin, kind) = if consolidation {
+            (RequestOrigin::MemoryConsolidation, "consolidation")
+        } else {
+            (RequestOrigin::MemoryExtraction, "extraction")
+        };
         let Some(context) = self.dispatch.get() else {
             return Err(MemoryExtractionProviderError::new("gateway dispatch unavailable")
                 .with_error_class("gateway_unavailable"));
@@ -88,7 +87,7 @@ impl MemoryExtractionProvider for RoutedMemoryAdapter {
         // upstream on its own (ADR 0001).
         let body = GatewayExtractionAdapter::build_request_body(&request.model, &request.messages);
         let chat_request = serde_json::from_value::<OpenAIRequest>(body).map_err(|_| {
-            MemoryExtractionProviderError::new("failed to build consolidation request")
+            MemoryExtractionProviderError::new(format!("failed to build {kind} request"))
                 .with_error_class("other")
         })?;
         let route = if request.provider.is_empty() {
@@ -99,17 +98,10 @@ impl MemoryExtractionProvider for RoutedMemoryAdapter {
                 model: request.model,
             }
         };
-        match super::handlers::dispatch_internal_chat(
-            context,
-            chat_request,
-            route,
-            RequestOrigin::MemoryConsolidation,
-        )
-        .await
-        {
+        match super::handlers::dispatch_internal_chat(context, chat_request, route, origin).await {
             Ok(response) => GatewayExtractionAdapter::parse_provider_payload(
                 &serde_json::to_value(&response).unwrap_or_default(),
-                true,
+                consolidation,
             ),
             Err(failure) => {
                 let error = MemoryExtractionProviderError::new(failure.message)
@@ -130,11 +122,12 @@ impl MemoryExtractionProvider for RoutedMemoryAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::gateway::GatewayServer;
     use crate::logger::LogEntry;
     use crate::memory::{
-        ConsolidationJobState, ExtractionMessage, ExtractionRole, MemoryConfig, MemorySystem,
-        MemoryType, NewMemoryEntry, MEMORY_EXTRACTION_INTERNAL_TAG,
+        AnonymousMemoryAccess, ConsolidationJobState, ExtractionMessage, ExtractionRole,
+        MemoryConfig, MemorySystem, MemoryType, NewMemoryEntry, MEMORY_EXTRACTION_INTERNAL_TAG,
     };
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -142,7 +135,7 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
     use uuid::Uuid;
-    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const OUTCOME_PATH: &str = "/v1/chat/completions";
@@ -165,6 +158,16 @@ mod tests {
         backup: &MockServer,
         primary_rate_limit: u32,
         target: Target,
+    ) -> Harness {
+        harness_with(primary, backup, primary_rate_limit, target, |_| {}).await
+    }
+
+    async fn harness_with(
+        primary: &MockServer,
+        backup: &MockServer,
+        primary_rate_limit: u32,
+        target: Target,
+        customize: impl FnOnce(&mut MemoryConfig),
     ) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let mut config: Config = serde_json::from_value(json!({
@@ -207,6 +210,7 @@ mod tests {
                 memory.consolidation_model = model.to_owned();
             }
         }
+        customize(&mut memory);
         config.memory = Some(memory);
         let server = GatewayServer::new(config, None).await.unwrap();
         let memory = server
@@ -251,6 +255,12 @@ mod tests {
                 .collect(),
         )
         .to_string();
+        content_sse(&decisions)
+    }
+
+    /// Upstream SSE whose assembled assistant content is `content`.
+    fn content_sse(content: &str) -> String {
+        let decisions = content;
         let chunks = [
             json!({
                 "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m",
@@ -576,40 +586,34 @@ mod tests {
         );
     }
 
+    /// F6.1/F6.2: extraction goes through the router: model-group failover
+    /// (primary 500 -> backup), one rate token per upstream request, attempt
+    /// and outcome rows with `client_protocol = memory_extraction`.
     #[tokio::test]
-    async fn auto_extract_requests_bypass_the_router() {
+    async fn auto_extract_requests_route_through_the_router() {
         let primary = MockServer::start().await;
         let backup = MockServer::start().await;
-        let h = harness(&primary, &backup, 0, Target::Group).await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .and(body_partial_json(json!({ "stream": false })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id": "chatcmpl-1",
-                "object": "chat.completion",
-                "created": 1,
-                "model": "m1",
-                "choices": [{
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": "[{\"content\":\"uses snake_case\",\"memory_type\":\"preference\"}]"
-                    },
-                    "finish_reason": "stop"
-                }]
-            })))
+        let h = harness(&primary, &backup, 6, Target::Group).await;
+        mount_failure(&primary).await;
+        streamed_chat()
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                content_sse("[{\"content\":\"uses snake_case\",\"memory_type\":\"preference\"}]"),
+                "text/event-stream",
+            ))
             .expect(1)
-            .mount(&primary)
+            .mount(&backup)
             .await;
-        let adapter = RoutedMemoryAdapter::new(
-            h.server.state.config.clone(),
-            Arc::new(OnceLock::from(InternalDispatchContext::from_state(&h.server.state))),
-        );
+        let adapter = RoutedMemoryAdapter::new(Arc::new(OnceLock::from(
+            InternalDispatchContext::from_state(&h.server.state),
+        )));
+        let limiter = h.server.state.router.get_rate_limiter("primary").await;
+        let before = limiter.get_tokens().await;
 
+        // Empty provider = route the model group (primary 500 -> backup).
         let candidates = adapter
             .extract(MemoryExtractionProviderRequest {
-                provider: "primary".to_owned(),
-                model: "m1".to_owned(),
+                provider: String::new(),
+                model: GROUP.to_owned(),
                 messages: vec![ExtractionMessage::caller(
                     ExtractionRole::User,
                     "I always use snake_case",
@@ -618,14 +622,150 @@ mod tests {
                 bypass_memory: true,
             })
             .await
-            .expect("direct extraction succeeds");
+            .expect("routed extraction succeeds");
+        let after = limiter.get_tokens().await;
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].content, "uses snake_case");
         assert!(h.server.state.active_requests.snapshot().is_empty());
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let rows: Vec<LogEntry> =
-            serde_json::from_value(get_json(&h.server, "/dashboard/logs").await).unwrap();
-        assert!(rows.is_empty(), "{rows:?}");
+        // ADR 0002: exactly one token per real upstream request.
+        let upstream = chat_requests(&primary).await;
+        assert_eq!(upstream, 1);
+        assert!(
+            ((before - after) - upstream as f64).abs() < 0.5,
+            "tokens before {before}, after {after}, upstream {upstream}"
+        );
+        let rows = poll_logs(&h.server, |rows| {
+            !outcome_rows(rows).is_empty() && rows.iter().any(|row| row.path == ATTEMPT_PATH)
+        })
+        .await;
+        let attempt = rows
+            .iter()
+            .find(|row| row.path == ATTEMPT_PATH && row.provider == "primary")
+            .unwrap_or_else(|| panic!("primary attempt row missing: {rows:?}"));
+        assert_eq!(attempt.error_class.as_deref(), Some("upstream_http_500"));
+        let outcomes = outcome_rows(&rows);
+        assert_eq!(outcomes.len(), 1, "{rows:?}");
+        assert_eq!(outcomes[0].status_code, 200);
+        assert_eq!(outcomes[0].provider, "backup");
+        assert_eq!(outcomes[0].trace_id, attempt.trace_id);
+        assert_eq!(
+            outcomes[0].client_protocol.as_deref(),
+            Some("memory_extraction")
+        );
+        // Body logging is on, but the conversation sent for extraction is
+        // not copied into logs.db.
+        let stored = h
+            .server
+            .state
+            .logger
+            .query(crate::logger::LogFilter {
+                trace_id: Some(outcomes[0].trace_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(stored.iter().all(|row| row.request_body.is_none()), "{stored:?}");
+    }
+
+    async fn extraction_calls(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| {
+                String::from_utf8_lossy(&request.body).contains("memory extraction assistant")
+            })
+            .count()
+    }
+
+    fn job_metric(memory: &MemorySystem, outcome: &str) -> u64 {
+        let text = memory.metrics.gather();
+        let prefix = format!("obey_memory_extraction_jobs_total{{outcome=\"{outcome}\"}} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("no {outcome} counter in {text}"))
+    }
+
+    /// F6.5: a client turn queues one extraction job; the internal
+    /// extraction dispatch it makes runs in the internal scope and queues
+    /// none of its own.
+    #[tokio::test]
+    async fn internal_extraction_dispatch_enqueues_no_extraction_job() {
+        let primary = MockServer::start().await;
+        let backup = MockServer::start().await;
+        let h = harness_with(&primary, &backup, 0, Target::Group, |memory| {
+            memory.auto_extract_enabled = true;
+            memory.auto_extract_model_group = GROUP.to_owned();
+            memory.auto_extract_min_turns = 1;
+            memory.anonymous_access = AnonymousMemoryAccess::Shared;
+        })
+        .await;
+        streamed_chat()
+            .and(body_string_contains("memory extraction assistant"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                content_sse(
+                    "[{\"content\":\"The deploy target is fly.io eu-west\",\"memory_type\":\"fact\"}]",
+                ),
+                "text/event-stream",
+            ))
+            .with_priority(1)
+            .mount(&primary)
+            .await;
+        streamed_chat()
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(content_sse("Noted."), "text/event-stream"),
+            )
+            .mount(&primary)
+            .await;
+
+        let response = h
+            .server
+            .build_router()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": GROUP,
+                            "messages": [{
+                                "role": "user",
+                                "content": "We deploy every service to fly.io in eu-west."
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while job_metric(&h.memory, "completed") == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "extraction never completed");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(job_metric(&h.memory, "queued"), 1);
+        assert_eq!(job_metric(&h.memory, "completed"), 1);
+        assert_eq!(extraction_calls(&primary).await, 1);
+        assert_eq!(h.memory.store.namespace_count("user::default").unwrap(), 1);
+        let rows = poll_logs(&h.server, |rows| outcome_rows(rows).len() >= 2).await;
+        let protocols = outcome_rows(&rows)
+            .iter()
+            .map(|row| row.client_protocol.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(protocols.len(), 2, "{rows:?}");
+        assert_eq!(
+            protocols
+                .iter()
+                .filter(|protocol| protocol.as_deref() == Some("memory_extraction"))
+                .count(),
+            1,
+            "{protocols:?}"
+        );
     }
 }

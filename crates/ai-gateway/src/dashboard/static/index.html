@@ -86,6 +86,7 @@ tbody tr:hover{background:rgba(59,130,246,.06)}
 .badge-protocol-responses{background:rgba(59,130,246,.15);color:var(--primary)}
 .badge-protocol-chat{background:rgba(148,163,184,.15);color:var(--text-muted)}
 .badge-protocol-memory_consolidation{background:rgba(20,184,166,.15);color:#14b8a6}
+.badge-protocol-memory_extraction{background:rgba(20,184,166,.15);color:#14b8a6}
 
 /* Coding-tool badges (per-seat-coding-tool-spend-views Req 5.2) */
 .badge-tool{background:rgba(139,92,246,.15);color:#8b5cf6}
@@ -564,6 +565,7 @@ body.sec-banner-active{padding-top:3.2rem}
 <option value="responses">Responses</option>
 <option value="anthropic">Anthropic</option>
 <option value="memory_consolidation">Memory consolidation</option>
+<option value="memory_extraction">Memory extraction</option>
 </select>
 </div>
 <div class="fg">
@@ -807,7 +809,7 @@ smart_routing:'smart routing'
 };
 
 // Labels for gateway-internal request origins. Mirrors RequestOrigin::label().
-var ORIGIN_LABELS = { memory_consolidation: 'memory consolidation' };
+var ORIGIN_LABELS = { memory_consolidation: 'memory consolidation', memory_extraction: 'memory extraction' };
 
   // --- Render Functions ---
   function renderMetrics(m){
@@ -1595,7 +1597,7 @@ var cell=document.createElement('td');
 var value=String(protocol||'chat');
 var badge=document.createElement('span');
 badge.className='badge badge-protocol-'+value;
-badge.textContent=value==='anthropic'?'Anthropic':(value==='responses'?'Responses':(value==='memory_consolidation'?'Memory':'Chat'));
+badge.textContent=value==='anthropic'?'Anthropic':(value==='responses'?'Responses':((value==='memory_consolidation'||value==='memory_extraction')?'Memory':'Chat'));
 cell.appendChild(badge);
 row.appendChild(cell);
 }

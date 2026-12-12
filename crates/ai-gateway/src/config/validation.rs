@@ -523,6 +523,17 @@ expected: "a non-blank path to the virtual-key SQLite database".to_string(),
                 &mut errors,
             );
 
+            if let crate::memory::PiiProviderChoice::Invalid(message) =
+                crate::memory::select_pii_provider(memory, self.guardrails.as_ref())
+            {
+                errors.push(ValidationError::InvalidValue {
+                    field: "memory.pii_provider".to_string(),
+                    value: message,
+                    expected: "the name of a presidio, regex or custom_http provider in guardrails.providers"
+                        .to_string(),
+                });
+            }
+
             let consolidation_group = memory.consolidation_model_group.trim();
             if !consolidation_group.is_empty()
                 && !configured_model_group_names.contains(consolidation_group)
@@ -530,6 +541,15 @@ expected: "a non-blank path to the virtual-key SQLite database".to_string(),
                 errors.push(ValidationError::InvalidValue {
                     field: "memory.consolidation_model_group".to_string(),
                     value: memory.consolidation_model_group.clone(),
+                    expected: "the exact name of a configured model group".to_string(),
+                });
+            }
+
+            let extract_group = memory.auto_extract_model_group.trim();
+            if !extract_group.is_empty() && !configured_model_group_names.contains(extract_group) {
+                errors.push(ValidationError::InvalidValue {
+                    field: "memory.auto_extract_model_group".to_string(),
+                    value: memory.auto_extract_model_group.clone(),
                     expected: "the exact name of a configured model group".to_string(),
                 });
             }
@@ -3353,6 +3373,98 @@ fn valid_enabled_memory_config_is_accepted() {
     }
 
     #[test]
+    fn invalid_memory_custom_pattern_is_reported_by_index_without_the_pattern() {
+        let mut config = minimal_valid_config();
+        config.memory = Some(crate::memory::MemoryConfig {
+            custom_sensitive_patterns: vec!["OK-[0-9]+".to_string(), "(?<hunter2".to_string()],
+            ..Default::default()
+        });
+
+        let errors = config.validate().unwrap_err();
+        assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, value, .. }
+                if field == "memory.custom_sensitive_patterns[1]"
+                    && value == "is not a valid regular expression"
+        )), "{errors:?}");
+        assert!(!format!("{errors:?}").contains("hunter2"));
+    }
+
+    fn memory_guardrail_provider(
+        name: &str,
+        provider_type: crate::guardrail::config::GuardrailProviderType,
+    ) -> crate::guardrail::config::GuardrailProviderConfig {
+        crate::guardrail::config::GuardrailProviderConfig {
+            name: name.to_string(),
+            provider_type,
+            failure_policy: crate::guardrail::config::FailurePolicy::FailClose,
+            timeout_seconds: 5,
+            settings: crate::guardrail::config::ProviderSettings {
+                endpoint: Some("https://presidio.example.com/analyze".to_string()),
+                entities: vec!["EMAIL_ADDRESS".to_string()],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn pii_provider_errors(config: &Config) -> Vec<String> {
+        match config.validate() {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors
+                .into_iter()
+                .filter_map(|error| match error {
+                    ValidationError::InvalidValue { field, value, .. }
+                        if field == "memory.pii_provider" =>
+                    {
+                        Some(value)
+                    }
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn memory_pii_provider_reference_is_validated() {
+        use crate::guardrail::config::{GuardrailConfig, GuardrailProviderType};
+        let mut config = minimal_valid_config();
+        config.guardrails = Some(GuardrailConfig {
+            providers: vec![
+                memory_guardrail_provider("presidio-a", GuardrailProviderType::Presidio),
+                memory_guardrail_provider("presidio-b", GuardrailProviderType::Presidio),
+                memory_guardrail_provider("moderation", GuardrailProviderType::OpenaiModeration),
+            ],
+            ..Default::default()
+        });
+
+        config.memory = Some(crate::memory::MemoryConfig {
+            pii_provider: Some("missing".to_string()),
+            ..Default::default()
+        });
+        let errors = pii_provider_errors(&config);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("missing"));
+
+        config.memory = Some(crate::memory::MemoryConfig {
+            pii_provider: Some("moderation".to_string()),
+            ..Default::default()
+        });
+        let errors = pii_provider_errors(&config);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("openai_moderation"));
+
+        // Two presidio providers and no explicit name: ambiguous, not an error.
+        config.memory = Some(crate::memory::MemoryConfig::default());
+        assert!(pii_provider_errors(&config).is_empty());
+
+        config.memory = Some(crate::memory::MemoryConfig {
+            pii_provider: Some("presidio-b".to_string()),
+            ..Default::default()
+        });
+        assert!(pii_provider_errors(&config).is_empty());
+    }
+
+    #[test]
     fn memory_consolidation_model_group_must_name_a_configured_group() {
         let mut config = minimal_valid_config();
         config.memory = Some(crate::memory::MemoryConfig {
@@ -3370,6 +3482,35 @@ fn valid_enabled_memory_config_is_accepted() {
         config.memory = Some(crate::memory::MemoryConfig {
             consolidation_enabled: true,
             consolidation_model_group: "test-group".to_string(),
+            ..Default::default()
+        });
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn memory_auto_extract_model_group_must_name_a_configured_group() {
+        let mut config = minimal_valid_config();
+        config.memory = Some(crate::memory::MemoryConfig {
+            auto_extract_enabled: true,
+            auto_extract_model_group: "missing-group".to_string(),
+            ..Default::default()
+        });
+        let errors = config.validate().unwrap_err();
+        assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, value, .. }
+                if field == "memory.auto_extract_model_group" && value == "missing-group"
+        )));
+        // A group replaces the provider/model pair: neither is required.
+        assert!(!errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+                if field == "memory.auto_extract_provider" || field == "memory.auto_extract_model"
+        )), "{errors:?}");
+
+        config.memory = Some(crate::memory::MemoryConfig {
+            auto_extract_enabled: true,
+            auto_extract_model_group: "test-group".to_string(),
             ..Default::default()
         });
         config.validate().unwrap();
@@ -5237,9 +5378,16 @@ provider_type in proptest::sample::select(vec![
 
     fn p3_arb_binding() -> impl Strategy<Value = P3Binding> {
         (0usize..3, 0usize..4, 0usize..P3_BINDING_REFS.len()).prop_map(|(kind, tidx, ridx)| {
+            // Targets are always valid for their kind (model groups t0..t3
+            // exist in the generated config; routes come from the known
+            // list) so target validation never fails here.
+            let target = match kind {
+                2 => KNOWN_GUARDRAIL_ROUTES[tidx].to_string(),
+                _ => format!("t{tidx}"),
+            };
             P3Binding {
                 kind,
-                target: format!("t{tidx}"),
+                target,
                 pipeline_ref: P3_BINDING_REFS[ridx].to_string(),
             }
         })
@@ -5299,7 +5447,16 @@ provider_type in proptest::sample::select(vec![
                 bindings: binding_cfg.clone(),
                 ..Default::default()
             };
-            let config = config_with_guardrails(guardrails);
+            let mut config = config_with_guardrails(guardrails);
+            // Virtual-key bindings require enforcement other than disabled,
+            // and model-group bindings require the group to exist.
+            config.virtual_keys.enforcement = crate::config::EnforcementMode::Optional;
+            let base_group = config.model_groups[0].clone();
+            for i in 0..4 {
+                let mut group = base_group.clone();
+                group.name = format!("t{i}");
+                config.model_groups.push(group);
+            }
 
             // --- Independently recompute expected validity + offending items. ---
             let declared: HashSet<&str> = P3_DECLARED_PROVIDERS.iter().copied().collect();

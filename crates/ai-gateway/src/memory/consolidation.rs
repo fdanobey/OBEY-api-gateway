@@ -20,10 +20,10 @@ use super::extractor::{
 };
 use super::sensitive::{SensitiveContentScanner, SensitiveScanOptions};
 use super::store::MemoryStore;
-use super::vector::VECTOR_INDEX_TIMEOUT;
+use super::validation::{validate_memory_content, MemoryContentError};
+use super::vector_worker::{VectorJob, VectorJobSender};
 use super::{
-    spawn_store_task, validate_memory_content_words, MemoryEntry, MemoryError, MemoryType,
-    MemoryVectorTier, MEMORY_EXTRACTION_INTERNAL_TAG,
+    spawn_store_task, MemoryEntry, MemoryError, MemoryType, MEMORY_EXTRACTION_INTERNAL_TAG,
 };
 
 /// Maximum entries sent to the provider in one consolidation batch.
@@ -88,6 +88,10 @@ pub struct ConsolidationCounts {
     pub kept: u32,
     pub skipped_batches: u32,
     pub provider_errors: u32,
+    /// Merge and supersede decisions not written because one of their
+    /// entries was edited, deleted or superseded during the provider call.
+    #[serde(default)]
+    pub stale_decisions: u32,
 }
 
 /// Live progress counters for one running pass, shared with the job
@@ -342,7 +346,9 @@ pub struct ConsolidationContext {
     pub store: Arc<MemoryStore>,
     pub provider: Arc<dyn MemoryExtractionProvider>,
     pub scanner: Arc<SensitiveContentScanner>,
-    pub vector_tier: Option<Arc<dyn MemoryVectorTier>>,
+    /// Vector worker queue: the merged entry is indexed and superseded
+    /// sources lose their points through it (tracked and retried).
+    pub vector_jobs: Option<VectorJobSender>,
     pub allow_sensitive_storage: bool,
     pub provider_name: String,
     pub model: String,
@@ -479,6 +485,8 @@ pub async fn run_consolidation(
                 counts.superseded =
                     saturating_count(counts.superseded as usize + applied.superseded);
                 counts.kept = saturating_count(counts.kept as usize + applied.kept);
+                counts.stale_decisions =
+                    saturating_count(counts.stale_decisions as usize + applied.stale);
                 if let Some(progress) = context.progress.as_ref() {
                     progress.finish_batch(false, false);
                 }
@@ -539,6 +547,16 @@ struct AppliedCounts {
     merged: usize,
     superseded: usize,
     kept: usize,
+    stale: usize,
+}
+
+/// Result of writing one merge decision.
+enum MergeWrite {
+    /// Committed; the number of sources marked superseded.
+    Applied(usize),
+    /// A source changed since the batch was read; nothing was written.
+    Stale,
+    Failed,
 }
 
 fn saturating_count(count: usize) -> u32 {
@@ -669,25 +687,42 @@ async fn apply_decision(
         Decision::Merge {
             source_ids,
             merged_content,
-        } => {
-            let Some(marked) = apply_merge(context, group, &source_ids, &merged_content).await
-            else {
-                return false;
-            };
-            applied.merged += 1;
-            applied.superseded += marked;
-        }
+        } => match apply_merge(context, group, &source_ids, &merged_content).await {
+            MergeWrite::Applied(marked) => {
+                applied.merged += 1;
+                applied.superseded += marked;
+            }
+            MergeWrite::Stale => applied.stale += 1,
+            MergeWrite::Failed => return false,
+        },
         Decision::Supersede {
             superseded_id,
             superseded_by_id,
         } => {
+            let find = |id: Uuid| group.iter().find(|entry| entry.id == id).cloned();
+            let (Some(superseded), Some(superseded_by)) =
+                (find(superseded_id), find(superseded_by_id))
+            else {
+                tracing::warn!("memory consolidation supersede has invalid entries");
+                return false;
+            };
+            // Checked against the batch snapshot in the write transaction:
+            // an admin change made during the provider call wins.
             let marked = match spawn_store_task({
                 let store = Arc::clone(&context.store);
-                move || store.mark_superseded(&[superseded_id], superseded_by_id)
+                let superseded = superseded.clone();
+                move || store.mark_superseded_if_unchanged(&superseded, &superseded_by)
             })
             .await
             {
-                Ok(marked) => marked,
+                Ok(Some(marked)) => marked,
+                Ok(None) => {
+                    tracing::info!(
+                        "memory consolidation supersede skipped: an entry changed during the provider call"
+                    );
+                    applied.stale += 1;
+                    return true;
+                }
                 Err(_) => {
                     tracing::warn!("memory consolidation supersede failed");
                     return false;
@@ -695,7 +730,7 @@ async fn apply_decision(
             };
             applied.superseded += marked;
             if marked != 0 {
-                schedule_vector_delete(context, superseded_id).await;
+                enqueue_vector_delete(context, &superseded);
             }
         }
         Decision::Keep { id } => {
@@ -734,13 +769,16 @@ async fn validate_merge(
         tracing::warn!("memory consolidation merge mixes namespaces or types");
         return false;
     }
-    if !(5..=4096).contains(&merged_content.chars().count()) {
-        tracing::warn!("memory consolidation merged content has invalid length");
-        return false;
-    }
-    if validate_memory_content_words(merged_content).is_err() {
-        tracing::warn!("memory consolidation merged content is below minimum word count");
-        return false;
+    match validate_memory_content(merged_content) {
+        Ok(()) => {}
+        Err(MemoryContentError::TooFewWords { .. }) => {
+            tracing::warn!("memory consolidation merged content is below minimum word count");
+            return false;
+        }
+        Err(MemoryContentError::TooShort { .. } | MemoryContentError::TooLong { .. }) => {
+            tracing::warn!("memory consolidation merged content has invalid length");
+            return false;
+        }
     }
     let scan = match context
         .scanner
@@ -748,7 +786,6 @@ async fn validate_merge(
             merged_content,
             SensitiveScanOptions {
                 allow_sensitive_storage: context.allow_sensitive_storage,
-                ..SensitiveScanOptions::default()
             },
         )
         .await
@@ -768,75 +805,72 @@ async fn validate_merge(
 
 /// Persist one prevalidated merge atomically and update vectors.
 ///
-/// Returns the number of sources actually marked superseded. The store
+/// `Applied` carries the number of sources marked superseded. The store
 /// helper's transaction requires every source UPDATE to affect exactly one
 /// row (or the whole merge rolls back), so a successful commit marks
-/// exactly `source_ids.len()` rows.
+/// exactly `source_ids.len()` rows. The sources are checked against the
+/// batch snapshot in that transaction: one edited, deleted or superseded
+/// during the provider call makes the merge `Stale`.
 async fn apply_merge(
     context: &ConsolidationContext,
     group: &[MemoryEntry],
     source_ids: &[Uuid],
     merged_content: &str,
-) -> Option<usize> {
-    let first = group.iter().find(|entry| entry.id == source_ids[0])?;
+) -> MergeWrite {
+    let Some(first) = group.iter().find(|entry| entry.id == source_ids[0]) else {
+        return MergeWrite::Failed;
+    };
     let namespace = first.namespace.clone();
     let memory_type = first.memory_type;
     let merged = {
         let store = Arc::clone(&context.store);
         let content = merged_content.to_owned();
-        let source_ids = source_ids.to_vec();
+        let sources = source_ids
+            .iter()
+            .filter_map(|id| group.iter().find(|entry| entry.id == *id).cloned())
+            .collect::<Vec<_>>();
         match spawn_store_task(move || {
-            store.create_merged_entry_with_supersession(
+            store.create_merged_entry_if_sources_unchanged(
                 &namespace,
                 &content,
                 memory_type,
-                &source_ids,
+                &sources,
             )
         })
         .await
         {
-            Ok(merged) => merged,
+            Ok(Some(merged)) => merged,
+            Ok(None) => {
+                tracing::info!(
+                    "memory consolidation merge skipped: a source changed during the provider call"
+                );
+                return MergeWrite::Stale;
+            }
             Err(_) => {
                 tracing::warn!("memory consolidation merge write failed");
-                return None;
+                return MergeWrite::Failed;
             }
         }
     };
-    schedule_vector_index(context, merged).await;
+    if let Some(jobs) = context.vector_jobs.as_ref() {
+        jobs.enqueue(VectorJob::Index(merged.id));
+    }
     for id in source_ids {
-        schedule_vector_delete(context, *id).await;
+        if let Some(source) = group.iter().find(|entry| entry.id == *id) {
+            enqueue_vector_delete(context, source);
+        }
     }
-    Some(source_ids.len())
+    MergeWrite::Applied(source_ids.len())
 }
 
-/// Best-effort vector index of a merged entry; sanitized logging only.
-async fn schedule_vector_index(context: &ConsolidationContext, entry: MemoryEntry) {
-    let Some(tier) = context.vector_tier.as_ref() else {
-        return;
-    };
-    let id = entry.id;
-    let result = tokio::time::timeout(VECTOR_INDEX_TIMEOUT, tier.index(&entry)).await;
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(entry_id = %id, error = %error, "memory consolidation vector index failed")
-        }
-        Err(_) => tracing::warn!(entry_id = %id, "memory consolidation vector index timed out"),
-    }
-}
-
-/// Best-effort vector delete of a superseded entry; sanitized logging only.
-async fn schedule_vector_delete(context: &ConsolidationContext, id: Uuid) {
-    let Some(tier) = context.vector_tier.as_ref() else {
-        return;
-    };
-    let result = tokio::time::timeout(VECTOR_INDEX_TIMEOUT, tier.delete_entry(id)).await;
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(entry_id = %id, error = %error, "memory consolidation vector delete failed")
-        }
-        Err(_) => tracing::warn!(entry_id = %id, "memory consolidation vector delete timed out"),
+/// Queue the point delete of a superseded source (superseded entries are
+/// not vector-eligible).
+fn enqueue_vector_delete(context: &ConsolidationContext, source: &MemoryEntry) {
+    if let Some(jobs) = context.vector_jobs.as_ref() {
+        jobs.enqueue(VectorJob::Delete {
+            id: source.id,
+            namespace: source.namespace.clone(),
+        });
     }
 }
 
@@ -873,7 +907,7 @@ mod tests {
 
     use crate::memory::extractor::MemoryExtractionProviderError;
     use crate::memory::store::NewMemoryEntry;
-    use crate::memory::{StructuredMemoryCandidate, VectorMatch};
+    use crate::memory::StructuredMemoryCandidate;
 
     fn entry(id: u128, namespace: &str, memory_type: MemoryType, content: &str) -> MemoryEntry {
         let now = chrono::Utc::now();
@@ -1153,44 +1187,16 @@ mod tests {
         }
     }
 
-    /// Recording vector tier observing index and delete operations.
-    #[derive(Default)]
-    struct RecordingTier {
-        indexed: std::sync::Mutex<Vec<Uuid>>,
-        deleted: std::sync::Mutex<Vec<Uuid>>,
-    }
-
-    #[async_trait]
-    impl MemoryVectorTier for RecordingTier {
-        async fn index(&self, entry: &MemoryEntry) -> Result<(), MemoryError> {
-            self.indexed.lock().unwrap().push(entry.id);
-            Ok(())
-        }
-
-        async fn search(
-            &self,
-            _query: &str,
-            _limit: usize,
-        ) -> Result<Vec<VectorMatch>, MemoryError> {
-            Ok(Vec::new())
-        }
-
-        async fn delete_entry(&self, id: Uuid) -> Result<(), MemoryError> {
-            self.deleted.lock().unwrap().push(id);
-            Ok(())
-        }
-    }
-
     async fn test_context(
         provider: Arc<FakeConsolidationProvider>,
-        tier: Option<Arc<RecordingTier>>,
+        vector_jobs: Option<VectorJobSender>,
     ) -> (ConsolidationContext, Arc<MemoryStore>) {
-        test_context_with_concurrency(provider, tier, 1).await
+        test_context_with_concurrency(provider, vector_jobs, 1).await
     }
 
     async fn test_context_with_concurrency(
         provider: Arc<dyn MemoryExtractionProvider>,
-        tier: Option<Arc<RecordingTier>>,
+        vector_jobs: Option<VectorJobSender>,
         max_concurrent_batches: usize,
     ) -> (ConsolidationContext, Arc<MemoryStore>) {
         let store = Arc::new(MemoryStore::new(std::path::Path::new(":memory:")).unwrap());
@@ -1199,7 +1205,7 @@ mod tests {
             store: store.clone(),
             provider: provider as Arc<dyn MemoryExtractionProvider>,
             scanner,
-            vector_tier: tier.map(|tier| tier as Arc<dyn MemoryVectorTier>),
+            vector_jobs,
             allow_sensitive_storage: false,
             provider_name: "internal-provider".to_owned(),
             model: "consolidator-model".to_owned(),
@@ -1251,8 +1257,8 @@ mod tests {
     #[tokio::test]
     async fn happy_path_merges_duplicates_and_supersedes_sources() {
         let provider = Arc::new(FakeConsolidationProvider::decisions(String::new()));
-        let tier = Arc::new(RecordingTier::default());
-        let (mut context, store) = test_context(provider.clone(), Some(tier.clone())).await;
+        let (jobs, mut queued) = VectorJobSender::detached();
+        let (mut context, store) = test_context(provider.clone(), Some(jobs)).await;
         let (first, second) = seed_near_duplicates(&store).await;
 
         // The provider sees the batch and answers with a merge decision.
@@ -1280,13 +1286,127 @@ mod tests {
             assert_eq!(entry.superseded_by, Some(active.entries[0].id));
         }
 
-        // Vector tier observed the merged index plus both source deletes.
-        let indexed = tier.indexed.lock().unwrap().clone();
-        let deleted = tier.deleted.lock().unwrap().clone();
-        assert_eq!(indexed, vec![active.entries[0].id]);
-        assert!(deleted.contains(&first) && deleted.contains(&second));
+        // The vector worker queue got the merged index plus both source deletes.
+        let mut jobs = Vec::new();
+        while let Ok(job) = queued.try_recv() {
+            jobs.push(job);
+        }
+        let delete = |id: Uuid| VectorJob::Delete {
+            id,
+            namespace: "user::test".to_owned(),
+        };
+        assert_eq!(
+            jobs,
+            vec![
+                VectorJob::Index(active.entries[0].id),
+                delete(first),
+                delete(second)
+            ]
+        );
 
         context.provider = Arc::new(FakeConsolidationProvider::failing());
+    }
+
+    /// Holds each call until a permit is released, then answers with
+    /// `decisions`.
+    struct GatedConsolidationProvider {
+        decisions: std::sync::Mutex<String>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl MemoryExtractionProvider for GatedConsolidationProvider {
+        async fn extract(
+            &self,
+            _request: MemoryExtractionProviderRequest,
+        ) -> Result<Vec<StructuredMemoryCandidate>, MemoryExtractionProviderError> {
+            self.entered.notify_one();
+            self.release.acquire().await.unwrap().forget();
+            Ok(vec![StructuredMemoryCandidate {
+                content: self.decisions.lock().unwrap().clone(),
+                memory_type: MemoryType::Fact,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_edits_during_the_provider_call_make_its_decisions_stale() {
+        let provider = Arc::new(GatedConsolidationProvider {
+            decisions: std::sync::Mutex::new(String::new()),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let (jobs, mut queued) = VectorJobSender::detached();
+        let (context, store) =
+            test_context_with_concurrency(provider.clone(), Some(jobs), 1).await;
+        let seed = |content: &str| {
+            store
+                .store_entry(
+                    NewMemoryEntry {
+                        namespace: "user::test".to_owned(),
+                        content: content.to_owned(),
+                        memory_type: MemoryType::Fact,
+                        source_request_id: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .id
+        };
+        let merge_a = seed("The deploy target is fly.io eu-west");
+        let merge_b = seed("The deploy target is fly.io eu-west region");
+        let old = seed("The deploy target is fly.io eu-west zone");
+        let new = seed("The deploy target is fly.io eu-west cluster");
+        *provider.decisions.lock().unwrap() = format!(
+            "[{{\"action\":\"merge\",\"source_ids\":[\"{merge_a}\",\"{merge_b}\"],\
+             \"merged_content\":\"Deployments run on fly.io in eu-west.\"}},\
+             {{\"action\":\"supersede\",\"superseded_id\":\"{old}\",\"superseded_by_id\":\"{new}\"}}]"
+        );
+
+        let pass = tokio::spawn(run_consolidation(context.clone()));
+        provider.entered.notified().await;
+        // An admin edits a merge source and the superseding entry while the
+        // provider holds the batch.
+        let edited_source = "The deploy target is fly.io eu-west region two";
+        store
+            .update_entry(merge_b, edited_source, "fact")
+            .unwrap()
+            .unwrap();
+        store
+            .update_entry(new, "The deploy target is fly.io eu-west cluster b", "fact")
+            .unwrap()
+            .unwrap();
+        provider.release.add_permits(1);
+        let counts = pass.await.unwrap().unwrap();
+
+        assert_eq!(counts.stale_decisions, 2);
+        assert_eq!(
+            (counts.merged, counts.superseded, counts.skipped_batches),
+            (0, 0, 0)
+        );
+        let active = store.list_entries("user::test", 10, 0).unwrap();
+        assert_eq!(active.entries.len(), 4, "nothing was merged or superseded");
+        assert_eq!(
+            store.get_entry_by_id(merge_b).unwrap().unwrap().content,
+            edited_source,
+            "the edit stands"
+        );
+        assert!(queued.try_recv().is_err(), "stale decisions queue no vector work");
+
+        // The same decisions on unchanged entries are written.
+        provider.release.add_permits(1);
+        let counts = run_consolidation(context).await.unwrap();
+        assert_eq!(counts.stale_decisions, 0);
+        assert_eq!((counts.merged, counts.superseded), (1, 3));
+        for (id, by_merge) in [(merge_a, true), (merge_b, true), (old, false)] {
+            let superseded_by = store.get_entry_by_id(id).unwrap().unwrap().superseded_by;
+            if by_merge {
+                assert!(superseded_by.is_some_and(|by| by != new));
+            } else {
+                assert_eq!(superseded_by, Some(new));
+            }
+        }
     }
 
     #[tokio::test]

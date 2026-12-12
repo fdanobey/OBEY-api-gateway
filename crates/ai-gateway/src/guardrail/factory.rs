@@ -153,6 +153,25 @@ pub fn build_engine(
     Ok(engine)
 }
 
+/// Build one declared provider by name, outside any pipeline (persistent
+/// memory's PII inspection uses this). The same construction rules apply as
+/// in [`build_registry`], including the outbound-fetch guard. `Ok(None)` when
+/// no provider has that name.
+pub fn build_provider_by_name(
+    config: &GuardrailConfig,
+    name: &str,
+    http_client: &Client,
+    semantic_cache: Option<&SemanticCache>,
+    outbound: &OutboundFetchConfig,
+) -> Result<Option<Arc<dyn GuardrailProvider>>, RegistryBuildError> {
+    config
+        .providers
+        .iter()
+        .find(|provider| provider.name == name)
+        .map(|provider| build_provider(provider, http_client, semantic_cache, outbound))
+        .transpose()
+}
+
 /// Instantiate a single provider from its config entry.
 fn build_provider(
     cfg: &GuardrailProviderConfig,
@@ -587,5 +606,32 @@ mod tests {
             registry.get("custom").unwrap().provider_type(),
             "custom_http"
         );
+    }
+
+    /// `build_provider_by_name` builds only the named provider (an invalid
+    /// sibling does not matter), reports unknown names as `None`, and keeps
+    /// the outbound-fetch guard.
+    #[test]
+    fn build_provider_by_name_builds_only_the_named_provider() {
+        let config = GuardrailConfig {
+            providers: vec![
+                regex_provider("pii"),
+                presidio_provider("broken", None),
+                custom_http_provider("https://169.254.169.254/latest/meta-data"),
+            ],
+            ..Default::default()
+        };
+        let client = Client::new();
+        let provider = build_provider_by_name(&config, "pii", &client, None, &strict_outbound())
+            .expect("regex provider builds")
+            .expect("provider exists");
+        assert_eq!(provider.provider_type(), "regex");
+        assert!(build_provider_by_name(&config, "missing", &client, None, &strict_outbound())
+            .expect("unknown names are not errors")
+            .is_none());
+        assert!(matches!(
+            build_provider_by_name(&config, "custom", &client, None, &strict_outbound()),
+            Err(RegistryBuildError::OutboundFetchRejected { .. })
+        ));
     }
 }

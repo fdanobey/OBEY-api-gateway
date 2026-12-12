@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 use super::{
     spawn_store_task, validate_namespace, AdminCreateError, MemoryError, MemorySort,
-    MemorySortField, MemorySystem, MemoryType,
+    MemorySortField, MemorySystem, MemoryType, VectorJob, VectorReconcileError,
+    VectorRecreateError,
 };
 
 const DEFAULT_LIMIT: usize = 50;
@@ -74,6 +75,10 @@ where
         .route(
             "/qdrant/collection",
             axum::routing::delete(recreate_qdrant_collection),
+        )
+        .route(
+            "/qdrant/reconcile",
+            axum::routing::post(reconcile_qdrant_vectors),
         )
         .with_state(state.into())
 }
@@ -492,6 +497,11 @@ async fn supersede_entry(
             _ => error_response(StatusCode::NOT_FOUND, "memory entry not found", "not_found"),
         };
     }
+    // Superseded entries are not vector-eligible: remove the point.
+    system.enqueue_vector_job(VectorJob::Delete {
+        id,
+        namespace: target.namespace.clone(),
+    });
     match entry {
         Some(entry) => Json(json!({
             "marked_count": marked,
@@ -630,6 +640,11 @@ async fn stats(State(state): State<MemoryAdminState>) -> Response {
             "storage_size_bytes": stats.storage_size_bytes,
             "last_decay_cycle": stats.last_decay_cycle,
             "consolidation": consolidation,
+            // Categories, counts and provider identity only: no patterns,
+            // credentials or provider endpoints.
+            "sensitive_protection": system.sensitive_protection_summary().await,
+            // State, error class and attempt counters only.
+            "vector_status": system.vector_status(),
         }))
         .into_response()
     }
@@ -700,63 +715,58 @@ async fn recreate_qdrant_collection(State(state): State<MemoryAdminState>) -> Re
         Ok(system) => system,
         Err(response) => return response,
     };
-    let qdrant_config = match system.config.read().await.qdrant.clone() {
-        Some(config) => config,
-        None => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "Qdrant is not configured in memory settings",
-                "not_configured",
-            )
-        }
+    let Some(qdrant_config) = system.config.read().await.qdrant.clone() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Qdrant is not configured in memory settings",
+            "not_configured",
+        );
     };
-    let qdrant_url = super::vector::normalize_qdrant_url(&qdrant_config.qdrant_url);
-    let qdrant = match qdrant_client::Qdrant::from_url(&qdrant_url).build() {
-        Ok(client) => client,
-        Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Failed to create Qdrant client: {error}"),
-                "qdrant_client_error",
-            );
-        }
-    };
-    let collection = &qdrant_config.qdrant_collection;
-    match qdrant.collection_exists(collection).await {
-        Ok(exists) => {
-            if exists {
-                if let Err(error) = qdrant.delete_collection(collection).await {
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("Failed to delete Qdrant collection: {error}"),
-                        "qdrant_delete_error",
-                    );
-                }
-            }
-        }
-        Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Failed to check Qdrant collection: {error}"),
-                "qdrant_check_error",
-            );
-        }
+    // Deletes through the same authenticated connector the tier uses, then
+    // queues every entry and restarts the connection supervisor.
+    match system.recreate_vector_collection().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "message": recreate_message(&qdrant_config.qdrant_collection) })),
+        )
+            .into_response(),
+        Err(VectorRecreateError::NotConfigured) => error_response(
+            StatusCode::BAD_REQUEST,
+            "Qdrant is not configured in memory settings",
+            "not_configured",
+        ),
+        Err(VectorRecreateError::Failed(message)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Failed to delete Qdrant collection: {message}"),
+            "qdrant_delete_error",
+        ),
     }
-    system.set_vector_tier(None).await;
-    {
-        let store = Arc::clone(&system.store);
-        if let Err(error) = spawn_store_task(move || store.mark_all_vector_entries_pending()).await
-        {
-            tracing::warn!(error = %error, "Failed to mark vector entries pending after collection recreation");
-        }
-    }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "message": format!("Qdrant collection '{}' recreated successfully. Reload config or restart gateway to reinitialize vector tier.", collection)
-        })),
+}
+
+/// What the recreate endpoint actually did (F18.3).
+fn recreate_message(collection: &str) -> String {
+    format!(
+        "Qdrant collection '{collection}' deleted; the vector tier is reinitializing and every entry is queued for re-indexing. Lexical retrieval stays available."
     )
-    .into_response()
+}
+
+/// One bounded reconciliation pass (`POST /admin/memory/qdrant/reconcile`):
+/// deletes points no active entry owns and queues unindexed entries.
+/// 503 while the vector tier is not ready.
+async fn reconcile_qdrant_vectors(State(state): State<MemoryAdminState>) -> Response {
+    let system = match resolve_system(&state).await {
+        Ok(system) => system,
+        Err(response) => return response,
+    };
+    match system.reconcile_vectors().await {
+        Ok(report) => Json(report).into_response(),
+        Err(VectorReconcileError::NotReady) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the memory vector tier is not ready; see vector_status in /admin/memory/stats",
+            "vector_tier_unavailable",
+        ),
+        Err(VectorReconcileError::Memory(error)) => memory_error_response(error),
+    }
 }
 
 fn bad_request(message: &str) -> Response {
@@ -1012,6 +1022,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stats_report_sensitive_protection_without_patterns() {
+        let config = MemoryConfig {
+            database_path: ":memory:".to_owned(),
+            custom_sensitive_patterns: vec!["ZETA-[0-9]{4}".to_owned()],
+            ..MemoryConfig::default()
+        };
+        let app = routes(Arc::new(MemorySystem::new(config, None, None).await.unwrap()));
+        let (status, stats) = request(app, "GET", "/stats", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let protection = &stats["sensitive_protection"];
+        assert_eq!(protection["custom_pattern_count"], 1);
+        assert_eq!(protection["selection_status"], "none");
+        assert_eq!(protection["pii_provider"], Value::Null);
+        assert_eq!(protection["failure_policy"], "fail_closed");
+        assert_eq!(protection["allow_sensitive_storage"], false);
+        let categories = protection["builtin_categories"].as_array().unwrap();
+        for category in ["email", "phone", "national_id", "payment_card", "api_key"] {
+            assert!(categories.iter().any(|value| value == category), "{category}");
+        }
+        assert!(!stats.to_string().contains("ZETA"), "patterns are never exposed");
+    }
+
+    #[tokio::test]
     async fn invalid_requests_are_json_errors() {
         let app = routes(system().await);
         let (status, body) = request(app.clone(), "GET", "/entries", None).await;
@@ -1028,6 +1061,55 @@ mod tests {
         }
     }
 
+    /// F8.2 / F8.3: the four documented types are accepted; `correction`
+    /// (formerly documented) is rejected with a message naming every
+    /// accepted value, on create and on edit.
+    #[tokio::test]
+    async fn supported_memory_types_are_accepted_and_correction_is_rejected() {
+        let app = routes(system().await);
+        let accepted = ["preference", "fact", "context", "decision"];
+        let mut last_id = String::new();
+        for memory_type in accepted {
+            let (status, created) = request(
+                app.clone(),
+                "POST",
+                "/entries",
+                Some(entry(
+                    "user::types",
+                    &format!("documented {memory_type} type entry"),
+                    memory_type,
+                )),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{memory_type}");
+            assert_eq!(created["memory_type"], memory_type);
+            last_id = created["id"].as_str().unwrap().to_owned();
+        }
+        let edit = json!({"content": "corrected entry text here", "memory_type": "correction"});
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/entries".to_owned(),
+                entry("user::types", "a correction entry text", "correction"),
+            ),
+            ("PATCH", format!("/entries/{last_id}"), edit),
+        ] {
+            let (status, body) = request(app.clone(), method, &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+            assert_eq!(body["error"]["type"], "invalid_request");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("correction"), "{message}");
+            for memory_type in accepted {
+                assert!(message.contains(&format!("`{memory_type}`")), "{message}");
+            }
+        }
+        let (_, page) = request(app, "GET", "/entries?namespace=user%3A%3Atypes", None).await;
+        assert_eq!(
+            page["total_count"], 4,
+            "the rejected requests stored nothing"
+        );
+    }
+
     #[tokio::test]
     async fn sensitive_content_is_rejected_before_storage() {
         let app = routes(system().await);
@@ -1037,7 +1119,7 @@ mod tests {
             "/entries",
             Some(entry(
                 "user::secure",
-                "secret sk-abcdefghijklmnopqrstuvwxyz123456",
+                "my api secret sk-abcdefghijklmnopqrstuvwxyz123456",
                 "fact",
             )),
         )
@@ -1098,7 +1180,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(updated["content"], "revised useful fact");
         assert_eq!(updated["memory_type"], "decision");
-        assert!(updated["updated_at"].is_i64());
+        let updated_at = updated["updated_at"]
+            .as_str()
+            .expect("updated_at must be an RFC 3339 string");
+        assert!(chrono::DateTime::parse_from_rfc3339(updated_at).is_ok());
 
         let (status, body) = request(
             app.clone(),
@@ -1692,6 +1777,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_rejects_content_under_three_words() {
+        let app = routes(system().await);
+        for content in ["Hello", "two words"] {
+            let (status, body) = request(
+                app.clone(),
+                "POST",
+                "/entries",
+                Some(entry("user::create-words", content, "fact")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["type"], "invalid_request");
+            assert_eq!(body["error"]["message"], "content must be at least 3 words");
+        }
+        let (_, page) = request(
+            app,
+            "GET",
+            "/entries?namespace=user%3A%3Acreate-words",
+            None,
+        )
+        .await;
+        assert_eq!(page["total_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_one_word_rows_remain_manageable() {
+        let system = system().await;
+        let legacy = |id: u128, content: &str| crate::memory::MemoryEntry {
+            id: Uuid::from_u128(id),
+            namespace: "user::legacy".to_owned(),
+            content: content.to_owned(),
+            memory_type: MemoryType::Fact,
+            relevance_score: 0.5,
+            created_at: chrono::Utc::now(),
+            last_accessed_at: chrono::Utc::now(),
+            access_count: 0,
+            source_request_id: None,
+            updated_at: None,
+            superseded_by: None,
+        };
+        // Rows written before the word rule still load: the store keeps only
+        // the character bounds.
+        for (id, content) in [(1, "Hello"), (2, "World"), (3, "Kubernetes")] {
+            system
+                .store
+                .store_entry(crate::memory::MemoryEntryInput::Entry(legacy(id, content)), None)
+                .unwrap();
+        }
+        let app = routes(system.clone());
+
+        let (status, page) =
+            request(app.clone(), "GET", "/entries?namespace=user%3A%3Alegacy", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total_count"], 3);
+
+        let (status, edited) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/entries/{}", Uuid::from_u128(1)),
+            Some(json!({"content": "Hello means greeting the team", "memory_type": "fact"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(edited["content"], "Hello means greeting the team");
+
+        let (status, superseded) = request(
+            app.clone(),
+            "POST",
+            &format!("/entries/{}/supersede", Uuid::from_u128(2)),
+            Some(json!({"superseded_by": Uuid::from_u128(1).to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(superseded["entry"]["superseded_by"], Uuid::from_u128(1).to_string());
+
+        let (status, _) = request(
+            app.clone(),
+            "DELETE",
+            &format!("/entries/{}", Uuid::from_u128(3)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(system.store.get_entry_by_id(Uuid::from_u128(3)).unwrap().is_none());
+        assert_eq!(system.store.namespace_generation("user::legacy").unwrap(), 3);
+    }
+
+    #[tokio::test]
     async fn edit_rejects_single_word_content() {
         let app = routes(system().await);
         let (_, created) = request(
@@ -1711,5 +1884,213 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"]["type"], "invalid_request");
+    }
+
+    /// In-memory tier with scroll support for the vector admin routes.
+    #[derive(Default)]
+    struct PointTier {
+        points: std::sync::Mutex<std::collections::BTreeMap<Uuid, String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::memory::MemoryVectorTier for PointTier {
+        async fn index(&self, entry: &crate::memory::MemoryEntry) -> Result<(), MemoryError> {
+            self.points
+                .lock()
+                .unwrap()
+                .insert(entry.id, entry.namespace.clone());
+            Ok(())
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _namespaces: &[String],
+            _limit: usize,
+        ) -> Result<Vec<crate::memory::VectorMatch>, MemoryError> {
+            Ok(Vec::new())
+        }
+
+        async fn delete_entry(&self, id: Uuid) -> Result<(), MemoryError> {
+            self.points.lock().unwrap().remove(&id);
+            Ok(())
+        }
+
+        async fn scroll_point_ids(
+            &self,
+            _offset: Option<Uuid>,
+            _limit: usize,
+        ) -> Result<crate::memory::VectorPointPage, MemoryError> {
+            Ok(crate::memory::VectorPointPage {
+                points: self
+                    .points
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(id, namespace)| crate::memory::VectorPoint {
+                        id: *id,
+                        namespace: Some(namespace.clone()),
+                    })
+                    .collect(),
+                next_offset: None,
+            })
+        }
+    }
+
+    struct PointConnector(Arc<PointTier>);
+
+    #[async_trait::async_trait]
+    impl crate::memory::VectorTierConnector for PointConnector {
+        async fn connect(
+            &self,
+        ) -> Result<
+            Arc<dyn crate::memory::MemoryVectorTier>,
+            (crate::memory::VectorErrorClass, String),
+        > {
+            Ok(Arc::clone(&self.0) as Arc<dyn crate::memory::MemoryVectorTier>)
+        }
+    }
+
+    fn qdrant_memory_config() -> MemoryConfig {
+        MemoryConfig {
+            database_path: ":memory:".to_owned(),
+            qdrant: Some(crate::memory::MemoryQdrantConfig {
+                qdrant_url: "http://127.0.0.1:6334".to_owned(),
+                embedding_provider: "embeddings".to_owned(),
+                embedding_model: "text-embedding-3-small".to_owned(),
+                ..Default::default()
+            }),
+            ..MemoryConfig::default()
+        }
+    }
+
+    async fn wait_for_points(tier: &PointTier, expected: &[Uuid]) {
+        let expected = expected.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let points = tier.points.lock().unwrap().keys().copied().collect::<std::collections::BTreeSet<_>>();
+                if points == expected {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("points {:?} != {expected:?}", tier.points.lock().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn supersede_removes_the_superseded_point() {
+        let tier = Arc::new(PointTier::default());
+        let system = Arc::new(
+            MemorySystem::new_with_vector(
+                qdrant_memory_config(),
+                None,
+                None,
+                Some(tier.clone() as Arc<dyn crate::memory::MemoryVectorTier>),
+            )
+            .await
+            .unwrap(),
+        );
+        let app = routes(Arc::clone(&system));
+        let (_, target) = request(
+            app.clone(),
+            "POST",
+            "/entries",
+            Some(entry("user::supersede-vector", "outdated vector fact content", "fact")),
+        )
+        .await;
+        let (_, replacement) = request(
+            app.clone(),
+            "POST",
+            "/entries",
+            Some(entry("user::supersede-vector", "replacement vector fact content", "fact")),
+        )
+        .await;
+        let target_id = Uuid::parse_str(target["id"].as_str().unwrap()).unwrap();
+        let replacement_id = Uuid::parse_str(replacement["id"].as_str().unwrap()).unwrap();
+        wait_for_points(&tier, &[target_id, replacement_id]).await;
+
+        let (status, _) = request(
+            app,
+            "POST",
+            &format!("/entries/{target_id}/supersede"),
+            Some(json!({"superseded_by": replacement_id.to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        wait_for_points(&tier, &[replacement_id]).await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_route_reports_counts_and_needs_a_ready_tier() {
+        let system = system().await;
+        let (status, body) =
+            request(routes(Arc::clone(&system)), "POST", "/qdrant/reconcile", None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["type"], "vector_tier_unavailable");
+        let (_, stats) = request(routes(Arc::clone(&system)), "GET", "/stats", None).await;
+        assert_eq!(
+            stats["vector_status"],
+            json!({"state": "disabled", "error_class": null, "attempts": 0, "next_attempt_at": null})
+        );
+
+        let tier = Arc::new(PointTier::default());
+        let active = system
+            .admin_create(
+                "user::reconcile".to_owned(),
+                "Active entry keeps its vector point".to_owned(),
+                MemoryType::Fact,
+            )
+            .await
+            .unwrap();
+        let orphan = Uuid::new_v4();
+        tier.points
+            .lock()
+            .unwrap()
+            .insert(orphan, "user::reconcile".to_owned());
+        system
+            .set_vector_tier(Some(tier.clone() as Arc<dyn crate::memory::MemoryVectorTier>))
+            .await;
+        let (status, report) =
+            request(routes(Arc::clone(&system)), "POST", "/qdrant/reconcile", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report, json!({"scanned": 1, "deleted": 1, "requeued": 1}));
+        // The never-indexed active entry is indexed by the due scan.
+        wait_for_points(&tier, &[active.id]).await;
+    }
+
+    #[tokio::test]
+    async fn recreate_reports_what_it_actually_does() {
+        let config = qdrant_memory_config();
+        let collection = config.qdrant.as_ref().unwrap().qdrant_collection.clone();
+        let system = Arc::new(MemorySystem::new(config, None, None).await.unwrap());
+        // No connector (not built by the gateway): nothing to recreate.
+        let (status, body) =
+            request(routes(Arc::clone(&system)), "DELETE", "/qdrant/collection", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], "not_configured");
+
+        let tier = Arc::new(PointTier::default());
+        system
+            .configure_vector_tier(Some(Arc::new(PointConnector(Arc::clone(&tier)))))
+            .await;
+        let (status, body) =
+            request(routes(Arc::clone(&system)), "DELETE", "/qdrant/collection", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["message"],
+            format!(
+                "Qdrant collection '{collection}' deleted; the vector tier is reinitializing and every entry is queued for re-indexing. Lexical retrieval stays available."
+            )
+        );
+        assert!(!body["message"].as_str().unwrap().contains("Reload config"));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while system.vector_status().state != crate::memory::VectorTierState::Ready {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the supervisor reconnects after the recreate");
     }
 }

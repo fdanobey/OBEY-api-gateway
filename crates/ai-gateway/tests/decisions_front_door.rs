@@ -1248,7 +1248,7 @@ async fn hot_reload_adds_decision_provider_without_restart() {
         provider.manual_models = vec!["laya-2.0.0".to_string()];
         provider
     });
- apply_runtime_config_update(&server.state, config.clone()).await;
+ apply_runtime_config_update(&server.state, config.clone()).await.expect("reload applies");
 
  let (status, body) = post_decisions(
  server.build_router(),
@@ -1268,7 +1268,7 @@ async fn hot_reload_adds_decision_provider_without_restart() {
  let first_post_count = upstream_posts(&mock).await.len();
  config.providers[0].base_url = Some(point_b.uri());
  config.providers[0].resolved_api_key = Some("rotated-decision-key".to_string());
- apply_runtime_config_update(&server.state, config).await;
+ apply_runtime_config_update(&server.state, config).await.expect("reload applies");
 
  let (status, body) = post_decisions(
  server.build_router(),

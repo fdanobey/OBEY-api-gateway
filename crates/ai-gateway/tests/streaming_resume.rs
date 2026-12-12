@@ -2086,7 +2086,9 @@ resume_max_bytes_per_stream: 32 * 1024 * 1024,
 },
 ..Default::default()
 });
-ai_gateway::gateway::apply_runtime_config_update(&server.state, new_config).await;
+ai_gateway::gateway::apply_runtime_config_update(&server.state, new_config)
+.await
+.expect("reload applies");
 assert!(
 server.state.stream_journal.lookup(&stream_id).is_some(),
 "live entries survive a hot reload"
@@ -2107,7 +2109,9 @@ enabled: false,
 },
 ..Default::default()
 });
-ai_gateway::gateway::apply_runtime_config_update(&server.state, disabled_config).await;
+ai_gateway::gateway::apply_runtime_config_update(&server.state, disabled_config)
+.await
+.expect("reload applies");
 assert!(
 server.state.stream_journal.lookup(&stream_id).is_some(),
 "disabling never clears live entries"

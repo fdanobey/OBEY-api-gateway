@@ -114,6 +114,8 @@ pub enum RequestKind {
 pub enum RequestOrigin {
     /// A background memory consolidation batch routed through the router.
     MemoryConsolidation,
+    /// A background automatic memory extraction job routed through the router.
+    MemoryExtraction,
 }
 
 impl RequestOrigin {
@@ -121,6 +123,7 @@ impl RequestOrigin {
 pub fn label(&self) -> &'static str {
 match self {
 RequestOrigin::MemoryConsolidation => "memory consolidation",
+RequestOrigin::MemoryExtraction => "memory extraction",
 }
 }
 
@@ -133,6 +136,7 @@ RequestOrigin::MemoryConsolidation => "memory consolidation",
 pub fn log_protocol(&self) -> &'static str {
 match self {
 RequestOrigin::MemoryConsolidation => "memory_consolidation",
+RequestOrigin::MemoryExtraction => "memory_extraction",
 }
 }
 }
@@ -713,6 +717,12 @@ fn origin_is_omitted_for_client_requests_and_serialized_when_set() {
     assert_eq!(
         RequestOrigin::MemoryConsolidation.log_protocol(),
         "memory_consolidation"
+    );
+    assert_eq!(RequestOrigin::MemoryExtraction.label(), "memory extraction");
+    assert_eq!(RequestOrigin::MemoryExtraction.log_protocol(), "memory_extraction");
+    assert_eq!(
+        serde_json::to_value(RequestOrigin::MemoryExtraction).unwrap(),
+        serde_json::json!("memory_extraction")
     );
 }
 

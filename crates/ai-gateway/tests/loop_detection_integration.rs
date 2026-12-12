@@ -169,7 +169,9 @@ async fn disabled_mode_creates_no_state_and_reload_clears_state() {
         .insert("old".into(), SessionState::new(None, 5));
     let mut updated = server.state.config.read().await.clone();
     updated.loop_detection.enabled = true;
-    apply_runtime_config_update(&server.state, updated).await;
+    apply_runtime_config_update(&server.state, updated)
+        .await
+        .expect("reload applies");
     assert!(server.state.loop_detector.sessions.is_empty());
 }
 

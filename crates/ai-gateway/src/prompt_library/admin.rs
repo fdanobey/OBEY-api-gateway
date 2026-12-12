@@ -16,7 +16,7 @@ use tokio::sync::RwLock;
 
 use super::{ListPage, ListParams, PromptLabel, PromptLibrary, PromptLibraryConfig, PromptStore, StoreError};
 use crate::config::save_config;
-use crate::gateway::{apply_runtime_config_update, AppState};
+use crate::gateway::{apply_runtime_config_update, precheck_runtime_config_update, AppState};
 
 type OptionalPromptLibrary = Arc<RwLock<Option<Arc<PromptLibrary>>>>;
 
@@ -277,6 +277,9 @@ async fn update_config(
     }
  // Mirror the sibling smart-routing config endpoint: validate, persist, then apply.
  candidate.admin.security_mode = Some(crate::admin::auth_policy::resolve_admin_security_mode(&candidate));
+ if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
+ return rejection.into_response();
+ }
  // Config-history safety net (config-change-safety-net, Task 4):
  // snapshot the on-disk bytes BEFORE the overwrite, then record the
  // applied hash AFTER save+apply. Best-effort — capture never fails
@@ -290,7 +293,9 @@ async fn update_config(
  if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
  return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error, "io_error");
  }
- apply_runtime_config_update(&state, candidate).await;
+ if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
+ return rejection.into_response();
+ }
  crate::config_history::record_applied_hash_for_current(&state).await;
     // The apply step only warns when the new store fails to open, so the
     // response must verify the switch actually happened: read the live

@@ -34,7 +34,8 @@ use crate::guardrail::{
 use crate::logger::{CompressionLogMetadata, LogEntry};
 use crate::memory::{
     format_feedback_suffix, ContextType, EffectiveMemoryConfig, ExtractionCounts,
-    ExtractionMessage, ExtractionRole, InjectionResult, MemoryRequestResult, ResolvedNamespace,
+    ExtractionMessage, ExtractionRole, InjectionResult, MemoryIdentity, MemoryMode,
+    MemoryRequestResult, MemoryWriteScope, NamespaceGenerations, ResolvedNamespace,
 };
 use crate::metrics::Metrics;
 use crate::models::openai::{Choice, Message, OpenAIRequest, OpenAIResponse, Usage};
@@ -816,11 +817,14 @@ fn write_request_log(
         // "template content and variable values SHALL NOT be stored").
         // `None` wins even when request-body logging is enabled;
         // attribution lives in the prompt_* columns. Memory consolidation
-        // rows drop the body too: it carries stored memory contents, which
-        // stay in memory.db only (the abandon row already logs `None`).
+        // and extraction rows drop the body too: it carries stored memory
+        // contents or conversation text sent for extraction, which stay out
+        // of logs.db (the abandon row already logs `None`).
         request_body: if context.prompt_id.is_some()
             || context.client_protocol
                 == Some(crate::active_requests::RequestOrigin::MemoryConsolidation.log_protocol())
+            || context.client_protocol
+                == Some(crate::active_requests::RequestOrigin::MemoryExtraction.log_protocol())
         {
             None
         } else {
@@ -1092,25 +1096,47 @@ fn trace_id_from_headers(headers: &HeaderMap) -> String {
     generate_trace_id(request_id)
 }
 
-/// Per-request memory override from `X-Obey-Memory-Mode` (memory spec
-/// Req 8.1-8.3). `Configured` is the default: no override, configured
-/// memory behavior applies unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemoryMode {
-    /// Skip memory retrieval/injection and extraction for this request.
-    Off,
-    /// Inject memories as usual but skip extraction for this request.
-    ReadOnly,
-    /// No override: apply configured memory behavior.
-    Configured,
+/// Per-request memory controls read from the client headers.
+#[derive(Debug, Clone)]
+struct MemoryRequestOptions {
+    /// `X-Obey-Memory-Mode`.
+    mode: MemoryMode,
+    /// Validated `X-Obey-Memory-Project`.
+    project: Option<String>,
 }
 
-impl MemoryMode {
-    /// True when extraction may run: only the default (no override)
-    /// permits it — `Off` and `ReadOnly` both skip extraction
-    /// (Req 8.1/8.2).
-    fn extraction_allowed(self) -> bool {
-        matches!(self, MemoryMode::Configured)
+impl MemoryRequestOptions {
+    fn from_headers(headers: &HeaderMap) -> Self {
+        Self {
+            mode: memory_mode(headers),
+            project: memory_project_header(headers),
+        }
+    }
+
+    /// The caller's memory identity: the authenticated virtual key plus the
+    /// requested project (untrusted; it only selects a project scope).
+    fn identity(&self, virtual_key_id: Option<&str>) -> MemoryIdentity {
+        MemoryIdentity {
+            virtual_key_id: virtual_key_id.map(str::to_owned),
+            explicit_project: self.project.clone(),
+        }
+    }
+}
+
+/// Parse `X-Obey-Memory-Project`: trimmed, 1–128 characters of
+/// `[A-Za-z0-9._-]`. Anything else is ignored (automatic detection applies)
+/// with a DEBUG log that carries no header content. Only the first value of
+/// a repeated header is read.
+fn memory_project_header(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get("x-obey-memory-project")?;
+    match value.to_str().map(str::trim) {
+        Ok(project) if crate::memory::is_valid_project_id(project) => Some(project.to_owned()),
+        _ => {
+            tracing::debug!(
+                "Ignoring invalid X-Obey-Memory-Project header; automatic project detection applies"
+            );
+            None
+        }
     }
 }
 
@@ -1434,16 +1460,39 @@ struct MemoryRequestContext {
     effective: EffectiveMemoryConfig,
     injection: InjectionResult,
     extraction_messages: Vec<ExtractionMessage>,
+    /// First message of the current turn in `extraction_messages` (after
+    /// the last assistant message); earlier messages are never extracted.
+    new_turn_start: usize,
+    /// Namespace generations captured before routing; extraction writes of
+    /// this request are skipped once they moved.
+    generations: NamespaceGenerations,
     /// Per-request override from `X-Obey-Memory-Mode`. `Off` requests
     /// never reach this point (preprocess returns `None`); `ReadOnly`
     /// keeps injection but must skip the extraction paths downstream.
     mode: MemoryMode,
+    /// Envelope injected into the request (`None` when nothing was
+    /// recalled). Native bodies and the Codex envelope take the request's
+    /// current copy (`extract_injected_block`), which pre-call may rewrite.
+    injected_block: Option<String>,
+}
+
+/// Write scope for memory writes made during routing (the router's
+/// compression heuristic): the request's namespace, current-turn boundary
+/// and generations, or `None` when the request has no memory context (no
+/// write happens).
+fn memory_write_scope(context: Option<&MemoryRequestContext>) -> Option<MemoryWriteScope> {
+    context.map(|context| MemoryWriteScope {
+        namespace: context.namespace.clone(),
+        extraction_allowed: context.mode.extraction_allowed(),
+        new_turn_start: context.new_turn_start,
+        generations: Some(context.generations),
+    })
 }
 
 async fn preprocess_memory_request(
     state: &AppState,
     request: &mut OpenAIRequest,
-    virtual_key_id: Option<&str>,
+    identity: &MemoryIdentity,
     mode: MemoryMode,
 ) -> Option<MemoryRequestContext> {
     // Req 8.1: mode `off` skips memory retrieval/injection entirely —
@@ -1456,6 +1505,11 @@ async fn preprocess_memory_request(
         return None;
     }
     let system = state.memory_system.read().await.clone()?;
+    // No virtual key and no `anonymous_access: shared` opt-in: no memory,
+    // decided before any request data is prepared for retrieval.
+    if !system.admit(identity).await {
+        return None;
+    }
     let model_group = state.router.find_model_group(&request.model).await.ok()?;
     let ordered = state.router.select_provider_order(&model_group).await;
     let provider_model = ordered.first().or_else(|| model_group.models.first())?;
@@ -1470,10 +1524,7 @@ async fn preprocess_memory_request(
         (
             memory.resolve(provider_override, model_group.memory.as_ref()),
             config.context.default_context_window,
-            memory
-                .qdrant
-                .as_ref()
-                .map_or(0, |qdrant| qdrant.retrieval_query_max_chars),
+            memory.retrieval_query_max_chars,
         )
     };
     if !effective.enabled {
@@ -1481,19 +1532,9 @@ async fn preprocess_memory_request(
     }
 
     let extraction_messages = extraction_messages(request);
-    let query = {
-        let full = request
-            .messages
-            .iter()
-            .map(|message| message.content_as_text())
-            .filter(|content| !content.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        // Cap the retrieval-embedding input so a growing conversation cannot
-        // make the embed call slower without bound. The tail is kept because
-        // the most recent turns are the most relevant retrieval context.
-        truncate_query_tail(full, retrieval_query_max_chars)
-    };
+    // Bounded with or without Qdrant: lexical retrieval cost cannot grow with
+    // the conversation. The embedding query is cut from this same text.
+    let query = build_retrieval_query(request, retrieval_query_max_chars);
     let context_window = state
         .router
         .context_manager()
@@ -1509,7 +1550,8 @@ async fn preprocess_memory_request(
             context_window,
             post_truncation_tokens,
             effective,
-            virtual_key_id,
+            identity,
+            mode,
         )
         .await;
     // Memory retrieval runs before provider dispatch; surface slow runs so
@@ -1522,7 +1564,8 @@ async fn preprocess_memory_request(
         );
     }
     let result: MemoryRequestResult = match processed {
-        Ok(result) => result,
+        Ok(Some(result)) => result,
+        Ok(None) => return None,
         Err(error) => {
             tracing::warn!(error = %error, "Memory request preprocessing failed; routing unchanged");
             return None;
@@ -1550,6 +1593,7 @@ async fn preprocess_memory_request(
             ));
     }
 
+	let new_turn_start = crate::memory::new_turn_start(&extraction_messages);
 	Some(MemoryRequestContext {
 		system,
 		context: result.context,
@@ -1557,19 +1601,49 @@ async fn preprocess_memory_request(
 		effective,
 		injection: result.injection,
 		extraction_messages,
+		new_turn_start,
+		generations: result.generations,
 		mode,
+		injected_block: result.injected_block,
 	})
 }
 
-/// Truncate a retrieval query to at most `max_chars` characters, keeping the
-/// tail (most recent content). `max_chars == 0` disables the cap. Truncation
-/// respects char boundaries so the result is always valid UTF-8.
-fn truncate_query_tail(query: String, max_chars: usize) -> String {
-    if max_chars == 0 || query.chars().count() <= max_chars {
-        return query;
+/// Memory retrieval text for a request: the newest caller user message
+/// first, then older user messages newest to oldest while `max_chars`
+/// characters last (newline separators count; a message that does not fit
+/// keeps its leading characters). System, assistant and tool messages never
+/// contribute, so system prompts, gateway-injected blocks and model output
+/// stay out of the query. Cuts fall on character boundaries.
+fn build_retrieval_query(request: &OpenAIRequest, max_chars: usize) -> String {
+    let mut query = String::new();
+    let mut remaining = max_chars;
+    for message in request
+        .messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "user")
+    {
+        let separator = usize::from(!query.is_empty());
+        if remaining <= separator {
+            break;
+        }
+        let text = message.content_as_text();
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let budget = remaining - separator;
+        let (part, used) = match text.char_indices().nth(budget) {
+            Some((index, _)) => (&text[..index], budget),
+            None => (text, text.chars().count()),
+        };
+        if separator == 1 {
+            query.push('\n');
+        }
+        query.push_str(part);
+        remaining -= separator + used;
     }
-    let skip = query.chars().count() - max_chars;
-    query.chars().skip(skip).collect()
+    query
 }
 
 fn extraction_messages(request: &OpenAIRequest) -> Vec<ExtractionMessage> {
@@ -1640,15 +1714,55 @@ async fn finalize_memory_response(
         .first()
         .map(|choice| choice.message.content_as_text())
         .unwrap_or_default();
+    let Some(extraction) = run_memory_extraction(state, memory, &response_content, request_id).await
+    else {
+        return (None, ExtractionCounts::default());
+    };
+    let suffix = if !memory.effective.show_feedback || requests_structured_output(request) {
+        None
+    } else {
+        format_feedback_suffix(
+            memory.injection.memories_injected,
+            extraction.stored,
+            extraction.sensitive_rejected,
+            is_thread_start,
+        )
+    };
+    (suffix, extraction)
+}
+
+/// Explicit-trigger extraction of the current turn plus queueing automatic
+/// extraction with the delivered `response_content`. `None` (nothing ran)
+/// for `read-only` requests and when explicit extraction failed (logged);
+/// the dashboard extraction event is published when entries were stored.
+async fn run_memory_extraction(
+    state: &AppState,
+    memory: &MemoryRequestContext,
+    response_content: &str,
+    request_id: Option<uuid::Uuid>,
+) -> Option<ExtractionCounts> {
+    if !memory.mode.extraction_allowed() {
+        tracing::info!(
+            memory_mode = "read-only",
+            "Memory extraction skipped for this request via X-Obey-Memory-Mode"
+        );
+        return None;
+    }
     let extraction = match memory
         .system
-        .extract_explicit_response(&memory.extraction_messages, &memory.namespace, request_id)
+        .extract_explicit_response(
+            &memory.extraction_messages,
+            memory.new_turn_start,
+            &memory.namespace,
+            memory.generations,
+            request_id,
+        )
         .await
     {
         Ok(extraction) => extraction,
         Err(error) => {
             tracing::warn!(error = %error, "Memory response extraction failed");
-            return (None, ExtractionCounts::default());
+            return None;
         }
     };
     if extraction.stored > 0 {
@@ -1668,22 +1782,14 @@ async fn finalize_memory_response(
         .system
         .schedule_automatic_extraction(
             &memory.extraction_messages,
-            &response_content,
+            memory.new_turn_start,
+            response_content,
             &memory.namespace,
+            memory.generations,
             request_id,
         )
         .await;
-    let suffix = if !memory.effective.show_feedback || requests_structured_output(request) {
-        None
-    } else {
-        format_feedback_suffix(
-            memory.injection.memories_injected,
-            extraction.stored,
-            extraction.sensitive_rejected,
-            is_thread_start,
-        )
-    };
-    (suffix, extraction)
+    Some(extraction)
 }
 
 /// Spawn memory extraction for the streaming path so it never blocks response
@@ -1713,11 +1819,19 @@ fn spawn_streaming_memory_extraction(
     }
     let system = memory.system.clone();
     let extraction_messages = memory.extraction_messages.clone();
+    let new_turn_start = memory.new_turn_start;
+    let generations = memory.generations;
     let namespace = memory.namespace.clone();
     let memory_events = state.memory_events.clone();
     tokio::spawn(async move {
         match system
-            .extract_explicit_response(&extraction_messages, &namespace, request_id)
+            .extract_explicit_response(
+                &extraction_messages,
+                new_turn_start,
+                &namespace,
+                generations,
+                request_id,
+            )
             .await
         {
             Ok(extraction) => {
@@ -1736,14 +1850,16 @@ fn spawn_streaming_memory_extraction(
                 tracing::warn!(error = %error, "Streaming memory explicit extraction failed");
             }
         }
-        // Schedule automatic (LLM) extraction using the assembled response as
-        // the final assistant turn. `schedule_automatic_extraction` spawns its
-        // own bounded task; awaiting it here only queues the work.
+        // Queue automatic (LLM) extraction of this turn with the assembled
+        // response. The bounded queue never waits; awaiting here only
+        // enqueues the job.
         let _automatic = system
             .schedule_automatic_extraction(
                 &extraction_messages,
+                new_turn_start,
                 &response_content,
                 &namespace,
+                generations,
                 request_id,
             )
             .await;
@@ -1782,6 +1898,144 @@ fn memory_feedback_chunk(request: &OpenAIRequest, suffix: &str) -> serde_json::V
             "finish_reason": null
         }]
     })
+}
+
+/// Place the memory feedback delta before the chunk that carries
+/// `finish_reason`, so no content follows the terminal chunk. The delta
+/// takes that chunk's `id`, `created` and `model` so the stream keeps one
+/// envelope. Appended when no chunk carries a finish reason.
+fn insert_feedback_before_finish(
+    chunks: &mut Vec<serde_json::Value>,
+    mut feedback: serde_json::Value,
+) {
+    let finish = chunks.iter().position(|chunk| {
+        chunk
+            .pointer("/choices/0/finish_reason")
+            .is_some_and(|reason| !reason.is_null())
+    });
+    let Some(index) = finish else {
+        chunks.push(feedback);
+        return;
+    };
+    for key in ["id", "created", "model"] {
+        if let Some(value) = chunks[index].get(key).cloned() {
+            feedback[key] = value;
+        }
+    }
+    chunks.insert(index, feedback);
+}
+
+/// Mirror the dispatched chat request onto the native body that passthrough
+/// adapters send instead of it: pre-call redactions and the redaction
+/// notice when the guardrail context is non-empty, then the recalled-memory
+/// block as it stands after pre-call, ahead of the client's system text.
+/// Redactions are diffed against the request without the recalled block so
+/// text slots stay aligned with the client's own messages.
+fn mirror_chat_request_into_raw_body(
+    raw_body: &mut serde_json::Value,
+    client_protocol: &'static str,
+    text_slots_before: &[Vec<String>],
+    chat_request: &OpenAIRequest,
+    guardrail_ctx: &GuardrailContext,
+    memories_injected: bool,
+) {
+    let recalled = memories_injected
+        .then(|| crate::memory::extract_injected_block(chat_request))
+        .flatten();
+    if client_protocol == "gemini"
+        && raw_body.get("systemInstruction").is_none()
+        && (recalled.is_some() || !guardrail_ctx.is_empty())
+    {
+        // Gemini accepts the proto field name too; keep one carrier so the
+        // prepended parts land in the client's own system instruction.
+        if let Some(map) = raw_body.as_object_mut() {
+            if let Some(instruction) = map.remove("system_instruction") {
+                map.insert("systemInstruction".to_string(), instruction);
+            }
+        }
+    }
+    if !guardrail_ctx.is_empty() {
+        let transforms = if recalled.is_some() {
+            let mut client_view = chat_request.clone();
+            crate::memory::remove_injected_block(&mut client_view);
+            diff_request_text_slots(text_slots_before, &client_view)
+        } else {
+            diff_request_text_slots(text_slots_before, chat_request)
+        };
+        apply_request_transforms_to_raw_body(raw_body, &transforms);
+        if let Some(instruction) = guardrail_ctx.system_instruction() {
+            inject_redaction_notice_into_raw_body(raw_body, client_protocol, instruction);
+        }
+    }
+    if let Some(block) = recalled.as_deref() {
+        // Same system-level carrier as the notice (Anthropic `system`,
+        // Gemini `systemInstruction.parts`), prepended.
+        inject_redaction_notice_into_raw_body(raw_body, client_protocol, block);
+    }
+}
+
+/// Prepend `text` to a Codex envelope's `instructions`, blank line between.
+fn prepend_codex_instructions(envelope: &mut serde_json::Value, text: &str) {
+    let merged = match envelope.get("instructions").and_then(serde_json::Value::as_str) {
+        Some(existing) if !existing.is_empty() => format!("{text}\n\n{existing}"),
+        _ => text.to_owned(),
+    };
+    envelope["instructions"] = serde_json::Value::String(merged);
+}
+
+/// Assistant text of a Responses object: every `output_text` part of its
+/// message items, newline-joined. Function calls carry no text.
+fn responses_output_text(response: &ResponseObject) -> String {
+    response
+        .output
+        .iter()
+        .filter_map(|item| match item {
+            OutputItem::Message(message) => Some(message),
+            _ => None,
+        })
+        .flat_map(|message| message.content.iter())
+        .filter_map(|part| match part {
+            OutputContentPart::OutputText { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Memory retrieval and injection for a translated `/v1/responses` request,
+/// before its pre-call guardrail pass. Identity is the authenticated
+/// virtual key; mode and project come from the `X-Obey-Memory-*` headers.
+async fn preprocess_responses_memory(
+    state: &AppState,
+    chat_request: &mut OpenAIRequest,
+    headers: &HeaderMap,
+    virtual_key_id: Option<&str>,
+    active_handle: &crate::active_requests::ActiveRequestHandle,
+) -> Option<MemoryRequestContext> {
+    let options = MemoryRequestOptions::from_headers(headers);
+    let _memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+        Some(active_handle),
+        crate::active_requests::StallReason::MemoryRecall,
+    );
+    preprocess_memory_request(state, chat_request, &options.identity(virtual_key_id), options.mode)
+        .await
+}
+
+/// Retake the extraction snapshot from `request` as the pre-call pass left
+/// it, without the recalled block. `/v1/responses` recalls before its single
+/// pre-call pass, so the snapshot `preprocess_memory_request` took holds the
+/// unredacted client text; Chat, Anthropic and Gemini take it after their
+/// first pass.
+fn retake_extraction_snapshot(memory: &mut MemoryRequestContext, request: &OpenAIRequest) {
+    let messages = if memory.injected_block.is_some() {
+        let mut client_view = request.clone();
+        crate::memory::remove_injected_block(&mut client_view);
+        extraction_messages(&client_view)
+    } else {
+        extraction_messages(request)
+    };
+    memory.new_turn_start = crate::memory::new_turn_start(&messages);
+    memory.extraction_messages = messages;
 }
 
 use super::AppState;
@@ -3180,7 +3434,8 @@ fn build_active_request_info(
     }
 }
 
-/// Dispatch a gateway-internal chat request (memory consolidation) through
+/// Dispatch a gateway-internal chat request (memory consolidation or
+/// automatic memory extraction) through
 /// the router with the same lifecycle as a buffered client request: an
 /// in-flight registry entry tagged with `origin`, request metrics, the
 /// attempt ledger drained into `#attempt` rows, one outcome row with
@@ -3267,8 +3522,9 @@ pub(crate) async fn dispatch_internal_chat(
             Err(_) => {
                 tracing::warn!(
                     trace_id = %trace_id,
+                    origin = origin.log_protocol(),
                     timeout_seconds = deadline.as_secs(),
-                    "memory consolidation request exceeded the gateway deadline"
+                    "internal request exceeded the gateway deadline"
                 );
                 // The guard is deliberately left incomplete: its Drop writes
                 // the 504 `gateway_deadline` outcome row, exactly like an
@@ -4069,7 +4325,7 @@ Err(response) => return response,
                 state.metrics.record_output_cap_applied(&trace_id);
             }
     let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
-    let mode = memory_mode(&headers);
+    let memory_options = MemoryRequestOptions::from_headers(&headers);
     // True when a synthetic drill-down resolution loop re-entered the
     // handler: the whole re-dispatch is an extra LLM call the client never
     // sees, so the in-flight entry carries a `tool disclosure` stall reason
@@ -4096,54 +4352,54 @@ Err(response) => return response,
         // Req 1.1/1.5): computed once from the ORIGINAL client headers
         // before any dispatch so the outcome row, attempt rows, and the
         // abandon row all share the same token.
-    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-    RequestOutputCapScope::new(output_cap_applied_value)
-    .with_metadata(output_cap_metadata)
-    .scope(async {
-        if request.stream {
-        chat_completions_stream(
-            state,
-            request,
-            trace_id,
-            virtual_key_id,
-            admission_permit,
-            mode,
-            tool_disclosure,
-            compression_restore,
-            inbound_telemetry,
-            prompt_meta,
-            client_tool,
-        )
-        .await
-        } else {
-        chat_completions_non_stream(
-            state,
-            request,
-            trace_id,
-            virtual_key_id,
-            admission_permit,
-            mode,
-            tool_disclosure,
-            compression_restore,
-            inbound_telemetry,
-            prompt_meta,
-            client_tool,
-            None,
-        )
-        .await
-        }
-    })
-    .await
+        let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+        RequestOutputCapScope::new(output_cap_applied_value)
+            .with_metadata(output_cap_metadata)
+            .scope(async {
+                if request.stream {
+                    chat_completions_stream(
+                        state,
+                        request,
+                        trace_id,
+                        virtual_key_id,
+                        admission_permit,
+                        memory_options,
+                        tool_disclosure,
+                        compression_restore,
+                        inbound_telemetry,
+                        prompt_meta,
+                        client_tool,
+                    )
+                    .await
+                } else {
+                    chat_completions_non_stream(
+                        state,
+                        request,
+                        trace_id,
+                        virtual_key_id,
+                        admission_permit,
+                        memory_options,
+                        tool_disclosure,
+                        compression_restore,
+                        inbound_telemetry,
+                        prompt_meta,
+                        client_tool,
+                        None,
+                    )
+                    .await
+                }
+            })
+            .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn chat_completions_non_stream(
-state: AppState,
-mut request: OpenAIRequest,
-trace_id: String,
-virtual_key_id: Option<String>,
-mut admission_permit: Option<AdmissionPermit>,
-    memory_mode: MemoryMode,
+    state: AppState,
+    mut request: OpenAIRequest,
+    trace_id: String,
+    virtual_key_id: Option<String>,
+    mut admission_permit: Option<AdmissionPermit>,
+    memory_options: MemoryRequestOptions,
     tool_disclosure: bool,
     compression_restore: crate::router::router::ToolCompressionRestore,
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
@@ -4488,11 +4744,12 @@ return response;
  let memory_context = preprocess_memory_request(
  &state,
  &mut request,
- virtual_key_id.as_deref(),
- memory_mode,
+ &memory_options.identity(virtual_key_id.as_deref()),
+ memory_options.mode,
  )
  .await;
  drop(memory_stall);
+ let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -4558,19 +4815,22 @@ return response;
  }
  }
 
-// Dispatch: the router's BillableUsage events now own permit
-// settlement (buffered path finalizes its ledger internally).
-admission_guard.settle_dispatch();
-match state
-.router
-.route_request(&request, Some(active_handle.clone()), compression_restore.clone())
-.await
-{
-Ok(mut response) => {
-// Post-call guardrails run on the freshly routed response BEFORE it
-// is cached or returned, using the SAME ctx so PII re-injection
-// works (Req 9.5). Caching the post-guardrail response means later
-// cache replays already reflect redact/replace/re-injection.
+ // Dispatch: the router's BillableUsage events now own permit
+ // settlement (buffered path finalizes its ledger internally).
+ admission_guard.settle_dispatch();
+ match crate::router::router::scope_memory_write(
+ memory_write.clone(),
+ state
+ .router
+ .route_request(&request, Some(active_handle.clone()), compression_restore.clone()),
+ )
+ .await
+ {
+        Ok(mut response) => {
+            // Post-call guardrails run on the freshly routed response BEFORE it
+            // is cached or returned, using the SAME ctx so PII re-injection
+            // works (Req 9.5). Caching the post-guardrail response means later
+            // cache replays already reflect redact/replace/re-injection.
             if let Some(engine) = guardrail_engine.as_ref() {
                 // Build ToolContext from request/response for refusal detection (Req 12.3).
                 let tool_ctx = ToolContext {
@@ -4725,9 +4985,12 @@ match engine
 
  // Re-dispatch the already-redacted request to this
  // single target via route_with_failover (Req 12.5).
- let attempt_result = state
+ let attempt_result = crate::router::router::scope_memory_write(
+ memory_write.clone(),
+ state
  .router
- .route_with_failover(&request, vec![target.clone()], None, compression_restore.clone())
+ .route_with_failover(&request, vec![target.clone()], None, compression_restore.clone()),
+ )
  .await;
 
  match attempt_result {
@@ -5003,15 +5266,16 @@ match engine
                                         gateway_processing_ms +=
                                             prompt_started.elapsed().as_secs_f64() * 1_000.0;
 
-        let retry_result = state
-            .router
-            .route_with_failover(
+        let retry_result = crate::router::router::scope_memory_write(
+            memory_write.clone(),
+            state.router.route_with_failover(
                 &retry_request,
                 vec![target.clone()],
                 None,
                 compression_restore.clone(),
-            )
-            .await;
+            ),
+        )
+        .await;
                                         match retry_result {
                                             Ok(mut retry_response) => {
                                                 successful_retry_count += 1;
@@ -5310,17 +5574,17 @@ attach_trace_id_header(&mut response, &trace_id);
 
 #[allow(clippy::too_many_arguments)]
 async fn chat_completions_stream(
-state: AppState,
-mut request: OpenAIRequest,
-trace_id: String,
-virtual_key_id: Option<String>,
-mut admission_permit: Option<AdmissionPermit>,
-memory_mode: MemoryMode,
-tool_disclosure: bool,
-compression_restore: crate::router::router::ToolCompressionRestore,
-inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
-prompt_meta: Option<PromptResolutionMeta>,
-client_tool: Option<String>,
+    state: AppState,
+    mut request: OpenAIRequest,
+    trace_id: String,
+    virtual_key_id: Option<String>,
+    mut admission_permit: Option<AdmissionPermit>,
+    memory_options: MemoryRequestOptions,
+    tool_disclosure: bool,
+    compression_restore: crate::router::router::ToolCompressionRestore,
+    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+    prompt_meta: Option<PromptResolutionMeta>,
+    client_tool: Option<String>,
 ) -> Response {
 state.metrics.start_request();
 let start = Instant::now();
@@ -5571,11 +5835,14 @@ crate::active_requests::StallReason::MemoryRecall,
 let memory_context = preprocess_memory_request(
 &state,
 &mut request,
-virtual_key_id.as_deref(),
-memory_mode,
+&memory_options.identity(virtual_key_id.as_deref()),
+memory_options.mode,
 )
 .await;
 drop(memory_stall);
+// Routing below runs partly inside lazily polled SSE bodies and spawned
+// tasks, outside this future: each routing await installs the scope.
+let memory_write = memory_write_scope(memory_context.as_ref());
 
 // Recalled memory is injected AFTER the first pre-call pass, so the
 // mutated request is scanned again with the SAME context before
@@ -5698,6 +5965,7 @@ return stream_buffered_with_post_call(
                 Some(active_handle.clone()),
                 compression_restore,
                 client_tool,
+                memory_write,
             )
             .await;
         }
@@ -5708,23 +5976,28 @@ return stream_buffered_with_post_call(
     // A streaming JSON-schema request is always resolved eagerly. This occurs
     // before synthetic early events or construction of a lazy SSE body, so the
     // validation status header is final before the first response byte.
-if force_eager_structured_stream(&request) {
-// Eager structured output: the buffered reassembly routes through
-// the router, whose events settle the permit.
-admission_guard.settle_dispatch();
-return stream_eager_structured_output(
-            state,
-            request,
-            trace_id,
-            streaming_config,
-            guardrail_engine,
-            structured_output_engine,
-            selector,
-            guardrail_ctx,
-            request_guard,
-            Some(active_handle.clone()),
-            compression_restore,
-            client_tool,
+    if force_eager_structured_stream(&request) {
+        // Eager structured output: the buffered reassembly routes through
+        // the router, whose events settle the permit.
+        admission_guard.settle_dispatch();
+        // Eager resolution routes inside this future, so one scope covers
+        // the dispatch and its validation/refusal re-dispatches.
+        return crate::router::router::scope_memory_write(
+            memory_write,
+            stream_eager_structured_output(
+                state,
+                request,
+                trace_id,
+                streaming_config,
+                guardrail_engine,
+                structured_output_engine,
+                selector,
+                guardrail_ctx,
+                request_guard,
+                Some(active_handle.clone()),
+                compression_restore,
+                client_tool,
+            ),
         )
         .await;
     }
@@ -5802,10 +6075,17 @@ let stream = async_stream::stream! {
         let routed_request = request.clone();
         let active_for_routing = active_handle_stream.clone();
         let routing_restore = compression_restore.clone();
+        let routing_memory_write = memory_write.clone();
         let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
-            router
-                .route_request_streaming(&routed_request, Some(active_for_routing), routing_restore)
-                .await
+            crate::router::router::scope_memory_write(
+                routing_memory_write,
+                router.route_request_streaming(
+                    &routed_request,
+                    Some(active_for_routing),
+                    routing_restore,
+                ),
+            )
+            .await
         })));
         // Once the sender side is dropped, `recv()` resolves to `None`
         // immediately; the `if relay_open` guard disables that branch so
@@ -5928,8 +6208,11 @@ let stream = async_stream::stream! {
         (routing_result, relayed_frames, dropped_frames)
         } else {
         (
+        crate::router::router::scope_memory_write(
+        memory_write.clone(),
         state.router
-        .route_request_streaming(&request, Some(active_handle_stream.clone()), compression_restore.clone())
+        .route_request_streaming(&request, Some(active_handle_stream.clone()), compression_restore.clone()),
+        )
         .await,
         0,
         0,
@@ -5983,7 +6266,7 @@ let stream = async_stream::stream! {
                     // role delta (task 2.2). Task 8 (Req 4.4): when reasoning
                     // was already relayed live, the replay suppresses the
                     // reasoning delta (no double-emit).
-        let chunks = if relayed_frames > 0 && dropped_frames == 0 {
+        let mut chunks = if relayed_frames > 0 && dropped_frames == 0 {
         streaming_chunks_after_early_event_suppress_reasoning(
         &response,
         &response_id,
@@ -5992,15 +6275,14 @@ let stream = async_stream::stream! {
         } else {
         streaming_chunks_after_early_event(&response, &response_id, created)
         };
+ if let Some(suffix) = memory_suffix.as_deref() {
+ if !is_tool_call_turn(&response) {
+ insert_feedback_before_finish(&mut chunks, memory_feedback_chunk(&request, suffix));
+ }
+ }
  for chunk in chunks {
  let payload = chunk.to_string();
  yield Ok(journal_event(&journal, &payload, None, None));
- }
- if let Some(suffix) = memory_suffix.as_deref() {
- if !is_tool_call_turn(&response) {
- let payload = memory_feedback_chunk(&request, suffix).to_string();
- yield Ok(journal_event(&journal, &payload, None, None));
- }
  }
  yield Ok(journal_event(&journal, "[DONE]", None, None));
  if let Some(handle) = journal.as_ref() {
@@ -6152,6 +6434,8 @@ break 'failover;
 			RelayMemoryExtraction {
 				system: memory.system.clone(),
 				extraction_messages: memory.extraction_messages.clone(),
+				new_turn_start: memory.new_turn_start,
+				generations: memory.generations,
 				namespace: memory.namespace.clone(),
 				memory_events: state.memory_events.clone(),
 				request_id: uuid::Uuid::parse_str(&stream_trace_id).ok(),
@@ -6168,7 +6452,6 @@ break 'failover;
  request.clone(),
  outcome.clone(),
  xml_detect,
- memory_suffix.clone(),
  relay_memory_extraction,
  journal.clone(),
  policy_scope.clone(),
@@ -6329,9 +6612,12 @@ break 'failover;
         // done, so a buffered attempt inside this call
         // must not tap frames into the un-drained receiver.
         active_handle_stream.detach_reasoning_relay();
-        match state
+        match crate::router::router::scope_memory_write(
+        memory_write.clone(),
+        state
         .router
-        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone())
+        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone()),
+        )
         .await
         {
         Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, .. }) => {
@@ -6373,19 +6659,19 @@ break 'failover;
                                                                     uuid::Uuid::parse_str(&stream_trace_id).ok(),
                                                                 );
                                                             }
- for chunk in if relayed_frames > 0 && dropped_frames == 0 {
+ let mut chunks = if relayed_frames > 0 && dropped_frames == 0 {
  streaming_chunks_after_early_event_suppress_reasoning(&response, &response_id, created)
  } else {
  streaming_chunks_after_early_event(&response, &response_id, created)
- } {
- let payload = chunk.to_string();
- yield Ok(journal_event(&journal, &payload, None, None));
- }
+ };
  if let Some(suffix) = memory_suffix.as_deref() {
  if !is_tool_call_turn(&response) {
- let payload = memory_feedback_chunk(&request, suffix).to_string();
- yield Ok(journal_event(&journal, &payload, None, None));
+ insert_feedback_before_finish(&mut chunks, memory_feedback_chunk(&request, suffix));
  }
+ }
+ for chunk in chunks {
+ let payload = chunk.to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
  }
  yield Ok(journal_event(&journal, "[DONE]", None, None));
  if let Some(handle) = journal.as_ref() {
@@ -6439,9 +6725,12 @@ reason = %reason,
         // select loop above is done, so frames tapped by a buffered attempt
         // inside this call must not sit in the un-drained receiver.
         active_handle_stream.detach_reasoning_relay();
-        match state
+        match crate::router::router::scope_memory_write(
+        memory_write.clone(),
+        state
         .router
-        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone())
+        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone()),
+        )
         .await
         {
         // Another eligible provider — relay it,
@@ -6483,19 +6772,19 @@ reason = %reason,
                                                                 uuid::Uuid::parse_str(&stream_trace_id).ok(),
                                                             );
                                                         }
- for chunk in if relayed_frames > 0 && dropped_frames == 0 {
+ let mut chunks = if relayed_frames > 0 && dropped_frames == 0 {
  streaming_chunks_after_early_event_suppress_reasoning(&response, &response_id, created)
  } else {
  streaming_chunks_after_early_event(&response, &response_id, created)
- } {
- let payload = chunk.to_string();
- yield Ok(journal_event(&journal, &payload, None, None));
- }
+ };
  if let Some(suffix) = memory_suffix.as_deref() {
  if !is_tool_call_turn(&response) {
- let payload = memory_feedback_chunk(&request, suffix).to_string();
- yield Ok(journal_event(&journal, &payload, None, None));
+ insert_feedback_before_finish(&mut chunks, memory_feedback_chunk(&request, suffix));
  }
+ }
+ for chunk in chunks {
+ let payload = chunk.to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
  }
  yield Ok(journal_event(&journal, "[DONE]", None, None));
  if let Some(handle) = journal.as_ref() {
@@ -6610,16 +6899,19 @@ return sse;
     // Route the request first (provider always returns non-streaming JSON).
     // Errors here happen BEFORE any SSE chunks are sent, so we return a
     // normal JSON error response with the proper HTTP status code.
-let response = if !relay_enabled_fallback {
-// Buffered routing: router events settle the permit.
-admission_guard.settle_dispatch();
-match state
-.router
-.route_request(&request, Some(active_handle.clone()), compression_restore.clone())
-.await
-{
-Ok(resp) => resp,
-Err(e) => {
+    let response = if !relay_enabled_fallback {
+        // Buffered routing: router events settle the permit.
+        admission_guard.settle_dispatch();
+        match crate::router::router::scope_memory_write(
+            memory_write.clone(),
+            state
+            .router
+            .route_request(&request, Some(active_handle.clone()), compression_restore.clone()),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
                 let duration_ms = request_guard.complete();
 let log_context =
 RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &e)
@@ -6666,20 +6958,27 @@ attach_trace_id_header(&mut response, &trace_id);
             Routing(Result<OpenAIResponse, GatewayError>),
             Heartbeat,
         }
-let (relay_handle, mut relay_rx) = RelayHandle::new();
-active_handle_stream.attach_reasoning_relay(relay_handle.clone());
-let router = Arc::clone(&state.router);
-let routed_request = request.clone();
-let active_for_routing = active_handle_stream.clone();
-// Spawned buffered routing: router events settle the permit; the
-// routing task owns the ledger from here (finding 1 terminal arms
-// in the stream below finalize on failure).
-admission_guard.settle_dispatch();
-let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
-router
-.route_request(&routed_request, Some(active_for_routing), compression_restore.clone())
-.await
-})));
+        let (relay_handle, mut relay_rx) = RelayHandle::new();
+        active_handle_stream.attach_reasoning_relay(relay_handle.clone());
+        let router = Arc::clone(&state.router);
+        let routed_request = request.clone();
+        let active_for_routing = active_handle_stream.clone();
+        // Spawned buffered routing: router events settle the permit; the
+        // routing task owns the ledger from here (finding 1 terminal arms
+        // in the stream below finalize on failure).
+        admission_guard.settle_dispatch();
+        let routing_memory_write = memory_write.clone();
+        let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
+            crate::router::router::scope_memory_write(
+                routing_memory_write,
+                router.route_request(
+                    &routed_request,
+                    Some(active_for_routing),
+                    compression_restore.clone(),
+                ),
+            )
+            .await
+        })));
 
         // Pre-stream error status regression fix: drive the FIRST step here in
         // the handler, before the SSE response is committed. If routing errors
@@ -6933,19 +7232,19 @@ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbou
                 // relayed frames the role chunk is emitted as today.
                 // Task 8 (Req 4.4): reasoning suppression is wholesale —
                 // already-relayed text is never double-emitted.
- for chunk in if relayed_frames > 0 && relay_dropped == 0 {
+ let mut chunks = if relayed_frames > 0 && relay_dropped == 0 {
  streaming_chunks_after_early_event_suppress_reasoning(&response, &response_id, created)
  } else {
  streaming_chunks_from_response(&response)
- } {
- let payload = chunk.to_string();
- yield Ok(journal_event(&journal, &payload, None, None));
- }
+ };
  if let Some(suffix) = memory_suffix.as_deref() {
  if !is_tool_call_turn(&response) {
- let payload = memory_feedback_chunk(&request, suffix).to_string();
- yield Ok(journal_event(&journal, &payload, None, None));
+ insert_feedback_before_finish(&mut chunks, memory_feedback_chunk(&request, suffix));
  }
+ }
+ for chunk in chunks {
+ let payload = chunk.to_string();
+ yield Ok(journal_event(&journal, &payload, None, None));
  }
  yield Ok(journal_event(&journal, "[DONE]", None, None));
  if let Some(handle) = journal.as_ref() {
@@ -7053,15 +7352,15 @@ let journal = state
  .stream_journal
  .open(&response.id, &journal_owner(virtual_key_id.as_deref()));
 let stream = async_stream::stream! {
- for chunk in streaming_chunks_from_response(&response) {
- let payload = chunk.to_string();
- yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
- }
+ let mut chunks = streaming_chunks_from_response(&response);
  if let Some(suffix) = memory_suffix.as_deref() {
  if !is_tool_call_turn(&response) {
- let payload = memory_feedback_chunk(&request, suffix).to_string();
- yield Ok(journal_event(&journal, &payload, None, None));
+ insert_feedback_before_finish(&mut chunks, memory_feedback_chunk(&request, suffix));
  }
+ }
+ for chunk in chunks {
+ let payload = chunk.to_string();
+ yield Ok::<_, Infallible>(journal_event(&journal, &payload, None, None));
  }
  yield Ok(journal_event(&journal, "[DONE]", None, None));
  if let Some(handle) = journal.as_ref() {
@@ -7963,6 +8262,7 @@ async fn stream_buffered_with_post_call(
  active: Option<crate::active_requests::ActiveRequestHandle>,
  compression_restore: crate::router::router::ToolCompressionRestore,
     client_tool: Option<String>,
+    memory_write: Option<MemoryWriteScope>,
 ) -> Response {
     let emit_early = streaming_config.emit_early_event;
     // Task 7 — buffered reasoning progress relay (Component 4, site 3):
@@ -8038,10 +8338,13 @@ active.suppress_reasoning_content_relay();
         let routed_request = request.clone();
         let active_for_routing = active_stream.clone();
         let routing_restore = compression_restore.clone();
+        let routing_memory_write = memory_write.clone();
         let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
-            router
-                .route_request_streaming(&routed_request, active_for_routing, routing_restore)
-                .await
+            crate::router::router::scope_memory_write(
+                routing_memory_write,
+                router.route_request_streaming(&routed_request, active_for_routing, routing_restore),
+            )
+            .await
         })));
     let mut relay_open = true;
     let result = loop {
@@ -8143,7 +8446,11 @@ active.suppress_reasoning_content_relay();
     relay_dropped = relay_handle.dropped();
     result
     } else {
-    state.router.route_request_streaming(&request, active_stream.clone(), compression_restore.clone()).await
+    crate::router::router::scope_memory_write(
+    memory_write.clone(),
+    state.router.route_request_streaming(&request, active_stream.clone(), compression_restore.clone()),
+    )
+    .await
     };
     match routed {
                 Ok(StreamingResponse::Buffered(response)) => {
@@ -8506,10 +8813,16 @@ tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
 
                         // Re-dispatch the already-redacted request to this single
                         // target (Req 12.5). Buffer the response for detection.
-                        let attempt_result = state
-                            .router
-                            .route_with_failover(&request, vec![target.clone()], None, compression_restore.clone())
-                            .await;
+                        let attempt_result = crate::router::router::scope_memory_write(
+                            memory_write.clone(),
+                            state.router.route_with_failover(
+                                &request,
+                                vec![target.clone()],
+                                None,
+                                compression_restore.clone(),
+                            ),
+                        )
+                        .await;
 
                         match attempt_result {
                             Ok(mut new_response) => {
@@ -9651,6 +9964,8 @@ struct XmlToolDetect {
 struct RelayMemoryExtraction {
     system: Arc<crate::memory::MemorySystem>,
     extraction_messages: Vec<ExtractionMessage>,
+    new_turn_start: usize,
+    generations: NamespaceGenerations,
     namespace: ResolvedNamespace,
     memory_events: Arc<crate::dashboard::MemoryEventHub>,
     request_id: Option<uuid::Uuid>,
@@ -9667,6 +9982,8 @@ impl RelayMemoryExtraction {
 		let RelayMemoryExtraction {
 			system,
 			extraction_messages,
+			new_turn_start,
+			generations,
 			namespace,
 			memory_events,
 			request_id,
@@ -9683,7 +10000,13 @@ impl RelayMemoryExtraction {
 		}
         tokio::spawn(async move {
             match system
-                .extract_explicit_response(&extraction_messages, &namespace, request_id)
+                .extract_explicit_response(
+                    &extraction_messages,
+                    new_turn_start,
+                    &namespace,
+                    generations,
+                    request_id,
+                )
                 .await
             {
                 Ok(extraction) => {
@@ -9705,8 +10028,10 @@ impl RelayMemoryExtraction {
             let _automatic = system
                 .schedule_automatic_extraction(
                     &extraction_messages,
+                    new_turn_start,
                     &response_content,
                     &namespace,
+                    generations,
                     request_id,
                 )
                 .await;
@@ -9743,7 +10068,6 @@ fn relay_passthrough_stream(
  request: OpenAIRequest,
  outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
  xml_detect: Option<XmlToolDetect>,
- memory_suffix: Option<String>,
  memory_extraction: Option<RelayMemoryExtraction>,
  journal: Option<JournalHandle>,
  policy_scope: Option<String>,
@@ -9775,7 +10099,6 @@ fn relay_passthrough_stream(
  request,
  outcome,
  xml_detect,
- memory_suffix,
  memory_extraction,
  journal_for_producer,
  policy_scope,
@@ -9813,7 +10136,6 @@ async fn relay_passthrough_producer(
  request: OpenAIRequest,
  outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
  xml_detect: Option<XmlToolDetect>,
- memory_suffix: Option<String>,
  memory_extraction: Option<RelayMemoryExtraction>,
  journal: Option<JournalHandle>,
  policy_scope: Option<String>,
@@ -10289,10 +10611,8 @@ match next {
         *outcome.lock().await = RelayOutcome::Completed {
             usage: completed_usage,
         };
-        if let Some(suffix) = memory_suffix.as_deref() {
-            let payload = memory_feedback_chunk(&request, suffix).to_string();
-            relay_yield!(journal_event(&journal, &payload, None, None));
-        }
+        // No memory feedback here (TASK §3.8): the upstream finish chunk was
+        // already relayed, so a later content delta would trail it.
         relay_yield!(journal_event(&journal, "[DONE]", None, None));
         if let Some(handle) = journal.as_ref() {
             handle.mark_terminal();
@@ -11114,7 +11434,7 @@ pub async fn anthropic_create(
  }
     let trace_id = trace_id_from_headers(&headers);
     let claude_session_id = claude_session_id_from(&headers, &request);
-    let memory_mode = memory_mode(&headers);
+    let memory_options = MemoryRequestOptions::from_headers(&headers);
     let inbound_telemetry =
         super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
 
@@ -11205,61 +11525,61 @@ raw_fields.insert(field.to_owned(), serde_json::json!(application.applied_value)
         });
         let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
 
-RequestOutputCapScope::new(output_cap_applied_value)
-.with_metadata(output_cap_metadata)
-.scope(async {
-    if request.stream {
-    anthropic_create_stream(
-        state,
-        request,
-        chat_request,
-        request_stop_sequences,
-        trace_id,
-        claude_session_id,
-        virtual_key_id,
-        admission_permit,
-        raw_body,
-        headers,
-        memory_mode,
-        inbound_telemetry,
-    )
-    .await
-    } else {
-    anthropic_create_buffered(
-        state,
-        request,
-        chat_request,
-        request_stop_sequences,
-        trace_id,
-        claude_session_id,
-        virtual_key_id,
-        admission_permit,
-        raw_body,
-        headers,
-        memory_mode,
-        inbound_telemetry,
-    )
-    .await
-    }
-})
-.await
+        RequestOutputCapScope::new(output_cap_applied_value)
+            .with_metadata(output_cap_metadata)
+            .scope(async {
+            if request.stream {
+                anthropic_create_stream(
+                    state,
+                    request,
+                    chat_request,
+                    request_stop_sequences,
+                    trace_id,
+                    claude_session_id,
+                    virtual_key_id,
+                    admission_permit,
+                    raw_body,
+                    headers,
+                    memory_options,
+                    inbound_telemetry,
+                )
+                .await
+            } else {
+                anthropic_create_buffered(
+                    state,
+                    request,
+                    chat_request,
+                    request_stop_sequences,
+                    trace_id,
+                    claude_session_id,
+                    virtual_key_id,
+                    admission_permit,
+                    raw_body,
+                    headers,
+                    memory_options,
+                    inbound_telemetry,
+                )
+                .await
+            }
+        })
+        .await
 }
 
 /// Buffered (non-streaming) /v1/messages path.
 #[allow(clippy::too_many_arguments)]
 async fn anthropic_create_buffered(
-state: AppState,
-request: AnthropicRequest,
-mut chat_request: OpenAIRequest,
-request_stop_sequences: Vec<String>,
-trace_id: String,
-claude_session_id: Option<String>,
-virtual_key_id: Option<String>,
-mut admission_permit: Option<AdmissionPermit>,
-mut raw_body: serde_json::Value,
-headers: HeaderMap,
-memory_mode: MemoryMode,
-inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+ state: AppState,
+ request: AnthropicRequest,
+ mut chat_request: OpenAIRequest,
+ request_stop_sequences: Vec<String>,
+ trace_id: String,
+ claude_session_id: Option<String>,
+ virtual_key_id: Option<String>,
+ mut admission_permit: Option<AdmissionPermit>,
+ mut raw_body: serde_json::Value,
+ headers: HeaderMap,
+ memory_options: MemoryRequestOptions,
+ inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
 state.metrics.start_request();
 let start = std::time::Instant::now();
@@ -11484,11 +11804,12 @@ let synthesis_ctx = AnthropicSynthesisContext {
  let memory_context = preprocess_memory_request(
  &state,
  &mut chat_request,
- virtual_key_id.as_deref(),
- memory_mode,
+ &memory_options.identity(virtual_key_id.as_deref()),
+ memory_options.mode,
  )
  .await;
  drop(memory_stall);
+ let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -11560,35 +11881,35 @@ let synthesis_ctx = AnthropicSynthesisContext {
  }
  }
 
- // Redaction must reach the NATIVE body actually dispatched: replay the
- // pre-call text transforms onto the raw request JSON (exact-match
- // walk; the translator preserves field strings 1:1), and append the
- // redaction-notice instruction when the context is non-empty.
- if !guardrail_ctx.is_empty() {
- let transforms = diff_request_text_slots(&text_slots_before, &chat_request);
- apply_request_transforms_to_raw_body(&mut raw_body, &transforms);
- if let Some(instruction) = guardrail_ctx.system_instruction() {
- inject_redaction_notice_into_raw_body(
+ // Redactions, the redaction notice and the recalled-memory block must
+ // reach the NATIVE body actually dispatched (exact-match walk; the
+ // translator preserves field strings 1:1).
+ mirror_chat_request_into_raw_body(
  &mut raw_body,
  "anthropic",
- instruction,
+ &text_slots_before,
+ &chat_request,
+ &guardrail_ctx,
+ memory_context
+ .as_ref()
+ .is_some_and(|memory| memory.injected_block.is_some()),
  );
- }
- }
 
-let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
-// Buffered dispatch: router events settle the permit.
-admission_guard.settle_dispatch();
-let result = passthrough_scope
-.scope(async {
-state
-.router
-.route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
-.await
-})
-.await;
+ let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
+ // Buffered dispatch: router events settle the permit.
+ admission_guard.settle_dispatch();
+ let result = crate::router::router::scope_memory_write(
+ memory_write,
+ passthrough_scope.scope(async {
+ state
+ .router
+ .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+ .await
+ }),
+ )
+ .await;
 
- match result {
+    match result {
  Ok(mut chat_response) => {
  // Post-call guardrails run on the routed chat response BEFORE
  // verbatim relay, synthesis, or cache write, using the SAME ctx
@@ -11660,6 +11981,25 @@ state
  }
  }
  }
+ // Explicit + automatic extraction of the new turn (parity with the
+ // chat non-stream path); no response-text feedback on this protocol.
+ let memory_extraction = match memory_context.as_ref() {
+ Some(memory) => {
+ let response_content = chat_response
+ .choices
+ .first()
+ .map(|choice| choice.message.content_as_text())
+ .unwrap_or_default();
+ run_memory_extraction(
+ &state,
+ memory,
+ &response_content,
+ uuid::Uuid::parse_str(&trace_id).ok(),
+ )
+ .await
+ }
+ None => None,
+ };
  let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
  let log_context = RequestLogContext::from_response(
  &chat_request,
@@ -11672,7 +12012,7 @@ state
  memory_context
  .as_ref()
  .map(|memory| (&memory.context, &memory.injection)),
- None,
+ memory_extraction,
  );
  log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
  request_guard.complete();
@@ -11772,18 +12112,18 @@ state
 /// via `route_request` fallback (see `post_call_forces_buffered`).
 #[allow(clippy::too_many_arguments)]
 async fn anthropic_create_stream(
-state: AppState,
-request: AnthropicRequest,
-mut chat_request: OpenAIRequest,
-request_stop_sequences: Vec<String>,
-trace_id: String,
-claude_session_id: Option<String>,
-virtual_key_id: Option<String>,
-mut admission_permit: Option<AdmissionPermit>,
-mut raw_body: serde_json::Value,
-headers: HeaderMap,
-memory_mode: MemoryMode,
-inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+ state: AppState,
+ request: AnthropicRequest,
+ mut chat_request: OpenAIRequest,
+ request_stop_sequences: Vec<String>,
+ trace_id: String,
+ claude_session_id: Option<String>,
+ virtual_key_id: Option<String>,
+ mut admission_permit: Option<AdmissionPermit>,
+ mut raw_body: serde_json::Value,
+ headers: HeaderMap,
+ memory_options: MemoryRequestOptions,
+ inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
 // Coding-tool attribution (Req 1.1/1.5): recomputed from the original
 // headers here since the buffered path computed its own copy before
@@ -11942,11 +12282,12 @@ if let Some(engine) = guardrail_engine.as_ref() {
  let memory_context = preprocess_memory_request(
  &state,
  &mut chat_request,
- virtual_key_id.as_deref(),
- memory_mode,
+ &memory_options.identity(virtual_key_id.as_deref()),
+ memory_options.mode,
  )
  .await;
  drop(memory_stall);
+ let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -12018,21 +12359,19 @@ if let Some(engine) = guardrail_engine.as_ref() {
  }
  }
 
- // Redaction must reach the NATIVE body actually dispatched: replay the
- // pre-call text transforms onto the raw request JSON (exact-match
- // walk; the translator preserves field strings 1:1), and append the
- // redaction-notice instruction when the context is non-empty.
- if !guardrail_ctx.is_empty() {
- let transforms = diff_request_text_slots(&text_slots_before, &chat_request);
- apply_request_transforms_to_raw_body(&mut raw_body, &transforms);
- if let Some(instruction) = guardrail_ctx.system_instruction() {
- inject_redaction_notice_into_raw_body(
+ // Redactions, the redaction notice and the recalled-memory block must
+ // reach the NATIVE body actually dispatched (exact-match walk; the
+ // translator preserves field strings 1:1).
+ mirror_chat_request_into_raw_body(
  &mut raw_body,
  "anthropic",
- instruction,
+ &text_slots_before,
+ &chat_request,
+ &guardrail_ctx,
+ memory_context
+ .as_ref()
+ .is_some_and(|memory| memory.injected_block.is_some()),
  );
- }
- }
 
 // Input-side usage estimate (Req 2.1): tokenizer estimate on the
     // translated request, the same counting helper `/v1/messages/count_tokens`
@@ -12047,24 +12386,28 @@ admission_guard.settle_dispatch();
 let result = if post_call_forces_buffered {
         // Buffered dispatch for post-call analysis; the Buffered arm below
         // runs the full post-call pipeline on the assembled response.
-        passthrough_scope
-            .scope(async {
+        crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
                 state
                     .router
                     .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
                     .await
                     .map(StreamingResponse::Buffered)
-            })
-            .await
+            }),
+        )
+        .await
     } else {
-        passthrough_scope
-            .scope(async {
+        crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
                 state
                     .router
                     .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
                     .await
-            })
-            .await
+            }),
+        )
+        .await
     };
 
 match result {
@@ -12137,6 +12480,22 @@ err,
 }
 }
 }
+
+ // Explicit + automatic extraction of the new turn, detached so the
+ // replay is not delayed; no response-text feedback on this protocol.
+ if let Some(memory) = memory_context.as_ref() {
+ let response_content = chat_response
+ .choices
+ .first()
+ .map(|choice| choice.message.content_as_text())
+ .unwrap_or_default();
+ spawn_streaming_memory_extraction(
+ &state,
+ memory,
+ response_content,
+ uuid::Uuid::parse_str(&trace_id).ok(),
+ );
+ }
 
  // Verbatim SSE relay (decision D2, Req 2.1): the stashed upstream
  // Anthropic SSE text is replayed to the client with the guardrail
@@ -12300,6 +12659,9 @@ let mut stream_error: Option<GatewayError> = None;
 // `streaming_config`).
 let mut last_emit = std::time::Instant::now();
 let mut generated_text = String::new();
+// Assistant text only (no thinking or tool arguments): the response
+// automatic memory extraction sees.
+let mut response_text = String::new();
 // streaming-resume Task 10: journal handle, opened lazily on
 // message_start (the first assembler event carries the `msg_…` id).
 let mut journal: Option<JournalHandle> = None;
@@ -12373,7 +12735,10 @@ finish_reason = Some(finish.to_string());
 }
 for delta in chat_deltas_from_chunk(&chunk) {
 match &delta {
-ChatDelta::Text { text } => generated_text.push_str(text),
+ChatDelta::Text { text } => {
+generated_text.push_str(text);
+response_text.push_str(text);
+}
 ChatDelta::Thinking { thinking, .. } => {
 generated_text.push_str(thinking)
 }
@@ -12433,7 +12798,10 @@ finish_reason = Some(finish.to_string());
 }
 for delta in chat_deltas_from_chunk(&chunk) {
 match &delta {
-ChatDelta::Text { text } => generated_text.push_str(text),
+ChatDelta::Text { text } => {
+generated_text.push_str(text);
+response_text.push_str(text);
+}
 ChatDelta::Thinking { thinking, .. } => {
 generated_text.push_str(thinking)
 }
@@ -12584,6 +12952,16 @@ compression.clone(),
 .with_anthropic_protocol(claude_session_id.clone())
 .with_client_tool(client_tool.clone()).with_usage(input_tokens, output_tokens);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
+// Explicit + automatic extraction of the new turn after the stream
+// completed; no response-text feedback on this protocol.
+if let Some(memory) = memory_context.as_ref() {
+spawn_streaming_memory_extraction(
+&state,
+memory,
+std::mem::take(&mut response_text),
+uuid::Uuid::parse_str(&stream_trace_id).ok(),
+);
+}
 }
 };
     let mut sse = Sse::new(stream)
@@ -12951,7 +13329,7 @@ pub async fn gemini_generate_content(
         }
     };
     let trace_id = trace_id_from_headers(&headers);
-    let memory_mode = memory_mode(&headers);
+    let memory_options = MemoryRequestOptions::from_headers(&headers);
     let inbound_telemetry =
         super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
 
@@ -13007,39 +13385,39 @@ Err(response) => return response,
         )
         .await,
         "generateContent" => {
-        gemini_generate(
-            state,
-            model,
-            request,
-            raw_body,
-            trace_id,
-            authenticated_key.map(|Extension(key)| key),
-            admission_permit,
-            headers,
-            memory_mode,
-            inbound_telemetry,
-            false,
-        )
-        .await
+            gemini_generate(
+                state,
+                model,
+                request,
+                raw_body,
+                trace_id,
+                authenticated_key.map(|Extension(key)| key),
+                admission_permit,
+                headers,
+                memory_options,
+                inbound_telemetry,
+                false,
+            )
+            .await
         }
         "streamGenerateContent" => {
-        // `alt=sse` is the documented streaming transport (Req 1.2);
-        // it is tolerated in the query (path-only routing) — the
-        // action already decides the streaming arm.
-        gemini_generate(
-            state,
-            model,
-            request,
-            raw_body,
-            trace_id,
-            authenticated_key.map(|Extension(key)| key),
-            admission_permit,
-            headers,
-            memory_mode,
-            inbound_telemetry,
-            true,
-        )
-        .await
+            // `alt=sse` is the documented streaming transport (Req 1.2);
+            // it is tolerated in the query (path-only routing) — the
+            // action already decides the streaming arm.
+            gemini_generate(
+                state,
+                model,
+                request,
+                raw_body,
+                trace_id,
+                authenticated_key.map(|Extension(key)| key),
+                admission_permit,
+                headers,
+                memory_options,
+                inbound_telemetry,
+                true,
+            )
+            .await
         }
         other => gemini_invalid_request(format!(
             "unsupported action ':{other}': expected generateContent, streamGenerateContent or countTokens"
@@ -13101,7 +13479,7 @@ async fn gemini_generate(
     authenticated_key: Option<AuthenticatedKey>,
     admission_permit: Option<AdmissionPermit>,
     headers: HeaderMap,
-    memory_mode: MemoryMode,
+    memory_options: MemoryRequestOptions,
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
     stream: bool,
 ) -> Response {
@@ -13155,58 +13533,58 @@ if let Some(application) = &output_cap_application {
         GEMINI_LOG_PATH_GENERATE
     };
 
-RequestOutputCapScope::new(output_cap_applied_value)
-.with_metadata(output_cap_metadata)
-.scope(async {
-    if stream {
-    gemini_generate_stream(
-        state,
-        model,
-        chat_request,
-        raw_body,
-        trace_id,
-        log_path,
-        virtual_key_id,
-        admission_permit,
-        headers,
-        memory_mode,
-        inbound_telemetry,
-    )
-    .await
-    } else {
-    gemini_generate_buffered(
-        state,
-        model,
-        chat_request,
-        raw_body,
-        trace_id,
-        log_path,
-        virtual_key_id,
-        admission_permit,
-        headers,
-        memory_mode,
-        inbound_telemetry,
-    )
-    .await
-    }
-})
-.await
+    RequestOutputCapScope::new(output_cap_applied_value)
+        .with_metadata(output_cap_metadata)
+        .scope(async {
+            if stream {
+                gemini_generate_stream(
+                    state,
+                    model,
+                    chat_request,
+                    raw_body,
+                    trace_id,
+                    log_path,
+                    virtual_key_id,
+                    admission_permit,
+                    headers,
+                    memory_options,
+                    inbound_telemetry,
+                )
+                .await
+            } else {
+                gemini_generate_buffered(
+                    state,
+                    model,
+                    chat_request,
+                    raw_body,
+                    trace_id,
+                    log_path,
+                    virtual_key_id,
+                    admission_permit,
+                    headers,
+                    memory_options,
+                    inbound_telemetry,
+                )
+                .await
+            }
+        })
+        .await
 }
 
 /// Buffered (non-streaming) generateContent path.
 #[allow(clippy::too_many_arguments)]
 async fn gemini_generate_buffered(
-state: AppState,
-model: &str,
-mut chat_request: OpenAIRequest,
-mut raw_body: serde_json::Value,
-trace_id: String,
-log_path: &'static str,
-virtual_key_id: Option<String>,
-mut admission_permit: Option<AdmissionPermit>,
-headers: HeaderMap,
-memory_mode: MemoryMode,
-inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+    state: AppState,
+    model: &str,
+    mut chat_request: OpenAIRequest,
+    mut raw_body: serde_json::Value,
+    trace_id: String,
+    log_path: &'static str,
+    virtual_key_id: Option<String>,
+    mut admission_permit: Option<AdmissionPermit>,
+    headers: HeaderMap,
+    memory_options: MemoryRequestOptions,
+    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
     state.metrics.start_request();
     let start = std::time::Instant::now();
@@ -13416,11 +13794,12 @@ request_model: model,
     let memory_context = preprocess_memory_request(
         &state,
         &mut chat_request,
-        virtual_key_id.as_deref(),
-        memory_mode,
+        &memory_options.identity(virtual_key_id.as_deref()),
+        memory_options.mode,
     )
  .await;
  drop(memory_stall);
+    let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -13492,29 +13871,33 @@ request_model: model,
  }
  }
 
- // Redaction must reach the NATIVE body actually dispatched: replay the
- // pre-call text transforms onto the raw request JSON (exact-match
- // walk; the translator preserves field strings 1:1), and append the
- // redaction-notice instruction when the context is non-empty.
- if !guardrail_ctx.is_empty() {
- let transforms = diff_request_text_slots(&text_slots_before, &chat_request);
- apply_request_transforms_to_raw_body(&mut raw_body, &transforms);
- if let Some(instruction) = guardrail_ctx.system_instruction() {
- inject_redaction_notice_into_raw_body(&mut raw_body, "gemini", instruction);
- }
- }
+ // Redactions, the redaction notice and the recalled-memory block must
+ // reach the NATIVE body actually dispatched (exact-match walk; the
+ // translator preserves field strings 1:1).
+ mirror_chat_request_into_raw_body(
+ &mut raw_body,
+ "gemini",
+ &text_slots_before,
+ &chat_request,
+ &guardrail_ctx,
+ memory_context
+ .as_ref()
+ .is_some_and(|memory| memory.injected_block.is_some()),
+ );
 
-let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
-// Buffered dispatch: router events settle the permit.
-admission_guard.settle_dispatch();
-let result = passthrough_scope
-.scope(async {
-state
-.router
-.route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
-.await
-})
-.await;
+    let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+    // Buffered dispatch: router events settle the permit.
+    admission_guard.settle_dispatch();
+    let result = crate::router::router::scope_memory_write(
+        memory_write,
+        passthrough_scope.scope(async {
+            state
+                .router
+                .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+                .await
+        }),
+    )
+    .await;
 
     match result {
         Ok(mut chat_response) => {
@@ -13575,6 +13958,25 @@ state
                     }
                 }
             }
+            // Explicit + automatic extraction of the new turn (parity with
+            // the chat non-stream path); no response-text feedback here.
+            let memory_extraction = match memory_context.as_ref() {
+                Some(memory) => {
+                    let response_content = chat_response
+                        .choices
+                        .first()
+                        .map(|choice| choice.message.content_as_text())
+                        .unwrap_or_default();
+                    run_memory_extraction(
+                        &state,
+                        memory,
+                        &response_content,
+                        uuid::Uuid::parse_str(&trace_id).ok(),
+                    )
+                    .await
+                }
+                None => None,
+            };
             let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let log_context = RequestLogContext::from_response(
                 &chat_request,
@@ -13588,7 +13990,7 @@ state
                 memory_context
                     .as_ref()
                     .map(|memory| (&memory.context, &memory.injection)),
-                None,
+                memory_extraction,
             );
             log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
             request_guard.complete();
@@ -13673,17 +14075,17 @@ if crate::router::router::Router::should_cache_response(&chat_response) {
 /// the stash key is present.
 #[allow(clippy::too_many_arguments)]
 async fn gemini_generate_stream(
-state: AppState,
-model: &str,
-mut chat_request: OpenAIRequest,
-mut raw_body: serde_json::Value,
-trace_id: String,
-log_path: &'static str,
-virtual_key_id: Option<String>,
-mut admission_permit: Option<AdmissionPermit>,
-headers: HeaderMap,
-memory_mode: MemoryMode,
-inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+    state: AppState,
+    model: &str,
+    mut chat_request: OpenAIRequest,
+    mut raw_body: serde_json::Value,
+    trace_id: String,
+    log_path: &'static str,
+    virtual_key_id: Option<String>,
+    mut admission_permit: Option<AdmissionPermit>,
+    headers: HeaderMap,
+    memory_options: MemoryRequestOptions,
+    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
 ) -> Response {
 let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
 let streaming_config = state
@@ -13829,11 +14231,12 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
     let memory_context = preprocess_memory_request(
         &state,
         &mut chat_request,
-        virtual_key_id.as_deref(),
-        memory_mode,
+        &memory_options.identity(virtual_key_id.as_deref()),
+        memory_options.mode,
     )
  .await;
  drop(memory_stall);
+    let memory_write = memory_write_scope(memory_context.as_ref());
 
  // Recalled memory is injected AFTER the first pre-call pass, so the
  // mutated request is scanned again with the SAME context before
@@ -13905,46 +14308,52 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
  }
  }
 
- // Redaction must reach the NATIVE body actually dispatched: replay the
- // pre-call text transforms onto the raw request JSON (exact-match
- // walk; the translator preserves field strings 1:1), and append the
- // redaction-notice instruction when the context is non-empty.
- if !guardrail_ctx.is_empty() {
- let transforms = diff_request_text_slots(&text_slots_before, &chat_request);
- apply_request_transforms_to_raw_body(&mut raw_body, &transforms);
- if let Some(instruction) = guardrail_ctx.system_instruction() {
- inject_redaction_notice_into_raw_body(&mut raw_body, "gemini", instruction);
- }
- }
+ // Redactions, the redaction notice and the recalled-memory block must
+ // reach the NATIVE body actually dispatched (exact-match walk; the
+ // translator preserves field strings 1:1).
+ mirror_chat_request_into_raw_body(
+ &mut raw_body,
+ "gemini",
+ &text_slots_before,
+ &chat_request,
+ &guardrail_ctx,
+ memory_context
+ .as_ref()
+ .is_some_and(|memory| memory.injected_block.is_some()),
+ );
 
  // Input-side usage estimate (Req 2.1): tokenizer estimate on the
  // translated request, seeding the final chunk's usageMetadata when
  // the provider reports none.
- let input_usage = gemini_input_usage_estimate(&chat_request);
+    let input_usage = gemini_input_usage_estimate(&chat_request);
 
-let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
-// Dispatch: routing events settle the permit (the PassThrough arm
-// emits its own terminal billable event — finding 1).
-admission_guard.settle_dispatch();
-let result = if post_call_forces_buffered {
-        passthrough_scope
-            .scope(async {
+    let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+    // Dispatch: routing events settle the permit (the PassThrough arm
+    // emits its own terminal billable event — finding 1).
+    admission_guard.settle_dispatch();
+    let result = if post_call_forces_buffered {
+        crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
                 state
                     .router
                     .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
                     .await
                     .map(StreamingResponse::Buffered)
-            })
-            .await
+            }),
+        )
+        .await
     } else {
-        passthrough_scope
-            .scope(async {
+        crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
                 state
                     .router
                     .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
                     .await
-            })
-            .await
+            }),
+        )
+        .await
     };
 
     match result {
@@ -14010,6 +14419,22 @@ let result = if post_call_forces_buffered {
                     }
                 }
             }
+
+ // Explicit + automatic extraction of the new turn, detached so the
+ // replay is not delayed; no response-text feedback on this protocol.
+ if let Some(memory) = memory_context.as_ref() {
+ let response_content = chat_response
+ .choices
+ .first()
+ .map(|choice| choice.message.content_as_text())
+ .unwrap_or_default();
+ spawn_streaming_memory_extraction(
+ &state,
+ memory,
+ response_content,
+ uuid::Uuid::parse_str(&trace_id).ok(),
+ );
+ }
 
  // Verbatim SSE relay (decision D2, Req 2.1): the stashed
  // upstream Gemini SSE text is replayed frame-for-frame with the
@@ -14143,6 +14568,8 @@ input_usage,
                 let mut final_usage: Option<crate::models::openai::Usage> = None;
                 let mut finish_reason: Option<String> = None;
                 let mut stream_error: Option<GatewayError> = None;
+                // Assistant text: the response automatic memory extraction sees.
+                let mut response_text = String::new();
                 // Req 2.4: liveness during silent dispatch is an SSE
                 // comment heartbeat (`: keepalive`), emitted on every
                 // keep-alive interval elapsed with no upstream bytes.
@@ -14207,6 +14634,9 @@ input_usage,
                             finish_reason = Some(reason.to_string());
                         }
                         for delta in chat_deltas_from_chunk(&chunk) {
+                            if let ChatDelta::Text { text } = &delta {
+                                response_text.push_str(text);
+                            }
                             for gemini_chunk in assembler.feed(delta) {
                                 let frame = crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
                                 yield Ok::<_, Infallible>(
@@ -14239,6 +14669,9 @@ input_usage,
                                 finish_reason = Some(reason.to_string());
                             }
                             for delta in chat_deltas_from_chunk(&chunk) {
+                                if let ChatDelta::Text { text } = &delta {
+                                    response_text.push_str(text);
+                                }
                                 for gemini_chunk in assembler.feed(delta) {
                                     let frame =
                                         crate::gemini::synthesize_stream::sse_frame(&gemini_chunk);
@@ -14351,8 +14784,18 @@ compression.clone(),
 .with_gemini_protocol(stream_log_path)
 .with_client_tool(client_tool.clone())
 .with_usage(input_tokens, output_tokens);
-log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
-};
+    log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
+        // Explicit + automatic extraction of the new turn after the
+        // stream completed; no response-text feedback on this protocol.
+        if let Some(memory) = memory_context.as_ref() {
+            spawn_streaming_memory_extraction(
+                &state,
+                memory,
+                std::mem::take(&mut response_text),
+                uuid::Uuid::parse_str(&stream_trace_id).ok(),
+            );
+        }
+    };
             let mut sse = Sse::new(stream)
                 .keep_alive(build_keepalive(&streaming_config))
                 .into_response();
@@ -14579,11 +15022,12 @@ fn gemini_model_from_entry(entry: &Model) -> crate::gemini::GeminiModel {
 mod tests {
  use super::{
  append_feedback_to_response, attach_smart_routing_headers, attach_validation_status_header,
- build_keepalive, cache_allowed_for_validation, chunk_carries_answer, chunk_carries_content,
+ build_keepalive, build_retrieval_query, cache_allowed_for_validation, chunk_carries_answer, chunk_carries_content,
  classify_relay_line, classify_stream_error, collect_structured_output_failure,
  eager_sse_response, early_event_chunk, emit_sse_error_event, force_eager_structured_stream,
- heartbeat_chunk, heartbeat_chunk_placeholder_reasoning, is_tool_call_turn, is_transient_stream_truncation, json_model,
- journal_event, memory_feedback_chunk, memory_mode, merge_prompt_into_request, multipart_model,
+ heartbeat_chunk, heartbeat_chunk_placeholder_reasoning, insert_feedback_before_finish, is_tool_call_turn, is_transient_stream_truncation, json_model,
+ journal_event, memory_feedback_chunk, memory_mode, memory_project_header, memory_write_scope,
+ merge_prompt_into_request, multipart_model, MemoryRequestOptions,
  openai_json_response,
  prepare_response_for_client,
  provider_pass_through_response, reasoning_relay_chunk, reasoning_relay_chunk_with_role,
@@ -14706,6 +15150,156 @@ mod tests {
 		assert!(!MemoryMode::ReadOnly.extraction_allowed());
 		assert!(MemoryMode::Configured.extraction_allowed());
 	}
+
+    #[test]
+    fn memory_project_header_accepts_only_bounded_safe_identifiers() {
+        let header = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::HeaderName::from_static("x-obey-memory-project"),
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+            memory_project_header(&headers)
+        };
+        assert_eq!(memory_project_header(&axum::http::HeaderMap::new()), None);
+        assert_eq!(header("gateway").as_deref(), Some("gateway"));
+        assert_eq!(header("  repo.v2_final-1  ").as_deref(), Some("repo.v2_final-1"));
+        let longest = "p".repeat(crate::memory::MAX_PROJECT_ID_CHARS);
+        assert_eq!(header(&longest), Some(longest.clone()));
+
+        for invalid in [
+            "",
+            "   ",
+            "user::vk-b",
+            "../other",
+            "two words",
+            "a/b",
+            "a\\b",
+            &format!("{longest}p"),
+        ] {
+            assert_eq!(header(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn memory_request_options_build_the_identity_and_write_scope() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::HeaderName::from_static("x-obey-memory-mode"),
+            axum::http::HeaderValue::from_static("read-only"),
+        );
+        headers.insert(
+            axum::http::HeaderName::from_static("x-obey-memory-project"),
+            axum::http::HeaderValue::from_static("alpha"),
+        );
+        let options = MemoryRequestOptions::from_headers(&headers);
+        assert_eq!(options.mode, MemoryMode::ReadOnly);
+        assert_eq!(
+            options.identity(Some("vk-a")),
+            crate::memory::MemoryIdentity {
+                virtual_key_id: Some("vk-a".to_owned()),
+                explicit_project: Some("alpha".to_owned()),
+            }
+        );
+        assert_eq!(options.identity(None).virtual_key_id, None);
+        assert_eq!(memory_write_scope(None), None);
+    }
+
+    fn retrieval_request(messages: serde_json::Value) -> OpenAIRequest {
+        serde_json::from_value(serde_json::json!({"model": "m", "messages": messages})).unwrap()
+    }
+
+    #[test]
+    fn retrieval_query_lists_newest_user_text_first_and_skips_other_roles() {
+        let request = retrieval_request(serde_json::json!([
+            {"role": "system", "content": "SYSTEMWORD guidance [Recalled memories]"},
+            {"role": "user", "content": "first question about alpha"},
+            {"role": "assistant", "content": "ASSISTANTWORD reply"},
+            {"role": "tool", "content": "TOOLWORD output", "tool_call_id": "call-1"},
+            {"role": "developer", "content": "DEVELOPERWORD rules"},
+            {"role": "user", "content": [{"type": "text", "text": "  array question about beta  "}]},
+            {"role": "user", "content": "   "},
+            {"role": "assistant", "content": ""}
+        ]));
+        let query = build_retrieval_query(&request, 4_096);
+        assert_eq!(query, "array question about beta\nfirst question about alpha");
+        for excluded in ["SYSTEMWORD", "ASSISTANTWORD", "TOOLWORD", "DEVELOPERWORD", "Recalled"] {
+            assert!(!query.contains(excluded), "{excluded}");
+        }
+
+        // Newline separators count against the budget.
+        let short = retrieval_request(serde_json::json!([
+            {"role": "user", "content": "abc"},
+            {"role": "user", "content": "de"}
+        ]));
+        for (max_chars, expected) in [
+            (6, "de\nabc"),
+            (5, "de\nab"),
+            (4, "de\na"),
+            (3, "de"),
+            (2, "de"),
+            (1, "d"),
+            (0, ""),
+        ] {
+            assert_eq!(build_retrieval_query(&short, max_chars), expected, "{max_chars}");
+        }
+    }
+
+    #[test]
+    fn retrieval_query_is_bounded_for_long_conversations() {
+        let filler = "é".repeat(5_000);
+        let mut messages =
+            vec![serde_json::json!({"role": "user", "content": "ancient zephyrine topic"})];
+        for _ in 0..200 {
+            messages.push(serde_json::json!({"role": "user", "content": filler}));
+            messages.push(serde_json::json!({"role": "assistant", "content": filler}));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": "newest quartz question"}));
+        let request = retrieval_request(serde_json::Value::Array(messages));
+        let started = Instant::now();
+        let query = build_retrieval_query(&request, 4_096);
+        let elapsed = started.elapsed();
+        assert_eq!(query.chars().count(), 4_096);
+        assert!(query.starts_with("newest quartz question\n"));
+        assert!(!query.contains("zephyrine"));
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+
+        // A single oversized message keeps its leading characters.
+        let big = retrieval_request(serde_json::json!([
+            {"role": "user", "content": "界".repeat(10_000)}
+        ]));
+        assert_eq!(build_retrieval_query(&big, 4_096), "界".repeat(4_096));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn retrieval_query_stays_within_budget_on_char_boundaries(
+            turns in proptest::collection::vec(("(user|assistant|system)", "\\PC{0,300}"), 0..12),
+            max_chars in 0usize..400,
+        ) {
+            let messages = turns
+                .iter()
+                .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+                .collect::<Vec<_>>();
+            let request = retrieval_request(serde_json::Value::Array(messages));
+            let query = build_retrieval_query(&request, max_chars);
+            prop_assert!(query.chars().count() <= max_chars);
+            let newest = turns
+                .iter()
+                .rev()
+                .filter(|(role, _)| role == "user")
+                .map(|(_, content)| content.trim())
+                .find(|content| !content.is_empty());
+            if let Some(newest) = newest {
+                let expected = newest.chars().take(max_chars).collect::<String>();
+                prop_assert!(query.starts_with(&expected));
+            } else {
+                prop_assert!(query.is_empty());
+            }
+        }
+    }
 
 #[test]
 fn pass_through_extracts_models_without_mutating_bodies() {
@@ -15612,6 +16206,9 @@ async fn responses_guard_complete_then_drop_does_not_double_emit() {
 
     #[test]
     fn memory_footer_emitted_on_plain_text_turn() {
+        // Feedback is opt-in (TASK §3.8): only `show_feedback: true` reaches
+        // the emission below.
+        assert!(!crate::memory::MemoryConfig::default().show_feedback);
         let response = base_response(Message {
             role: "assistant".to_owned(),
             content: serde_json::json!("plain answer"),
@@ -15621,6 +16218,31 @@ async fn responses_guard_complete_then_drop_does_not_double_emit() {
             !is_tool_call_turn(&response),
             "plain-text stop turn is not a tool-call turn, footer still emitted"
         );
+
+        // The footer goes before the finish chunk and shares its envelope,
+        // so no content trails the terminal chunk.
+        let request = request_with_response_format(false, serde_json::json!({"type": "text"}));
+        let mut chunks = streaming_chunks_from_response(&response);
+        let finish = chunks.last().expect("finish chunk").clone();
+        insert_feedback_before_finish(
+            &mut chunks,
+            memory_feedback_chunk(&request, "\n\n---\nfeedback"),
+        );
+        let footer = chunks.len() - 2;
+        assert_eq!(chunks[footer]["choices"][0]["delta"]["content"], "\n\n---\nfeedback");
+        assert!(chunks[footer]["choices"][0]["finish_reason"].is_null());
+        assert_eq!(chunks[footer]["id"], finish["id"]);
+        assert_eq!(chunks[footer]["created"], finish["created"]);
+        assert_eq!(chunks.last(), Some(&finish));
+        assert!(chunks[..footer]
+            .iter()
+            .all(|chunk| chunk["choices"][0]["finish_reason"].is_null()));
+
+        // Without a finish chunk the footer is appended.
+        let mut open = vec![chunks[0].clone()];
+        insert_feedback_before_finish(&mut open, memory_feedback_chunk(&request, "x"));
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[1]["choices"][0]["delta"]["content"], "x");
     }
 
     #[test]
@@ -16746,7 +17368,6 @@ data: [DONE]\n\n";
             mk_outcome(),
             None,
             None,
-            None,
         None,
  None,
         );
@@ -16779,7 +17400,6 @@ data: [DONE]\n\n";
             metrics,
             request,
             mk_outcome(),
-            None,
             None,
             None,
         None,
@@ -16831,7 +17451,6 @@ data: [DONE]\n\n";
             mk_outcome(),
             None,
             None,
-            None,
         None,
  None,
         );
@@ -16862,7 +17481,6 @@ data: [DONE]\n\n";
             mk_outcome(),
             None,
             None,
-            None,
         None,
  None,
         );
@@ -16890,7 +17508,6 @@ data: [DONE]\n\n";
             metrics,
             request.clone(),
             mk_outcome(),
-            None,
             None,
             None,
         None,
@@ -16926,7 +17543,6 @@ data: [DONE]\n\n";
             metrics,
             request.clone(),
             mk_outcome(),
-            None,
             None,
             None,
         None,
@@ -16998,7 +17614,6 @@ data: [DONE]\n\n";
             mk_outcome(),
             None,
             None,
-            None,
         None,
  None,
         );
@@ -17043,7 +17658,6 @@ data: [DONE]\n\n";
             metrics,
             request,
             mk_outcome(),
-            None,
             None,
             None,
         None,
@@ -17217,7 +17831,6 @@ data: [DONE]\n\n";
  None,
  None,
  None,
- None,
  );
  let events: Vec<_> = stream.collect().await;
  assert!(
@@ -17249,7 +17862,6 @@ data: [DONE]\n\n";
  metrics,
  request,
  outcome.clone(),
- None,
  None,
  None,
  None,
@@ -18077,28 +18689,28 @@ AdmissionDoorShape::Legacy,
 Ok(permit) => permit,
 Err(response) => return response,
 };
-    let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
-    let memory_mode = memory_mode(&headers);
-    let inbound_telemetry =
-        super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
-    let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-    RequestOutputCapScope::new(output_cap_applied_value)
+let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
+let memory_options = MemoryRequestOptions::from_headers(&headers);
+let inbound_telemetry =
+    super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
+let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+RequestOutputCapScope::new(output_cap_applied_value)
     .with_metadata(output_cap_metadata)
     .scope(async {
         chat_completions_non_stream(
-        state,
-        request,
-        trace_id,
-        virtual_key_id,
-        admission_permit,
-        memory_mode,
-        false,
-        crate::router::router::ToolCompressionRestore::default(),
-        inbound_telemetry,
-        // Legacy completions bodies carry no prompt-library field.
-        None,
-        client_tool,
-        Some("/v1/completions"),
+            state,
+            request,
+            trace_id,
+            virtual_key_id,
+            admission_permit,
+            memory_options,
+            false,
+            crate::router::router::ToolCompressionRestore::default(),
+            inbound_telemetry,
+            // Legacy completions bodies carry no prompt-library field.
+            None,
+            client_tool,
+            Some("/v1/completions"),
         )
         .await
     })
@@ -19966,8 +20578,12 @@ pub async fn reload_config(State(state): State<AppState>) -> Response {
  )
  .await;
 
- // Apply new config (Req 26.4)
- apply_runtime_config_update(&state, new_config).await;
+ // Apply new config (Req 26.4). A rejection keeps the previous config
+ // active and is reported instead of success.
+ if let Err(rejection) = apply_runtime_config_update(&state, new_config).await {
+ tracing::warn!(error = %rejection, "Configuration reload rejected; previous configuration remains active");
+ return rejection.into_response();
+ }
 
  crate::config_history::record_applied_hash_for_current(&state).await;
 
@@ -20540,6 +21156,16 @@ StatusCode::BAD_REQUEST,
 }
 }
 };
+// Memory (TASK §7 F5): recall is injected into the translation BEFORE
+// pre-call, so recalled content passes the provider-bound guardrail.
+let mut memory_context = preprocess_responses_memory(
+&state,
+&mut chat_translation,
+&headers,
+authenticated_key.as_ref().map(|Extension(key)| key.id.as_str()),
+&active_handle,
+)
+.await;
 if let Some(engine) = guardrail_engine.as_ref() {
 let _pre_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
 Some(&active_handle),
@@ -20559,7 +21185,18 @@ terminal => {
 return responses_guardrail_pre_call_error(&mut request_guard, terminal);
 }
 }
+// Extraction stores and sends the redacted text.
+if let Some(memory) = memory_context.as_mut() {
+retake_extraction_snapshot(memory, &chat_translation);
 }
+}
+// The recalled block (as pre-call left it) reaches Codex through the
+// envelope instructions; taking it out of the translation keeps a
+// rebuilt envelope input from carrying it twice.
+let recalled_block = memory_context
+.as_ref()
+.filter(|memory| memory.injected_block.is_some())
+.and_then(|_| crate::memory::remove_injected_block(&mut chat_translation));
 
 let resolved_model = provider_model.model.clone();
         let instructions = provider_cfg
@@ -20599,6 +21236,9 @@ let resolved_model = provider_model.model.clone();
  let merged = format!("{instruction}\n\n{instructions}");
  envelope["instructions"] = serde_json::json!(merged);
  }
+ }
+ if let Some(block) = recalled_block.as_deref() {
+ prepend_codex_instructions(&mut envelope, block);
  }
 
     let oauth = match state.router.oauth_manager() {
@@ -20695,6 +21335,7 @@ guardrail_engine.clone(),
 selector.clone(),
 guardrail_ctx,
 codex_permit,
+memory_context,
 )
 .await
 } else {
@@ -20712,6 +21353,7 @@ guardrail_engine.clone(),
 selector.clone(),
 guardrail_ctx,
 codex_permit,
+memory_context,
 )
 .await
 }
@@ -20802,6 +21444,19 @@ serde_json::json!({
 })
 });
 
+// Memory (TASK §7 F5): recall is injected after the output cap and
+// BEFORE pre-call, so recalled content passes the provider-bound
+// guardrail. Stored responses keep the client's own input items, so the
+// recalled block never enters `previous_response_id` history.
+let mut memory_context = preprocess_responses_memory(
+&state,
+&mut chat_request,
+&headers,
+authenticated_key.as_ref().map(|Extension(key)| key.id.as_str()),
+&active_handle,
+)
+.await;
+
 // Pre-call on the translated chat request (F1): a terminal outcome
 // returns a Responses-shaped error before any provider dispatch, so
 // a `block` prevents dispatch on both the buffered and streaming arms.
@@ -20818,6 +21473,10 @@ PreCallOutcome::Proceed => {}
 terminal => {
 return responses_guardrail_pre_call_error(&mut request_guard, terminal);
 }
+}
+// Extraction stores and sends the redacted text.
+if let Some(memory) = memory_context.as_mut() {
+retake_extraction_snapshot(memory, &chat_request);
 }
 }
 
@@ -20839,6 +21498,7 @@ request_guard,
 guardrail_engine,
 selector,
 guardrail_ctx,
+memory_context,
 )
 .await
 } else {
@@ -20853,6 +21513,7 @@ request_guard,
 guardrail_engine,
 selector,
 guardrail_ctx,
+memory_context,
 )
 .await
 }
@@ -20874,11 +21535,17 @@ mut request_guard: RequestCompleteGuard,
 guardrail_engine: Option<Arc<GuardrailEngine>>,
     selector: BindingSelector,
     mut guardrail_ctx: GuardrailContext,
+    memory: Option<MemoryRequestContext>,
 ) -> Response {
-    let result = state
-        .router
-        .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
-.await;
+    let result = crate::router::router::scope_memory_write(
+        memory_write_scope(memory.as_ref()),
+        state.router.route_request(
+            &chat_request,
+            Some(active_handle.clone()),
+            crate::router::router::ToolCompressionRestore::default(),
+        ),
+    )
+    .await;
 
 match result {
 Ok(mut chat_response) => {
@@ -20936,6 +21603,25 @@ let synthesis_ctx = ResponsesSynthesisContext {
                 if let Err(e) = state.responses_store.store_response(&owner_id, &stored) {
                     tracing::warn!(error = %e, "Failed to persist response to store");
                 }
+            }
+
+            // Explicit + automatic extraction of the new input only: the
+            // boundary follows the last assistant message, so history
+            // replayed from `previous_response_id` is never re-extracted.
+            // No response-text feedback on the Responses API.
+            if let Some(memory) = memory.as_ref() {
+                let response_content = chat_response
+                    .choices
+                    .first()
+                    .map(|choice| choice.message.content_as_text())
+                    .unwrap_or_default();
+                run_memory_extraction(
+                    &state,
+                    memory,
+                    &response_content,
+                    uuid::Uuid::parse_str(&trace_id).ok(),
+                )
+                .await;
             }
 
  request_guard.set_responses_completion_text(
@@ -21007,8 +21693,9 @@ active_handle: crate::active_requests::ActiveRequestHandle,
 mut request_guard: RequestCompleteGuard,
 guardrail_engine: Option<Arc<GuardrailEngine>>,
 selector: BindingSelector,
-mut guardrail_ctx: GuardrailContext,
-admission_permit: Option<AdmissionPermit>,
+    mut guardrail_ctx: GuardrailContext,
+    admission_permit: Option<AdmissionPermit>,
+    memory: Option<MemoryRequestContext>,
 ) -> Response {
 // Codex native dispatch bypasses the router billable ledger; the
 // permit settles directly through the admission seam on every exit
@@ -21356,6 +22043,17 @@ if request.store {
         }
     }
 
+    // Explicit + automatic extraction of the new input; no feedback.
+    if let Some(memory) = memory.as_ref() {
+        run_memory_extraction(
+            &state,
+            memory,
+            &responses_output_text(&response_object),
+            uuid::Uuid::parse_str(&trace_id).ok(),
+        )
+        .await;
+    }
+
  request_guard.set_responses_completion_text(
  response_object
  .output
@@ -21427,59 +22125,61 @@ crate::virtual_keys::UsageOutcome::Completed,
 
 /// Streaming create path using native Codex API dispatch.
 async fn responses_create_codex_stream(
-state: AppState,
-request: ResponsesRequest,
-codex_client: crate::codex::client::CodexProviderClient,
-envelope: serde_json::Value,
-provider_cfg: crate::config::Provider,
-trace_id: String,
-owner_id: String,
-active_handle: crate::active_requests::ActiveRequestHandle,
-mut request_guard: RequestCompleteGuard,
-guardrail_engine: Option<Arc<GuardrailEngine>>,
-selector: BindingSelector,
-guardrail_ctx: GuardrailContext,
-admission_permit: Option<AdmissionPermit>,
+    state: AppState,
+    request: ResponsesRequest,
+    codex_client: crate::codex::client::CodexProviderClient,
+    envelope: serde_json::Value,
+    provider_cfg: crate::config::Provider,
+    trace_id: String,
+    owner_id: String,
+    active_handle: crate::active_requests::ActiveRequestHandle,
+    mut request_guard: RequestCompleteGuard,
+    guardrail_engine: Option<Arc<GuardrailEngine>>,
+    selector: BindingSelector,
+    guardrail_ctx: GuardrailContext,
+    admission_permit: Option<AdmissionPermit>,
+    memory: Option<MemoryRequestContext>,
 ) -> Response {
-// Codex native dispatch bypasses the router billable ledger; the
-// permit settles directly through the admission seam on every exit.
-let admission_guard = AdmissionGuard::new(&state, admission_permit);
-// Post-call inspection requires the assembled response (F1): when
-// any post-call/tool_call stage is bound (or pre-call left pending
-// re-injection), fall back to the fully-buffered codex path, which
-// runs post-call before synthesis and emits the stream from the
-// guarded response.
-let post_call_bound = guardrail_engine
-.as_ref()
-.is_some_and(|engine| {
-engine
-.resolver()
-.resolve(&selector)
-.iter()
-.any(|stage| matches!(stage.phase, StagePhase::PostCall | StagePhase::ToolCall))
-});
-if post_call_bound || !guardrail_ctx.is_empty() {
-let mut buffered_request = request;
-buffered_request.stream = false;
-// Hand the permit to the buffered leaf (owns settlement there).
-let permit = admission_guard.take_permit();
-return responses_create_codex_buffered(
-state,
-buffered_request,
-codex_client,
-envelope,
-provider_cfg,
-trace_id,
-owner_id,
-active_handle,
-request_guard,
-guardrail_engine,
-selector,
-guardrail_ctx,
-permit,
-)
-.await;
-}
+    // Codex native dispatch bypasses the router billable ledger; the
+    // permit settles directly through the admission seam on every exit.
+    let admission_guard = AdmissionGuard::new(&state, admission_permit);
+    // Post-call inspection requires the assembled response (F1): when
+    // any post-call/tool_call stage is bound (or pre-call left pending
+    // re-injection), fall back to the fully-buffered codex path, which
+    // runs post-call before synthesis and emits the stream from the
+    // guarded response.
+    let post_call_bound = guardrail_engine
+        .as_ref()
+        .is_some_and(|engine| {
+            engine
+                .resolver()
+                .resolve(&selector)
+                .iter()
+                .any(|stage| matches!(stage.phase, StagePhase::PostCall | StagePhase::ToolCall))
+        });
+    if post_call_bound || !guardrail_ctx.is_empty() {
+        let mut buffered_request = request;
+        buffered_request.stream = false;
+        // Hand the permit to the buffered leaf (owns settlement there).
+        let permit = admission_guard.take_permit();
+        return responses_create_codex_buffered(
+            state,
+            buffered_request,
+            codex_client,
+            envelope,
+            provider_cfg,
+            trace_id,
+            owner_id,
+            active_handle,
+            request_guard,
+            guardrail_engine,
+            selector,
+            guardrail_ctx,
+            permit,
+            memory,
+        )
+        .await;
+    }
 
     let streaming_config = state
         .config
@@ -21556,6 +22256,7 @@ permit,
     let responses_store = state.responses_store.clone();
     let stream_trace_id = trace_id.clone();
     let codex_provider_name = provider_cfg.name.clone();
+    let memory_state = state.clone();
 
     let resp = match http_client
         .post(&base_url)
@@ -21783,8 +22484,19 @@ completion_tokens: u32::try_from(usage.output_tokens).unwrap_or(u32::MAX),
 });
 producer_close.responded_model = terminal_model.clone();
 
-if store {
-        if let Some(completed) = terminal_response {
+    // Explicit + automatic extraction of the new input once the response
+    // completed (detached, also after a client disconnect); no feedback.
+    if let (Some(memory), Some(completed)) = (memory.as_ref(), terminal_response.as_ref()) {
+        spawn_streaming_memory_extraction(
+            &memory_state,
+            memory,
+            responses_output_text(completed),
+            uuid::Uuid::parse_str(&stream_trace_id).ok(),
+        );
+    }
+
+    if store {
+            if let Some(completed) = terminal_response {
             let input_items = Vec::new();
             let stored = response_object_to_stored(
                 &completed,
@@ -21861,6 +22573,7 @@ async fn responses_create_stream(
     guardrail_engine: Option<Arc<GuardrailEngine>>,
     selector: BindingSelector,
     mut guardrail_ctx: GuardrailContext,
+    memory: Option<MemoryRequestContext>,
 ) -> Response {
     let streaming_config = state
         .config
@@ -21885,17 +22598,28 @@ async fn responses_create_stream(
         })
         || !guardrail_ctx.is_empty();
 
+    let memory_write = memory_write_scope(memory.as_ref());
     let result = if needs_buffering {
-        state
-            .router
-            .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
-            .await
-            .map(StreamingResponse::Buffered)
+        crate::router::router::scope_memory_write(
+            memory_write,
+            state.router.route_request(
+                &chat_request,
+                Some(active_handle.clone()),
+                crate::router::router::ToolCompressionRestore::default(),
+            ),
+        )
+        .await
+        .map(StreamingResponse::Buffered)
     } else {
-        state
-            .router
-            .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
-            .await
+        crate::router::router::scope_memory_write(
+            memory_write,
+            state.router.route_request_streaming(
+                &chat_request,
+                Some(active_handle.clone()),
+                crate::router::router::ToolCompressionRestore::default(),
+            ),
+        )
+        .await
     };
 
  match result {
@@ -21953,6 +22677,22 @@ async fn responses_create_stream(
         if let Err(e) = state.responses_store.store_response(&owner_id, &stored) {
             tracing::warn!(error = %e, "Failed to persist streamed response to store");
         }
+    }
+
+    // Explicit + automatic extraction of the new input, detached so the
+    // replay is not delayed; no response-text feedback on Responses.
+    if let Some(memory) = memory.as_ref() {
+        let response_content = chat_response
+            .choices
+            .first()
+            .map(|choice| choice.message.content_as_text())
+            .unwrap_or_default();
+        spawn_streaming_memory_extraction(
+            &state,
+            memory,
+            response_content,
+            uuid::Uuid::parse_str(&trace_id).ok(),
+        );
     }
 
     // Buffered-under-streaming completion (Req 2.1/2.3): the span is
@@ -22056,6 +22796,7 @@ async fn responses_create_stream(
             let stream_trace_id = trace_id.clone();
             let responses_store = state.responses_store.clone();
             let serving_provider = provider;
+            let memory_state = state.clone();
             // streaming-resume Task 8 (design Component 3, Responses door):
             // detached continuation. The upstream consumption runs in a
             // spawned producer task that owns the byte stream, translator,
@@ -22212,6 +22953,22 @@ let mut translator = ResponsesStreamTranslator::new(
                         }
                     }
                     forward!(responses_event_to_sse_journaled(&journal, event));
+                }
+
+                // Explicit + automatic extraction of the new input once the
+                // response completed (detached); no feedback on Responses.
+                if let Some(memory) = memory.as_ref() {
+                    if let Some(completed) = terminal_events.iter().find_map(|event| match event {
+                        ResponsesSseEvent::Completed { response, .. } => Some(response),
+                        _ => None,
+                    }) {
+                        spawn_streaming_memory_extraction(
+                            &memory_state,
+                            memory,
+                            responses_output_text(completed),
+                            uuid::Uuid::parse_str(&stream_trace_id).ok(),
+                        );
+                    }
                 }
 
                 if store {
@@ -22609,10 +23366,121 @@ reasoning_tokens,
 mod guardrail_seam_tests {
     use super::{
         apply_request_transforms_to_raw_body, apply_transforms_to_json,
-        apply_transforms_to_sse_data, diff_request_text_slots,
-        inject_redaction_notice_into_raw_body, snapshot_request_text_slots,
+        apply_transforms_to_sse_data, chat_messages_to_codex_input, diff_request_text_slots,
+        inject_redaction_notice_into_raw_body, mirror_chat_request_into_raw_body,
+        prepend_codex_instructions, snapshot_request_text_slots,
     };
+    use crate::guardrail::GuardrailContext;
     use crate::models::openai::{Message, OpenAIRequest};
+
+    const RECALLED: &str =
+        "[Recalled memories]\n- [fact] The release train ships on Tuesday.\n[End memories]";
+
+    fn message(role: &str, content: &str) -> Message {
+        Message {
+            role: role.to_string(),
+            content: serde_json::Value::String(content.to_string()),
+            extra: Default::default(),
+        }
+    }
+
+    /// The client's translated request: system prompt plus one user turn.
+    fn client_request(user: &str) -> OpenAIRequest {
+        let mut request = text_request(&[user]);
+        request.messages.insert(0, message("system", "Be terse."));
+        request
+    }
+
+    #[test]
+    fn native_bodies_carry_the_recalled_block_ahead_of_client_system_text() {
+        let mut chat = client_request("When does the train ship?");
+        chat.messages[0].content = serde_json::json!(format!("{RECALLED}\n\nBe terse."));
+        let empty = GuardrailContext::default();
+
+        let mut body = serde_json::json!({ "system": "Be terse.", "messages": [] });
+        mirror_chat_request_into_raw_body(&mut body, "anthropic", &[], &chat, &empty, true);
+        assert_eq!(body["system"], format!("{RECALLED}\n\nBe terse."));
+
+        let cached = serde_json::json!({
+            "type": "text", "text": "Be terse.", "cache_control": { "type": "ephemeral" }
+        });
+        let mut body = serde_json::json!({ "system": [cached.clone()], "messages": [] });
+        mirror_chat_request_into_raw_body(&mut body, "anthropic", &[], &chat, &empty, true);
+        assert_eq!(body["system"][0]["text"], RECALLED);
+        assert_eq!(body["system"][1], cached);
+
+        for body in [
+            serde_json::json!({ "systemInstruction": { "parts": [{ "text": "Be terse." }] } }),
+            serde_json::json!({ "system_instruction": { "parts": [{ "text": "Be terse." }] } }),
+        ] {
+            let mut body = body;
+            mirror_chat_request_into_raw_body(&mut body, "gemini", &[], &chat, &empty, true);
+            assert!(body.get("system_instruction").is_none(), "{body}");
+            assert_eq!(body["systemInstruction"]["parts"][0]["text"], RECALLED);
+            assert_eq!(body["systemInstruction"]["parts"][1]["text"], "Be terse.");
+        }
+        let mut body = serde_json::json!({ "contents": [] });
+        mirror_chat_request_into_raw_body(&mut body, "gemini", &[], &chat, &empty, true);
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], RECALLED);
+
+        // Nothing was injected: client text that looks like recall is not
+        // copied and the body stays as the client sent it.
+        let mut body = serde_json::json!({ "system": "Be terse.", "messages": [] });
+        mirror_chat_request_into_raw_body(&mut body, "anthropic", &[], &chat, &empty, false);
+        assert_eq!(body, serde_json::json!({ "system": "Be terse.", "messages": [] }));
+    }
+
+    #[test]
+    fn redactions_stay_aligned_with_the_client_body_around_the_recalled_block() {
+        let client = client_request("Mail ada@example.test");
+        let before = snapshot_request_text_slots(&client);
+        let mut ctx = GuardrailContext::default();
+        let _ = ctx.placeholder_for("EMAIL", "ada@example.test");
+
+        let mut redacted = client.clone();
+        redacted.messages[1].content = serde_json::json!("Mail <<PII_EMAIL_1>>");
+        let mut prefixed = redacted.clone();
+        prefixed.messages[0].content = serde_json::json!(format!("{RECALLED}\n\nBe terse."));
+        let mut synthetic = redacted.clone();
+        synthetic.messages.insert(1, message("system", RECALLED));
+
+        for chat in [prefixed, synthetic] {
+            let mut body = serde_json::json!({
+                "system": "Be terse.",
+                "messages": [{ "role": "user", "content": "Mail ada@example.test" }]
+            });
+            mirror_chat_request_into_raw_body(&mut body, "anthropic", &before, &chat, &ctx, true);
+            assert_eq!(body["messages"][0]["content"], "Mail <<PII_EMAIL_1>>");
+            let system = body["system"].as_str().expect("system string");
+            assert!(system.starts_with(RECALLED), "{system}");
+            assert!(system.ends_with("\n\nBe terse."), "{system}");
+            assert_eq!(system.matches("[Recalled memories]").count(), 1, "{system}");
+        }
+    }
+
+    #[test]
+    fn codex_envelope_carries_the_recalled_block_in_instructions_only() {
+        let mut envelope = serde_json::json!({
+            "instructions": "You are a helpful assistant.",
+            "input": []
+        });
+        let mut translation = client_request("When does the train ship?");
+        translation.messages[0].content =
+            serde_json::json!(format!("{RECALLED}\n\nBe terse."));
+        let block = crate::memory::remove_injected_block(&mut translation).expect("block");
+        prepend_codex_instructions(&mut envelope, &block);
+        envelope["input"] = chat_messages_to_codex_input(&translation);
+        assert_eq!(
+            envelope["instructions"],
+            format!("{RECALLED}\n\nYou are a helpful assistant.")
+        );
+        assert!(!envelope["input"].to_string().contains("[Recalled memories]"));
+        assert_eq!(envelope["input"][0]["content"], "Be terse.");
+
+        let mut bare = serde_json::json!({ "input": [] });
+        prepend_codex_instructions(&mut bare, RECALLED);
+        assert_eq!(bare["instructions"], RECALLED);
+    }
 
     fn text_request(texts: &[&str]) -> OpenAIRequest {
         let messages = texts

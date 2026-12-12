@@ -150,6 +150,11 @@ async fn update_webhooks(
     // reads as legacy (mirrors the full-config PUT path).
     candidate.admin.security_mode =
         Some(crate::admin::auth_policy::resolve_admin_security_mode(&candidate));
+    if let Err(rejection) =
+        crate::gateway::precheck_runtime_config_update(&state, &candidate).await
+    {
+        return rejection.into_response();
+    }
 
  // Config-history safety net (config-change-safety-net, Task 4):
  // snapshot the on-disk bytes BEFORE the overwrite, then record the
@@ -175,7 +180,9 @@ async fn update_webhooks(
  .into_response();
  }
 
- crate::gateway::apply_runtime_config_update(&state, candidate).await;
+ if let Err(rejection) = crate::gateway::apply_runtime_config_update(&state, candidate).await {
+ return rejection.into_response();
+ }
  crate::config_history::record_applied_hash_for_current(&state).await;
 
     tracing::info!("Webhooks configuration updated and saved");

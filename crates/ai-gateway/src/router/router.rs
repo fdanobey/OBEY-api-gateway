@@ -29,7 +29,7 @@ use crate::router::model_slots::{
 };
 use crate::memory::{
     CompressionExtractionInput, CompressionMessageSnapshot, CompressionRemovalReport,
-    ExtractionPolicy, MemorySystem, ResolvedNamespace,
+    ExtractionPolicy, MemorySystem,
 };
 use crate::models::openai::{Choice, Message, OpenAIRequest, OpenAIResponse, Usage};
 use crate::oauth::github_copilot::manager::CopilotSessionState;
@@ -71,6 +71,22 @@ tokio::task_local! {
     pub static REQUEST_OUTPUT_CAP: Option<u32>;
     pub static REQUEST_OUTPUT_CAP_METADATA: Option<serde_json::Value>;
     static INTERNAL_REQUEST_TAG: &'static str;
+    static MEMORY_WRITE_SCOPE: Option<crate::memory::MemoryWriteScope>;
+}
+
+/// Runs `fut` with the caller's memory write scope, so memory writes made
+/// during routing (the compression heuristic) use the handler-resolved
+/// namespace. `None` (or no scope at all) means nothing is written.
+pub async fn scope_memory_write<F: std::future::Future>(
+    scope: Option<crate::memory::MemoryWriteScope>,
+    fut: F,
+) -> F::Output {
+    MEMORY_WRITE_SCOPE.scope(scope, fut).await
+}
+
+/// The memory write scope of the enclosing request, if any.
+pub fn current_memory_write_scope() -> Option<crate::memory::MemoryWriteScope> {
+    MEMORY_WRITE_SCOPE.try_with(Clone::clone).ok().flatten()
 }
 
 /// Runs `fut` as a gateway-internal LLM call (memory consolidation) tagged
@@ -2827,6 +2843,19 @@ pub async fn set_web_search_test_backend(
         if current_internal_request_tag().is_some() {
             return;
         }
+        // Writes land only in the namespace the handler resolved for this
+        // caller; no scope (anonymous without opt-in, memory off) or a
+        // read-only request writes nothing.
+        let Some(write_scope) = current_memory_write_scope() else {
+            return;
+        };
+        if !write_scope.extraction_allowed {
+            return;
+        }
+        // Without captured generations a write could undo an admin change.
+        let Some(generations) = write_scope.generations else {
+            return;
+        };
         let Some(handle) = &self.memory_system else {
             return;
         };
@@ -2838,6 +2867,18 @@ pub async fn set_web_search_test_backend(
             return;
         }
 
+        // Only user messages of the current turn are candidates (TASK §3.5).
+        // The boundary is re-derived from this request too: memory injection
+        // inserts a system message before it, so the handler's index can be
+        // one short; the later of the two never admits history. Injected
+        // and other system messages are not user messages.
+        let turn_start = write_scope.new_turn_start.max(
+            before_request
+                .messages
+                .iter()
+                .rposition(|message| message.role == "assistant")
+                .map_or(0, |index| index + 1),
+        );
         let counter = crate::compression::token_counter::TokenCounter::new();
         let before_tokens = counter.count_per_message(before_request);
         let before_owned = before_request
@@ -2845,11 +2886,16 @@ pub async fn set_web_search_test_backend(
             .iter()
             .enumerate()
             .zip(&before_tokens)
+            .skip(turn_start)
+            .filter(|((_, message), _)| message.role == "user")
             .map(|((index, message), tokens)| {
                 let content = message.content_as_text();
                 (index.to_string(), content, *tokens as u32)
             })
             .collect::<Vec<_>>();
+        if before_owned.is_empty() {
+            return;
+        }
         let after_tokens = counter.count_per_message(after_request);
         let after_owned = after_request
             .messages
@@ -2906,8 +2952,7 @@ pub async fn set_web_search_test_backend(
             return;
         }
 
-        let context = memory.context_detector.detect(before_request);
-        let namespace = ResolvedNamespace::resolve(None, &context);
+        let namespace = write_scope.namespace;
         let extractor = memory.extractor.clone();
         let source_request_id = uuid::Uuid::parse_str(request_id).ok();
         let policy = ExtractionPolicy {
@@ -2916,7 +2961,13 @@ pub async fn set_web_search_test_backend(
         };
         tokio::spawn(async move {
             if let Err(error) = extractor
-                .persist_compression_candidates(candidates, &namespace, source_request_id, policy)
+                .persist_compression_candidates(
+                    candidates,
+                    &namespace,
+                    generations,
+                    source_request_id,
+                    policy,
+                )
                 .await
             {
                 warn!(error = %error, "Failed to persist memory compression candidates");
@@ -18078,10 +18129,17 @@ updates: Default::default(),
         );
     }
 
-    /// The memory compression hook persists candidates outside the internal
-    /// scope and nothing inside it, with a real memory system attached.
-    #[tokio::test]
-    async fn internal_scope_skips_memory_hook_with_memory_system_attached() {
+    struct MemoryHookFixture {
+        _dir: tempfile::TempDir,
+        memory: Arc<MemorySystem>,
+        router: Router,
+        before: OpenAIRequest,
+        after: OpenAIRequest,
+    }
+
+    /// A router with a real memory system and a compression that removes a
+    /// decision-shaped message, so the heuristic has a candidate to store.
+    async fn memory_hook_fixture() -> MemoryHookFixture {
         let dir = tempfile::tempdir().unwrap();
         let memory = Arc::new(
             MemorySystem::new(
@@ -18109,28 +18167,215 @@ updates: Default::default(),
         )];
         let mut after = before.clone();
         after.messages = vec![message("ok")];
+        MemoryHookFixture {
+            _dir: dir,
+            memory,
+            router,
+            before,
+            after,
+        }
+    }
 
-        scope_internal_request(
-            crate::memory::MEMORY_EXTRACTION_INTERNAL_TAG,
-            router.run_memory_compression_hook(&before, &after, "inside"),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(memory.store.export_all().unwrap().is_empty());
+    fn memory_write_scope(extraction_allowed: bool) -> Option<crate::memory::MemoryWriteScope> {
+        Some(crate::memory::MemoryWriteScope {
+            namespace: crate::memory::ResolvedNamespace {
+                user_scope: "user::vk-a".to_owned(),
+                context_scope: Some("user::vk-a::project::0123456789abcdef".to_owned()),
+            },
+            extraction_allowed,
+            new_turn_start: 0,
+            generations: Some(crate::memory::NamespaceGenerations {
+                user: 0,
+                context: Some(0),
+            }),
+        })
+    }
 
-        // Control: the same input outside the scope does persist, so the
-        // empty store above is the scope's doing.
-        router
-            .run_memory_compression_hook(&before, &after, "outside")
-            .await;
+    fn hook_message(role: &str, content: &str) -> Message {
+        Message {
+            role: role.to_string(),
+            content: serde_json::json!(content),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    async fn wait_for_memory_entries(memory: &MemorySystem) -> Vec<crate::memory::MemoryEntry> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while memory.store.export_all().unwrap().is_empty() {
+        loop {
+            let entries = memory.store.export_all().unwrap();
+            if !entries.is_empty() {
+                return entries;
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "control run never persisted a compression candidate"
+                "the compression heuristic never persisted a candidate"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    /// The memory compression hook persists candidates outside the internal
+    /// scope and nothing inside it, with a real memory system attached.
+    #[tokio::test]
+    async fn internal_scope_skips_memory_hook_with_memory_system_attached() {
+        let fixture = memory_hook_fixture().await;
+        let (router, before, after) = (&fixture.router, &fixture.before, &fixture.after);
+
+        scope_memory_write(
+            memory_write_scope(true),
+            scope_internal_request(
+                crate::memory::MEMORY_EXTRACTION_INTERNAL_TAG,
+                router.run_memory_compression_hook(before, after, "inside"),
+            ),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fixture.memory.store.export_all().unwrap().is_empty());
+
+        // Control: the same input outside the internal scope does persist,
+        // so the empty store above is the internal scope's doing.
+        scope_memory_write(
+            memory_write_scope(true),
+            router.run_memory_compression_hook(before, after, "outside"),
+        )
+        .await;
+        wait_for_memory_entries(&fixture.memory).await;
+    }
+
+    /// F4.3: heuristic writes land in the handler-resolved namespace, not in
+    /// the shared `user::default`.
+    #[tokio::test]
+    async fn internal_scope_outside_memory_hook_writes_to_the_write_scope_namespace() {
+        let fixture = memory_hook_fixture().await;
+        scope_memory_write(
+            memory_write_scope(true),
+            fixture
+                .router
+                .run_memory_compression_hook(&fixture.before, &fixture.after, "scoped"),
+        )
+        .await;
+
+        let entries = wait_for_memory_entries(&fixture.memory).await;
+        assert!(entries.iter().all(|entry| {
+            entry.namespace == "user::vk-a"
+                || entry.namespace == "user::vk-a::project::0123456789abcdef"
+        }));
+    }
+
+    /// No write scope (anonymous caller without `shared` access, memory off)
+    /// and a read-only scope both store nothing.
+    #[tokio::test]
+    async fn internal_scope_outside_memory_hook_skips_without_a_writable_scope() {
+        let fixture = memory_hook_fixture().await;
+        fixture
+            .router
+            .run_memory_compression_hook(&fixture.before, &fixture.after, "no-scope")
+            .await;
+        scope_memory_write(
+            None,
+            fixture
+                .router
+                .run_memory_compression_hook(&fixture.before, &fixture.after, "none-scope"),
+        )
+        .await;
+        scope_memory_write(
+            memory_write_scope(false),
+            fixture
+                .router
+                .run_memory_compression_hook(&fixture.before, &fixture.after, "read-only"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fixture.memory.store.export_all().unwrap().is_empty());
+        assert_eq!(current_memory_write_scope(), None);
+    }
+
+    /// F3.7: a compressed message before the last assistant message is
+    /// history and is never persisted; the same text in the current turn is.
+    #[tokio::test]
+    async fn memory_hook_persists_only_current_turn_user_messages() {
+        let fixture = memory_hook_fixture().await;
+        let decision = fixture.before.messages[0].content_as_text();
+        let mut before = fixture.before.clone();
+        before.messages = vec![
+            hook_message("user", &decision),
+            hook_message("assistant", "Understood."),
+            hook_message("user", "Thanks, continue with the next step please."),
+        ];
+        let mut after = before.clone();
+        after.messages[0] = hook_message("user", "ok");
+        // The handler reports the boundary of the pre-injection messages.
+        let mut scope = memory_write_scope(true);
+        scope.as_mut().unwrap().new_turn_start = 2;
+        scope_memory_write(
+            scope,
+            fixture.router.run_memory_compression_hook(&before, &after, "history"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fixture.memory.store.export_all().unwrap().is_empty());
+
+        // An injected system message shifts indices; the request's own
+        // boundary still excludes the history.
+        let mut injected = before.clone();
+        injected.messages.insert(0, hook_message("system", "[Recalled memories]"));
+        let mut injected_after = injected.clone();
+        injected_after.messages[1] = hook_message("user", "ok");
+        scope_memory_write(
+            memory_write_scope(true),
+            fixture
+                .router
+                .run_memory_compression_hook(&injected, &injected_after, "injected"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fixture.memory.store.export_all().unwrap().is_empty());
+
+        // Control: the decision as the current turn's message is stored.
+        let mut current = before.clone();
+        current.messages[2] = hook_message("user", &decision);
+        let mut current_after = current.clone();
+        current_after.messages[2] = hook_message("user", "ok");
+        let mut scope = memory_write_scope(true);
+        scope.as_mut().unwrap().new_turn_start = 2;
+        scope_memory_write(
+            scope,
+            fixture
+                .router
+                .run_memory_compression_hook(&current, &current_after, "current"),
+        )
+        .await;
+        wait_for_memory_entries(&fixture.memory).await;
+    }
+
+    /// Without captured generations, or once a namespace changed after
+    /// they were captured, the heuristic stores nothing.
+    #[tokio::test]
+    async fn memory_hook_skips_without_or_with_stale_generations() {
+        let fixture = memory_hook_fixture().await;
+        let mut scope = memory_write_scope(true);
+        scope.as_mut().unwrap().generations = None;
+        scope_memory_write(
+            scope,
+            fixture
+                .router
+                .run_memory_compression_hook(&fixture.before, &fixture.after, "no-generations"),
+        )
+        .await;
+
+        // A namespace clear after capture bumps both scopes' generations.
+        for namespace in ["user::vk-a", "user::vk-a::project::0123456789abcdef"] {
+            fixture.memory.store.delete_namespace(namespace).unwrap();
+        }
+        scope_memory_write(
+            memory_write_scope(true),
+            fixture
+                .router
+                .run_memory_compression_hook(&fixture.before, &fixture.after, "stale"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fixture.memory.store.export_all().unwrap().is_empty());
     }
 
     /// Search tools are injected for client requests and never inside the

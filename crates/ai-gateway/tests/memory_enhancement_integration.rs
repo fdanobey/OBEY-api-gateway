@@ -9,7 +9,7 @@
 //! `include_superseded`; deleting a superseded entry still works and
 //! removes its vector point; the admin DELETE endpoint routes through
 //! `admin_delete` and issues the vector point delete; a v3-shaped
-//! database migrates to v4 with rows and FTS content preserved.
+//! database migrates to v5 with rows and FTS content preserved.
 //! * Req 3 (consolidation): end-to-end merge through a fake extraction
 //!   provider (merged entry created, both sources superseded, counts and
 //!   last-pass metrics correct, vector deletes/index observed); malformed
@@ -92,7 +92,12 @@ impl MemoryVectorTier for RecordingVectorTier {
         Ok(())
     }
 
-    async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<VectorMatch>, MemoryError> {
+    async fn search(
+        &self,
+        _query: &str,
+        _namespaces: &[String],
+        _limit: usize,
+    ) -> Result<Vec<VectorMatch>, MemoryError> {
         Ok(Vec::new())
     }
 
@@ -199,11 +204,29 @@ async fn memory_system_with(provider: Arc<FakeExtractionProvider>) -> MemoryFixt
     }
 }
 
+/// Create one entry and wait until the vector worker indexed it, so later
+/// lifecycle steps never race its index job.
 async fn create_entry(system: &MemorySystem, namespace: &str, content: &str) -> MemoryEntry {
-    system
+    let entry = system
         .admin_create(namespace.to_owned(), content.to_owned(), MemoryType::Fact)
         .await
-        .expect("entry creation should succeed")
+        .expect("entry creation should succeed");
+    if system.vector_status().state != ai_gateway::memory::VectorTierState::Ready {
+        return entry;
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while system
+            .store
+            .vector_status(entry.id)
+            .unwrap()
+            .is_none_or(|status| status.0 != "indexed")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the vector worker indexes the new entry");
+    entry
 }
 
 /// Trigger a manual consolidation background job and poll the registry
@@ -281,6 +304,11 @@ async fn start_mock_provider() -> MockServer {
 /// provider at `mock_uri` and a memory section; `memory_yaml` carries the
 /// database path (forward slashes keep the YAML double-quoted string valid
 /// on Windows).
+///
+/// These requests carry no virtual key, so the fixture opts in to
+/// `anonymous_access: shared` explicitly: without it (the default) such
+/// callers get no memory at all. Shared mode keeps the historical
+/// `user::default` namespace the seeded entries live in.
 fn config_with_memory(mock_uri: &str, memory_yaml: &str) -> Config {
     let yaml = format!(
         r#"
@@ -308,6 +336,7 @@ streaming:
   passthrough_enabled: false
 memory:
   enabled: true
+  anonymous_access: shared
   auto_extract_enabled: true
   auto_extract_provider: "test-provider"
   auto_extract_model: "gpt-4"
@@ -452,14 +481,16 @@ async fn admin_edit_updates_content_type_and_reindexes() {
     assert_eq!(updated["content"], "Edited useful content for the entry.");
     assert_eq!(updated["memory_type"], "context");
     assert!(
-        updated["updated_at"].is_i64(),
-        "edit must record updated_at"
+        updated["updated_at"]
+            .as_str()
+            .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok()),
+        "edit must record updated_at as RFC 3339"
     );
 
-    // Reindex path: the stale point is deleted (awaited inline by
-    // admin_edit) and the edited entry is re-indexed by a spawned task.
-    assert_eq!(tier.count(&format!("delete:{}", entry.id)), 1);
+    // Reindex path: the vector worker upserts the edited content over the
+    // entry's point (point id = entry id); no delete leaves it pointless.
     wait_for_events(&tier, &format!("index:{}", entry.id), 2).await;
+    assert_eq!(tier.count(&format!("delete:{}", entry.id)), 0);
     let stored = system.store.get_entry_by_id(entry.id).unwrap().unwrap();
     assert!(stored.updated_at.is_some());
     assert_eq!(stored.memory_type, MemoryType::Context);
@@ -599,6 +630,8 @@ async fn deleting_superseded_entry_still_removes_vector_point() {
         .expect("deleting a superseded entry must succeed (Req 2.5)");
 
     assert!(system.store.get_entry_by_id(old.id).unwrap().is_none());
+    // The vector worker applies the point delete asynchronously.
+    wait_for_events(&tier, &format!("delete:{}", old.id), 1).await;
     assert_eq!(tier.count(&format!("delete:{}", old.id)), 1);
     assert!(system.store.get_entry_by_id(new.id).unwrap().is_some());
 }
@@ -621,6 +654,7 @@ async fn admin_delete_endpoint_issues_vector_point_delete() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     assert!(system.store.get_entry_by_id(entry.id).unwrap().is_none());
+    wait_for_events(&tier, &format!("delete:{}", entry.id), 1).await;
     assert_eq!(
         tier.count(&format!("delete:{}", entry.id)),
         1,
@@ -638,7 +672,7 @@ async fn admin_delete_endpoint_issues_vector_point_delete() {
 }
 
 #[tokio::test]
-async fn v3_database_migrates_to_v4_preserving_rows() {
+async fn v3_database_migrates_to_v5_preserving_rows() {
     use rusqlite::Connection;
 
     let dir = tempfile::tempdir().expect("create temp dir for v3 database");
@@ -689,13 +723,13 @@ PRAGMA user_version = 3;",
     assert_eq!(migrated.updated_at, None);
     assert_eq!(migrated.superseded_by, None);
 
-    // Schema reached v4 (WAL mode permits a second reader connection while
+    // Schema reached v5 (WAL mode permits a second reader connection while
     // the store keeps its handle open).
     let reader = Connection::open(&db_path).unwrap();
     let version: i64 = reader
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     // The migrated row is searchable through the rebuilt FTS index. The
     // 2023 fixture timestamps decay the recency boost below the retrieval
@@ -742,6 +776,7 @@ async fn consolidation_merges_near_duplicates_and_supersedes_sources() {
             kept: 0,
             skipped_batches: 0,
             provider_errors: 0,
+            stale_decisions: 0,
         }
     );
 
@@ -774,7 +809,10 @@ async fn consolidation_merges_near_duplicates_and_supersedes_sources() {
     let last_pass = system.metrics.last_consolidation_pass().unwrap();
     assert_eq!(last_pass.counts, counts);
 
-    // Vector tier: both source points deleted, merged entry indexed.
+    // Vector tier: both source points deleted, merged entry indexed (all
+    // through the vector worker queue).
+    wait_for_events(&tier, &format!("delete:{}", a.id), 1).await;
+    wait_for_events(&tier, &format!("delete:{}", b.id), 1).await;
     assert_eq!(tier.count(&format!("delete:{}", a.id)), 1);
     assert_eq!(tier.count(&format!("delete:{}", b.id)), 1);
     wait_for_events(&tier, &format!("index:{merged_id}"), 1).await;

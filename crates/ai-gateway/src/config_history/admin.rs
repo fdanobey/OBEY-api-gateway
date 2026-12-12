@@ -460,6 +460,14 @@ if max_snapshots == 0 {
             .into_response();
     }
 
+    // Restart-required or invalid component changes are rejected before
+    // the write, so the disk file and live state stay untouched.
+    if let Err(rejection) =
+        crate::gateway::precheck_runtime_config_update(&state, &snapshot_config).await
+    {
+        return rejection.into_response();
+    }
+
     // Reuse the exact update_config pipeline pieces (no second write
     // path): save_config → apply_runtime_config_update → record applied
     // hash. The security-mode stamp from update_config is not repeated
@@ -480,7 +488,11 @@ if max_snapshots == 0 {
             .into_response();
     }
 
-    crate::gateway::apply_runtime_config_update(&state, snapshot_config.clone()).await;
+    if let Err(rejection) =
+        crate::gateway::apply_runtime_config_update(&state, snapshot_config.clone()).await
+    {
+        return rejection.into_response();
+    }
     crate::config_history::record_applied_hash_for_current(&state).await;
 
     tracing::info!("Configuration restored from snapshot {id} to {}", config_path.display());

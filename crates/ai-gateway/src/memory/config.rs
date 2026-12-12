@@ -6,6 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::InjectionStrategy;
+use crate::guardrail::config::{GuardrailConfig, GuardrailProviderType};
 
 const MAX_DATABASE_PATH_CHARS: usize = 4_096;
 const MAX_INJECTION_TOKENS: u32 = 10_000;
@@ -13,8 +14,11 @@ const MAX_AUTO_EXTRACT_MIN_TURNS: u32 = 100;
 const MAX_AUTO_EXTRACT_TIMEOUT_SECONDS: u64 = 600;
 const MAX_DECAY_SCHEDULE_HOURS: u32 = 8_760;
 const MAX_CONSOLIDATION_CONCURRENT_BATCHES: u32 = 8;
+const MAX_AUTO_EXTRACT_QUEUE_CAPACITY: u32 = 1_024;
+const MAX_AUTO_EXTRACT_CONCURRENT: u32 = 8;
 const MAX_MEMORIES_PER_NAMESPACE: u32 = 100_000;
 const MAX_QDRANT_COLLECTION_CHARS: usize = 255;
+const MAX_RETRIEVAL_QUERY_CHARS: u64 = 65_536;
 
 /// Global persistent-memory settings from the top-level `memory` section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,6 +28,13 @@ pub struct MemoryConfig {
     pub database_path: String,
     pub injection_strategy: InjectionStrategy,
     pub max_injection_tokens: u32,
+    /// Characters of caller user text used for lexical (FTS5) retrieval:
+    /// the newest user message first, then older user messages newest to
+    /// oldest while the budget lasts. System, assistant and tool messages
+    /// never count. Range 1..=65536. The Qdrant embedding query is this same
+    /// text cut to `qdrant.retrieval_query_max_chars` when that is non-zero,
+    /// so the smaller of the two limits governs vector retrieval.
+    pub retrieval_query_max_chars: usize,
     pub auto_extract_enabled: bool,
     pub auto_extract_provider: String,
     pub auto_extract_model: String,
@@ -32,6 +43,15 @@ pub struct MemoryConfig {
     /// timeout the extraction is discarded and logged; the request itself
     /// already completed. Range 1..=600s.
     pub auto_extract_timeout_seconds: u64,
+    /// When non-empty, automatic extraction routes through this model group
+    /// (failover, rate limits) and `auto_extract_provider`/`auto_extract_model`
+    /// are ignored.
+    pub auto_extract_model_group: String,
+    /// Automatic extraction jobs that may wait for a worker; further jobs
+    /// are dropped and counted. Range 1..=1024.
+    pub auto_extract_queue_capacity: u32,
+    /// Automatic extraction provider calls running at once. Range 1..=8.
+    pub auto_extract_max_concurrent: u32,
     pub decay_schedule_hours: u32,
     pub consolidation_enabled: bool,
     pub consolidation_provider: String,
@@ -45,10 +65,134 @@ pub struct MemoryConfig {
     pub consolidation_max_concurrent_batches: u32,
     pub max_memories_per_namespace: u32,
     pub allow_sensitive_storage: bool,
+    /// Append a memory activity line to Chat Completions text replies.
+    /// Default `false` (TASK §3.8): responses are unchanged unless enabled.
+    /// Structured-output and tool-call turns, pass-through streaming relays
+    /// and the Responses, Anthropic and Gemini front doors never get it.
     pub show_feedback: bool,
     pub qdrant: Option<MemoryQdrantConfig>,
     pub default_prompts: Vec<String>,
     pub custom_sensitive_patterns: Vec<String>,
+    /// Name of the guardrail provider (`guardrails.providers`, type
+    /// `presidio`, `regex` or `custom_http`) that inspects every memory
+    /// write. Unset: the only `presidio` provider is used, if exactly one
+    /// exists (see [`select_pii_provider`]).
+    pub pii_provider: Option<String>,
+    /// What a memory write does when the PII provider fails or times out.
+    pub pii_provider_failure_policy: PiiProviderFailureMode,
+    /// Memory for requests without a virtual key. `disabled` (default):
+    /// no retrieval, injection or extraction. `shared`: every such caller
+    /// reads and writes the one `user::default` namespace.
+    pub anonymous_access: AnonymousMemoryAccess,
+}
+
+/// Memory access for callers without a trusted identity (virtual key).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnonymousMemoryAccess {
+    /// No memory for anonymous requests.
+    #[default]
+    Disabled,
+    /// Anonymous requests intentionally share `user::default`.
+    Shared,
+}
+
+/// Memory-write behavior when the PII provider cannot complete inspection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PiiProviderFailureMode {
+    /// Skip the write; the inference request is unaffected.
+    #[default]
+    FailClosed,
+    /// Store when built-in and custom detection find nothing.
+    FailOpen,
+}
+
+impl PiiProviderFailureMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FailClosed => "fail_closed",
+            Self::FailOpen => "fail_open",
+        }
+    }
+}
+
+/// Result of [`select_pii_provider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiiProviderChoice {
+    /// No provider configured or eligible; built-in and custom detection only.
+    None,
+    /// `memory.pii_provider` names an eligible provider.
+    Explicit(String),
+    /// `memory.pii_provider` is unset and exactly one `presidio` provider exists.
+    Automatic(String),
+    /// `memory.pii_provider` is unset and several `presidio` providers exist;
+    /// none is selected.
+    Ambiguous(Vec<String>),
+    /// `memory.pii_provider` names a missing or ineligible provider.
+    Invalid(String),
+}
+
+/// Guardrail provider types that can inspect memory writes.
+const PII_ELIGIBLE_PROVIDER_TYPES: &str = "presidio, regex or custom_http";
+
+fn guardrail_type_label(provider_type: GuardrailProviderType) -> &'static str {
+    match provider_type {
+        GuardrailProviderType::Regex => "regex",
+        GuardrailProviderType::Presidio => "presidio",
+        GuardrailProviderType::OpenaiModeration => "openai_moderation",
+        GuardrailProviderType::Lakera => "lakera",
+        GuardrailProviderType::CustomHttp => "custom_http",
+        GuardrailProviderType::Semantic => "semantic",
+        GuardrailProviderType::UnicodeStego => "unicode_stego",
+    }
+}
+
+/// Deterministic PII provider selection (TASK §3.2): an explicit
+/// `memory.pii_provider` must name a `presidio`, `regex` or `custom_http`
+/// guardrail provider; when unset, exactly one `presidio` provider is
+/// selected automatically, several are ambiguous and none is selected.
+pub fn select_pii_provider(
+    memory: &MemoryConfig,
+    guardrails: Option<&GuardrailConfig>,
+) -> PiiProviderChoice {
+    let providers = guardrails.map_or(&[][..], |config| config.providers.as_slice());
+    if let Some(name) = memory
+        .pii_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return match providers.iter().find(|provider| provider.name == name) {
+            None => PiiProviderChoice::Invalid(format!(
+                "names guardrail provider {name:?}, which is not declared in guardrails.providers"
+            )),
+            Some(provider)
+                if !matches!(
+                    provider.provider_type,
+                    GuardrailProviderType::Presidio
+                        | GuardrailProviderType::Regex
+                        | GuardrailProviderType::CustomHttp
+                ) =>
+            {
+                PiiProviderChoice::Invalid(format!(
+                    "names guardrail provider {name:?} of type {}; memory PII inspection supports {PII_ELIGIBLE_PROVIDER_TYPES} providers",
+                    guardrail_type_label(provider.provider_type)
+                ))
+            }
+            Some(_) => PiiProviderChoice::Explicit(name.to_owned()),
+        };
+    }
+    let mut presidio = providers
+        .iter()
+        .filter(|provider| provider.provider_type == GuardrailProviderType::Presidio)
+        .map(|provider| provider.name.clone())
+        .collect::<Vec<_>>();
+    match presidio.len() {
+        0 => PiiProviderChoice::None,
+        1 => PiiProviderChoice::Automatic(presidio.remove(0)),
+        _ => PiiProviderChoice::Ambiguous(presidio),
+    }
 }
 
 /// Where consolidation batches are sent.
@@ -78,11 +222,15 @@ impl Default for MemoryConfig {
             database_path: "./memory.db".to_owned(),
             injection_strategy: InjectionStrategy::SystemPromptPrefix,
             max_injection_tokens: 500,
+            retrieval_query_max_chars: 4_096,
             auto_extract_enabled: false,
             auto_extract_provider: String::new(),
             auto_extract_model: String::new(),
             auto_extract_min_turns: 4,
             auto_extract_timeout_seconds: 30,
+            auto_extract_model_group: String::new(),
+            auto_extract_queue_capacity: 64,
+            auto_extract_max_concurrent: 1,
             decay_schedule_hours: 24,
             consolidation_enabled: false,
             consolidation_provider: String::new(),
@@ -91,10 +239,13 @@ impl Default for MemoryConfig {
             consolidation_max_concurrent_batches: 2,
             max_memories_per_namespace: 1_000,
             allow_sensitive_storage: false,
-            show_feedback: true,
+            show_feedback: false,
             qdrant: None,
             default_prompts: Vec::new(),
             custom_sensitive_patterns: Vec::new(),
+            pii_provider: None,
+            pii_provider_failure_policy: PiiProviderFailureMode::FailClosed,
+            anonymous_access: AnonymousMemoryAccess::Disabled,
         }
     }
 }
@@ -146,6 +297,13 @@ impl MemoryConfig {
             MAX_INJECTION_TOKENS,
             &mut errors,
         );
+        validate_u64_range(
+            "retrieval_query_max_chars",
+            u64::try_from(self.retrieval_query_max_chars).unwrap_or(u64::MAX),
+            1,
+            MAX_RETRIEVAL_QUERY_CHARS,
+            &mut errors,
+        );
         validate_u32_range(
             "auto_extract_min_turns",
             self.auto_extract_min_turns,
@@ -158,6 +316,20 @@ impl MemoryConfig {
             self.auto_extract_timeout_seconds,
             1,
             MAX_AUTO_EXTRACT_TIMEOUT_SECONDS,
+            &mut errors,
+        );
+        validate_u32_range(
+            "auto_extract_queue_capacity",
+            self.auto_extract_queue_capacity,
+            1,
+            MAX_AUTO_EXTRACT_QUEUE_CAPACITY,
+            &mut errors,
+        );
+        validate_u32_range(
+            "auto_extract_max_concurrent",
+            self.auto_extract_max_concurrent,
+            1,
+            MAX_AUTO_EXTRACT_CONCURRENT,
             &mut errors,
         );
         validate_u32_range(
@@ -182,23 +354,34 @@ impl MemoryConfig {
             &mut errors,
         );
 
-        if self.auto_extract_enabled {
+        // With a model group the provider/model pair is ignored.
+        if self.auto_extract_enabled && self.auto_extract_model_group.trim().is_empty() {
             validate_nonempty(
                 "auto_extract_provider",
                 &self.auto_extract_provider,
-                "must not be empty when auto_extract_enabled is true",
+                "must not be empty when auto_extract_enabled is true and auto_extract_model_group is empty",
                 &mut errors,
             );
             validate_nonempty(
                 "auto_extract_model",
                 &self.auto_extract_model,
-                "must not be empty when auto_extract_enabled is true",
+                "must not be empty when auto_extract_enabled is true and auto_extract_model_group is empty",
                 &mut errors,
             );
         }
 
         if let Some(qdrant) = &self.qdrant {
             qdrant.validate_into(&mut errors);
+        }
+
+        // The pattern itself is never echoed: it may describe the secret.
+        for (index, pattern) in self.custom_sensitive_patterns.iter().enumerate() {
+            if regex::Regex::new(pattern).is_err() {
+                errors.push(MemoryConfigError::new(
+                    format!("custom_sensitive_patterns[{index}]"),
+                    "is not a valid regular expression",
+                ));
+            }
         }
 
         validation_result(errors)
@@ -241,6 +424,23 @@ impl MemoryConfig {
             .map(|(provider, model)| ConsolidationRoute::Pinned { provider, model })
     }
 
+    /// Resolves where automatic extraction requests are sent: a non-empty
+    /// `auto_extract_model_group` wins, else the pinned
+    /// `auto_extract_provider`/`auto_extract_model` pair. `None` when
+    /// neither is complete.
+    pub fn resolve_auto_extract_route(&self) -> Option<ConsolidationRoute> {
+        let group = self.auto_extract_model_group.trim();
+        if !group.is_empty() {
+            return Some(ConsolidationRoute::ModelGroup(group.to_owned()));
+        }
+        let provider = self.auto_extract_provider.trim();
+        let model = self.auto_extract_model.trim();
+        (!provider.is_empty() && !model.is_empty()).then(|| ConsolidationRoute::Pinned {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+        })
+    }
+
     /// Validates local fields and resolves the auto-extraction provider name.
     ///
     /// The Wave 1 parent integration should pass every configured provider name
@@ -255,7 +455,12 @@ impl MemoryConfig {
         let mut errors = self.validate().err().unwrap_or_default();
         let configured: HashSet<&str> = provider_names.into_iter().collect();
 
-        if self.auto_extract_enabled && !self.auto_extract_provider.trim().is_empty() {
+        // A model group is checked by the parent configuration against the
+        // configured groups; the ignored pair is not validated.
+        if self.auto_extract_enabled
+            && self.auto_extract_model_group.trim().is_empty()
+            && !self.auto_extract_provider.trim().is_empty()
+        {
             if !configured.contains(self.auto_extract_provider.trim()) {
                 errors.push(MemoryConfigError::new(
                     "auto_extract_provider",
@@ -311,10 +516,34 @@ impl MemoryConfig {
 }
 
 /// Optional Qdrant vector retrieval settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `qdrant_url` is the gRPC endpoint (`http://` or `https://`; only an exact
+/// port 6333 is rewritten to 6334). The API key follows the Jev classifier
+/// convention: `api_key` is input only and is encrypted into
+/// `api_key_encrypted` by the admin save path; `api_key_env` names an
+/// environment variable. No key keeps unauthenticated local deployments
+/// working. `Debug` output redacts all three key fields.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryQdrantConfig {
     pub qdrant_url: String,
+    /// Plaintext API key (YAML or admin input). Never serialized; the admin
+    /// save path encrypts it into `api_key_encrypted`.
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    /// Encrypted API key written by the admin save path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_encrypted: Option<String>,
+    /// Environment variable holding the API key (for example
+    /// `QDRANT_API_KEY`). A literal key typed here is encrypted on the next
+    /// admin save; read as a literal until then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Read-only status that `GET /admin/config` adds. Accepted and ignored
+    /// on input so a GET → PUT round trip passes `deny_unknown_fields`;
+    /// never serialized and cleared by the admin save path.
+    #[serde(skip_serializing)]
+    pub api_key_configured: Option<bool>,
     pub qdrant_collection: String,
     pub similarity_threshold: f32,
     pub embedding_provider: String,
@@ -326,10 +555,12 @@ pub struct MemoryQdrantConfig {
     /// lexical results instead of blocking the request. Keeps a slow or
     /// unreachable embedding provider from stalling routing. Range 1..=120s.
     pub retrieval_timeout_seconds: u64,
-    /// Maximum number of characters of the concatenated conversation used to
-    /// build the retrieval embedding query. The query is truncated to the most
-    /// recent characters before embedding, so retrieval latency does not grow
-    /// unbounded with conversation length. `0` disables the cap.
+    /// Maximum characters of the retrieval query sent to the embedding
+    /// model. The embedding query is the lexical retrieval text (bounded by
+    /// the top-level `memory.retrieval_query_max_chars`, newest user message
+    /// first) cut to its first this-many characters, so embedding latency
+    /// does not grow with conversation length. `0` applies no extra cap: the
+    /// top-level limit alone governs.
     pub retrieval_query_max_chars: usize,
     /// Manual override for the embedding vector dimension.
     /// When set, bypasses both the lookup table and the probe-on-first-store
@@ -342,6 +573,10 @@ impl Default for MemoryQdrantConfig {
     fn default() -> Self {
         Self {
             qdrant_url: String::new(),
+            api_key: None,
+            api_key_encrypted: None,
+            api_key_env: None,
+            api_key_configured: None,
             qdrant_collection: "obey_memories".to_owned(),
             similarity_threshold: 0.7,
             embedding_provider: String::new(),
@@ -355,7 +590,81 @@ impl Default for MemoryQdrantConfig {
     }
 }
 
+impl fmt::Debug for MemoryQdrantConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = |value: &Option<String>| value.as_ref().map(|_| "[redacted]");
+        formatter
+            .debug_struct("MemoryQdrantConfig")
+            .field("qdrant_url", &self.qdrant_url)
+            .field("api_key", &redacted(&self.api_key))
+            .field("api_key_encrypted", &redacted(&self.api_key_encrypted))
+            .field("api_key_env", &redacted(&self.api_key_env))
+            .field("api_key_configured", &self.api_key_configured)
+            .field("qdrant_collection", &self.qdrant_collection)
+            .field("similarity_threshold", &self.similarity_threshold)
+            .field("embedding_provider", &self.embedding_provider)
+            .field("embedding_model", &self.embedding_model)
+            .field("fts_weight", &self.fts_weight)
+            .field("vector_weight", &self.vector_weight)
+            .field("retrieval_timeout_seconds", &self.retrieval_timeout_seconds)
+            .field("retrieval_query_max_chars", &self.retrieval_query_max_chars)
+            .field("vector_dimension", &self.vector_dimension)
+            .finish()
+    }
+}
+
 impl MemoryQdrantConfig {
+    /// The Qdrant API key: `api_key`, then the decrypted `api_key_encrypted`,
+    /// then `api_key_env` (an environment variable when it looks like one,
+    /// otherwise a literal key not yet encrypted by an admin save). An unset
+    /// variable yields `None`; its name is never sent as a key.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let non_empty = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        if let Some(key) = self.api_key.as_deref().and_then(non_empty) {
+            return Some(key);
+        }
+        if let Some(encrypted) = self.api_key_encrypted.as_deref() {
+            match crate::secrets::decrypt_provider_secret(encrypted) {
+                Ok(key) => {
+                    if let Some(key) = non_empty(&key) {
+                        return Some(key);
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "memory Qdrant API key could not be decrypted"
+                ),
+            }
+        }
+        let reference = self.api_key_env.as_deref().and_then(non_empty)?;
+        if crate::secrets::is_env_var_reference(&reference)
+            && !crate::secrets::looks_like_plaintext_secret(&reference)
+        {
+            std::env::var(&reference).ok().as_deref().and_then(non_empty)
+        } else {
+            Some(reference)
+        }
+    }
+
+    /// True when any API-key input is configured (it may still fail to
+    /// resolve, for example an unset environment variable).
+    pub fn has_api_key_configured(&self) -> bool {
+        let present = |value: &Option<String>| {
+            value
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        present(&self.api_key)
+            || self
+                .api_key_encrypted
+                .as_deref()
+                .is_some_and(crate::secrets::is_encrypted_secret)
+            || present(&self.api_key_env)
+    }
+
     /// Validates URL, collection, threshold, embedding, and weight fields.
     pub fn validate(&self) -> MemoryValidationResult<()> {
         let mut errors = Vec::new();
@@ -640,6 +949,14 @@ fn validate_http_url(field: &str, value: &str, errors: &mut Vec<MemoryConfigErro
                 "has value {value:?}; expected an HTTP or HTTPS URL with a host and no credentials"
             ),
         ));
+        return;
+    }
+    // The same parser the client connection uses (`normalize_qdrant_url`).
+    if let Err(error) = reqwest::Url::parse(value) {
+        errors.push(MemoryConfigError::new(
+            field,
+            format!("has value {value:?}; expected a valid HTTP or HTTPS URL ({error})"),
+        ));
     }
 }
 
@@ -750,6 +1067,17 @@ mod tests {
     }
 
     #[test]
+    fn show_feedback_defaults_off_and_keeps_an_explicit_opt_in() {
+        let absent: MemoryConfig = serde_yaml::from_str("enabled: true\n").unwrap();
+        assert!(!absent.show_feedback);
+        assert!(!absent.resolve(None, None).show_feedback);
+        let opted_in: MemoryConfig =
+            serde_yaml::from_str("enabled: true\nshow_feedback: true\n").unwrap();
+        assert!(opted_in.show_feedback);
+        assert!(opted_in.resolve(None, None).show_feedback);
+    }
+
+    #[test]
     fn serde_defaults_match_documented_values() {
         let config: MemoryConfig = serde_yaml::from_str("{}").unwrap();
 
@@ -770,10 +1098,15 @@ mod tests {
         assert_eq!(config.consolidation_max_concurrent_batches, 2);
         assert_eq!(config.max_memories_per_namespace, 1_000);
         assert!(!config.allow_sensitive_storage);
-        assert!(config.show_feedback);
+        assert!(!config.show_feedback);
         assert!(config.qdrant.is_none());
         assert!(config.default_prompts.is_empty());
         assert!(config.custom_sensitive_patterns.is_empty());
+        assert!(config.pii_provider.is_none());
+        assert_eq!(
+            config.pii_provider_failure_policy,
+            PiiProviderFailureMode::FailClosed
+        );
         config.validate().unwrap();
     }
 
@@ -927,6 +1260,113 @@ mod tests {
         config
             .validate_with_provider_names(["missing", "openai"])
             .unwrap();
+    }
+
+    #[test]
+    fn auto_extract_model_group_replaces_the_pair_and_wins_routing() {
+        let defaults = MemoryConfig::default();
+        assert!(defaults.auto_extract_model_group.is_empty());
+        assert_eq!(defaults.auto_extract_queue_capacity, 64);
+        assert_eq!(defaults.auto_extract_max_concurrent, 1);
+        assert_eq!(defaults.resolve_auto_extract_route(), None);
+
+        let grouped = MemoryConfig {
+            auto_extract_enabled: true,
+            auto_extract_model_group: " extract-group ".to_owned(),
+            ..MemoryConfig::default()
+        };
+        grouped.validate().unwrap();
+        grouped.validate_with_provider_names(["openai"]).unwrap();
+        assert_eq!(
+            grouped.resolve_auto_extract_route(),
+            Some(ConsolidationRoute::ModelGroup("extract-group".to_owned()))
+        );
+
+        let both = MemoryConfig {
+            auto_extract_provider: "missing".to_owned(),
+            auto_extract_model: "m".to_owned(),
+            ..grouped.clone()
+        };
+        both.validate_with_provider_names(["openai"]).unwrap();
+        assert_eq!(
+            both.resolve_auto_extract_route(),
+            Some(ConsolidationRoute::ModelGroup("extract-group".to_owned()))
+        );
+
+        let pinned = MemoryConfig {
+            auto_extract_provider: " openai ".to_owned(),
+            auto_extract_model: "gpt-4.1-mini".to_owned(),
+            ..MemoryConfig::default()
+        };
+        assert_eq!(
+            pinned.resolve_auto_extract_route(),
+            Some(ConsolidationRoute::Pinned {
+                provider: "openai".to_owned(),
+                model: "gpt-4.1-mini".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn auto_extract_queue_settings_are_range_checked() {
+        for (capacity, concurrent, valid) in [
+            (1, 1, true),
+            (1_024, 8, true),
+            (0, 1, false),
+            (1_025, 1, false),
+            (64, 0, false),
+            (64, 9, false),
+        ] {
+            let config = MemoryConfig {
+                auto_extract_queue_capacity: capacity,
+                auto_extract_max_concurrent: concurrent,
+                ..MemoryConfig::default()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "{capacity}/{concurrent}");
+        }
+        let errors = MemoryConfig {
+            auto_extract_queue_capacity: 0,
+            auto_extract_max_concurrent: 9,
+            ..MemoryConfig::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(has_error(&errors, "auto_extract_queue_capacity", "1..=1024"));
+        assert!(has_error(&errors, "auto_extract_max_concurrent", "1..=8"));
+        let yaml: MemoryConfig = serde_yaml::from_str(
+            "auto_extract_model_group: extract\nauto_extract_queue_capacity: 8\nauto_extract_max_concurrent: 2\n",
+        )
+        .unwrap();
+        assert_eq!(yaml.auto_extract_model_group, "extract");
+        assert_eq!(yaml.auto_extract_queue_capacity, 8);
+        assert_eq!(yaml.auto_extract_max_concurrent, 2);
+    }
+
+    #[test]
+    fn lexical_retrieval_query_limit_defaults_and_is_range_checked() {
+        let defaults = MemoryConfig::default();
+        assert_eq!(defaults.retrieval_query_max_chars, 4_096);
+        assert!(defaults.qdrant.is_none(), "the limit applies without Qdrant");
+        for (chars, valid) in [(1, true), (65_536, true), (0, false), (65_537, false)] {
+            let config = MemoryConfig {
+                retrieval_query_max_chars: chars,
+                ..MemoryConfig::default()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "{chars}");
+        }
+        let errors = MemoryConfig {
+            retrieval_query_max_chars: 0,
+            ..MemoryConfig::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(has_error(&errors, "retrieval_query_max_chars", "1..=65536"));
+        let yaml: MemoryConfig = serde_yaml::from_str(
+            "retrieval_query_max_chars: 1200\nqdrant:\n  qdrant_url: http://127.0.0.1:6334\n  embedding_provider: openai\n  embedding_model: text-embedding-3-small\n  retrieval_query_max_chars: 300\n",
+        )
+        .unwrap();
+        assert_eq!(yaml.retrieval_query_max_chars, 1_200);
+        assert_eq!(yaml.qdrant.unwrap().retrieval_query_max_chars, 300);
     }
 
     #[test]
@@ -1193,6 +1633,60 @@ consolidation_model_group: consolidation
                 "HTTP or HTTPS URL"
             ));
         }
+    }
+
+    #[test]
+    fn qdrant_urls_the_client_cannot_parse_are_rejected() {
+        for url in ["http://localhost:99999", "http://localhost:6334x"] {
+            let mut qdrant = qdrant_config();
+            qdrant.qdrant_url = url.to_owned();
+            let errors = qdrant.validate().unwrap_err();
+            assert!(
+                has_error(&errors, "qdrant.qdrant_url", "expected a valid HTTP or HTTPS URL"),
+                "{url}: {errors:?}"
+            );
+        }
+        for url in ["http://localhost:63330", "http://[::1]:6333", "https://qdrant.example.com"] {
+            let mut qdrant = qdrant_config();
+            qdrant.qdrant_url = url.to_owned();
+            assert!(qdrant.validate().is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn qdrant_debug_and_serialization_never_show_key_material() {
+        let config = MemoryConfig {
+            qdrant: Some(MemoryQdrantConfig {
+                api_key: Some("fake-qdrant-debug-literal".to_owned()),
+                api_key_encrypted: Some("enc-v1:fake-debug-nonce:fake-debug-cipher".to_owned()),
+                api_key_env: Some("fake-qdrant-env-literal-key".to_owned()),
+                ..qdrant_config()
+            }),
+            ..MemoryConfig::default()
+        };
+        let debug = format!("{config:?}");
+        for secret in [
+            "fake-qdrant-debug-literal",
+            "fake-debug-cipher",
+            "fake-qdrant-env-literal-key",
+        ] {
+            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+        }
+        assert!(debug.contains("[redacted]"));
+
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(!yaml.contains("fake-qdrant-debug-literal"), "{yaml}");
+        assert!(!yaml.contains("api_key:"), "{yaml}");
+        // Unset key fields are not written, so existing files stay unchanged.
+        let plain = serde_yaml::to_string(&qdrant_config()).unwrap();
+        assert!(!plain.contains("api_key"), "{plain}");
+        // The GET status flag is accepted on input and never written back.
+        let echoed: MemoryQdrantConfig = serde_json::from_value(serde_json::json!({
+            "qdrant_url": "http://localhost:6334",
+            "api_key_configured": true
+        }))
+        .unwrap();
+        assert!(!serde_json::to_string(&echoed).unwrap().contains("api_key_configured"));
     }
 
     #[test]
@@ -1494,5 +1988,154 @@ vector_weight: 0.6
     fn preservation_qdrant_config_empty_yaml_matches_default() {
         let config: MemoryQdrantConfig = serde_yaml::from_str("{}").unwrap();
         assert_eq!(config, MemoryQdrantConfig::default());
+    }
+
+    #[test]
+    fn invalid_custom_patterns_name_the_index_without_echoing_the_pattern() {
+        let config = MemoryConfig {
+            custom_sensitive_patterns: vec![
+                "VALID-[0-9]+".to_owned(),
+                "(?<hunter2".to_owned(),
+            ],
+            ..MemoryConfig::default()
+        };
+
+        let errors = config.validate().unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, "custom_sensitive_patterns[1]");
+        assert_eq!(errors[0].message, "is not a valid regular expression");
+        assert!(!errors[0].to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn pii_provider_fields_deserialize_with_snake_case_policy() {
+        let config: MemoryConfig = serde_yaml::from_str(
+            "pii_provider: memory-pii\npii_provider_failure_policy: fail_open\n",
+        )
+        .unwrap();
+        assert_eq!(config.pii_provider.as_deref(), Some("memory-pii"));
+        assert_eq!(
+            config.pii_provider_failure_policy,
+            PiiProviderFailureMode::FailOpen
+        );
+        assert!(serde_yaml::from_str::<MemoryConfig>("pii_provider_failure_policy: skip\n").is_err());
+    }
+
+    #[test]
+    fn anonymous_access_defaults_to_disabled_and_accepts_shared() {
+        assert_eq!(
+            MemoryConfig::default().anonymous_access,
+            AnonymousMemoryAccess::Disabled
+        );
+        let config: MemoryConfig = serde_yaml::from_str("enabled: true\n").unwrap();
+        assert_eq!(config.anonymous_access, AnonymousMemoryAccess::Disabled);
+        let shared: MemoryConfig = serde_yaml::from_str("anonymous_access: shared\n").unwrap();
+        assert_eq!(shared.anonymous_access, AnonymousMemoryAccess::Shared);
+        assert_eq!(
+            serde_json::to_value(&shared).unwrap()["anonymous_access"],
+            "shared"
+        );
+        assert!(serde_yaml::from_str::<MemoryConfig>("anonymous_access: open\n").is_err());
+    }
+
+    fn guardrail_provider(
+        name: &str,
+        provider_type: GuardrailProviderType,
+    ) -> crate::guardrail::config::GuardrailProviderConfig {
+        crate::guardrail::config::GuardrailProviderConfig {
+            name: name.to_owned(),
+            provider_type,
+            failure_policy: crate::guardrail::config::FailurePolicy::FailClose,
+            timeout_seconds: 5,
+            settings: Default::default(),
+        }
+    }
+
+    fn guardrails(providers: Vec<crate::guardrail::config::GuardrailProviderConfig>) -> GuardrailConfig {
+        GuardrailConfig {
+            providers,
+            ..GuardrailConfig::default()
+        }
+    }
+
+    #[test]
+    fn pii_provider_selection_is_deterministic() {
+        let unset = MemoryConfig::default();
+        assert_eq!(select_pii_provider(&unset, None), PiiProviderChoice::None);
+        let regex_only = guardrails(vec![guardrail_provider("pii-regex", GuardrailProviderType::Regex)]);
+        assert_eq!(
+            select_pii_provider(&unset, Some(&regex_only)),
+            PiiProviderChoice::None,
+            "regex and custom_http are eligible only by explicit name"
+        );
+
+        let one = guardrails(vec![
+            guardrail_provider("moderation", GuardrailProviderType::OpenaiModeration),
+            guardrail_provider("presidio-a", GuardrailProviderType::Presidio),
+        ]);
+        assert_eq!(
+            select_pii_provider(&unset, Some(&one)),
+            PiiProviderChoice::Automatic("presidio-a".to_owned())
+        );
+
+        let two = guardrails(vec![
+            guardrail_provider("presidio-a", GuardrailProviderType::Presidio),
+            guardrail_provider("presidio-b", GuardrailProviderType::Presidio),
+            guardrail_provider("pii-http", GuardrailProviderType::CustomHttp),
+        ]);
+        assert_eq!(
+            select_pii_provider(&unset, Some(&two)),
+            PiiProviderChoice::Ambiguous(vec!["presidio-a".to_owned(), "presidio-b".to_owned()])
+        );
+
+        for name in ["presidio-b", "pii-http"] {
+            let explicit = MemoryConfig {
+                pii_provider: Some(name.to_owned()),
+                ..MemoryConfig::default()
+            };
+            assert_eq!(
+                select_pii_provider(&explicit, Some(&two)),
+                PiiProviderChoice::Explicit(name.to_owned())
+            );
+        }
+        let blank = MemoryConfig {
+            pii_provider: Some("  ".to_owned()),
+            ..MemoryConfig::default()
+        };
+        assert_eq!(
+            select_pii_provider(&blank, Some(&one)),
+            PiiProviderChoice::Automatic("presidio-a".to_owned()),
+            "a blank name means automatic"
+        );
+    }
+
+    #[test]
+    fn unknown_and_ineligible_pii_providers_are_invalid() {
+        let config = guardrails(vec![
+            guardrail_provider("moderation", GuardrailProviderType::OpenaiModeration),
+            guardrail_provider("semantic", GuardrailProviderType::Semantic),
+        ]);
+        let missing = MemoryConfig {
+            pii_provider: Some("missing".to_owned()),
+            ..MemoryConfig::default()
+        };
+        assert!(matches!(
+            select_pii_provider(&missing, Some(&config)),
+            PiiProviderChoice::Invalid(message) if message.contains("missing") && message.contains("not declared")
+        ));
+        assert!(matches!(
+            select_pii_provider(&missing, None),
+            PiiProviderChoice::Invalid(_)
+        ));
+        for (name, label) in [("moderation", "openai_moderation"), ("semantic", "semantic")] {
+            let ineligible = MemoryConfig {
+                pii_provider: Some(name.to_owned()),
+                ..MemoryConfig::default()
+            };
+            assert!(matches!(
+                select_pii_provider(&ineligible, Some(&config)),
+                PiiProviderChoice::Invalid(message) if message.contains(label)
+            ));
+        }
     }
 }

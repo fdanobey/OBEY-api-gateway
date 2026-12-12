@@ -303,7 +303,8 @@ async fn valid_reload_swaps_endpoint_set_for_new_events() {
     let mut reloaded = config.clone();
     configure_webhook_receiver(&mut reloaded, &new_receiver);
     ai_gateway::gateway::apply_runtime_config_update(&server.state, reloaded)
-        .await;
+        .await
+        .expect("reload applies");
 
     // Request #2: +$3.00 → $6.00 ≥ $5.00 — warning ($4) and exhausted
     // ($5) cross on this accrual, AFTER the reload → new receiver only.
@@ -397,7 +398,8 @@ async fn reload_keeps_fired_state_no_duplicate_within_window() {
     // Reload with the SAME endpoint set (a valid no-op-ish reload): the
     // fired-state registry must survive the config swap.
     ai_gateway::gateway::apply_runtime_config_update(&server.state, config.clone())
-        .await;
+        .await
+        .expect("reload applies");
 
     // REAL post-reload evaluation through the funnel: the provider is
     // AT the limit, so an eleventh chat request would budget-skip;
@@ -509,7 +511,8 @@ async fn dormant_to_active_reload_activates_provider_evaluation() {
     let mut reloaded = config.clone();
     configure_webhook_receiver(&mut reloaded, &receiver);
     ai_gateway::gateway::apply_runtime_config_update(&server.state, reloaded)
-        .await;
+        .await
+        .expect("reload applies");
 
     // Requests #8-#10: $24.00 (warn) then $27.00 then $30.00
     // (exhausted) — with the funnel now live the accruals evaluate and

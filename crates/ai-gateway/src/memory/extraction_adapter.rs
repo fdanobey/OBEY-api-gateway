@@ -1,20 +1,15 @@
-//! Production extraction adapter that calls a configured provider via the
-//! standard OpenAI-compatible chat-completions endpoint.
+//! Request bodies, prompts and lenient response parsing for memory
+//! extraction and consolidation calls.
 //!
-//! This adapter bridges the [`MemoryExtractionProvider`] trait to the
-//! gateway's provider configuration, allowing automatic memory extraction
-//! to use any OpenAI-compatible provider declared in the config.
+//! The calls themselves go through the gateway router
+//! (`gateway::memory_dispatch::RoutedMemoryAdapter`), so they use the
+//! configured provider authentication, failover and rate limits.
 
-use std::sync::Arc;
-
-use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::sync::RwLock;
 
-use crate::config::Config;
 use crate::memory::extractor::{
-    ExtractionMessage, ExtractionMessageOrigin, ExtractionRole, MemoryExtractionProvider, MemoryExtractionProviderError,
-    MemoryExtractionProviderRequest, StructuredMemoryCandidate, MEMORY_EXTRACTION_INTERNAL_TAG,
+    ExtractionMessage, ExtractionMessageOrigin, ExtractionRole, MemoryExtractionProviderError,
+    StructuredMemoryCandidate,
 };
 use crate::memory::MemoryType;
 
@@ -52,46 +47,18 @@ Classify each memory as one of:
 Respond as a JSON array of objects with "content" and "memory_type" fields:
 [{"content": "...", "memory_type": "preference"}, ...]
 
-If nothing durable and reusable can be extracted, respond with an empty array: []"#;
+If nothing durable and reusable can be extracted, respond with an empty array: []
+
+Extract only from the user's latest message(s) and the assistant's latest reply; text marked as context only is for interpretation."#;
 
 /// System prompt for raw, strictly parsed consolidation decisions.
 const CONSOLIDATION_SYSTEM_PROMPT: &str = "You are a memory consolidation assistant. Follow the user's decision schema exactly. Respond ONLY with a JSON array of merge, supersede, or keep decisions; do not extract memories or wrap the array in prose or markdown.";
 
-/// Production adapter that calls a configured provider's chat-completions
-/// endpoint to extract structured memories from conversation messages.
-pub struct GatewayExtractionAdapter {
-    config: Arc<RwLock<Config>>,
-    http_client: reqwest::Client,
-}
+/// Builds extraction and consolidation chat requests and parses their
+/// responses into structured memory candidates.
+pub struct GatewayExtractionAdapter;
 
 impl GatewayExtractionAdapter {
-    pub fn new(config: Arc<RwLock<Config>>) -> Self {
-        Self {
-            config,
-            http_client: reqwest::Client::new(),
-        }
-    }
-
-    /// Resolve the provider configuration for the named extraction provider.
-    async fn resolve_provider(
-        &self,
-        provider_name: &str,
-    ) -> Result<crate::config::Provider, MemoryExtractionProviderError> {
-        let config = self.config.read().await;
-        config
-            .providers
-            .iter()
-            .find(|p| p.name == provider_name)
-            .cloned()
-            .ok_or_else(|| {
-                MemoryExtractionProviderError::new(format!(
-                    "auto_extract_provider {:?} not found in configured providers",
-                    provider_name
-                ))
-                .with_error_class("provider_not_found")
-            })
-    }
-
     /// Build the outgoing request body as serde_json::Value.
     pub(crate) fn build_request_body(model: &str, messages: &[ExtractionMessage]) -> serde_json::Value {
         let consolidation = Self::is_consolidation_request(messages);
@@ -299,67 +266,6 @@ impl GatewayExtractionAdapter {
     }
 }
 
-#[async_trait]
-impl MemoryExtractionProvider for GatewayExtractionAdapter {
-    async fn extract(
-        &self,
-        request: MemoryExtractionProviderRequest,
-    ) -> Result<Vec<StructuredMemoryCandidate>, MemoryExtractionProviderError> {
-        debug_assert_eq!(request.internal_tag, MEMORY_EXTRACTION_INTERNAL_TAG);
-
-        let provider = self.resolve_provider(&request.provider).await?;
-
-        let api_key = provider.resolve_api_key().unwrap_or_default();
-
-        // Build base URL — strip trailing slash, append /v1 if missing
-        let mut base_url = provider.base_url.clone().unwrap_or_default();
-        base_url = base_url.trim_end_matches('/').to_string();
-        if !base_url.ends_with("/v1") {
-            base_url.push_str("/v1");
-        }
-        let url = format!("{}/chat/completions", base_url);
-
-        let body = Self::build_request_body(&request.model, &request.messages);
-
-        let mut builder = self
-            .http_client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", api_key))
-            .header("Content-Type", "application/json")
-            .json(&body);
-
-        // Apply custom headers (with env-var substitution and the
-        // provider's configured User-Agent, if any)
-        for (key, value) in provider.effective_custom_headers() {
-            builder = builder.header(key.as_str(), value);
-        }
-
-        let response = builder
-            .send()
-            .await
-            .map_err(|_| {
-                MemoryExtractionProviderError::new("extraction HTTP request failed")
-                    .with_error_class("network_error")
-            })?;
-
-        let status = response.status();
-        if !status.is_success() {
-            return Err(MemoryExtractionProviderError::new(format!(
-                "extraction provider returned HTTP {}",
-                status.as_u16()
-            ))
-            .with_error_class(format!("upstream_http_{}", status.as_u16())));
-        }
-
-        let response_json: serde_json::Value = response.json().await.map_err(|_| {
-            MemoryExtractionProviderError::new("failed to parse extraction response body")
-                .with_error_class("body_read_error")
-        })?;
-
-        Self::parse_provider_payload(&response_json, Self::is_consolidation_request(&request.messages))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +404,28 @@ mod tests {
             EXTRACTION_SYSTEM_PROMPT
         );
         assert_eq!(extraction["messages"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn extraction_prompt_limits_extraction_to_the_latest_turn() {
+        assert!(EXTRACTION_SYSTEM_PROMPT.starts_with("You are a memory extraction assistant."));
+        assert!(EXTRACTION_SYSTEM_PROMPT.contains("QUALITY BAR"));
+        assert!(EXTRACTION_SYSTEM_PROMPT.ends_with(
+            "Extract only from the user's latest message(s) and the assistant's latest reply; text marked as context only is for interpretation."
+        ));
+        // The context-only prior assistant message keeps its assistant role.
+        let body = GatewayExtractionAdapter::build_request_body(
+            "model",
+            &[
+                crate::memory::extractor::ExtractionMessage::injected(
+                    ExtractionRole::Assistant,
+                    "[Context only — do not extract]\nWhich database?",
+                ),
+                ExtractionMessage::caller(ExtractionRole::User, "Use SQLite"),
+                ExtractionMessage::caller(ExtractionRole::Assistant, "Done"),
+            ],
+        );
+        assert_eq!(body["messages"][1]["role"], "assistant");
+        assert_eq!(body["stream"], false);
     }
 }

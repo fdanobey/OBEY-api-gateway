@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -11,6 +11,7 @@ use crate::compression::token_counter::TokenCounter;
 use crate::models::openai::{Message, OpenAIRequest};
 
 use super::metrics::MemoryMetrics;
+use super::scoring::ranked_score;
 use super::vector::MemoryVectorTier;
 use super::{
     InjectionResult, InjectionStrategy, MemoryEntry, MemoryError, MemoryStore, MemoryType,
@@ -20,6 +21,10 @@ use super::{
 const RECALLED_MEMORIES_HEADER: &str = "[Recalled memories]";
 const RECALLED_MEMORIES_FOOTER: &str = "[End memories]";
 const DEFAULT_OUTPUT_RESERVE_DIVISOR: u32 = 4;
+/// Hybrid candidates whose combined score falls below this are dropped.
+const MIN_COMBINED_SCORE: f64 = 0.1;
+/// Candidates kept after a hybrid merge.
+const MAX_MERGED_CANDIDATES: usize = 50;
 
 /// Retrieves, selects, and injects memories into OpenAI-compatible requests.
 ///
@@ -125,6 +130,12 @@ impl MemoryInjector {
         })
     }
 
+    /// Injects the highest-ranked candidates that fit the token budget.
+    ///
+    /// Returns the injection metadata, the ids of the injected memories and
+    /// the injected envelope (`None` when nothing was injected). No SQLite
+    /// work happens here: the caller updates access metadata for the
+    /// returned ids on the blocking pool.
     pub fn inject_candidates(
         &self,
         request: &mut OpenAIRequest,
@@ -133,7 +144,7 @@ impl MemoryInjector {
         model_context_window: u32,
         post_truncation_tokens: u32,
         max_injection_tokens: u32,
-    ) -> Result<InjectionResult, MemoryError> {
+    ) -> (InjectionResult, Vec<Uuid>, Option<String>) {
         let budget = available_budget(
             request,
             model_context_window,
@@ -141,27 +152,29 @@ impl MemoryInjector {
             max_injection_tokens,
         );
         if budget == 0 {
-            return Ok(InjectionResult::default());
+            return (InjectionResult::default(), Vec::new(), None);
         }
         let selected = self.select_within_budget(&request.model, candidates, budget);
         let Some(formatted) = format_memories(&selected) else {
-            return Ok(InjectionResult::default());
+            return (InjectionResult::default(), Vec::new(), None);
         };
         let injection_tokens = self.token_counter.count_text(&request.model, &formatted);
-        inject_formatted(request, strategy, formatted);
+        inject_formatted(request, strategy, formatted.clone());
         let selected_ids = selected
             .iter()
             .map(|memory| memory.entry.id)
             .collect::<Vec<_>>();
-        self.store
-            .update_access_metadata(&selected_ids, Utc::now())?;
         self.metrics
             .record_injection_tokens(u64::from(injection_tokens));
-        Ok(InjectionResult {
-            memories_injected: selected.len().min(u32::MAX as usize) as u32,
-            injection_tokens,
-            ..InjectionResult::default()
-        })
+        (
+            InjectionResult {
+                memories_injected: selected.len().min(u32::MAX as usize) as u32,
+                injection_tokens,
+                ..InjectionResult::default()
+            },
+            selected_ids,
+            Some(formatted),
+        )
     }
 
     pub(crate) fn select_within_budget(
@@ -190,67 +203,98 @@ impl MemoryInjector {
     }
 }
 
+/// Merges lexical candidates with vector matches into one ranking.
+///
+/// Each candidate's relevance is `fts_share × lexical_score + vector_share ×
+/// similarity`, with the weights normalized to sum to 1. Both inputs are
+/// absolute: `lexical_score` is the candidate's own relative-bm25 × coverage
+/// value and vector similarities already passed `similarity_threshold`, so a
+/// weak match is never inflated by being the best of a weak set. The
+/// relevance is multiplied by the importance × recency × scope factor used
+/// for lexical ranking ([`ranked_score`]); candidates below 0.1 are dropped
+/// and the best 50 kept. Invalid weights return `lexical` unchanged.
 pub fn merge_retrieval_scores(
     lexical: Vec<ScoredMemory>,
     vector_entries: Vec<(MemoryEntry, f32)>,
     fts_weight: f32,
     vector_weight: f32,
+    context_scope: Option<&str>,
+    now: DateTime<Utc>,
 ) -> Vec<ScoredMemory> {
-    use std::collections::HashMap;
-
-    let weight_sum = f64::from(fts_weight + vector_weight);
+    let weight_sum = f64::from(fts_weight) + f64::from(vector_weight);
     if !weight_sum.is_finite() || weight_sum <= 0.0 {
         return lexical;
     }
-    let normalized_fts_weight = f64::from(fts_weight) / weight_sum;
-    let normalized_vector_weight = f64::from(vector_weight) / weight_sum;
-    let lexical_max = lexical
-        .iter()
-        .map(|candidate| candidate.final_score)
-        .filter(|score| score.is_finite() && *score > 0.0)
-        .fold(0.0_f64, f64::max);
-    let vector_max = vector_entries
-        .iter()
-        .map(|(_, score)| f64::from(*score).max(0.0))
-        .filter(|score| score.is_finite())
-        .fold(0.0_f64, f64::max);
-    let mut merged: HashMap<Uuid, (MemoryEntry, f64, f64)> = HashMap::new();
+    let fts_share = f64::from(fts_weight) / weight_sum;
+    let vector_share = f64::from(vector_weight) / weight_sum;
+    let mut merged: HashMap<Uuid, ScoredMemory> = HashMap::new();
     for candidate in lexical {
-        let score = if lexical_max > 0.0 {
-            (candidate.final_score / lexical_max).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        merged.insert(candidate.entry.id, (candidate.entry, score, 0.0));
+        merged.insert(candidate.entry.id, candidate);
     }
-    for (entry, raw_score) in vector_entries {
-        let score = if vector_max > 0.0 {
-            (f64::from(raw_score).max(0.0) / vector_max).clamp(0.0, 1.0)
+    for (entry, similarity) in vector_entries {
+        let similarity = f64::from(similarity);
+        let similarity = if similarity.is_finite() {
+            similarity.clamp(0.0, 1.0)
         } else {
             0.0
         };
         merged
             .entry(entry.id)
-            .and_modify(|existing| existing.2 = score)
-            .or_insert((entry, 0.0, score));
+            .and_modify(|existing| existing.vector_score = existing.vector_score.max(similarity))
+            .or_insert(ScoredMemory {
+                entry,
+                final_score: 0.0,
+                lexical_score: 0.0,
+                vector_score: similarity,
+                estimated_tokens: 0,
+            });
     }
     let mut result = merged
         .into_values()
-        .map(|(entry, lexical_score, vector_score)| ScoredMemory {
-            entry,
-            final_score: lexical_score * normalized_fts_weight
-                + vector_score * normalized_vector_weight,
-            estimated_tokens: 0,
+        .filter_map(|mut candidate| {
+            let relevance =
+                fts_share * candidate.lexical_score + vector_share * candidate.vector_score;
+            candidate.final_score = ranked_score(
+                relevance,
+                candidate.entry.relevance_score,
+                candidate.entry.last_accessed_at,
+                now,
+                context_scope == Some(candidate.entry.namespace.as_str()),
+            );
+            (candidate.final_score >= MIN_COMBINED_SCORE).then_some(candidate)
         })
         .collect::<Vec<_>>();
-    result.sort_by(|left, right| right.final_score.total_cmp(&left.final_score));
-    result.truncate(50);
+    result.sort_by(|left, right| {
+        right
+            .final_score
+            .total_cmp(&left.final_score)
+            .then_with(|| left.entry.id.cmp(&right.entry.id))
+    });
+    result.truncate(MAX_MERGED_CANDIDATES);
     result
 }
 
+/// The embedding query for vector retrieval: the leading `max_chars`
+/// characters of the lexical retrieval query (`0` keeps all of it). The
+/// lexical query lists the newest user message first, so the cut keeps the
+/// most recent intent. Always ends on a character boundary.
+pub(crate) fn embedding_query(query: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return query;
+    }
+    match query.char_indices().nth(max_chars) {
+        Some((index, _)) => &query[..index],
+        None => query,
+    }
+}
+
+/// Hybrid retrieval: vector matches limited to the caller's namespace pair
+/// (server-side filter), revalidated against SQLite, merged with `lexical`.
+/// SQLite is the authority: entries that are missing (deleted), superseded
+/// or outside `namespace` are dropped even when the tier returns them.
 #[allow(clippy::too_many_arguments)]
 pub async fn retrieve_with_vector_fallback(
-    store: &MemoryStore,
+    store: Arc<MemoryStore>,
     tier: &dyn MemoryVectorTier,
     namespace: &ResolvedNamespace,
     query: &str,
@@ -259,7 +303,13 @@ pub async fn retrieve_with_vector_fallback(
     vector_weight: f32,
     timeout: std::time::Duration,
 ) -> Vec<ScoredMemory> {
-    let matches = match tokio::time::timeout(timeout, tier.search(query, 50)).await {
+    let mut scopes = vec![namespace.user_scope.clone()];
+    if let Some(context_scope) = namespace.context_scope.as_ref() {
+        if *context_scope != namespace.user_scope {
+            scopes.push(context_scope.clone());
+        }
+    }
+    let matches = match tokio::time::timeout(timeout, tier.search(query, &scopes, 50)).await {
         Ok(Ok(matches)) => matches,
         Ok(Err(error)) => {
             tracing::warn!(error = %error, "memory vector retrieval failed; using FTS5 results");
@@ -276,10 +326,23 @@ pub async fn retrieve_with_vector_fallback(
     let scores = matches
         .into_iter()
         .filter(|matched| matched.score.is_finite())
+        // A payload namespace outside the request is never loaded.
+        .filter(|matched| {
+            matched
+                .namespace
+                .as_ref()
+                .is_none_or(|payload| scopes.contains(payload))
+        })
         .map(|matched| (matched.id, matched.score))
         .collect::<HashMap<_, _>>();
     let ids = scores.keys().copied().collect::<Vec<_>>();
-    let entries = match store.get_entries_by_ids(&ids) {
+    // A blocking SQLite read: keep it off the async workers.
+    let loaded = if ids.is_empty() {
+        Ok(Vec::new())
+    } else {
+        super::spawn_store_task(move || store.get_entries_by_ids(&ids)).await
+    };
+    let entries = match loaded {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(error = %error, "memory vector candidates could not be loaded; using FTS5 results");
@@ -294,7 +357,14 @@ pub async fn retrieve_with_vector_fallback(
         })
         .filter_map(|entry| scores.get(&entry.id).map(|score| (entry, *score)))
         .collect();
-    merge_retrieval_scores(lexical, vector_entries, fts_weight, vector_weight)
+    merge_retrieval_scores(
+        lexical,
+        vector_entries,
+        fts_weight,
+        vector_weight,
+        namespace.context_scope.as_deref(),
+        Utc::now(),
+    )
 }
 
 /// Calculate the safe memory budget for a post-truncation request.
@@ -371,6 +441,74 @@ pub fn strip_formatting(content: &str) -> String {
     }
 
     content.to_owned()
+}
+
+/// The recalled-memory envelope as it stands in `request` now (for example
+/// after a guardrail pre-call pass redacted part of it): the text from
+/// `[Recalled memories]` through `[End memories]`.
+///
+/// Injection always starts a system message with the header (system-prompt
+/// prefix or synthetic message), so the first system message whose text
+/// starts with the header line holds it; the envelope ends at the first line
+/// that is exactly the footer. Callers check that this request had memories
+/// injected, so client text that merely starts with the header is not
+/// mistaken for recall.
+pub fn extract_injected_block(request: &OpenAIRequest) -> Option<String> {
+    let (index, end) = injected_block_span(request)?;
+    match &request.messages[index].content {
+        Value::String(content) => Some(content[..end].to_owned()),
+        _ => None,
+    }
+}
+
+/// Removes the recalled-memory envelope located as in
+/// [`extract_injected_block`] and returns it. A system prefix is stripped
+/// with its blank-line separator; a message that held only the envelope is
+/// removed, which restores the message layout the client sent.
+pub fn remove_injected_block(request: &mut OpenAIRequest) -> Option<String> {
+    let (index, end) = injected_block_span(request)?;
+    let Value::String(content) = &mut request.messages[index].content else {
+        return None;
+    };
+    let block = content[..end].to_owned();
+    let rest = &content[end..];
+    let rest = rest.strip_prefix("\n\n").unwrap_or(rest).to_owned();
+    if rest.is_empty() {
+        request.messages.remove(index);
+    } else {
+        *content = rest;
+    }
+    Some(block)
+}
+
+/// Message index and byte end of the injected envelope.
+fn injected_block_span(request: &OpenAIRequest) -> Option<(usize, usize)> {
+    request
+        .messages
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| {
+            if message.role != "system" {
+                return None;
+            }
+            let Value::String(content) = &message.content else {
+                return None;
+            };
+            let mut lines = content.split_inclusive('\n');
+            let header = lines.next()?;
+            if header.strip_suffix('\n')? != RECALLED_MEMORIES_HEADER {
+                return None;
+            }
+            let mut end = header.len();
+            for line in lines {
+                let text = line.strip_suffix('\n').unwrap_or(line);
+                if text == RECALLED_MEMORIES_FOOTER {
+                    return Some((index, end + text.len()));
+                }
+                end += line.len();
+            }
+            None
+        })
 }
 
 fn configured_output_limit(request: &OpenAIRequest) -> Option<u32> {
@@ -513,6 +651,8 @@ mod tests {
                 superseded_by: None,
             },
             final_score: score,
+            lexical_score: 0.0,
+            vector_score: 0.0,
             estimated_tokens: 0,
         }
     }
@@ -587,6 +727,60 @@ fn injector() -> MemoryInjector {
             strip_formatting("[Recalled memories]\n- [fact] one\n- [decision] two\n[End memories]"),
             "[Recalled memories]\n- [fact] one\n- [decision] two\n[End memories]"
         );
+    }
+
+    /// D04: the envelope and both placements exactly as documented in
+    /// `wiki/Persistent-Memory.md` ("Injection"), highest rank first.
+    #[test]
+    fn documented_envelope_matches_a_two_memory_fixture() {
+        let selected = injector().select_within_budget(
+            "gpt-4o-mini",
+            vec![
+                scored(
+                    1,
+                    MemoryType::Fact,
+                    "The deployment target is Kubernetes 1.30.",
+                    1.0,
+                ),
+                scored(
+                    2,
+                    MemoryType::Preference,
+                    "User prefers TypeScript over JavaScript.",
+                    2.0,
+                ),
+            ],
+            10_000,
+        );
+        let block = format_memories(&selected).unwrap();
+        assert_eq!(
+            block,
+            "[Recalled memories]\n- [preference] User prefers TypeScript over JavaScript.\n- [fact] The deployment target is Kubernetes 1.30.\n[End memories]"
+        );
+
+        let mut prefixed = request(vec![
+            message("system", json!("You are a helpful coding assistant.")),
+            message("user", json!("Question")),
+        ]);
+        inject_formatted(
+            &mut prefixed,
+            InjectionStrategy::SystemPromptPrefix,
+            block.clone(),
+        );
+        assert_eq!(prefixed.messages.len(), 2);
+        assert_eq!(
+            prefixed.messages[0].content,
+            json!(format!("{block}\n\nYou are a helpful coding assistant."))
+        );
+
+        let mut synthetic = request(vec![message("user", json!("Question"))]);
+        inject_formatted(
+            &mut synthetic,
+            InjectionStrategy::SyntheticMessage,
+            block.clone(),
+        );
+        assert_eq!(synthetic.messages[0].role, "system");
+        assert_eq!(synthetic.messages[0].content, json!(block));
+        assert_eq!(synthetic.messages[1].role, "user");
     }
 
     #[test]
@@ -716,5 +910,415 @@ fn injector() -> MemoryInjector {
         assert_eq!(updated.access_count, 1);
         assert_eq!(updated.relevance_score, 0.6);
         assert!(updated.last_accessed_at >= stored.last_accessed_at);
+    }
+
+    fn timestamp() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 7, 31, 12, 0, 0)
+            .single()
+            .expect("fixed timestamp must be valid")
+    }
+
+    /// A candidate last accessed `days` before [`timestamp`].
+    fn ranked(id: u128, lexical_score: f64, relevance: f64, days: i64) -> ScoredMemory {
+        let mut memory = scored(id, MemoryType::Fact, &format!("merge fixture {id}"), 0.0);
+        memory.lexical_score = lexical_score;
+        memory.entry.relevance_score = relevance;
+        memory.entry.last_accessed_at = timestamp() - chrono::Duration::days(days);
+        memory
+    }
+
+    #[test]
+    fn hybrid_merge_combines_absolute_relevance_and_drops_weak_candidates() {
+        let now = timestamp();
+        let strong = ranked(1, 1.0, 1.0, 0);
+        let weak_lexical = ranked(2, 0.2, 1.0, 0);
+        let vector_only = ranked(3, 0.0, 1.0, 0).entry;
+        let decayed_vector = ranked(4, 0.0, 0.1, 365).entry;
+        let old_vector = ranked(5, 0.0, 1.0, 365).entry;
+        let merged = merge_retrieval_scores(
+            vec![strong.clone(), weak_lexical],
+            vec![
+                (strong.entry.clone(), 0.9),
+                (vector_only.clone(), 0.8),
+                (decayed_vector, 0.75),
+                (old_vector.clone(), 0.75),
+            ],
+            0.4,
+            0.6,
+            None,
+            now,
+        );
+        // Weights 0.4 / 0.6; factor = importance × (0.5 + 0.5 / (1 + 0.1 d)):
+        // strong       (0.4 × 1.0 + 0.6 × 0.9) × 1.0          = 0.94
+        // vector-only  (0.6 × 0.8)             × 1.0          = 0.48
+        // old vector   (0.6 × 0.75)            × 0.51333      ≈ 0.231
+        // weak lexical (0.4 × 0.2)             × 1.0          = 0.08   < 0.1
+        // decayed      (0.6 × 0.75)            × 0.1 × 0.5133 ≈ 0.023  < 0.1
+        let year = 0.5 + 0.5 / 37.5;
+        let expected = [
+            (strong.entry.id, 0.94),
+            (vector_only.id, 0.48),
+            (old_vector.id, 0.45 * year),
+        ];
+        assert_eq!(merged.len(), expected.len());
+        for (candidate, (id, score)) in merged.iter().zip(expected) {
+            assert_eq!(candidate.entry.id, id);
+            // f32 similarities widen to f64 with ~1e-8 error.
+            assert!((candidate.final_score - score).abs() < 1e-6, "{candidate:?}");
+        }
+        assert_eq!(merged[0].lexical_score, 1.0);
+        assert!((merged[0].vector_score - 0.9).abs() < 1e-6);
+
+        // A weak lexical-only set is not rescaled to the set maximum.
+        let alone = merge_retrieval_scores(
+            vec![ranked(2, 0.2, 1.0, 0)],
+            Vec::new(),
+            0.4,
+            0.6,
+            None,
+            now,
+        );
+        assert!(alone.is_empty());
+        // Context-scope candidates keep the 1.5 boost.
+        let boosted = merge_retrieval_scores(
+            vec![strong.clone()],
+            Vec::new(),
+            0.4,
+            0.6,
+            Some(strong.entry.namespace.as_str()),
+            now,
+        );
+        assert!((boosted[0].final_score - 0.4 * 1.5).abs() < 1e-6);
+        // Invalid weights keep the lexical ranking untouched.
+        assert_eq!(
+            merge_retrieval_scores(vec![strong.clone()], Vec::new(), 0.0, 0.0, None, now),
+            vec![strong]
+        );
+    }
+
+    struct FixedVectorTier(Vec<crate::memory::VectorMatch>);
+
+    #[async_trait::async_trait]
+    impl MemoryVectorTier for FixedVectorTier {
+        async fn index(&self, _entry: &MemoryEntry) -> Result<(), MemoryError> {
+            Ok(())
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _namespaces: &[String],
+            _limit: usize,
+        ) -> Result<Vec<crate::memory::VectorMatch>, MemoryError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Behaves like Qdrant with the namespace filter: keeps points whose
+    /// namespace is requested, best score first, `limit` at most. Records
+    /// the requested namespaces.
+    struct FilteringVectorTier {
+        points: Vec<(Uuid, String, f32)>,
+        requested: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MemoryVectorTier for FilteringVectorTier {
+        async fn index(&self, _entry: &MemoryEntry) -> Result<(), MemoryError> {
+            Ok(())
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            namespaces: &[String],
+            limit: usize,
+        ) -> Result<Vec<crate::memory::VectorMatch>, MemoryError> {
+            self.requested.lock().unwrap().push(namespaces.to_vec());
+            let mut hits = self
+                .points
+                .iter()
+                .filter(|(_, namespace, _)| namespaces.contains(namespace))
+                .map(|(id, namespace, score)| crate::memory::VectorMatch {
+                    id: *id,
+                    score: *score,
+                    namespace: Some(namespace.clone()),
+                })
+                .collect::<Vec<_>>();
+            hits.sort_by(|left, right| right.score.total_cmp(&left.score));
+            hits.truncate(limit);
+            Ok(hits)
+        }
+    }
+
+    fn fact(store: &MemoryStore, namespace: &str, content: &str) -> MemoryEntry {
+        store
+            .store_entry(
+                NewMemoryEntry {
+                    namespace: namespace.to_owned(),
+                    content: content.to_owned(),
+                    memory_type: MemoryType::Fact,
+                    source_request_id: None,
+                },
+                None,
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn vector_search_is_scoped_to_the_namespace_pair_and_foreign_hits_cannot_starve_it() {
+        let store = Arc::new(MemoryStore::new(Path::new(":memory:")).unwrap());
+        let mine = fact(&store, "user::vk-alpha", "Releases go out gradually to a small cohort");
+        let project = fact(
+            &store,
+            "project::vk-alpha::repo",
+            "The repository uses the canary pipeline for deploys",
+        );
+        // 100 better-scoring foreign points would fill a top-50 unfiltered search.
+        let mut points = (0..100)
+            .map(|index| (Uuid::new_v4(), format!("user::vk-other-{index}"), 0.99))
+            .collect::<Vec<_>>();
+        points.push((mine.id, mine.namespace.clone(), 0.8));
+        points.push((project.id, project.namespace.clone(), 0.75));
+        let tier = FilteringVectorTier {
+            points,
+            requested: std::sync::Mutex::new(Vec::new()),
+        };
+        let namespace = ResolvedNamespace {
+            user_scope: "user::vk-alpha".to_owned(),
+            context_scope: Some("project::vk-alpha::repo".to_owned()),
+        };
+
+        let merged = retrieve_with_vector_fallback(
+            Arc::clone(&store),
+            &tier,
+            &namespace,
+            "gradual release",
+            Vec::new(),
+            0.4,
+            0.6,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(
+            *tier.requested.lock().unwrap(),
+            vec![vec![
+                "user::vk-alpha".to_owned(),
+                "project::vk-alpha::repo".to_owned()
+            ]]
+        );
+        let mut ids = merged.iter().map(|memory| memory.entry.id).collect::<Vec<_>>();
+        ids.sort();
+        let mut expected = vec![mine.id, project.id];
+        expected.sort();
+        assert_eq!(ids, expected);
+    }
+
+    #[tokio::test]
+    async fn deleted_superseded_and_foreign_ids_from_the_tier_are_never_injected() {
+        let store = Arc::new(MemoryStore::new(Path::new(":memory:")).unwrap());
+        let eligible = fact(&store, "user::vk-alpha", "Deploys use the canary pipeline first");
+        let deleted = fact(&store, "user::vk-alpha", "Deploys used the legacy pipeline before");
+        assert!(store.delete_entry(deleted.id).unwrap());
+        let superseded = fact(&store, "user::vk-alpha", "Deploys go straight to production");
+        store.mark_superseded(&[superseded.id], eligible.id).unwrap();
+        let foreign = fact(&store, "user::vk-other", "Another tenant deploys with the canary pipeline");
+        let foreign_payload = fact(&store, "user::vk-other", "Another tenant keeps canary notes");
+        let matched = |id: Uuid, namespace: Option<&str>| crate::memory::VectorMatch {
+            id,
+            score: 0.9,
+            namespace: namespace.map(str::to_owned),
+        };
+        // A misbehaving or legacy index that ignores the filter.
+        let tier = FixedVectorTier(vec![
+            matched(eligible.id, Some("user::vk-alpha")),
+            matched(deleted.id, Some("user::vk-alpha")),
+            matched(superseded.id, Some("user::vk-alpha")),
+            matched(foreign.id, None),
+            matched(foreign_payload.id, Some("user::vk-other")),
+            matched(Uuid::new_v4(), Some("user::vk-alpha")),
+        ]);
+        let namespace = ResolvedNamespace {
+            user_scope: "user::vk-alpha".to_owned(),
+            context_scope: None,
+        };
+
+        let merged = retrieve_with_vector_fallback(
+            Arc::clone(&store),
+            &tier,
+            &namespace,
+            "canary pipeline",
+            Vec::new(),
+            0.4,
+            0.6,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(
+            merged.iter().map(|memory| memory.entry.id).collect::<Vec<_>>(),
+            vec![eligible.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_and_vector_only_retrieval_rank_through_a_fake_tier() {
+        let store = Arc::new(MemoryStore::new(Path::new(":memory:")).expect("store must open"));
+        let new_entry = |namespace: &str, content: &str| {
+            store
+                .store_entry(
+                    NewMemoryEntry {
+                        namespace: namespace.to_owned(),
+                        content: content.to_owned(),
+                        memory_type: MemoryType::Fact,
+                        source_request_id: None,
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+        let lexical_hit = new_entry("user::hybrid", "Deploys use the canary pipeline first");
+        let semantic = new_entry("user::hybrid", "Releases go out gradually to a small cohort");
+        let foreign = new_entry("user::other", "Canary pipeline secrets for another tenant");
+        let namespace = ResolvedNamespace {
+            user_scope: "user::hybrid".to_owned(),
+            context_scope: None,
+        };
+        let matches = |pairs: &[(Uuid, f32)]| {
+            FixedVectorTier(
+                pairs
+                    .iter()
+                    .map(|(id, score)| crate::memory::VectorMatch {
+                        id: *id,
+                        score: *score,
+                        namespace: None,
+                    })
+                    .collect(),
+            )
+        };
+
+        // Hybrid: the lexical hit matches 2 of 3 terms (lexical 1.0 × 0.8333).
+        let lexical = store
+            .retrieve("user::hybrid", None, "canary pipeline rollout", None)
+            .unwrap();
+        assert_eq!(lexical.len(), 1);
+        let tier = matches(&[(semantic.id, 0.82), (lexical_hit.id, 0.74), (foreign.id, 0.95)]);
+        let merged = retrieve_with_vector_fallback(
+            Arc::clone(&store),
+            &tier,
+            &namespace,
+            "canary pipeline rollout",
+            lexical,
+            0.4,
+            0.6,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        // Fresh entries at full importance: factor ≈ 1.0.
+        // lexical hit: 0.4 × 0.8333 + 0.6 × 0.74 ≈ 0.7773; semantic: 0.6 × 0.82 = 0.492.
+        // The other namespace's vector match is dropped.
+        assert_eq!(
+            merged.iter().map(|memory| memory.entry.id).collect::<Vec<_>>(),
+            vec![lexical_hit.id, semantic.id]
+        );
+        assert!((merged[0].final_score - (0.4 * (5.0 / 6.0) + 0.6 * 0.74)).abs() < 1e-4);
+        assert!((merged[1].final_score - 0.6 * 0.82).abs() < 1e-4);
+
+        // Vector-only: no lexical candidates; similarity alone ranks.
+        let tier = matches(&[(lexical_hit.id, 0.74), (semantic.id, 0.82)]);
+        let vector_only = retrieve_with_vector_fallback(
+            Arc::clone(&store),
+            &tier,
+            &namespace,
+            "gradual release",
+            Vec::new(),
+            0.4,
+            0.6,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            vector_only.iter().map(|memory| memory.entry.id).collect::<Vec<_>>(),
+            vec![semantic.id, lexical_hit.id]
+        );
+        assert!(vector_only.iter().all(|memory| memory.lexical_score == 0.0));
+    }
+
+    #[test]
+    fn embedding_query_keeps_leading_characters_on_char_boundaries() {
+        assert_eq!(embedding_query("newest\nolder", 0), "newest\nolder");
+        assert_eq!(embedding_query("newest\nolder", 6), "newest");
+        assert_eq!(embedding_query("界界界", 2), "界界");
+        assert_eq!(embedding_query("界界界", 10), "界界界");
+        assert_eq!(embedding_query("", 3), "");
+    }
+
+    #[test]
+    fn injected_block_is_extracted_and_removed_for_every_placement() {
+        let block = format_memories(&[
+            scored(1, MemoryType::Fact, "Keep [End memories] literally.", 1.0),
+            scored(2, MemoryType::Decision, "The release ships on Tuesday.", 0.9),
+        ])
+        .unwrap();
+        let layouts = [
+            (
+                InjectionStrategy::SystemPromptPrefix,
+                vec![message("system", json!("Existing.")), message("user", json!("Question"))],
+            ),
+            (
+                InjectionStrategy::SystemPromptPrefix,
+                vec![message("user", json!("Question"))],
+            ),
+            (
+                InjectionStrategy::SystemPromptPrefix,
+                vec![
+                    message("system", json!([{"type": "text", "text": "Existing."}])),
+                    message("user", json!("Question")),
+                ],
+            ),
+            (
+                InjectionStrategy::SyntheticMessage,
+                vec![
+                    message("system", json!("Existing.")),
+                    message("assistant", json!("Earlier.")),
+                    message("user", json!("Question")),
+                ],
+            ),
+        ];
+        for (strategy, messages) in layouts {
+            let original = request(messages);
+            let mut injected = original.clone();
+            inject_formatted(&mut injected, strategy, block.clone());
+            assert_eq!(extract_injected_block(&injected), Some(block.clone()));
+            assert_eq!(remove_injected_block(&mut injected), Some(block.clone()));
+            assert_eq!(
+                serde_json::to_value(&injected.messages).unwrap(),
+                serde_json::to_value(&original.messages).unwrap()
+            );
+            assert_eq!(extract_injected_block(&injected), None);
+        }
+    }
+
+    #[test]
+    fn injected_block_reflects_later_rewrites_and_ignores_other_messages() {
+        let block = format_memories(&[scored(1, MemoryType::Fact, "Card 4111 expires soon.", 1.0)])
+            .unwrap();
+        let mut injected = request(vec![
+            message("user", json!("[Recalled memories]\n- [fact] user text\n[End memories]")),
+            message("system", json!("[Recalled memories] without a footer")),
+            message("system", json!(format!("{block}\n\nExisting."))),
+        ]);
+        // A guardrail pass rewrote part of the envelope.
+        injected.messages[2].content =
+            json!("[Recalled memories]\n- [fact] Card <<PII_1>> expires soon.\n[End memories]\n\nExisting.");
+        assert_eq!(
+            extract_injected_block(&injected).as_deref(),
+            Some("[Recalled memories]\n- [fact] Card <<PII_1>> expires soon.\n[End memories]")
+        );
+        assert!(remove_injected_block(&mut injected).is_some());
+        assert_eq!(injected.messages.len(), 3);
+        assert_eq!(injected.messages[2].content, json!("Existing."));
+        assert_eq!(extract_injected_block(&request(vec![message("user", json!("Hi"))])), None);
     }
 }

@@ -1,9 +1,9 @@
 use axum::{
-    extract::{Json, Path, Query, RawQuery, Request, State},
-    http::{header, StatusCode},
+    extract::{rejection::JsonRejection, Json, Path, Query, RawQuery, Request, State},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
     Router,
 };
 use base64::Engine;
@@ -24,8 +24,9 @@ use crate::cost_reporting::query::{fetch_reconciliation_async, fetch_report_asyn
 use crate::cost_reporting::{
     CostReport, CostReportParams, CostReportValidationError, ReconcileParams, ReportFormat,
 };
-use crate::gateway::apply_runtime_config_update;
 use crate::gateway::AppState;
+use crate::gateway::{apply_runtime_config_update, precheck_runtime_config_update};
+use crate::memory::MemoryConfig;
 use crate::models::openai::{Message, OpenAIRequest};
 use crate::oauth::github_copilot::catalog::CopilotCatalogSync;
 use crate::oauth::github_copilot::manager::{
@@ -58,6 +59,7 @@ struct AdminAssets;
 /// Config API endpoints (Req 13.11-13.15, 32.1-32.7):
 ///   GET    /config          — return current configuration
 ///   PUT    /config          — update configuration (validate, write YAML, apply)
+///   PATCH  /config/memory   — merge-patch the memory section (RFC 7386)
 ///   POST   /config/validate — validate configuration without applying
 ///   POST   /config/reload   — hot-reload from disk
 ///   GET    /config/export   — download YAML
@@ -75,6 +77,7 @@ struct AdminAssets;
 pub fn admin_routes(state: AppState) -> Router<AppState> {
     let config_api = Router::new()
         .route("/", get(get_config).put(update_config))
+        .route("/memory", patch(patch_memory_config))
         .route("/validate", post(validate_config))
         .route("/reload", post(reload_config))
         .route("/export", get(export_config))
@@ -485,6 +488,17 @@ pub(crate) fn redact_config_for_response(config: &Config) -> serde_json::Value {
  redact_laya_credentials(smart_routing, config.smart_routing.laya.as_ref());
  }
 
+    if let Some(qdrant) = body
+        .get_mut("memory")
+        .and_then(|memory| memory.get_mut("qdrant"))
+        .and_then(|qdrant| qdrant.as_object_mut())
+    {
+        redact_memory_qdrant_credentials(
+            qdrant,
+            config.memory.as_ref().and_then(|memory| memory.qdrant.as_ref()),
+        );
+    }
+
 // Web-search API key (spec provider-agnostic-web-search-injection):
 // classified deterministically, not by secret-shape heuristics. A value
 // matching the env-var-name pattern is a reference (the field resolves
@@ -575,6 +589,39 @@ fn redact_jev_credentials(
             .unwrap_or(serde_json::Value::Null),
     );
     jev.insert(
+        "api_key_configured".to_string(),
+        serde_json::Value::Bool(configured),
+    );
+}
+
+/// True when a memory Qdrant `api_key_env` value names an environment
+/// variable (rather than holding a literal key).
+fn is_qdrant_key_env_reference(value: &str) -> bool {
+    secrets::is_env_var_reference(value) && !secrets::looks_like_plaintext_secret(value)
+}
+
+/// Strip memory Qdrant credentials from a serialized `memory.qdrant` object:
+/// no key material, the env var name only when it is one, and the
+/// `api_key_configured` status.
+fn redact_memory_qdrant_credentials(
+    qdrant: &mut serde_json::Map<String, serde_json::Value>,
+    qdrant_config: Option<&crate::memory::MemoryQdrantConfig>,
+) {
+    let configured = qdrant_config.is_some_and(|qdrant| qdrant.has_api_key_configured());
+    let visible_env = qdrant_config
+        .and_then(|qdrant| qdrant.api_key_env.as_deref())
+        .map(str::trim)
+        .filter(|value| is_qdrant_key_env_reference(value))
+        .map(str::to_owned);
+    qdrant.remove("api_key");
+    qdrant.remove("api_key_encrypted");
+    qdrant.insert(
+        "api_key_env".to_string(),
+        visible_env
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
+    );
+    qdrant.insert(
         "api_key_configured".to_string(),
         serde_json::Value::Bool(configured),
     );
@@ -838,7 +885,70 @@ preserve_masked_web_search_key(&mut config.web_search, existing_config);
         existing_config.map(|config| &config.smart_routing),
     )?;
 
+    normalize_memory_qdrant_credentials(
+        config.memory.as_mut().and_then(|memory| memory.qdrant.as_mut()),
+        existing_config
+            .and_then(|config| config.memory.as_ref())
+            .and_then(|memory| memory.qdrant.as_ref()),
+    )?;
+
     Ok(config)
+}
+
+/// Normalize the memory Qdrant API key for storage (Jev classifier rules):
+/// a literal key (`api_key`, or a non-env-var value in `api_key_env`) is
+/// encrypted into `api_key_encrypted`; an env var name is kept and clears a
+/// stale encrypted key; with no new input the stored encrypted key from
+/// `existing` is preserved. Blank values and the `[configured]` mask count
+/// as no input and are never stored.
+fn normalize_memory_qdrant_credentials(
+    qdrant: Option<&mut crate::memory::MemoryQdrantConfig>,
+    existing: Option<&crate::memory::MemoryQdrantConfig>,
+) -> Result<(), String> {
+    let Some(qdrant) = qdrant else {
+        return Ok(());
+    };
+    qdrant.api_key_configured = None;
+    let input = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty() && value != crate::webhooks::admin::SECRET_MASK)
+    };
+    let encrypt = |key: &str| {
+        secrets::encrypt_provider_secret(key)
+            .map_err(|error| format!("Failed to encrypt memory Qdrant API key: {error}"))
+    };
+    let literal = input(qdrant.api_key.take());
+    let reference = input(qdrant.api_key_env.take());
+    if let Some(key) = literal {
+        qdrant.api_key_encrypted = Some(encrypt(&key)?);
+        return Ok(());
+    }
+    if let Some(value) = reference {
+        if is_qdrant_key_env_reference(&value) {
+            qdrant.api_key_env = Some(value);
+            qdrant.api_key_encrypted = None;
+        } else {
+            qdrant.api_key_encrypted = Some(encrypt(&value)?);
+        }
+        return Ok(());
+    }
+    // No new input: keep the stored key so GET → PUT round trips (which
+    // never carry it) do not delete it. A value that is not an encrypted
+    // secret is never stored as one.
+    if !qdrant
+        .api_key_encrypted
+        .as_deref()
+        .is_some_and(secrets::is_encrypted_secret)
+    {
+        qdrant.api_key_encrypted = existing.and_then(|existing| {
+            existing
+                .api_key_encrypted
+                .clone()
+                .filter(|stored| secrets::is_encrypted_secret(stored))
+        });
+    }
+    Ok(())
 }
 
 /// Mask-preserve rule for `opentelemetry.headers`: an incoming value
@@ -1097,6 +1207,9 @@ async fn update_smart_routing_config(
  // Stamp the resolved security mode (Req 1.10): every save path persists
  // the migrated marker so the on-disk YAML no longer reads as legacy.
  candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
+ if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
+ return rejection.into_response();
+ }
  // Config-history safety net (config-change-safety-net, Task 4): snapshot
  // the on-disk bytes BEFORE the overwrite, then record the applied hash
  // AFTER save+apply. Best-effort — capture never fails this save.
@@ -1113,7 +1226,9 @@ async fn update_smart_routing_config(
  )
  .into_response();
  }
- apply_runtime_config_update(&state, candidate).await;
+ if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
+ return rejection.into_response();
+ }
  crate::config_history::record_applied_hash_for_current(&state).await;
  (StatusCode::OK, Json(json!({"status":"ok"}))).into_response()
 }
@@ -1457,38 +1572,46 @@ async fn stop_smart_routing_ab_test() -> Response {
 /// Returns the live config as JSON with API key env var names only (never
 /// resolved values).
 async fn get_config(State(state): State<AppState>) -> Response {
-let config = state.config.read().await;
-let body = redact_config_for_response(&config);
-// Surface the last guardrail engine rebuild failure (if any) so the
-// operator can tell the active policy from the attempted-but-rejected
-// configuration (guardrail reload visibility).
-let reload_error = state.guardrail_reload_error.read().await.clone();
-// Virtual-key store path status (virtual-keys-enterprise-readiness
-// Req 4.2): distinguish the store the gateway is actually serving from
-// any pending `virtual_keys.database_path` in the config. A changed path
-// is never activated without a restart, so the operator must be able to
-// see active vs pending values here.
-let vk_path_status = virtual_keys_database_path_status(
-state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
-&config.virtual_keys.database_path,
-);
-drop(config);
-let response = match (reload_error, serde_json::to_value(&body)) {
-(Some(error), Ok(serde_json::Value::Object(mut map))) => {
-map.insert(
-"guardrail_reload_error".to_string(),
-serde_json::Value::String(error),
-);
-insert_virtual_keys_path_status(&mut map, &vk_path_status);
-serde_json::Value::Object(map)
-}
-(_, Ok(serde_json::Value::Object(mut map))) => {
-insert_virtual_keys_path_status(&mut map, &vk_path_status);
-serde_json::Value::Object(map)
-}
-_ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
-};
-(StatusCode::OK, Json(response)).into_response()
+    let config = state.config.read().await;
+    let body = redact_config_for_response(&config);
+    let revision = memory_revision(&config.memory);
+    // Virtual-key store path status (virtual-keys-enterprise-readiness
+    // Req 4.2): distinguish the store the gateway is actually serving from
+    // any pending `virtual_keys.database_path` in the config. A changed path
+    // is never activated without a restart, so the operator must be able to
+    // see active vs pending values here.
+    let vk_path_status = virtual_keys_database_path_status(
+        state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+        &config.virtual_keys.database_path,
+    );
+    drop(config);
+    // Surface the last guardrail engine rebuild failure (if any) so the
+    // operator can tell the active policy from the attempted-but-rejected
+    // configuration (guardrail reload visibility). `memory_reload_error`
+    // does the same for a rejected memory change.
+    let reload_error = state.guardrail_reload_error.read().await.clone();
+    let memory_reload_error = state.memory_reload_error.read().await.clone();
+    let response = match serde_json::to_value(&body) {
+        Ok(serde_json::Value::Object(mut map)) => {
+            if let Some(error) = reload_error {
+                map.insert(
+                    "guardrail_reload_error".to_string(),
+                    serde_json::Value::String(error),
+                );
+            }
+            if let Some(error) = memory_reload_error {
+                map.insert(
+                    "memory_reload_error".to_string(),
+                    serde_json::Value::String(error),
+                );
+            }
+            map.insert("memory_revision".to_string(), serde_json::Value::String(revision));
+            insert_virtual_keys_path_status(&mut map, &vk_path_status);
+            serde_json::Value::Object(map)
+        }
+        _ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
+    };
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// Merge the virtual-key store path status into an admin config response
@@ -1496,82 +1619,272 @@ _ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
 /// store serving traffic right now; `restart_required` flips to true only
 /// when the pending config names a different path.
 fn insert_virtual_keys_path_status(
-map: &mut serde_json::Map<String, serde_json::Value>,
-status: &VirtualKeysDatabasePathStatus,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    status: &VirtualKeysDatabasePathStatus,
 ) {
-let (active, pending, restart_required) = path_status_fields(status);
-map.insert(
-"virtual_keys_database".to_string(),
-serde_json::json!({
-"active_database_path": active,
-"pending_database_path": pending,
-"restart_required": restart_required,
-}),
-);
+    let (active, pending, restart_required) = path_status_fields(status);
+    map.insert(
+        "virtual_keys_database".to_string(),
+        serde_json::json!({
+            "active_database_path": active,
+            "pending_database_path": pending,
+            "restart_required": restart_required,
+        }),
+    );
 }
 
 /// Same merge for the save/reload/restore mutation responses, which build
 /// a `serde_json::Value` body rather than a map.
 fn insert_virtual_keys_path_status_into(
-body: &mut serde_json::Value,
-status: &VirtualKeysDatabasePathStatus,
+    body: &mut serde_json::Value,
+    status: &VirtualKeysDatabasePathStatus,
 ) {
-let (active, pending, restart_required) = path_status_fields(status);
-if let serde_json::Value::Object(map) = body {
-map.insert(
-"virtual_keys_database".to_string(),
-serde_json::json!({
-"active_database_path": active,
-"pending_database_path": pending,
-"restart_required": restart_required,
-}),
-);
-}
+    if let serde_json::Value::Object(map) = body {
+        insert_virtual_keys_path_status(map, status);
+    }
 }
 
 /// Destructure a path status into the `(active, pending, restart_required)`
 /// triple the response surfaces use.
-fn path_status_fields(
-status: &VirtualKeysDatabasePathStatus,
-) -> (String, String, bool) {
-match status {
-VirtualKeysDatabasePathStatus::Active { database_path } => {
-(database_path.clone(), database_path.clone(), false)
-}
-VirtualKeysDatabasePathStatus::RestartRequired {
-active_database_path,
-pending_database_path,
-} => (
-active_database_path.clone(),
-pending_database_path.clone(),
-true,
-),
-}
+fn path_status_fields(status: &VirtualKeysDatabasePathStatus) -> (String, String, bool) {
+    match status {
+        VirtualKeysDatabasePathStatus::Active { database_path } => {
+            (database_path.clone(), database_path.clone(), false)
+        }
+        VirtualKeysDatabasePathStatus::RestartRequired {
+            active_database_path,
+            pending_database_path,
+        } => (
+            active_database_path.clone(),
+            pending_database_path.clone(),
+            true,
+        ),
+    }
 }
 
 /// Operator-facing save message override when the saved config changes the
 /// virtual-key database path (Req 4.2): the save succeeds, but the active
 /// store keeps serving until a restart activates the pending path.
-fn restart_required_message(
-saved_config: &Config,
-state: &AppState,
-) -> Option<String> {
-match virtual_keys_database_path_status(
-state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
-&saved_config.virtual_keys.database_path,
-) {
-VirtualKeysDatabasePathStatus::Active { .. } => None,
-VirtualKeysDatabasePathStatus::RestartRequired { .. } => Some(
-"Configuration updated successfully; the virtual-key database_path change requires a restart (the active key store is unchanged)".to_string(),
-),
+fn restart_required_message(saved_config: &Config, state: &AppState) -> Option<String> {
+    match virtual_keys_database_path_status(
+        state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+        &saved_config.virtual_keys.database_path,
+    ) {
+        VirtualKeysDatabasePathStatus::Active { .. } => None,
+        VirtualKeysDatabasePathStatus::RestartRequired { .. } => Some(
+            "Configuration updated successfully; the virtual-key database_path change requires a restart (the active key store is unchanged)".to_string(),
+        ),
+    }
 }
+
+/// Header carrying the `memory_revision` a full-config PUT was based on.
+const MEMORY_REVISION_HEADER: &str = "x-obey-memory-revision";
+
+/// Serializes memory-section writes (PUT with a memory change, PATCH) so the
+/// revision check and the save happen as one step.
+static MEMORY_CONFIG_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Revision of a memory section: lowercase hex SHA-256 of its JSON form.
+pub(crate) fn memory_revision(memory: &Option<MemoryConfig>) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let bytes = serde_json::to_vec(memory).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut revision = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut revision, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    revision
+}
+
+fn revision_conflict_response(current_revision: String) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": {
+                "type": "revision_conflict",
+                "message": "Memory settings changed since they were loaded; reload them and apply your change again",
+                "current_revision": current_revision
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// RFC 7386 JSON merge patch: `null` removes a key, objects merge
+/// recursively, every other value replaces the target.
+fn apply_merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    let serde_json::Value::Object(patch_map) = patch else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let serde_json::Value::Object(target_map) = target else {
+        return;
+    };
+    for (key, value) in patch_map {
+        if value.is_null() {
+            target_map.remove(key);
+        } else {
+            apply_merge_patch(
+                target_map.entry(key.clone()).or_insert(serde_json::Value::Null),
+                value,
+            );
+        }
+    }
+}
+
+fn memory_patch_bad_request(message: String) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": message.clone(),
+                "type": "validation_error",
+                "details": [message]
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// PATCH /admin/config/memory — non-destructive memory settings update.
+///
+/// Body: `{"base_revision": "<memory_revision>", "changes": {...}}`. The
+/// changes are an RFC 7386 merge patch onto the live memory section: absent
+/// keys stay unchanged, `null` resets a key to its default (or removes
+/// `qdrant`), arrays replace. The result is validated, prechecked, saved and
+/// applied as one update; any failure leaves the file and live config
+/// unchanged.
+async fn patch_memory_config(
+    State(state): State<AppState>,
+    payload: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let Json(payload) = match payload {
+        Ok(payload) => payload,
+        Err(error) => return memory_patch_bad_request(error.body_text()),
+    };
+    let Some(base_revision) = payload.get("base_revision").and_then(|v| v.as_str()) else {
+        return memory_patch_bad_request("base_revision must be a string".to_string());
+    };
+    let Some(changes) = payload.get("changes").filter(|v| v.is_object()) else {
+        return memory_patch_bad_request("changes must be a JSON object".to_string());
+    };
+
+    let _write_guard = MEMORY_CONFIG_WRITE_LOCK.lock().await;
+    let current_config = state.config.read().await.clone();
+    let current_revision = memory_revision(&current_config.memory);
+    if base_revision != current_revision {
+        return revision_conflict_response(current_revision);
+    }
+
+    let mut merged = match serde_json::to_value(current_config.memory.clone().unwrap_or_default()) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":{"type":"api_error","message":error.to_string()}})),
+            )
+                .into_response()
+        }
+    };
+    apply_merge_patch(&mut merged, changes);
+    let memory: MemoryConfig = match serde_json::from_value(merged) {
+        Ok(memory) => memory,
+        Err(error) => {
+            return memory_patch_bad_request(format!("Invalid memory configuration: {error}"))
+        }
+    };
+    let mut candidate = current_config.clone();
+    candidate.memory = Some(memory);
+    // The merge base already carries every stored memory credential, so one
+    // missing after the merge was removed on purpose (`null`, the "Clear
+    // key" action): do not restore it from the live memory section.
+    let mut existing = current_config;
+    existing.memory = None;
+    let mut candidate = match normalize_config_for_storage(candidate, Some(&existing)) {
+        Ok(config) => config,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"type":"encryption_error","message":error}})),
+            )
+                .into_response()
+        }
+    };
+    if let Err(errors) = candidate.validate() {
+        let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": "Configuration validation failed",
+                    "type": "validation_error",
+                    "details": msgs
+                }
+            })),
+        )
+            .into_response();
+    }
+    candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
+    if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
+        return rejection.into_response();
+    }
+    crate::config_history::capture_before_overwrite(
+        &state,
+        crate::config_history::SnapshotSource::ApiSave,
+        &candidate,
+    )
+    .await;
+    if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+        tracing::error!("Failed to write config file: {}", error);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": {
+                    "message": "Failed to write configuration file",
+                    "type": "io_error"
+                }
+            })),
+        )
+            .into_response();
+    }
+    if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
+        return rejection.into_response();
+    }
+    crate::config_history::record_applied_hash_for_current(&state).await;
+
+    let live = state.config.read().await;
+    let memory = redact_config_for_response(&live)
+        .get("memory")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "memory": memory,
+            "memory_revision": memory_revision(&live.memory)
+        })),
+    )
+        .into_response()
 }
 
 /// PUT /admin/config — validate, persist to YAML, and apply (Req 13.11)
 ///
 /// Accepts a full Config JSON body. On success the new config is written to
-/// the YAML file and swapped into the live state.
-async fn update_config(State(state): State<AppState>, Json(new_config): Json<Config>) -> Response {
+/// the YAML file and swapped into the live state. When the
+/// `X-Obey-Memory-Revision` header is present and the memory section
+/// changes, the header must match the live `memory_revision` (409
+/// `revision_conflict` otherwise).
+async fn update_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(new_config): Json<Config>,
+) -> Response {
+    let _write_guard = MEMORY_CONFIG_WRITE_LOCK.lock().await;
     let current_config = state.config.read().await.clone();
 
     let mut normalized_config =
@@ -1590,6 +1903,18 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
                     .into_response();
             }
         };
+
+    // Stale read-modify-write guard for the memory section: a client that
+    // echoes the revision it loaded cannot overwrite a newer memory change.
+    if let Some(sent_revision) = headers
+        .get(MEMORY_REVISION_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        let current_revision = memory_revision(&current_config.memory);
+        if normalized_config.memory != current_config.memory && sent_revision != current_revision {
+            return revision_conflict_response(current_revision);
+        }
+    }
 
     // Validate first
     if let Err(errors) = normalized_config.validate() {
@@ -1611,6 +1936,12 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
  // the migrated marker so the on-disk YAML no longer reads as legacy.
  normalized_config.admin.security_mode =
  Some(auth_policy::resolve_admin_security_mode(&normalized_config));
+
+ // Reject restart-required or invalid component changes before the file is
+ // touched, so a rejected update leaves the YAML byte-identical.
+ if let Err(rejection) = precheck_runtime_config_update(&state, &normalized_config).await {
+ return rejection.into_response();
+ }
 
  // Config-history safety net (config-change-safety-net, Task 4): snapshot
  // the on-disk bytes BEFORE the overwrite, then record the applied hash
@@ -1637,7 +1968,9 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
  }
 
  // Apply to live state
- apply_runtime_config_update(&state, normalized_config.clone()).await;
+ if let Err(rejection) = apply_runtime_config_update(&state, normalized_config.clone()).await {
+ return rejection.into_response();
+ }
  crate::config_history::record_applied_hash_for_current(&state).await;
 
     tracing::info!(
@@ -1676,28 +2009,24 @@ async fn update_config(State(state): State<AppState>, Json(new_config): Json<Con
         }
     }
 
-(
-StatusCode::OK,
-{
-let mut body = serde_json::json!({
-"status": "ok",
-"message": "Configuration updated successfully",
-"warnings": warnings
-});
-insert_virtual_keys_path_status_into(
-&mut body,
-&virtual_keys_database_path_status(
-state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
-&normalized_config.virtual_keys.database_path,
-),
-);
-if let Some(restart) = restart_required_message(&normalized_config, &state) {
-body["message"] = serde_json::Value::String(restart);
-}
-Json(body)
-}
-)
-.into_response()
+    let revision = memory_revision(&state.config.read().await.memory);
+    let mut body = serde_json::json!({
+        "status": "ok",
+        "message": "Configuration updated successfully",
+        "warnings": warnings,
+        "memory_revision": revision
+    });
+    insert_virtual_keys_path_status_into(
+        &mut body,
+        &virtual_keys_database_path_status(
+            state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+            &normalized_config.virtual_keys.database_path,
+        ),
+    );
+    if let Some(restart) = restart_required_message(&normalized_config, &state) {
+        body["message"] = serde_json::Value::String(restart);
+    }
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 /// POST /admin/config/validate — dry-run validation (Req 13.11, 13.16)
@@ -1775,31 +2104,36 @@ async fn reload_config(State(state): State<AppState>) -> Response {
         }
     };
 
-// Config-history safety net (config-change-safety-net, Task 4): on
-// reload-from-disk the bytes being replaced are exactly the on-disk
-// file's PRIOR content vs the incoming loaded config — the same
-// capture_before_overwrite semantics. Snapshot BEFORE apply, then
-// record the applied hash AFTER. Best-effort, never fails the reload.
-crate::config_history::capture_before_overwrite(
-&state,
-crate::config_history::SnapshotSource::Reload,
-&new_config,
-)
-.await;
-// Virtual-key store path (Req 4.2): classify the loaded path BEFORE the
-// config swap so the response can distinguish the store still serving
-// (the startup-opened manager is never hot-swapped) from the pending
-// value the swap persists.
-let vk_path_status = virtual_keys_database_path_status(
-state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
-&new_config.virtual_keys.database_path,
-);
-let vk_path_restart = matches!(
-vk_path_status,
-VirtualKeysDatabasePathStatus::RestartRequired { .. }
-);
-apply_runtime_config_update(&state, new_config).await;
-crate::config_history::record_applied_hash_for_current(&state).await;
+    // Config-history safety net (config-change-safety-net, Task 4): on
+    // reload-from-disk the bytes being replaced are exactly the on-disk
+    // file's PRIOR content vs the incoming loaded config — the same
+    // capture_before_overwrite semantics. Snapshot BEFORE apply, then
+    // record the applied hash AFTER. Best-effort, never fails the reload.
+    crate::config_history::capture_before_overwrite(
+        &state,
+        crate::config_history::SnapshotSource::Reload,
+        &new_config,
+    )
+    .await;
+    // Virtual-key store path (Req 4.2): classify the loaded path BEFORE the
+    // config swap so the response can distinguish the store still serving
+    // (the startup-opened manager is never hot-swapped) from the pending
+    // value the swap persists.
+    let vk_path_status = virtual_keys_database_path_status(
+        state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+        &new_config.virtual_keys.database_path,
+    );
+    let vk_path_restart = matches!(
+        vk_path_status,
+        VirtualKeysDatabasePathStatus::RestartRequired { .. }
+    );
+    // A rejection leaves the previous config active and the applied hash
+    // unrecorded, so the edited file stays visible as drift.
+    if let Err(rejection) = apply_runtime_config_update(&state, new_config).await {
+        tracing::warn!(error = %rejection, "Configuration reload rejected; previous configuration remains active");
+        return rejection.into_response();
+    }
+    crate::config_history::record_applied_hash_for_current(&state).await;
 
 tracing::info!("Configuration reloaded from {}", config_path.display());
 
@@ -4980,6 +5314,231 @@ retry:
         let _ = std::fs::remove_dir_all(&config_dir);
     }
 
+    fn qdrant_section(encrypted: Option<String>, env: Option<&str>) -> crate::memory::MemoryQdrantConfig {
+        crate::memory::MemoryQdrantConfig {
+            qdrant_url: "https://qdrant.example.com:6334".to_string(),
+            embedding_provider: "test".to_string(),
+            embedding_model: "text-embedding-3-small".to_string(),
+            api_key_encrypted: encrypted,
+            api_key_env: env.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn memory_qdrant_key_normalization_encrypts_preserves_and_never_stores_the_mask() {
+        let stored = secrets::encrypt_provider_secret("fake-qdrant-stored-key").unwrap();
+        let existing = qdrant_section(Some(stored.clone()), None);
+
+        // A literal key (either field) is encrypted; nothing plaintext remains.
+        for (api_key, env) in [
+            (Some("fake-qdrant-literal-key"), None),
+            (None, Some("fake-qdrant-literal-key")),
+            (None, Some("ShortKey")),
+        ] {
+            let mut incoming = qdrant_section(None, env);
+            incoming.api_key = api_key.map(str::to_string);
+            normalize_memory_qdrant_credentials(Some(&mut incoming), Some(&existing)).unwrap();
+            assert!(incoming.api_key.is_none());
+            assert!(incoming.api_key_env.is_none());
+            let encrypted = incoming.api_key_encrypted.as_deref().unwrap();
+            assert!(secrets::is_encrypted_secret(encrypted));
+            assert_ne!(encrypted, stored);
+            assert_eq!(
+                incoming.resolve_api_key().as_deref(),
+                Some(api_key.or(env).unwrap())
+            );
+        }
+
+        // Omitted, blank or masked input keeps the stored key; the mask is never stored.
+        for (api_key, env) in [(None, None), (Some(" "), Some("")), (Some("[configured]"), Some("[configured]"))] {
+            let mut incoming = qdrant_section(None, env);
+            incoming.api_key = api_key.map(str::to_string);
+            incoming.api_key_configured = Some(true);
+            normalize_memory_qdrant_credentials(Some(&mut incoming), Some(&existing)).unwrap();
+            assert_eq!(incoming.api_key_encrypted.as_deref(), Some(stored.as_str()));
+            assert!(incoming.api_key.is_none());
+            assert!(incoming.api_key_env.is_none());
+            assert!(incoming.api_key_configured.is_none());
+        }
+
+        // A non-encrypted value in api_key_encrypted is never kept as one.
+        let mut forged = qdrant_section(Some("plain-not-encrypted".to_string()), None);
+        normalize_memory_qdrant_credentials(Some(&mut forged), None).unwrap();
+        assert!(forged.api_key_encrypted.is_none());
+
+        // An env var name is kept verbatim and replaces the stored key.
+        let mut reference = qdrant_section(None, Some("QDRANT_API_KEY"));
+        normalize_memory_qdrant_credentials(Some(&mut reference), Some(&existing)).unwrap();
+        assert_eq!(reference.api_key_env.as_deref(), Some("QDRANT_API_KEY"));
+        assert!(reference.api_key_encrypted.is_none());
+    }
+
+    #[test]
+    fn redact_config_for_response_hides_memory_qdrant_credentials() {
+        let mut config = test_config_with_auth(false);
+        let mut qdrant = qdrant_section(
+            Some(secrets::encrypt_provider_secret("fake-qdrant-redact-key").unwrap()),
+            None,
+        );
+        qdrant.api_key = Some("fake-qdrant-redact-literal".to_string());
+        config.memory = Some(crate::memory::MemoryConfig {
+            qdrant: Some(qdrant),
+            ..Default::default()
+        });
+        let redacted = redact_config_for_response(&config);
+        let section = &redacted["memory"]["qdrant"];
+        assert!(section.get("api_key").is_none());
+        assert!(section.get("api_key_encrypted").is_none());
+        assert!(section["api_key_env"].is_null());
+        assert_eq!(section["api_key_configured"], true);
+        let text = redacted.to_string();
+        assert!(!text.contains("fake-qdrant-redact"), "{text}");
+        assert!(!text.contains("enc-v1"), "{text}");
+
+        // A literal left in api_key_env is hidden; an env var name is shown.
+        for (env, visible) in [
+            ("fake-qdrant-env-literal-0123456789", serde_json::Value::Null),
+            ("QDRANT_API_KEY", json!("QDRANT_API_KEY")),
+        ] {
+            let mut config = test_config_with_auth(false);
+            config.memory = Some(crate::memory::MemoryConfig {
+                qdrant: Some(qdrant_section(None, Some(env))),
+                ..Default::default()
+            });
+            let redacted = redact_config_for_response(&config);
+            assert_eq!(redacted["memory"]["qdrant"]["api_key_env"], visible, "{env}");
+            assert_eq!(redacted["memory"]["qdrant"]["api_key_configured"], true);
+        }
+    }
+
+    /// End-to-end through the admin API: the Qdrant key typed into the memory
+    /// form is stored encrypted, never returned, kept by unrelated PATCH and
+    /// GET → PUT saves, and removed only by the explicit clear.
+    #[tokio::test]
+    async fn memory_qdrant_key_round_trips_through_admin_saves_without_exposure() {
+        let config_dir = std::env::temp_dir().join(format!(
+            "obey-admin-qdrant-key-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("config.yaml");
+        let mut initial = test_config_with_auth(false);
+        initial.server.port = 8080;
+        let embedding_provider = initial.providers[0].name.clone();
+        initial.memory = Some(crate::memory::MemoryConfig {
+            enabled: false,
+            database_path: config_dir.join("memory.db").to_string_lossy().into_owned(),
+            qdrant: Some(crate::memory::MemoryQdrantConfig {
+                embedding_provider,
+                ..qdrant_section(None, None)
+            }),
+            ..Default::default()
+        });
+        let gateway = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+            .await
+            .unwrap();
+        let server = &gateway;
+        let literal = "fake-qdrant-admin-key-0001";
+
+        let get = move || async move {
+            let request = axum::http::Request::get("/admin/config")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = tower::ServiceExt::oneshot(server.build_router(), request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            smart_routing_response_json(response).await
+        };
+        let patch = move |changes: serde_json::Value| async move {
+            let base_revision = get().await["memory_revision"].clone();
+            let response = tower::ServiceExt::oneshot(
+                server.build_router(),
+                smart_routing_json_request(
+                    "PATCH",
+                    "/admin/config/memory",
+                    json!({"base_revision": base_revision, "changes": changes}),
+                ),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let body = smart_routing_response_json(response).await;
+            assert_eq!(status, StatusCode::OK, "PATCH failed: {body}");
+            body
+        };
+        let live_key = move || async move {
+            server
+                .state
+                .config
+                .read()
+                .await
+                .memory
+                .as_ref()
+                .and_then(|memory| memory.qdrant.as_ref())
+                .and_then(|qdrant| qdrant.resolve_api_key())
+        };
+        let saved_qdrant = || {
+            let text = std::fs::read_to_string(&config_path).unwrap();
+            assert!(!text.contains(literal), "YAML holds the plaintext key");
+            let saved: Config = serde_yaml::from_str(&text).unwrap();
+            saved.memory.and_then(|memory| memory.qdrant).unwrap()
+        };
+
+        assert_eq!(get().await["memory"]["qdrant"]["api_key_configured"], false);
+
+        // The form sends the typed key in api_key_env.
+        let body = patch(json!({"qdrant": {"api_key_env": literal}})).await;
+        assert_eq!(body["memory"]["qdrant"]["api_key_configured"], true);
+        assert!(!body.to_string().contains(literal));
+        let config = get().await;
+        let text = config.to_string();
+        assert!(!text.contains(literal), "GET leaked the key: {text}");
+        assert!(!text.contains("api_key_encrypted"), "{text}");
+        assert_eq!(config["memory"]["qdrant"]["api_key_configured"], true);
+        assert!(config["memory"]["qdrant"]["api_key_env"].is_null());
+        assert_eq!(live_key().await.as_deref(), Some(literal));
+        assert!(saved_qdrant()
+            .api_key_encrypted
+            .as_deref()
+            .is_some_and(secrets::is_encrypted_secret));
+
+        // An unrelated PATCH keeps the key.
+        patch(json!({"max_injection_tokens": 7})).await;
+        assert_eq!(live_key().await.as_deref(), Some(literal));
+
+        // GET → PUT of the redacted body (with api_key_configured) keeps it.
+        let response = tower::ServiceExt::oneshot(
+            server.build_router(),
+            smart_routing_json_request("PUT", "/admin/config", get().await),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let body = smart_routing_response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "PUT failed: {body}");
+        assert_eq!(live_key().await.as_deref(), Some(literal));
+        let saved = saved_qdrant();
+        assert_eq!(saved.resolve_api_key().as_deref(), Some(literal));
+        assert!(saved.api_key_configured.is_none());
+
+        // "Clear key" removes it.
+        let body = patch(json!({"qdrant": {"api_key_env": null, "api_key_encrypted": null}})).await;
+        assert_eq!(body["memory"]["qdrant"]["api_key_configured"], false);
+        assert_eq!(live_key().await, None);
+        assert!(saved_qdrant().api_key_encrypted.is_none());
+
+        // An env var name is stored and shown as such.
+        patch(json!({"qdrant": {"api_key_env": "FAKE_QDRANT_ADMIN_KEY_ENV"}})).await;
+        let config = get().await;
+        assert_eq!(config["memory"]["qdrant"]["api_key_env"], "FAKE_QDRANT_ADMIN_KEY_ENV");
+        assert_eq!(config["memory"]["qdrant"]["api_key_configured"], true);
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
     // --- Admin authentication tests (Req 35.1-35.7) ---
 
     #[test]
@@ -5262,8 +5821,23 @@ updates: Default::default(),
             .header("Authorization", basic_auth_header("admin", "secret"))
             .body(axum::body::Body::empty())
             .unwrap();
-        let response = tower::ServiceExt::oneshot(app, authorized).await.unwrap();
+        let response = tower::ServiceExt::oneshot(app.clone(), authorized).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        // The vector reconcile route sits behind the same authentication.
+        let unauthorized = axum::http::Request::post("/admin/memory/qdrant/reconcile")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app.clone(), unauthorized)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let authorized = axum::http::Request::post("/admin/memory/qdrant/reconcile")
+            .header("Authorization", basic_auth_header("admin", "secret"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app, authorized).await.unwrap();
+        // No Qdrant configured: the tier is not ready.
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         std::env::remove_var(user_env);
         std::env::remove_var(pass_env);
     }

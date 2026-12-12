@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc efb51b0c8423b8f1e47f8206e46ae87e8d9502984ca5ed949aee40d1e1743614 # shrinks to gen_pipelines = [P3Pipeline { name: "pipeA", stages: [P3Stage { provider_ref: "p0", action: ReplaceWithPolicyMessage, phase: PreCall }] }], gen_bindings = []
+cc 1ae4a70f17b30e8f5bac64a7c5810a1eb111764b2d1f0fc77191c8f7d58692eb # shrinks to gen_pipelines = [P3Pipeline { name: "pipeB", stages: [P3Stage { provider_ref: "p0", action: Allow, phase: PreCall }] }], gen_bindings = [P3Binding { kind: 0, target: "t0", pipeline_ref: "pipeB" }]
