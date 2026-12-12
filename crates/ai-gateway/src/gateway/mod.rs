@@ -58,6 +58,13 @@ use crate::webhooks::alerts::ScopeRef;
 use crate::webhooks::ledger::WebhookLedgerStore;
 use crate::webhooks::{ProviderBudgetAlerts, WebhookNotifier};
 
+/// Interval between reservation-sweeper ticks (spec
+/// `virtual-keys-enterprise-readiness`, task 6): leases expire on a
+/// 15-minute default, so a 60-second sweep bounds recovery latency well
+/// inside one lease.
+const VK_RESERVATION_SWEEPER_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
 /// Shared application state accessible by all route handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -93,6 +100,16 @@ pub struct AppState {
     /// Always present; enforcement is gated by `config.virtual_keys.enforcement`
     /// (default `disabled`), so an unconfigured deployment is unaffected.
     pub virtual_key_manager: Arc<VirtualKeyManager>,
+    /// Durable admission seam (spec `virtual-keys-enterprise-readiness`,
+    /// task 6): shared [`DurableKeyPolicyAdmission`] over the same `keys.db`
+    /// store the manager holds. Handlers call `authorize_and_reserve` before
+    /// the first upstream send on billable-bounded routes and
+    /// `release_unbilled` when no billable work happened; the router's
+    /// billable-usage sink settles per attempt. Always present — policy
+    /// rejections are per-request, construction never fails.
+    pub virtual_key_admission: std::sync::Arc<
+        dyn crate::virtual_keys::KeyPolicyAdmission,
+    >,
     /// Active assistant runs keyed by run_id for cancellation support.
     /// The watch sender emits `true` to signal abort.
     pub active_runs: Arc<DashMap<String, tokio::sync::watch::Sender<bool>>>,
@@ -270,7 +287,34 @@ fn copilot_oauth_http_client() -> reqwest::Client {
 /// Stream-journal reaper cadence (streaming-resume Task 1): half the TTL,
 /// clamped to at least 1 s so a tiny TTL cannot spin the loop.
 fn reaper_interval(ttl: std::time::Duration) -> std::time::Duration {
- std::time::Duration::max(ttl / 2, std::time::Duration::from_secs(1))
+    std::time::Duration::max(ttl / 2, std::time::Duration::from_secs(1))
+}
+
+/// Rehydrate an [`crate::virtual_keys::AdmissionPermit`] from its durable
+/// reservation row (spec `virtual-keys-enterprise-readiness`, task 6 sink).
+/// The router's normalized event carries only the permit UUID join key, so
+/// settlement re-reads the row to recover the exact policy revision, window,
+/// and envelope the admission pinned. `None` when the row is gone (already
+/// terminal or never admitted); any read failure surfaces as an error so the
+/// caller can warn and leave the liability to the sweeper.
+fn load_settlement_permit(
+    store: &std::sync::Arc<crate::virtual_keys::KeyStore>,
+    permit_id: uuid::Uuid,
+) -> Result<Option<crate::virtual_keys::AdmissionPermit>, crate::virtual_keys::KeyStoreError> {
+    let Some(record) = store.get_reservation(&permit_id.to_string())? else {
+        return Ok(None);
+    };
+    Ok(Some(crate::virtual_keys::AdmissionPermit {
+        id: permit_id,
+        key_id: record.key_id,
+        logical_request_id: record.logical_request_id,
+        policy_revision: record.policy_revision,
+        window_id: record.window_id,
+        reserved_usd: record.reserved_usd,
+        reserved_tokens: record.reserved_tokens,
+        lease_expires_at: record.lease_expires_at,
+        state: record.state,
+    }))
 }
 
 impl GatewayServer {
@@ -774,9 +818,206 @@ forecast.as_ref(),
                 .map_err(|e| GatewayError::Database(e.to_string()))?;
             Arc::new(manager)
         };
-        // Priority-classes Task 4: the admission gate resolves the authenticated
-        // key's priority class through the shared manager (read-only).
-        router.set_virtual_key_manager(virtual_key_manager.clone());
+    // Priority-classes Task 4: the admission gate resolves the authenticated
+    // key's priority class through the shared manager (read-only).
+    router.set_virtual_key_manager(virtual_key_manager.clone());
+    // --- Durable admission + settlement wiring (spec
+    // virtual-keys-enterprise-readiness, task 6) ---
+// One `DurableKeyPolicyAdmission` over the manager's `keys.db` store,
+// with a price-aware envelope: the envelope prices the bounded-route
+// reservation from the model groups' configured per-million rates
+// (highest eligible input+output price in the group), so a budgeted key
+// reserves a real worst-case USD envelope instead of the zero-priced
+// token-only default. Tokens always reserve at the full envelope
+// (`(input + max output) × max billable attempts`); USD reserves only
+// when the group exposes finite prices — a price-less group keeps the
+// token envelope and documents the limitation (no hard USD claim is
+// possible there; the store still enforces the token budget and TPM).
+let virtual_key_admission: std::sync::Arc<dyn crate::virtual_keys::KeyPolicyAdmission> = {
+let store = Arc::clone(virtual_key_manager.store_for_priority());
+let config_for_prices = config_arc.clone();
+let envelope = std::sync::Arc::new(
+move |bounds: &crate::virtual_keys::AdmissionBounds,
+      resolved_group: &str|
+      -> Result<(f64, u64), crate::virtual_keys::PolicyError> {
+let tokens = bounds
+.estimated_input_tokens
+.saturating_add(bounds.max_output_tokens)
+.saturating_mul(bounds.max_billable_attempts.max(1) as u64);
+// Price the envelope from the RESOLVED group's members only
+// (review finding 2): the admission already pinned the group the
+// request will dispatch into, so a cheaper group must not be
+// over-reserved because an unrelated expensive group exists. An
+// unknown/unresolvable group name falls back to the worst case
+// across every configured group (conservative, never under-reserves).
+let config = config_for_prices.clone();
+let cfg = config.try_read().map_err(|error| {
+crate::virtual_keys::PolicyError::StoreUnavailable(format!(
+"price table unavailable: {error}"
+))
+})?;
+let groups_to_price: Vec<&crate::config::ModelGroup> =
+match cfg.model_groups.iter().find(|group| group.name == resolved_group) {
+Some(group) => vec![group],
+None => cfg.model_groups.iter().collect(),
+};
+            let mut worst_input = 0.0f64;
+            let mut worst_output = 0.0f64;
+            let mut any_price = false;
+            for group in groups_to_price {
+                for model in &group.models {
+                    if model.cost_per_million_input_tokens > 0.0
+                        || model.cost_per_million_output_tokens > 0.0
+                    {
+                        any_price = true;
+                        worst_input = worst_input.max(model.cost_per_million_input_tokens);
+                        worst_output = worst_output.max(model.cost_per_million_output_tokens);
+                    }
+                }
+            }
+            if !any_price {
+                // No usable prices in the priced groups: no defensible USD
+                // envelope exists. Tokens still reserve at the full envelope
+                // (token budgets and TPM stay enforced) and the store keeps
+                // `reserved_usd = 0` so USD budgets fall back to
+                // settled-spend-only checks — the admission never dispatches
+                // with an under-reserved USD claim it cannot price (Wave 2
+                // finding 2 is enforced at settlement: an unresolvable price
+                // closes the permit as an explicit unknown liability, never
+                // a zero charge).
+                return Ok((0.0, tokens));
+            }
+let per_attempt = crate::virtual_keys::compute_cost(
+bounds.estimated_input_tokens,
+bounds.max_output_tokens,
+worst_input,
+worst_output,
+);
+let attempts = f64::from(bounds.max_billable_attempts.max(1));
+Ok((
+crate::virtual_keys::budget::round_six(per_attempt * attempts),
+tokens,
+))
+},
+);
+std::sync::Arc::new(crate::virtual_keys::budget::DurableKeyPolicyAdmission::with_envelope(
+store,
+crate::virtual_keys::store::DEFAULT_RESERVATION_LEASE_SECS,
+envelope,
+))
+};
+    // Settlement sink: every normalized `BillableUsage` the router emits
+    // (one per billable upstream attempt / cache outcome, keyed traffic
+    // only) joins its stashed permit and settles through the admission
+    // handle. Nil permit ids mean the request was never admitted through
+    // the handler seam (e.g. accounting-only paths) — ignore them; the
+    // emit-once guard upstream guarantees each permit settles once per
+    // attempt, and `settle_reservation`'s unique event id is the durable
+    // idempotency backstop. The permit is rehydrated from the durable
+    // reservation row (the event only carries the join key), keeping the
+    // settlement against the exact policy/window the admission pinned.
+    // SQLite I/O stays on the blocking pool; without a Tokio runtime
+    // (bare router tests) the settlement runs inline synchronously.
+{
+let admission_for_sink = virtual_key_admission.clone();
+let store_for_sink = Arc::clone(virtual_key_manager.store_for_priority());
+let manager_for_sink = virtual_key_manager.clone();
+let alerts_for_sink = provider_budget_alerts.clone();
+let config_for_sink = config_arc.clone();
+router.set_billable_usage_sink(std::sync::Arc::new(
+move |event: crate::virtual_keys::BillableUsage| {
+if event.permit_id.is_nil() {
+return;
+}
+let admission = admission_for_sink.clone();
+let store = store_for_sink.clone();
+let settle_inline = |event: crate::virtual_keys::BillableUsage| {
+let permit = match load_settlement_permit(&store, event.permit_id) {
+Ok(Some(permit)) => permit,
+Ok(None) => {
+tracing::warn!(
+permit_id = %event.permit_id,
+"billable usage arrived for a missing reservation row; skipping settlement"
+);
+return;
+}
+Err(error) => {
+tracing::warn!(
+permit_id = %event.permit_id,
+error = %error,
+"billable usage settlement could not read the reservation row; the sweeper retains the liability"
+);
+return;
+}
+};
+if let Err(error) = store.settle_reservation(&permit, &event) {
+tracing::warn!(
+permit_id = %event.permit_id,
+error = %error,
+"billable usage settlement failed; the reservation stays outstanding until the sweeper recovers it"
+);
+}
+};
+match tokio::runtime::Handle::try_current() {
+Ok(handle) => {
+let manager_for_task = manager_for_sink.clone();
+let alerts_for_task = alerts_for_sink.clone();
+let config_for_task = config_for_sink.clone();
+handle.spawn(async move {
+let permit_id = event.permit_id;
+let store_for_load = store.clone();
+let loaded = tokio::task::spawn_blocking(move || {
+load_settlement_permit(&store_for_load, permit_id)
+})
+.await;
+let permit = match loaded {
+Ok(Ok(Some(permit))) => permit,
+Ok(Ok(None)) => {
+tracing::warn!(
+permit_id = %event.permit_id,
+"billable usage arrived for a missing reservation row; skipping settlement"
+);
+return;
+}
+Ok(Err(error)) => {
+tracing::warn!(
+permit_id = %event.permit_id,
+error = %error,
+"billable usage settlement could not read the reservation row; the sweeper retains the liability"
+);
+return;
+}
+Err(join_error) => {
+tracing::warn!(
+permit_id = %event.permit_id,
+error = %join_error,
+"billable usage settlement blocking task join failed; the sweeper retains the liability"
+);
+return;
+}
+};
+let key_id = event.key_id.clone();
+if let Err(error) = admission.settle(permit, event).await {
+tracing::warn!(
+error = %error,
+"billable usage settlement failed; the reservation stays outstanding until the sweeper recovers it"
+);
+return;
+}
+// Budget-alert evaluation rides the same off-path spawn as the
+// pre-task-6 record_usage site: after the durable counters
+// commit, resolve the key's budget facts and hand them to the
+// alert hook (dormancy gating inside the hook).
+manager_for_task
+.evaluate_budget_alerts_after_usage(&alerts_for_task, &config_for_task, &key_id)
+.await;
+});
+}
+Err(_) => settle_inline(event),
+}
+},
+));
+}
 // Usage-anomaly-alerts emission state (Task 6): built once on the
 // same config / logger / ledger / notifier Arcs AppState holds,
 // plus the virtual-key name resolver (key id → display name,
@@ -989,8 +1230,9 @@ anchor,
             copilot_manager,
             copilot_usage_tracker,
             copilot_catalog,
-            codex_models_discovery: Arc::new(crate::codex::models_discovery::ModelsDiscovery::new()),
-            virtual_key_manager,
+    codex_models_discovery: Arc::new(crate::codex::models_discovery::ModelsDiscovery::new()),
+    virtual_key_manager,
+    virtual_key_admission,
             active_runs: Arc::new(DashMap::new()),
             guardrail_engine: Arc::new(RwLock::new(guardrail_engine)),
             guardrail_reload_error: Arc::new(RwLock::new(None)),
@@ -1160,6 +1402,16 @@ let _ = memory_dispatch_cell.set(memory_dispatch::InternalDispatchContext::from_
             }
         }
     }
+
+// --- Reservation sweeper (spec virtual-keys-enterprise-readiness,
+// task 6): every 60 s recover lease-expired reservations through
+// `KeyStore::recover_expired_reservations`. Known usage settles
+// exactly once (its event row already committed), unobserved usage
+// becomes an explicit Unknown liability so an abandoned reservation
+// never permanently blocks the key. The loop itself is spawned in
+// `start_with_shutdown` (shutdown-aware, review finding 6) — never
+// here — so `GatewayServer::new` stays test-safe (no timers firing in
+// oneshot tests), matching the sticky-sweeper / journal-reaper idiom.
 
     Ok(Self { state })
 }
@@ -1612,9 +1864,64 @@ get(gemini_get_model).post(gemini_generate_content),
  });
 let scanner_shutdown_rx = shutdown_signal_rx.clone();
 let https_shutdown_rx = shutdown_signal_rx.clone();
-        let performance_alert_shutdown_rx = shutdown_signal_rx.clone();
-        let usage_anomaly_shutdown_rx = shutdown_signal_rx.clone();
+let performance_alert_shutdown_rx = shutdown_signal_rx.clone();
+let usage_anomaly_shutdown_rx = shutdown_signal_rx.clone();
+let reservation_sweeper_shutdown_rx = shutdown_signal_rx.clone();
 let http_shutdown_rx = shutdown_signal_rx;
+// Reservation sweeper loop (spec virtual-keys-enterprise-readiness,
+// task 6 / review finding 6): recover lease-expired reservations
+// every `VK_RESERVATION_SWEEPER_INTERVAL`. Shutdown-aware through the
+// same fan-out as the loops below (and dropped-sender-safe, since
+// `changed()` also resolves when the bridge task is aborted) — no
+// detached spawn outliving the server.
+{
+let sweeper_store = Arc::clone(self.state.virtual_key_manager.store_for_priority());
+tokio::spawn(async move {
+let mut interval = tokio::time::interval(VK_RESERVATION_SWEEPER_INTERVAL);
+interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+let mut shutdown_rx = reservation_sweeper_shutdown_rx;
+loop {
+tokio::select! {
+_ = shutdown_rx.changed() => {
+tracing::debug!("reservation sweeper stopped at shutdown");
+break;
+}
+_ = interval.tick() => {
+let store = sweeper_store.clone();
+let recovered = tokio::task::spawn_blocking(move || {
+store.recover_expired_reservations()
+})
+.await;
+match recovered {
+Ok(Ok(reservations)) if !reservations.is_empty() => {
+for reservation in &reservations {
+tracing::info!(
+permit_id = %reservation.permit_id,
+key_id = %reservation.key_id,
+outcome = ?reservation.outcome,
+"reservation sweeper recovered lease-expired reservation"
+);
+}
+}
+Ok(Ok(_)) => {}
+Ok(Err(error)) => {
+tracing::warn!(
+error = %error,
+"reservation sweeper: recovery pass failed; liabilities stay reserved"
+);
+}
+Err(join_error) => {
+tracing::warn!(
+error = %join_error,
+"reservation sweeper: recovery task join failed"
+);
+}
+}
+}
+}
+}
+});
+}
 // Model-deprecation scanner background loop (Req 1.1/1.1a):
 // startup scan after 15 s, then every 24 h, stopping with the
 // shutdown signal above.

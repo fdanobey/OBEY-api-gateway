@@ -667,19 +667,25 @@ async fn vk_reset_invalidates_cached_auth_state() {
         .await
         .unwrap();
 
-    let chat = |content: &str| {
-        Request::post("/v1/chat/completions")
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {}", created.key))
-            .body(Body::from(
-                serde_json::to_string(&serde_json::json!({
-                    "model": "budget-group",
-                    "messages": [{"role": "user", "content": content}]
-                }))
-                .unwrap(),
-            ))
-            .unwrap()
-    };
+ let chat = |content: &str| {
+ Request::post("/v1/chat/completions")
+ .header("content-type", "application/json")
+ .header("authorization", format!("Bearer {}", created.key))
+ .body(Body::from(
+ serde_json::to_string(&serde_json::json!({
+ "model": "budget-group",
+ // Explicit small output ceiling so the durable admission's
+ // reservation envelope (estimated input + max output at the
+ // group's $30/$60-per-million rates x max billable attempts)
+ // fits inside the $1.00 budget; the test asserts cache
+ // invalidation, not envelope rejection.
+ "max_tokens": 16,
+ "messages": [{"role": "user", "content": content}]
+ }))
+ .unwrap(),
+ ))
+ .unwrap()
+ };
 
     // Seed exhausted store counters and warm the auth cache with them via
     // a real request — no network hit: the middleware rejects before

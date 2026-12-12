@@ -12,6 +12,7 @@ pub mod access;
 pub mod admin;
 pub mod auth;
 pub mod budget;
+pub mod contracts;
 pub mod errors;
 pub mod lifecycle;
 pub mod models;
@@ -40,6 +41,10 @@ pub use access::AccessError;
 #[allow(unused_imports)]
 pub use auth::AuthError;
 pub use budget::BudgetError;
+pub use contracts::{
+    AdmissionBounds, AdmissionPermit, BillableUsage, BudgetWindowId, KeyIdentity, KeyPolicyAdmission,
+    PermitState, PolicyError, RouteClass, SettlementNotice, UsageOutcome, UsageSource,
+};
 #[allow(unused_imports)]
 pub use errors::FieldError;
 pub use errors::{KeyError, ValidationErrors};
