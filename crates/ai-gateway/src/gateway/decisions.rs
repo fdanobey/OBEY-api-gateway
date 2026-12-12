@@ -21,10 +21,16 @@ use serde_json::Value;
 use crate::error::{error_class_for, GatewayError, ProviderAttempt};
 use crate::logger::LogEntry;
 use crate::router::trace_id::generate_trace_id;
-use crate::smart_routing::systemone::models::{Question, SystemOneRequest, SystemOneResponse};
+use crate::smart_routing::systemone::models::{
+ Question, SystemOneRequest, SystemOneResponse, Usage,
+};
 use crate::telemetry::spans::UsageCtx;
 use crate::virtual_keys::models::AuthenticatedKey;
+use crate::virtual_keys::{BillableUsage, KeyIdentity, UsageOutcome, UsageSource};
 
+use super::handlers::{
+    authorize_request_with_group, release_unbilled_permit, AdmissionDoorShape,
+};
 use super::telemetry_seam::{self, ServingAttempt, TelemetryEmitArgs};
 use super::AppState;
 
@@ -46,10 +52,104 @@ const DECISION_ATTEMPT_LOG_PATH: &str = "/v1/decisions#attempt";
 /// `AllProvidersFailed` → 502 mapping.
 const ATTEMPT_FALLBACK_STATUS: u16 = 502;
 
+/// Enforced maximum output for the decision admission envelope: decision
+/// answers are short structured payloads; the reservation uses a generous
+/// ceiling, and settlement charges actual provider-reported usage.
+const DECISION_ADMIT_MAX_OUTPUT_TOKENS: u64 = 4096;
+
+/// Extract the family token from a decision model name for accounting group.
+///
+/// Decision providers (jev, gev, etc.) are not in model_groups — the family
+/// token (prefix before the first dash) IS the accounting group. This mirrors
+/// the middleware's access check for decision models.
+fn decision_accounting_group(model: &str) -> &str {
+    model.split('-').next().unwrap_or(model)
+}
+
+/// Decision usage is known only when the provider reported a positive token
+/// count; an all-zero usage block means usage was omitted, and the permit
+/// must close as an explicit unknown liability — never a silent zero charge
+/// (same rule as the router's `usage_is_known`).
+fn decision_usage_is_known(usage: &Usage) -> bool {
+    usage.input_tokens > 0 || usage.output_tokens > 0
+}
+
+/// Settle the decision permit against the provider-reported response usage
+/// (review blocker: decision spend must bill the tenant). With known usage
+/// the event charges actual tokens and cost; without it the event closes the
+/// reservation as an explicit `Unknown` liability. Failures only log — the
+/// reservation stays outstanding until the lease-expiry sweeper recovers it.
+async fn settle_decision_permit(
+    state: &AppState,
+    permit: Option<crate::virtual_keys::AdmissionPermit>,
+    trace_id: &str,
+    group: &str,
+    responded_model: &str,
+    usage: &Usage,
+) {
+    let Some(permit) = permit else {
+        return;
+    };
+    let cost_usd = decision_usage_cost(state, group, responded_model, usage).await;
+    let known_usage = decision_usage_is_known(usage) && cost_usd.is_some();
+    let event = BillableUsage {
+        request_id: trace_id.to_string(),
+        attempt_id: format!("{trace_id}#1"),
+        key_id: permit.key_id.clone(),
+        group: group.to_string(),
+        responded_model: sanitize_bounded(responded_model, 128),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cost_usd: crate::virtual_keys::budget::round_six(cost_usd.unwrap_or(0.0)),
+        known_usage,
+        window_id: permit.window_id.clone(),
+        source: if known_usage {
+            UsageSource::Upstream
+        } else {
+            UsageSource::Unknown
+        },
+        outcome: UsageOutcome::Completed,
+        permit_id: permit.id,
+    };
+    if let Err(error) = state.virtual_key_admission.settle(permit, event).await {
+        tracing::warn!(
+            trace_id = %trace_id,
+            error = %error,
+            "virtual-key decision settlement failed; lease-expiry sweeper will recover the reservation"
+        );
+    }
+}
+
+/// Price a decision response's token usage. Decision providers do not live
+/// in model groups, so the family token group rarely resolves rates. Cost is
+/// known only when a rate resolves or the provider reported `usage.cost_usd`;
+/// otherwise `None` — the permit then closes as an explicit unknown
+/// liability instead of a fabricated zero charge.
+async fn decision_usage_cost(
+    state: &AppState,
+    group: &str,
+    responded_model: &str,
+    usage: &Usage,
+) -> Option<f64> {
+    let cfg = state.config.read().await;
+    if let Some((input_rate, output_rate)) =
+        crate::virtual_keys::auth::lookup_model_rates(&cfg, group, responded_model)
+    {
+        let input_cost = usage.input_tokens as f64 * input_rate / 1_000_000.0;
+        let output_cost = usage.output_tokens as f64 * output_rate / 1_000_000.0;
+        return Some(input_cost + output_cost);
+    }
+    usage
+        .extra
+        .get("cost_usd")
+        .and_then(serde_json::Value::as_f64)
+}
+
 pub async fn create_decision(
     State(state): State<AppState>,
     headers: HeaderMap,
     authenticated_key: Option<Extension<AuthenticatedKey>>,
+    key_identity: Option<Extension<KeyIdentity>>,
     body: Bytes,
 ) -> Response {
     let started = Instant::now();
@@ -86,10 +186,10 @@ pub async fn create_decision(
             );
         }
     };
-let model_hint = value
-    .get("model")
-    .and_then(Value::as_str)
-    .map(|model| sanitize_bounded(model, 128));
+    let model_hint = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|model| sanitize_bounded(model, 128));
     let request = match parse_decision_request(value) {
         Ok(request) => request,
         Err(message) => {
@@ -103,6 +203,33 @@ let model_hint = value
             );
         }
     };
+
+// Durable admission (spec virtual-keys-enterprise-readiness, task 6):
+// the decision dispatch is real model work (billable-bounded), so a
+// keyed request reserves before `route_decision`; a policy error
+// returns the shaped rejection without any upstream call. Decision
+// providers do not live in model groups — the family token IS the
+// accounting group here. The input estimate comes from the actual
+// request payload (review finding 6: never count the model name).
+let decision_input_tokens = serde_json::to_value(&request)
+.ok()
+.map(|value| crate::gateway::handlers::count_request_input_tokens(&request.model, &value))
+.unwrap_or(1);
+let admission_permit = match authorize_request_with_group(
+&state,
+key_identity.map(|Extension(identity)| identity),
+&request.model,
+Some(decision_accounting_group(&request.model)),
+Some(decision_input_tokens),
+DECISION_ADMIT_MAX_OUTPUT_TOKENS,
+&trace_id,
+AdmissionDoorShape::Legacy,
+)
+.await
+{
+Ok(permit) => permit,
+Err(response) => return response,
+};
 
     let result = state.router.route_decision(&request).await;
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -133,42 +260,55 @@ emit_decision_telemetry(
     telemetry_attempts,
 );
 
-match result {
-    // Ok carries (response, provider, prior failed attempts); the
-    // attempts were already surfaced above via the `#attempt` rows
-    // and telemetry spans.
-    Ok((response, provider_name, _attempts)) => {
-        tracing::info!(
-            trace_id = %trace_id,
-            model = %logged_model,
-            resolved_model = %sanitize_bounded(&response.model, 128),
-            provider = %provider_name,
-            status = 200u16,
-            duration_ms,
-            "Decision request completed"
-        );
-        write_decision_log(
-            &state,
-            &trace_id,
-            DecisionLogRow {
-                requested_model: Some(logged_model.clone()),
-                responded_model: Some(sanitize_bounded(&response.model, 128)),
+    match result {
+        // Ok carries (response, provider, prior failed attempts); the
+        // attempts were already surfaced above via the `#attempt` rows
+        // and telemetry spans.
+        Ok((response, provider_name, _attempts)) => {
+            tracing::info!(
+                trace_id = %trace_id,
+                model = %logged_model,
+                resolved_model = %sanitize_bounded(&response.model, 128),
+                provider = %provider_name,
+                status = 200u16,
+                duration_ms,
+                "Decision request completed"
+            );
+            write_decision_log(
+                &state,
+                &trace_id,
+                DecisionLogRow {
+                    requested_model: Some(logged_model.clone()),
+                    responded_model: Some(sanitize_bounded(&response.model, 128)),
                     provider: provider_name,
                     status_code: StatusCode::OK.as_u16(),
                     duration_ms,
                     input_tokens: usage_column(response.usage.input_tokens),
                     output_tokens: usage_column(response.usage.output_tokens),
-            virtual_key_id: virtual_key_id.clone(),
-            error_class: None,
-        },
-        );
-        // Verbatim passthrough (Req 1.5): the typed response's own
-        // Serialize emits model, answers (caller ids, extras,
-        // absent-answer_confidence omitted), and usage (zeros omitted,
-        // provider extras round-tripped) exactly as deserialized — no
-        // reassembly, no renormalization.
-        Json(response).into_response()
-    }
+                    virtual_key_id: virtual_key_id.clone(),
+                    error_class: None,
+                },
+            );
+ // Billable settlement (review blocker): route_decision performed real
+ // upstream model work, so the permit settles against the response's
+ // provider-reported usage (known usage charges; missing usage closes as
+ // an explicit Unknown liability). Never released unbilled here.
+ settle_decision_permit(
+ &state,
+ admission_permit,
+ &trace_id,
+ decision_accounting_group(&request.model),
+ &response.model,
+ &response.usage,
+ )
+ .await;
+            // Verbatim passthrough (Req 1.5): the typed response's own
+            // Serialize emits model, answers (caller ids, extras,
+            // absent-answer_confidence omitted), and usage (zeros omitted,
+            // provider extras round-tripped) exactly as deserialized — no
+            // reassembly, no renormalization.
+            Json(response).into_response()
+        }
     // Err carries (error, attempts); the attempts were already
     // surfaced above via the `#attempt` rows and telemetry spans.
     Err((error, _attempts)) => {
@@ -201,21 +341,36 @@ match result {
                             duration_ms,
                             input_tokens: None,
                             output_tokens: None,
-                            virtual_key_id: virtual_key_id.clone(),
-                            error_class: Some(error_class_for(&error)),
-                        },
-                    );
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({
-                            "error": { "message": message, "type": "invalid_request_error" }
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-        tracing::warn!(
-            trace_id = %trace_id,
+ virtual_key_id: virtual_key_id.clone(),
+ error_class: Some(error_class_for(&error)),
+ },
+ );
+ // Genuine no-bill path: no candidate model existed, so no upstream
+ // send happened — release the reservation unbilled (exactly once).
+ release_unbilled_permit(&state, admission_permit);
+ return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": { "message": message, "type": "invalid_request_error" }
+                })),
+            )
+.into_response();
+        }
+    }
+ // Other dispatch failures: the router may have sent billable tries
+ // upstream (the attempt ledger above), so the permit settles as an
+ // explicit Unknown liability — never a silent unbilled release.
+ settle_decision_permit(
+ &state,
+ admission_permit,
+ &trace_id,
+ decision_accounting_group(&request.model),
+ &logged_model,
+ &Usage::default(),
+ )
+ .await;
+ tracing::warn!(
+        trace_id = %trace_id,
             model = %logged_model,
             duration_ms,
             error = %error,
@@ -226,18 +381,18 @@ match result {
             &trace_id,
             DecisionLogRow {
                 requested_model: Some(logged_model.clone()),
-                    responded_model: None,
-                    provider: decision_error_provider(&error),
-                    status_code: error.status_code().as_u16(),
-                    duration_ms,
-                    input_tokens: None,
-                    output_tokens: None,
-                    virtual_key_id: virtual_key_id.clone(),
-                    error_class: Some(error_class_for(&error)),
-                },
-            );
-            error.into_response()
-        }
+                responded_model: None,
+                provider: decision_error_provider(&error),
+                status_code: error.status_code().as_u16(),
+                duration_ms,
+                input_tokens: None,
+                output_tokens: None,
+ virtual_key_id: virtual_key_id.clone(),
+ error_class: Some(error_class_for(&error)),
+ },
+ );
+ error.into_response()
+    }
     }
 }
 

@@ -180,6 +180,35 @@ updates: Default::default(),
     config
 }
 
+pub fn vk_test_config(mock_uri: &str, model: &str) -> Config {
+    let mut config = budget_test_config(None, None);
+    config.providers[0].name = "test-provider".to_string();
+    config.providers[0].base_url = Some(mock_uri.to_string());
+    config.providers[0].resolved_api_key = Some("test-key".to_string());
+    config.model_groups[0].name = "test-group".to_string();
+    config.model_groups[0].models[0].provider = "test-provider".to_string();
+    config.model_groups[0].models[0].model = model.to_string();
+    config.virtual_keys.enforcement = EnforcementMode::Required;
+    config
+}
+
+pub fn default_create_params() -> ai_gateway::virtual_keys::models::CreateKeyParams {
+    ai_gateway::virtual_keys::models::CreateKeyParams {
+        name: None,
+        budget_limit_usd: None,
+        token_budget: None,
+        budget_window: None,
+        requests_per_minute: None,
+        tokens_per_minute: None,
+        max_output_tokens: None,
+        model_access: None,
+        expires_in: None,
+        loop_detection: None,
+        priority: None,
+        budget_carryover: None,
+    }
+}
+
 // --- Cost-reporting shared fixtures (spec: billing-grade-cost-reporting) ---
 
 use ai_gateway::logger::LogEntry;
@@ -615,15 +644,238 @@ pub fn verify_signature_and_parse(request: &wiremock::Request) -> BudgetAlertEve
  payload.push(b'.');
  payload.extend_from_slice(body);
  let expected_tag = ring::hmac::sign(&key, &payload);
- use base64::Engine as _;
- let expected = format!(
- "v1,{}",
- base64::engine::general_purpose::STANDARD.encode(expected_tag.as_ref())
- );
- assert_eq!(
- signature, expected,
- "Standard Webhooks signature must verify over id.timestamp.body"
- );
+use base64::Engine as _;
+let expected = format!(
+"v1,{}",
+base64::engine::general_purpose::STANDARD.encode(expected_tag.as_ref())
+);
+assert_eq!(
+signature, expected,
+"Standard Webhooks signature must verify over id.timestamp.body"
+);
 
- serde_json::from_slice(body).expect("body parses as a BudgetAlertEvent")
+serde_json::from_slice(body).expect("body parses as a BudgetAlertEvent")
+}
+
+// --- Shared virtual-key fixtures (spec: virtual-keys-enterprise-readiness;
+// extracted from virtual_key_protocol_contract / virtual_key_budget_contract /
+// virtual_key_admission so the three files share one implementation) ---
+
+pub const VK_TEST_MODEL: &str = "gpt-4";
+
+/// Input/output per-million rates of the `vk_test_config` model group.
+pub const VK_INPUT_RATE: f64 = 30.0;
+pub const VK_OUTPUT_RATE: f64 = 60.0;
+
+/// A usage-query window covering every recorded timestamp.
+pub fn vk_full_usage_window() -> ai_gateway::virtual_keys::models::UsageQueryParams {
+ai_gateway::virtual_keys::models::UsageQueryParams {
+start: chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap(),
+end: chrono::Utc::now() + chrono::Duration::days(1),
+}
+}
+
+/// `compute_cost` for the `vk_test_config` rates ($30/M input, $60/M
+/// output), rounded to 6 decimals like the production helper.
+pub fn vk_expected_cost(input_tokens: u64, output_tokens: u64) -> f64 {
+ai_gateway::virtual_keys::compute_cost(
+input_tokens,
+output_tokens,
+VK_INPUT_RATE,
+VK_OUTPUT_RATE,
+)
+}
+
+/// POST `/v1/chat/completions` (non-streaming) through the router.
+/// Returns (status, headers, body bytes).
+pub async fn vk_chat_request(
+app: axum::Router,
+bearer: Option<&str>,
+model: &str,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+vk_chat_request_with_prompt(app, bearer, model, "hello").await
+}
+
+/// Same as [`vk_chat_request`] with an explicit prompt (distinct prompts
+/// defeat the response cache, which would otherwise serve a repeat
+/// request without any upstream usage).
+pub async fn vk_chat_request_with_prompt(
+app: axum::Router,
+bearer: Option<&str>,
+model: &str,
+prompt: &str,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+let mut builder =
+Request::post("/v1/chat/completions").header("content-type", "application/json");
+if let Some(token) = bearer {
+builder = builder.header("authorization", format!("Bearer {token}"));
+}
+let body = serde_json::json!({
+"model": model,
+"messages": [{"role": "user", "content": prompt}],
+"stream": false
+});
+let req = builder
+.body(Body::from(serde_json::to_string(&body).unwrap()))
+.unwrap();
+let resp = app.oneshot(req).await.unwrap();
+let status = resp.status();
+let headers = resp.headers().clone();
+let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+.await
+.unwrap();
+(status, headers, bytes.to_vec())
+}
+
+/// POST a streaming `/v1/chat/completions` request and collect the whole
+/// SSE body. Returns (status, raw SSE text).
+pub async fn vk_stream_chat_request(
+app: axum::Router,
+bearer: &str,
+model: &str,
+prompt: &str,
+) -> (StatusCode, String) {
+let req = Request::post("/v1/chat/completions")
+.header("content-type", "application/json")
+.header("authorization", format!("Bearer {bearer}"))
+.body(Body::from(
+serde_json::to_string(&serde_json::json!({
+"model": model,
+"messages": [{"role": "user", "content": prompt}],
+"stream": true
+}))
+.unwrap(),
+))
+.unwrap();
+let resp = app.oneshot(req).await.unwrap();
+let status = resp.status();
+let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+.await
+.unwrap();
+(status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// One parsed SSE `data:` frame.
+#[derive(Debug, Clone)]
+pub struct SseFrame {
+pub data: String,
+/// JSON value of `data` when it parses as JSON (`[DONE]` yields None).
+pub json: Option<serde_json::Value>,
+}
+
+/// Parse an SSE body into its `data:` frames (event/comment lines skipped,
+/// multi-line data joined with newlines).
+pub fn parse_sse_frames(body: &str) -> Vec<SseFrame> {
+let mut frames = Vec::new();
+let mut data_lines: Vec<&str> = Vec::new();
+for line in body.lines() {
+let line = line.trim_end_matches('\r');
+if line.is_empty() {
+if !data_lines.is_empty() {
+let data = data_lines.join("\n");
+frames.push(SseFrame {
+json: serde_json::from_str(&data).ok(),
+data,
+});
+data_lines.clear();
+}
+continue;
+}
+if let Some(rest) = line.strip_prefix("data:") {
+data_lines.push(rest.trim_start());
+}
+}
+if !data_lines.is_empty() {
+let data = data_lines.join("\n");
+frames.push(SseFrame {
+json: serde_json::from_str(&data).ok(),
+data,
+});
+}
+frames
+}
+
+/// The `usage` object of the LAST frame that carries one, plus the number
+/// of frames that carry usage (the duplicate-charge guard).
+pub fn sse_usage_frames(frames: &[SseFrame]) -> (Option<serde_json::Value>, usize) {
+let with_usage: Vec<&serde_json::Value> = frames
+.iter()
+.filter_map(|frame| frame.json.as_ref())
+.filter_map(|json| json.get("usage"))
+.filter(|usage| !usage.is_null())
+.collect();
+let count = with_usage.len();
+(with_usage.last().map(|usage| (*usage).clone()), count)
+}
+
+/// Poll `query_usage` until at least `min_requests` are recorded (usage
+/// settlement runs off the response path via a spawned task) or time out.
+pub async fn vk_wait_for_usage(
+mgr: &ai_gateway::virtual_keys::VirtualKeyManager,
+key_id: &str,
+min_requests: u64,
+) -> ai_gateway::virtual_keys::models::UsageAggregate {
+for _ in 0..100 {
+let agg = mgr
+.query_usage(key_id, vk_full_usage_window())
+.await
+.unwrap();
+if agg.total_requests >= min_requests {
+return agg;
+}
+tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+}
+let agg = mgr
+.query_usage(key_id, vk_full_usage_window())
+.await
+.unwrap();
+panic!(
+"timed out waiting for >= {min_requests} usage records, saw {}",
+agg.total_requests
+);
+}
+
+/// Mount an OpenAI-shaped JSON chat completion (usage 10 in / 5 out) on
+/// the wiremock upstream.
+pub async fn vk_mount_openai_chat_json(mock: &MockServer, model: &str) {
+Mock::given(wm_method("POST"))
+.and(wm_path("/v1/chat/completions"))
+.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+"id": "chatcmpl-test",
+"object": "chat.completion",
+"created": 1700000000_i64,
+"model": model,
+"choices": [{
+"index": 0,
+"message": { "role": "assistant", "content": "Hello!" },
+"finish_reason": "stop"
+}],
+"usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+})))
+.mount(mock)
+.await;
+}
+
+/// Mount a three-frame OpenAI SSE chat stream whose final frame carries
+/// usage (10 in / 5 out), on the wiremock upstream.
+pub async fn vk_mount_openai_chat_sse(mock: &MockServer, model: &str) {
+let body = concat!(
+"data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,",
+"\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+"data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,",
+"\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n",
+"data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,",
+"\"model\":\"gpt-4\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
+"\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n"
+);
+let body = body.replace("gpt-4", model);
+Mock::given(wm_method("POST"))
+.and(wm_path("/v1/chat/completions"))
+.respond_with(
+ResponseTemplate::new(200)
+.insert_header("content-type", "text/event-stream")
+.set_body_string(body),
+)
+.mount(mock)
+.await;
 }

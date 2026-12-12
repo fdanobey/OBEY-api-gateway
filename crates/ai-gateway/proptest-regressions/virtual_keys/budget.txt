@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc c98a140cb5a36ee611f8fe10bf64c1c08a66361100e0fde8c8b2d331cc0d02a7 # shrinks to day_offset = 2599, within_hours = 10, usd_limit = 481.4555758085894, token_limit = 182139, usd_over = 659.2476529668946, tokens_over = 305327
+cc 79767876f9e9f99c322ae4e596a310bcc4bcad6975b6c4eb85211d91e51a5002 # shrinks to usd_limit = 358.7102348711354, usd_over = 87.60567921573218, year = 2235, month = 11, day = 10

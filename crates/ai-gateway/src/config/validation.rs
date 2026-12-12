@@ -437,17 +437,31 @@ impl Config {
                         });
                     }
                 }
-                Err(_) => {
-                    errors.push(ValidationError::InvalidValue {
-                        field: field_path,
-                        value: endpoint.url.clone(),
-                        expected: "a valid URL".to_string(),
-                    });
-                }
-            }
-        }
+Err(_) => {
+errors.push(ValidationError::InvalidValue {
+field: field_path,
+value: endpoint.url.clone(),
+expected: "a valid URL".to_string(),
+});
+}
+}
+}
 
-        // Validate OpenTelemetry trace export (opentelemetry-trace-export,
+// Validate the virtual-key store path (virtual-keys-enterprise-readiness
+// Req 4.2): the path must be non-blank. A *change* to a non-default path
+// is NOT a validation error — it is applied to the config but reported as
+// restart-required by the admin save/reload/restore status surface,
+// because the active key store cannot be hot-swapped (see
+// `virtual_keys_database_path_change` below).
+if self.virtual_keys.database_path.trim().is_empty() {
+errors.push(ValidationError::InvalidValue {
+field: "virtual_keys.database_path".to_string(),
+value: self.virtual_keys.database_path.clone(),
+expected: "a non-blank path to the virtual-key SQLite database".to_string(),
+});
+}
+
+// Validate OpenTelemetry trace export (opentelemetry-trace-export,
         // Req 1.2, 1.3, 1.5): endpoint required and an http/https URL when
         // enabled; sampling_ratio bounds always; every field validated even
         // when disabled so a broken dormant config is reported.
@@ -1322,24 +1336,24 @@ errors.push(ValidationError::Raw(msg));
         }
     }
 
-    fn validate_memory_config(
-        &self,
-        scope: &str,
-        result: Result<(), Vec<MemoryConfigError>>,
-        errors: &mut Vec<ValidationError>,
-    ) {
-        if let Err(memory_errors) = result {
-            errors.extend(
-                memory_errors
-                    .into_iter()
-                    .map(|error| ValidationError::InvalidValue {
-                        field: format!("{scope}.{}", error.field),
-                        value: error.message,
-                        expected: "a valid persistent memory configuration".to_string(),
-                    }),
-            );
-        }
-    }
+fn validate_memory_config(
+&self,
+scope: &str,
+result: Result<(), Vec<MemoryConfigError>>,
+errors: &mut Vec<ValidationError>,
+) {
+if let Err(memory_errors) = result {
+errors.extend(
+memory_errors
+.into_iter()
+.map(|error| ValidationError::InvalidValue {
+field: format!("{scope}.{}", error.field),
+value: error.message,
+expected: "a valid persistent memory configuration".to_string(),
+}),
+);
+}
+}
 
     fn validate_prompt_library_config(
         &self,
@@ -1762,8 +1776,58 @@ errors.push(ValidationError::Raw(msg));
     }
 }
 
+/// Outcome of comparing the pending config's `virtual_keys.database_path`
+/// against the path the active key store was opened with.
+///
+/// The key store is opened once at startup and is never hot-swapped:
+/// switching the file under a live gateway would split usage history and
+/// reservations between two databases (Req 4.2 forbids the drift), so a
+/// changed path is applied to the saved config but only activated on the
+/// next restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualKeysDatabasePathStatus {
+/// Pending config matches the active store; nothing to restart.
+Active {
+/// Path the running key store was opened with.
+database_path: String,
+},
+/// Pending config names a different path. The active store keeps serving
+/// every read and write until a restart activates the pending path.
+RestartRequired {
+/// Path the running key store was opened with.
+active_database_path: String,
+/// Path the saved config will use after the next restart.
+pending_database_path: String,
+},
+}
+
+/// Classify the pending `virtual_keys.database_path` against the active
+/// key store's startup path (virtual-keys-enterprise-readiness Req 4.2).
+///
+/// Used by every save path (API save, reload-from-disk, history restore)
+/// to report the change consistently. Path comparison is
+/// byte-for-byte on the trimmed string: no canonicalization, because the
+/// active store is identified by the exact path it was opened with.
+pub fn virtual_keys_database_path_status(
+active_database_path: &str,
+pending_database_path: &str,
+) -> VirtualKeysDatabasePathStatus {
+let pending = pending_database_path.trim();
+let active = active_database_path.trim();
+if pending == active {
+VirtualKeysDatabasePathStatus::Active {
+database_path: active.to_string(),
+}
+} else {
+VirtualKeysDatabasePathStatus::RestartRequired {
+active_database_path: active.to_string(),
+pending_database_path: pending.to_string(),
+}
+}
+}
+
 pub fn load_and_validate_config(path: &Path) -> Result<Config, String> {
-    // Check if file exists (21.1)
+// Check if file exists (21.1)
     if !path.exists() {
         return Err(format!(
             "Configuration file not found at expected path: {}",
@@ -3065,15 +3129,167 @@ model_groups:
                     field.contains("auth_method") && value == "oauth",
                 _ => false,
             }),
-            "Should contain InvalidValue error for auth_method"
-        );
-    }
+"Should contain InvalidValue error for auth_method"
+);
+}
 
-    // Streaming Reliability, Task 1.3: StreamingConfig validation
-    // **Validates: Requirements 7.4**
+// Virtual-key database-path safety (virtual-keys-enterprise-readiness
+// Req 4.2): a path change is restart-required, never silently applied.
+// **Validates: Requirement 4.2**
 
-    #[test]
-    fn valid_enabled_memory_config_is_accepted() {
+#[test]
+fn virtual_keys_blank_database_path_is_rejected() {
+let mut config = minimal_valid_config();
+config.virtual_keys.database_path = "  ".to_string();
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|error| matches!(
+error,
+ValidationError::InvalidValue { field, .. }
+if field == "virtual_keys.database_path"
+)),
+"blank path must be rejected: {errors:?}"
+);
+}
+
+#[test]
+fn virtual_keys_default_database_path_is_accepted() {
+let config = minimal_valid_config();
+assert_eq!(config.virtual_keys.database_path, "./keys.db");
+assert!(config.validate().is_ok());
+}
+
+#[test]
+fn virtual_keys_database_path_status_reports_active_when_unchanged() {
+let status = virtual_keys_database_path_status("./keys.db", "./keys.db");
+assert_eq!(
+status,
+VirtualKeysDatabasePathStatus::Active {
+database_path: "./keys.db".to_string(),
+}
+);
+}
+
+#[test]
+fn virtual_keys_database_path_status_reports_restart_required_when_changed() {
+let status = virtual_keys_database_path_status("./keys.db", "/var/lib/obey/keys.db");
+assert_eq!(
+status,
+VirtualKeysDatabasePathStatus::RestartRequired {
+active_database_path: "./keys.db".to_string(),
+pending_database_path: "/var/lib/obey/keys.db".to_string(),
+}
+);
+}
+
+/// Save path: persisting a config that changes the path does NOT touch the
+/// active store — the status classifier compares the pending value against
+/// the startup path and reports restart-required.
+#[test]
+fn virtual_keys_database_path_save_reports_restart_required_and_keeps_active_store() {
+let config_dir = std::env::temp_dir().join(format!(
+"obey-vk-path-save-{}",
+uuid::Uuid::new_v4().simple()
+));
+std::fs::create_dir_all(&config_dir).unwrap();
+let active_path = config_dir.join("keys-active.db");
+let config_path = config_dir.join("config.yaml");
+let active = active_path.to_string_lossy().into_owned();
+
+// The active store file exists and holds data; a save that points the
+// config elsewhere must not remove or move it.
+std::fs::write(&active_path, b"active-store").unwrap();
+
+let mut config = minimal_valid_config();
+config.virtual_keys.database_path = config_dir.join("keys-pending.db").to_string_lossy().into_owned();
+save_config(&config_path, &config).unwrap();
+
+let reloaded = load_and_validate_config(&config_path).unwrap();
+let status = virtual_keys_database_path_status(&active, &reloaded.virtual_keys.database_path);
+assert!(
+matches!(status, VirtualKeysDatabasePathStatus::RestartRequired { .. }),
+"a saved path change must report restart-required"
+);
+// Active store untouched.
+assert_eq!(std::fs::read(&active_path).unwrap(), b"active-store");
+std::fs::remove_dir_all(&config_dir).ok();
+}
+
+/// Reload path: the same classification applies to a config reloaded from
+/// disk — the pending value is visible, the active store still serves.
+#[test]
+fn virtual_keys_database_path_reload_reports_restart_required_and_keeps_active_store() {
+let config_dir = std::env::temp_dir().join(format!(
+"obey-vk-path-reload-{}",
+uuid::Uuid::new_v4().simple()
+));
+std::fs::create_dir_all(&config_dir).unwrap();
+let active_path = config_dir.join("keys-active.db");
+let config_path = config_dir.join("config.yaml");
+let active = active_path.to_string_lossy().into_owned();
+std::fs::write(&active_path, b"active-store").unwrap();
+
+let mut config = minimal_valid_config();
+config.virtual_keys.database_path = active.clone();
+save_config(&config_path, &config).unwrap();
+// Operator edits the file to point at a new store, then reloads.
+config.virtual_keys.database_path = config_dir.join("keys-new.db").to_string_lossy().into_owned();
+save_config(&config_path, &config).unwrap();
+
+let reloaded = load_and_validate_config(&config_path).unwrap();
+let status = virtual_keys_database_path_status(&active, &reloaded.virtual_keys.database_path);
+assert!(
+matches!(status, VirtualKeysDatabasePathStatus::RestartRequired { .. }),
+"a reloaded path change must report restart-required"
+);
+assert_eq!(std::fs::read(&active_path).unwrap(), b"active-store");
+std::fs::remove_dir_all(&config_dir).ok();
+}
+
+/// Restore path: a restored snapshot carrying a different path classifies
+/// exactly like save/reload — restart-required, active store unchanged.
+#[test]
+fn virtual_keys_database_path_restore_reports_restart_required_and_keeps_active_store() {
+let config_dir = std::env::temp_dir().join(format!(
+"obey-vk-path-restore-{}",
+uuid::Uuid::new_v4().simple()
+));
+std::fs::create_dir_all(&config_dir).unwrap();
+let active_path = config_dir.join("keys-active.db");
+let active = active_path.to_string_lossy().into_owned();
+std::fs::write(&active_path, b"active-store").unwrap();
+
+// Snapshot config as it would be restored: pending path differs.
+let mut snapshot = minimal_valid_config();
+snapshot.virtual_keys.database_path = config_dir.join("keys-restored.db").to_string_lossy().into_owned();
+
+let status = virtual_keys_database_path_status(&active, &snapshot.virtual_keys.database_path);
+assert!(
+matches!(status, VirtualKeysDatabasePathStatus::RestartRequired { .. }),
+"a restored path change must report restart-required"
+);
+assert_eq!(std::fs::read(&active_path).unwrap(), b"active-store");
+std::fs::remove_dir_all(&config_dir).ok();
+}
+
+/// Whitespace-only differences do not count as a change (trimmed
+/// comparison), so operators are not told to restart for formatting.
+#[test]
+fn virtual_keys_database_path_status_trims_before_comparing() {
+let status = virtual_keys_database_path_status("./keys.db", "  ./keys.db  ");
+assert_eq!(
+status,
+VirtualKeysDatabasePathStatus::Active {
+database_path: "./keys.db".to_string(),
+}
+);
+}
+
+// Streaming Reliability, Task 1.3: StreamingConfig validation
+// **Validates: Requirements 7.4**
+
+#[test]
+fn valid_enabled_memory_config_is_accepted() {
         let mut config = minimal_valid_config();
         config.memory = Some(crate::memory::MemoryConfig {
             enabled: true,
@@ -5307,11 +5523,11 @@ provider_type in proptest::sample::select(vec![
                 .map(|(p, i, _)| (p.name.as_str(), i))
                 .collect();
 
-            let expected_valid = dup_names.is_empty()
-                && empty_names.is_empty()
-                && undeclared.is_empty()
-                && undefined_bindings.is_empty()
-                && matrix_violations.is_empty();
+    let expected_valid = dup_names.is_empty()
+        && empty_names.is_empty()
+        && undeclared.is_empty()
+        && undefined_bindings.is_empty()
+        && matrix_violations.is_empty();
 
             // --- Property: validation succeeds iff no offending condition. ---
             let result = config.validate();
