@@ -203,7 +203,7 @@ jobs:
         run: pwsh scripts/package-linux.ps1
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: ai-gateway-linux-x86_64-tar-gz
           path: ai-gateway-linux-x86_64.tar.gz
@@ -222,7 +222,7 @@ jobs:
       # Linux artifact from the build-linux job, for manifest hashing
       # and release publishing (kept out of the .zip build inputs).
       - name: Download Linux artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: ai-gateway-linux-x86_64-tar-gz
           path: linux
