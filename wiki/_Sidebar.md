@@ -11,6 +11,7 @@
 - [System One Classifiers (Jev & Laya)](Smart-Routing-Jev-Classifier)
 - [Cache-Aware Routing](Cache-Aware-Routing)
 - [Reasoning Compatibility](Reasoning-Compatibility)
+- [Reasoning Model Catalog](Reasoning-Model-Catalog)
 - [Assistants & Responses API](Assistants-and-Responses-API)
 - [Anthropic Messages Front Door](Anthropic-Messages-Front-Door)
 - [Streaming](Streaming)

@@ -1188,6 +1188,12 @@ pub struct ProviderModel {
     /// family-based defaults during normalization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_parameter: Option<ReasoningParamShape>,
+    /// Accepted reasoning-effort values override for this model. `None`
+    /// defers to the reasoning catalog, then name heuristics. Values must
+    /// be from the documented effort vocabulary: none, minimal, low,
+    /// medium, high, xhigh, max.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_efforts: Option<Vec<String>>,
     /// Operator-declared deprecation date (ISO 8601 `YYYY-MM-DD` or full
     /// datetime) for this provider model. `None` = not deprecated by
     /// config (model-deprecation-alerts, Req 2.2).
@@ -2548,6 +2554,60 @@ model_groups:
 "#;
         let config: Config = serde_yaml::from_str(yaml).unwrap();
         assert!(config.streaming.is_none());
+    }
+}
+
+// reasoning-model-catalog, Task 5: accepted_efforts serde round-trips
+#[cfg(test)]
+mod accepted_efforts_config_tests {
+    use super::*;
+
+    fn base_model() -> ProviderModel {
+        ProviderModel {
+            provider: "openai".to_string(),
+            model: "gpt-5.2".to_string(),
+            cost_per_million_input_tokens: 1.0,
+            cost_per_million_output_tokens: 2.0,
+            priority: 100,
+            structured_output_passthrough: None,
+            tier: None,
+            context_window: 0,
+            specializations: vec![],
+            cost_per_million_cache_read_input_tokens: None,
+            cost_per_million_cache_creation_input_tokens: None,
+            cache_min_tokens: None,
+            cache_support: None,
+            cost_per_million_reasoning_tokens: None,
+            reasoning_family: None,
+            reasoning_parameter: None,
+            accepted_efforts: None,
+            deprecation_date: None,
+            replacement_model: None,
+        }
+    }
+
+    #[test]
+    fn accepted_efforts_round_trips_when_set() {
+        let model = ProviderModel {
+            accepted_efforts: Some(vec!["high".to_string(), "max".to_string()]),
+            ..base_model()
+        };
+        let serialized = serde_yaml::to_string(&model).unwrap();
+        assert!(serialized.contains("accepted_efforts:"));
+        let deserialized: ProviderModel = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, model);
+        assert_eq!(
+            deserialized.accepted_efforts,
+            Some(vec!["high".to_string(), "max".to_string()])
+        );
+    }
+
+    #[test]
+    fn accepted_efforts_omitted_when_none() {
+        let serialized = serde_yaml::to_string(&base_model()).unwrap();
+        assert!(!serialized.contains("accepted_efforts"));
+        let deserialized: ProviderModel = serde_yaml::from_str(&serialized).unwrap();
+        assert!(deserialized.accepted_efforts.is_none());
     }
 }
 

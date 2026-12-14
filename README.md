@@ -1996,4 +1996,22 @@ reasoning_compat:
  per_provider: {}                 # optional per-provider overrides
 ```
 
-Per-model overrides: `reasoning_family`, `reasoning_parameter`, `cost_per_million_reasoning_tokens` on each model entry. All controls are also available in the admin panel (Routing page). Tests: `cargo test -p ai-gateway --lib reasoning_compat`, `--test reasoning_failover_compat`, `--test reasoning_compat_property`.
+Per-model overrides: `reasoning_family`, `reasoning_parameter`, `accepted_efforts`, `cost_per_million_reasoning_tokens` on each model entry. All controls are also available in the admin panel (Routing page). Tests: `cargo test -p ai-gateway --lib reasoning_compat`, `--test reasoning_failover_compat`, `--test reasoning_compat_property`.
+
+### Reasoning Model Catalog
+
+The gateway ships a reasoning capability catalog, generated from public model metadata and embedded in the binary at compile time. The fixture lives at `scripts/fixtures/reasoning/catalog.json` and is produced by `scripts/sync-reasoning-catalog.ps1`, which merges models.dev and OpenRouter metadata (models.dev wins on accepted effort sets, OpenRouter on mandatory/default effort). A GitHub Actions workflow (`.github/workflows/sync-reasoning-catalog.yml`) re-runs the sync weekly and opens a drift PR against `development` whenever the generated catalog changes; the fixture is also validated offline on every CI run.
+
+Each catalog row records a model's reasoning family, the parameter shape it accepts (`reasoning_effort`, `thinking.budget_tokens`, `thinking:{type:"adaptive"}`, `reasoning:{max_tokens}`), whether the reasoning parameter is mandatory, the provider's default effort, the accepted effort set, and effort aliases.
+
+Resolution precedence, per model:
+
+1. Config override: `reasoning_family`, `reasoning_parameter`, and `accepted_efforts` on the model entry.
+2. The catalog entry for the model, when one exists.
+3. Name heuristics (`classify_family`) plus the family's default parameter shape.
+
+**Effort mapping policy.** When the selected model constrains its accepted efforts, the client's requested effort is mapped onto that set: an exact match is forwarded unchanged, then catalog aliases (for example GLM's `low → high`), then the nearest value on the ordinal scale `none < minimal < low < medium < high < xhigh < max` (highest at-or-below the request, otherwise the lowest above it). A thinking-on request never silently becomes `none`; if the nearest value would be `none`, it is raised to the lowest accepted thinking-on effort. An explicit client `reasoning_effort: "none"` is forwarded when the model accepts it and otherwise downgraded to the lowest thinking-on effort with a log line. When a model requires the reasoning parameter and the catalog names a default effort, that default is injected if the client sent no reasoning parameter at all.
+
+The new `accepted_efforts` knob (per model, optional) lists the effort values the model accepts, from the vocabulary `none, minimal, low, medium, high, xhigh, max`. It is also editable in the admin panel as **Accepted Reasoning Efforts** in the model editor; blank means the catalog default applies.
+
+**Models the catalog misses.** For a model with no catalog entry, set `reasoning_family`, `reasoning_parameter`, and `accepted_efforts` on its model entry to pin the classification explicitly, or leave them blank and rely on the name-heuristic fallback. The catalog fails open: a malformed or missing fixture entry is skipped with a warning and lookups fall back to heuristics, so catalog defects degrade routing accuracy but never fail a request.

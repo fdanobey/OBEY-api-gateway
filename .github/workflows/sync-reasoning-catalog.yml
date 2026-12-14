@@ -1,0 +1,122 @@
+name: Sync reasoning model catalog
+
+on:
+  schedule:
+    - cron: "37 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report catalog drift without updating a pull request
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: windows-latest
+    steps:
+      - name: Set paths
+        shell: pwsh
+        run: |
+          "SUMMARY_FILE=${{ runner.temp }}\reasoning-catalog-sync-summary.json" >> $env:GITHUB_ENV
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: development
+
+      - name: Sync reasoning model catalog
+        id: sync
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $dryRun = '${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}' -eq 'true'
+          $output = & ./scripts/sync-reasoning-catalog.ps1 -DryRun:$dryRun 2>&1
+          $exitCode = $LASTEXITCODE
+          $output | ForEach-Object { "$_" }
+          $summary = ($output | Select-Object -Last 1)
+          Set-Content -Path $env:SUMMARY_FILE -Value $summary -Encoding utf8NoBOM
+          "exit_code=$exitCode" >> $env:GITHUB_OUTPUT
+          "dry_run=$($dryRun.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          exit 0
+
+      - name: Validate committed catalog fixture
+        shell: pwsh
+        run: |
+          $output = & ./scripts/sync-reasoning-catalog.ps1 -ValidateFixtures 2>&1
+          $exitCode = $LASTEXITCODE
+          $output | ForEach-Object { "$_" }
+          if ($exitCode -ne 0) {
+            Write-Output "::error::Committed reasoning catalog fixture failed schema validation (exit code $exitCode)."
+            exit 1
+          }
+
+      - name: Publish catalog summary
+        if: always()
+        shell: pwsh
+        run: |
+          "## Reasoning model catalog sync" >> $env:GITHUB_STEP_SUMMARY
+          "" >> $env:GITHUB_STEP_SUMMARY
+          '```json' >> $env:GITHUB_STEP_SUMMARY
+          if (Test-Path $env:SUMMARY_FILE) { Get-Content $env:SUMMARY_FILE >> $env:GITHUB_STEP_SUMMARY }
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Create or update catalog pull request
+        if: steps.sync.outputs.exit_code == '1' && steps.sync.outputs.dry_run != 'true'
+        shell: pwsh
+        env:
+          # Prefer a PAT (secrets.GH_PAT) so the PR triggers the CI check and
+          # auto-merge can proceed. Falls back to the built-in token, which
+          # still opens the PR but will NOT trigger CI (so auto-merge stalls).
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+        run: |
+          $branch = 'chore/reasoning-catalog-sync'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -C $branch
+          git add -- scripts/fixtures/reasoning/catalog.json
+          git commit -m 'chore(reasoning): sync built-in reasoning model catalog'
+          git push --force-with-lease origin $branch
+          $bodyPath = "$env:RUNNER_TEMP\reasoning-catalog-sync-pr.md"
+          @(
+            'Automated update of the built-in reasoning model catalog.',
+            '',
+            'The sync merges models.dev and OpenRouter reasoning metadata. Only models with decision-reasoning metadata are kept; models.dev wins on accepted effort sets, OpenRouter on mandatory/default effort.',
+            '',
+            '```json',
+            (Get-Content $env:SUMMARY_FILE -Raw),
+            '```'
+          ) | Set-Content -Path $bodyPath -Encoding utf8NoBOM
+          $existing = gh pr list --head $branch --state open --json number --jq '.[0].number'
+          if ($existing) {
+            gh pr edit $existing --title 'chore(reasoning): sync built-in reasoning model catalog' --body-file $bodyPath
+            $prNumber = $existing
+          } else {
+            $baseBranch = 'development'
+            gh pr create --base $baseBranch --head $branch --title 'chore(reasoning): sync built-in reasoning model catalog' --body-file $bodyPath
+            $prNumber = gh pr list --head $branch --state open --json number --jq '.[0].number'
+          }
+          # Enable auto-merge; GitHub merges once required checks pass. No-op if
+          # auto-merge is disabled on the repo or a PAT is not configured.
+          if ($prNumber) {
+            gh pr merge $prNumber --auto --squash 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::warning::Could not enable auto-merge for PR #$prNumber. Enable 'Allow auto-merge' in repo settings and configure the GH_PAT secret; merge the PR manually for now."
+            }
+          }
+
+      - name: Warn on upstream unavailable
+        if: steps.sync.outputs.exit_code == '2'
+        shell: pwsh
+        run: |
+          Write-Output "::warning::Reasoning catalog sync skipped, upstream (models.dev or OpenRouter) unavailable. The committed catalog is unchanged; see the workflow summary."
+
+      - name: Fail on hard sync error
+        if: steps.sync.outputs.exit_code != '0' && steps.sync.outputs.exit_code != '1' && steps.sync.outputs.exit_code != '2'
+        shell: pwsh
+        run: |
+          Write-Output "::error::Reasoning catalog sync stopped with exit code ${{ steps.sync.outputs.exit_code }}. No pull request was opened; see the workflow summary."
+          exit 1

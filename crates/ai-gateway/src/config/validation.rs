@@ -200,6 +200,9 @@ categories: String,
 
 pub type ValidationResult<T> = Result<T, Vec<ValidationError>>;
 
+const ACCEPTED_EFFORT_VOCABULARY_NOTE: &str =
+    "a non-empty list of efforts from: none, minimal, low, medium, high, xhigh, max";
+
 /// Save-time validation warning hook for `github-copilot` providers
 /// (Req 5.3, github-copilot-oauth-provider spec): warn — never block —
 /// when an explicit `models` list contains identifiers absent from the
@@ -1218,6 +1221,29 @@ errors.push(ValidationError::Raw(msg));
                     });
                 }
             }
+
+            if let Some(accepted_efforts) = &model.accepted_efforts {
+                let field = format!(
+                    "model_groups.{}.models.{}.accepted_efforts (provider: {})",
+                    group.name, model.model, model.provider
+                );
+                if accepted_efforts.is_empty() {
+                    errors.push(ValidationError::InvalidValue {
+                        field: field.clone(),
+                        value: "[]".to_string(),
+                        expected: ACCEPTED_EFFORT_VOCABULARY_NOTE.to_string(),
+                    });
+                }
+                for effort in accepted_efforts {
+                    if crate::reasoning_compat::normalize::EffortValue::parse(effort).is_none() {
+                        errors.push(ValidationError::InvalidValue {
+                            field: field.clone(),
+                            value: effort.clone(),
+                            expected: ACCEPTED_EFFORT_VOCABULARY_NOTE.to_string(),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -2067,6 +2093,7 @@ mod property_tests {
         cost_per_million_reasoning_tokens: None,
         reasoning_family: None,
         reasoning_parameter: None,
+        accepted_efforts: None,
         deprecation_date: None,
         replacement_model: None,
     }],
@@ -2379,6 +2406,62 @@ fn cors_disabled_wildcard_auth_combo_is_not_flagged() {
     };
     assert!(config.validate().is_ok());
 }
+
+    #[test]
+    fn provider_model_accepted_efforts_valid_values_pass() {
+        let mut config = minimal_valid_config();
+        config.model_groups[0].models[0].accepted_efforts = Some(
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        assert!(config.validate().is_ok());
+
+        config.model_groups[0].models[0].accepted_efforts =
+            Some(vec![" High ".to_string(), "XHIGH".to_string()]);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn provider_model_accepted_efforts_invalid_value_is_rejected() {
+        let mut config = minimal_valid_config();
+        config.model_groups[0].models[0].accepted_efforts =
+            Some(vec!["high".to_string(), "ultra".to_string()]);
+        let errors = config.validate().unwrap_err();
+        let error = errors
+            .iter()
+            .find_map(|e| match e {
+                ValidationError::InvalidValue { field, value, expected } => Some((
+                    field.as_str(),
+                    value.as_str(),
+                    expected.as_str(),
+                )),
+                _ => None,
+            })
+            .expect("expected an InvalidValue error");
+        assert!(
+            error.0.contains("models.gpt-4.accepted_efforts"),
+            "field should name the model: {}",
+            error.0
+        );
+        assert_eq!(error.1, "ultra");
+        for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert!(error.2.contains(effort), "expected set should list {effort}");
+        }
+    }
+
+    #[test]
+    fn provider_model_accepted_efforts_empty_list_is_rejected() {
+        let mut config = minimal_valid_config();
+        config.model_groups[0].models[0].accepted_efforts = Some(vec![]);
+        let errors = config.validate().unwrap_err();
+        assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+                if field.contains("models.gpt-4.accepted_efforts")
+        )));
+    }
 
 // --- Webhook config validation (budget-alerts-unified-webhooks,
 // Req 3.1-3.3, 1.8) ---

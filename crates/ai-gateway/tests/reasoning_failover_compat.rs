@@ -177,6 +177,7 @@ fn reasoning_model(
         cost_per_million_reasoning_tokens: reasoning_price,
         reasoning_family: family,
         reasoning_parameter: None,
+        accepted_efforts: None,
         deprecation_date: None,
         replacement_model: None,
     }

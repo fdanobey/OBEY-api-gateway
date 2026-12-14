@@ -325,6 +325,7 @@ fn make_provider_model(model: &str, family: ReasoningFamily) -> ProviderModel {
         cost_per_million_reasoning_tokens: None,
         reasoning_family: Some(family),
         reasoning_parameter: None,
+        accepted_efforts: None,
         deprecation_date: None,
         replacement_model: None,
     }
@@ -353,6 +354,7 @@ fn make_provider_model_with_reasoning_price(
         cost_per_million_reasoning_tokens: reasoning_price,
         reasoning_family: Some(family),
         reasoning_parameter: None,
+        accepted_efforts: None,
         deprecation_date: None,
         replacement_model: None,
     }
@@ -578,8 +580,10 @@ proptest! {
 
         let spec = ReasoningSpec {
             effort: None,
+            effort_value: None,
             budget: None,
             adaptive: false,
+            explicit_none: false,
         };
 
         let target = make_provider_model("test-model", target_family);
@@ -853,6 +857,7 @@ fn cost_uses_output_price_when_reasoning_unset() {
         cache_support: None,
         reasoning_family: None,
         reasoning_parameter: None,
+        accepted_efforts: None,
         deprecation_date: None,
         replacement_model: None,
     };

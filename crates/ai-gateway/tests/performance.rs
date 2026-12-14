@@ -173,6 +173,7 @@ impl ProviderSelectionFixture {
                     cost_per_million_reasoning_tokens: None,
                     reasoning_family: None,
                     reasoning_parameter: None,
+                    accepted_efforts: None,
                     deprecation_date: None,
                     replacement_model: None,
                 }
@@ -485,6 +486,7 @@ async fn provider_order_matches_reference_policy_fixed_scenarios() {
         cost_per_million_reasoning_tokens: None,
         reasoning_family: None,
         reasoning_parameter: None,
+        accepted_efforts: None,
         deprecation_date: None,
         replacement_model: None,
     };
@@ -643,6 +645,7 @@ async fn provider_order_matches_reference_policy_generated_scenarios() {
                     cost_per_million_reasoning_tokens: None,
                     reasoning_family: None,
                     reasoning_parameter: None,
+                    accepted_efforts: None,
                     deprecation_date: None,
                     replacement_model: None,
                 }
@@ -758,6 +761,7 @@ fn test_config() -> Config {
                 cost_per_million_reasoning_tokens: None,
                 reasoning_family: None,
                 reasoning_parameter: None,
+                accepted_efforts: None,
                 deprecation_date: None,
                 replacement_model: None,
             }],
@@ -1545,6 +1549,7 @@ fn build_cardinality_scenario(scenario: &CardinalityScenario) -> (Arc<RwLock<Con
                     cost_per_million_reasoning_tokens: None,
                     reasoning_family: None,
                     reasoning_parameter: None,
+                    accepted_efforts: None,
                     deprecation_date: None,
                     replacement_model: None,
                 })

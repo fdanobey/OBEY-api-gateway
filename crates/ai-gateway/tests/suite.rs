@@ -82,6 +82,7 @@ mod prompt_cache_routing;
 mod prompt_library_admin;
 mod prompt_library_api;
 mod rate_history;
+mod reasoning_catalog;
 mod reasoning_compat_property;
 mod reasoning_failover_compat;
 mod request_outcome_logging;
