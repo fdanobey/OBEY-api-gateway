@@ -6,9 +6,13 @@ use super::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
-const TOOL_RESULT_DIGEST_TRIGGER_TOKENS: u32 = 500;
+use crate::compression::ProtectionRule;
+
 const RECENT_USER_MESSAGES_TO_PRESERVE: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,20 +62,25 @@ impl CompressionEngine for AggressiveEngine {
                 tokens_after: tokens_before,
                 duration_ms: elapsed_millis(started),
                 applied: false,
+                strategies_applied: Vec::new(),
             };
         }
 
         let units = build_treatment_units(payload);
         let mut current_tokens = tokens_before;
         let mut changed = false;
+        let mut strategies_applied = Vec::new();
 
         for unit in units {
             if unit.treatment == Treatment::Untouched {
                 continue;
             }
 
+            let strategies_before = strategies_applied.len();
             let mut candidate = payload.clone();
-            if !apply_treatment_unit(&mut candidate, &unit, context).await {
+            if !apply_treatment_unit(&mut candidate, &unit, context, &mut strategies_applied).await
+            {
+                strategies_applied.truncate(strategies_before);
                 continue;
             }
 
@@ -79,6 +88,7 @@ impl CompressionEngine for AggressiveEngine {
             refresh_message_token_counts(&mut candidate, context);
             let candidate_tokens = count_payload_tokens(&candidate, context);
             if candidate_tokens > current_tokens {
+                strategies_applied.truncate(strategies_before);
                 continue;
             }
 
@@ -100,6 +110,7 @@ impl CompressionEngine for AggressiveEngine {
         if final_tokens > tokens_before {
             *payload = original.clone();
             final_tokens = tokens_before;
+            strategies_applied.clear();
         }
         let applied = *payload != original;
 
@@ -109,6 +120,7 @@ impl CompressionEngine for AggressiveEngine {
             tokens_after: final_tokens,
             duration_ms: elapsed_millis(started),
             applied,
+            strategies_applied,
         }
     }
 }
@@ -230,13 +242,9 @@ async fn apply_treatment_unit(
     payload: &mut CompressiblePayload,
     unit: &TreatmentUnit,
     context: &CompressionContext,
+    strategies_applied: &mut Vec<&'static str>,
 ) -> bool {
-    let selected = unit
-        .positions
-        .iter()
-        .copied()
-        .map(|position| (position, true))
-        .collect::<HashMap<_, _>>();
+    let selected = unit.positions.iter().copied().collect::<HashSet<_>>();
     let digest_positions = unit
         .positions
         .iter()
@@ -252,7 +260,7 @@ async fn apply_treatment_unit(
 
     let mut transformed = payload.clone();
     for (position, message) in transformed.messages.iter_mut().enumerate() {
-        message.cache_protected = !selected.contains_key(&position)
+            message.cache_protected = !selected.contains(&position)
             || digest_positions.contains(&position)
             || preserved_tool_results.contains(&position);
     }
@@ -270,6 +278,7 @@ async fn apply_treatment_unit(
     }
 
     let mut changed = false;
+    let mut digested = false;
     for &position in &unit.positions {
         if digest_positions.contains(&position) || preserved_tool_results.contains(&position) {
             continue;
@@ -287,10 +296,15 @@ async fn apply_treatment_unit(
             continue;
         };
         let digest = build_tool_result_digest(text, &tool_name, status, context);
-        if digest != text {
+        if digest != text && context.protection_scanner.scan(text).is_empty() {
             payload.messages[position].content = MessageContent::new(Value::String(digest));
             changed = true;
+            digested = true;
         }
+    }
+
+    if digested {
+        strategies_applied.push("tool_result_digest");
     }
 
     changed
@@ -314,13 +328,20 @@ fn is_structured_tool_result(message: &CompressibleMessage) -> bool {
 }
 
 fn should_digest_tool_result(message: &CompressibleMessage, context: &CompressionContext) -> bool {
+    if context
+        .protection_rules
+        .contains(ProtectionRule::StructuredToolOutput)
+    {
+        return false;
+    }
     if !is_tool_result(message) || is_structured_tool_result(message) {
         return false;
     }
     let Some(text) = message.content.as_text() else {
         return false;
     };
-    context.token_counter.count_text(&context.model, text) > TOOL_RESULT_DIGEST_TRIGGER_TOKENS
+    context.token_counter.count_text(&context.model, text)
+        > context.limits.aggressive_tool_result_digest_tokens
 }
 
 fn tool_name_for_unit(
@@ -482,6 +503,7 @@ fn push_unique(values: &mut Vec<usize>, value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compression::ProtectionRuleSet;
     use crate::models::openai::OpenAIRequest;
     use serde_json::{json, Map};
 
@@ -604,9 +626,8 @@ mod tests {
         let mut lines = (0..8)
             .map(|line| format!("line {line}: {}", "output ".repeat(100)))
             .collect::<Vec<_>>();
-        lines[3] = format!("ERROR: command failed {}", "detail ".repeat(100));
-        lines[4].push_str(" https://example.test/protected/path");
-        let output = lines.join("\n");
+ lines[3] = format!("ERROR: command failed {}", "detail ".repeat(100));
+ let output = lines.join("\n");
         let original_bytes = output.len();
         let mut messages = vec![
             json!({
@@ -624,28 +645,141 @@ mod tests {
         for turn in 0..8 {
             messages.push(json!({"role": "user", "content": format!("later {turn}")}));
         }
-        let mut payload = payload(json!({"model": "gpt-4o", "messages": messages}));
+    let mut payload = payload(json!({"model": "gpt-4o", "messages": messages}));
 
-        let result = AggressiveEngine::new()
-            .compress(&mut payload, &context())
-            .await;
-        let digest = payload.messages[1].content.as_text().unwrap();
+    let mut context = context();
+    context.protection_rules = ProtectionRuleSet::from_config(&[]);
+    let result = AggressiveEngine::new().compress(&mut payload, &context).await;
+    let digest = payload.messages[1].content.as_text().unwrap();
 
-        assert!(result.applied);
-        assert!(digest.starts_with("[tool result digest]"));
+    assert!(result.applied);
+    assert!(result.strategies_applied.contains(&"tool_result_digest"));
+    assert!(digest.starts_with("[tool result digest]"));
         assert!(digest.contains("tool_name: lookup"));
         assert!(digest.contains("status: error"));
         assert!(digest.contains(&format!("original_byte_count: {original_bytes}")));
         for line in &lines[..3] {
             assert!(digest.contains(line));
         }
-        for line in &lines[lines.len() - 3..] {
-            assert!(digest.contains(line));
+ for line in &lines[lines.len() - 3..] {
+ assert!(digest.contains(line));
+ }
+ }
+
+    #[tokio::test]
+    async fn digests_large_text_tool_result_only_above_configured_threshold() {
+        let output = (0..8)
+            .map(|line| format!("line {line}: {}", "output ".repeat(100)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut messages = vec![json!({
+            "role": "tool",
+            "tool_call_id": "call-1",
+            "name": "lookup",
+            "content": output
+        })];
+        for turn in 0..8 {
+            messages.push(json!({"role": "user", "content": format!("later {turn}")}));
         }
-        assert!(digest.contains("https://example.test/protected/path"));
+        let original = payload(json!({"model": "gpt-4o", "messages": messages.clone()}));
+        let mut below_threshold_payload = original.clone();
+        let mut above_threshold_payload = original.clone();
+        let mut context = context();
+        context.protection_rules = ProtectionRuleSet::from_config(&[]);
+
+        context.limits.aggressive_tool_result_digest_tokens = 100_000;
+        AggressiveEngine::new()
+            .compress(&mut below_threshold_payload, &context)
+            .await;
+        assert_eq!(
+            below_threshold_payload.messages[0].content,
+            original.messages[0].content
+        );
+
+        context.limits.aggressive_tool_result_digest_tokens = 1;
+        let result = AggressiveEngine::new()
+            .compress(&mut above_threshold_payload, &context)
+            .await;
+        assert!(above_threshold_payload.messages[0]
+            .content
+            .as_text()
+            .is_some_and(|text| text.starts_with("[tool result digest]")));
+        assert!(result.strategies_applied.contains(&"tool_result_digest"));
     }
 
     #[tokio::test]
+    async fn passes_through_large_text_tool_result_when_structured_output_is_protected() {
+        let output = (0..8)
+            .map(|line| format!("line {line}: {}", "output ".repeat(100)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut messages = vec![
+            json!({
+                "role": "assistant",
+                "content": "Please actually call lookup.",
+                "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call-1",
+                "name": "lookup",
+                "content": output
+            }),
+        ];
+        for turn in 0..8 {
+            messages.push(json!({"role": "user", "content": format!("later {turn}")}));
+        }
+        let mut payload = payload(json!({"model": "gpt-4o", "messages": messages}));
+        let original_tool_output = payload.messages[1].content.clone();
+        let context = context();
+        assert!(context
+            .protection_rules
+            .contains(ProtectionRule::StructuredToolOutput));
+
+        let result = AggressiveEngine::new().compress(&mut payload, &context).await;
+
+ assert!(!result
+ .strategies_applied
+ .contains(&"tool_result_digest"));
+ assert_eq!(payload.messages[1].content, original_tool_output);
+ }
+
+ #[tokio::test]
+	async fn skips_digest_when_tool_result_text_contains_protected_regions() {
+	let output = format!(
+	"{}\nfetch result from https://example.test/protected/path completed\n{}",
+	(0..20)
+	.map(|line| format!("line {line}: {}", "output ".repeat(100)))
+	.collect::<Vec<_>>()
+	.join("\n"),
+	(0..20)
+	.map(|line| format!("trailer {line}: {}", "tail ".repeat(100)))
+	.collect::<Vec<_>>()
+	.join("\n")
+	);
+	let mut messages = vec![json!({
+	"role": "tool",
+	"tool_call_id": "call-1",
+	"name": "lookup",
+	"content": output.clone()
+	})];
+	for turn in 0..8 {
+	messages.push(json!({"role": "user", "content": format!("later {turn}")}));
+	}
+	let mut payload = payload(json!({"model": "gpt-4o", "messages": messages}));
+	let mut context = context();
+	context.protection_rules =
+	ProtectionRuleSet::from_config(&["urls".to_owned()]);
+
+	let result = AggressiveEngine::new().compress(&mut payload, &context).await;
+
+	assert!(!result
+	.strategies_applied
+	.contains(&"tool_result_digest"));
+	assert_eq!(payload.messages[0].content.as_text(), Some(output.as_str()));
+	}
+
+	   #[tokio::test]
     async fn linked_tool_messages_use_same_least_aggressive_treatment_bucket() {
         let mut messages = vec![
             json!({"role": "user", "content": "first"}),
@@ -745,7 +879,16 @@ mod tests {
         let second_original = payload.messages[second_position].content.clone();
         let before = count_payload_tokens(&payload, &base_context);
         let mut after_first_payload = payload.clone();
-        assert!(apply_treatment_unit(&mut after_first_payload, first_unit, &base_context).await);
+        let mut strategies = Vec::new();
+    assert!(
+        apply_treatment_unit(
+            &mut after_first_payload,
+            first_unit,
+            &base_context,
+            &mut strategies
+        )
+        .await
+    );
         after_first_payload.refresh_metadata();
         refresh_message_token_counts(&mut after_first_payload, &base_context);
         let after_first = count_payload_tokens(&after_first_payload, &base_context);

@@ -2784,6 +2784,7 @@ fn logs_query_filters_by_prompt_attribution() {
             request_id: "request sk-request-secret".to_owned(),
             level: CompressionLevel::Standard,
             engines_applied: vec!["engine Bearer engine-secret".to_owned()],
+            strategies_applied: Vec::new(),
             original_tokens: 100,
             compressed_tokens: 50,
             savings_percent: 50.0,

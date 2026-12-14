@@ -15506,6 +15506,7 @@ async fn responses_guard_complete_then_drop_does_not_double_emit() {
             request_id: "route-safe".to_owned(),
             level: CompressionLevel::Standard,
             engines_applied: vec!["standard".to_owned()],
+            strategies_applied: Vec::new(),
             original_tokens: 100,
             compressed_tokens: 75,
             savings_percent: 25.0,

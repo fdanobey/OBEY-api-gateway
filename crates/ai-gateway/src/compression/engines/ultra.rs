@@ -3,6 +3,7 @@
 use super::{
     CompressibleMessage, CompressiblePayload, CompressionContext, CompressionEngine, EngineResult,
 };
+use crate::compression::ProtectionRule;
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::Value;
@@ -18,8 +19,8 @@ const RECENCY_DECAY_RATE: f32 = 0.55;
 const CODE_BLOCK_BONUS: f32 = 0.18;
 const RECENT_FILE_PATH_BONUS: f32 = 0.22;
 const RECENT_PATH_MAX_AGE: usize = 2;
-const CODE_BLOCK_LINE_THRESHOLD: usize = 50;
-const CODE_EDGE_LINES: usize = 10;
+/// Retained edge lines (first and last) kept when a code block is thinned.
+pub const CODE_EDGE_LINES: usize = 10;
 const OMITTED_MARKER_PREFIX: &str = "[... ";
 const OMITTED_MARKER_SUFFIX: &str = " lines omitted ...]";
 
@@ -73,7 +74,10 @@ impl CompressionEngine for UltraEngine {
 
         payload.refresh_metadata();
         prune_by_relevance(payload, self.threshold());
-        thin_large_code_blocks(payload);
+        let mut strategies_applied = Vec::new();
+        if thin_large_code_blocks(payload, context) {
+            strategies_applied.push("code_block_thinning");
+        }
         payload.refresh_metadata();
         refresh_message_token_counts(payload, context);
 
@@ -89,6 +93,7 @@ impl CompressionEngine for UltraEngine {
         if tokens_after > tokens_before {
             *payload = original.clone();
             tokens_after = tokens_before;
+            strategies_applied.clear();
         }
 
         EngineResult {
@@ -97,6 +102,7 @@ impl CompressionEngine for UltraEngine {
             tokens_after,
             duration_ms: elapsed_millis(started),
             applied: *payload != original,
+            strategies_applied,
         }
     }
 }
@@ -364,18 +370,35 @@ fn is_tool_result(message: &CompressibleMessage) -> bool {
         || !message.relationships.tool_result_for_ids.is_empty()
 }
 
-fn thin_large_code_blocks(payload: &mut CompressiblePayload) {
-    for message in &mut payload.messages {
-        if message.cache_protected {
-            continue;
-        }
-        message
-            .content
-            .transform_text_leaves(thin_large_code_blocks_in_text);
+/// Thins fenced code blocks whose content exceeds the configured threshold.
+///
+/// Skipped entirely when `code_blocks` is protected (the default), so large
+/// blocks pass through byte-for-byte. Returns `true` only when at least one
+/// block was actually thinned.
+fn thin_large_code_blocks(payload: &mut CompressiblePayload, context: &CompressionContext) -> bool {
+    if context
+        .protection_rules
+        .contains(ProtectionRule::CodeBlocks)
+    {
+        return false;
     }
+
+		let threshold = context.limits.ultra_code_block_line_threshold;
+		let mut thinned = false;
+		for message in &mut payload.messages {
+			if message.cache_protected {
+				continue;
+			}
+			let before = message.content.clone();
+			message
+				.content
+				.transform_text_leaves(|text| thin_large_code_blocks_in_text(text, threshold));
+			thinned |= message.content != before;
+		}
+		thinned
 }
 
-fn thin_large_code_blocks_in_text(text: &str) -> String {
+fn thin_large_code_blocks_in_text(text: &str, threshold: usize) -> String {
     let lines = lines_preserving_endings(text);
     let mut output = String::with_capacity(text.len());
     let mut position = 0;
@@ -398,7 +421,7 @@ fn thin_large_code_blocks_in_text(text: &str) -> String {
         let content_start = position + 1;
         let content_lines = close.saturating_sub(content_start);
 
-        if content_lines <= CODE_BLOCK_LINE_THRESHOLD {
+        if content_lines <= threshold {
             for line in &lines[position..=close] {
                 output.push_str(line);
             }
@@ -406,18 +429,31 @@ fn thin_large_code_blocks_in_text(text: &str) -> String {
             continue;
         }
 
-        let first_end = content_start + CODE_EDGE_LINES;
-        let last_start = close - CODE_EDGE_LINES;
-        let signature_positions = signature_line_positions(&lines, first_end, last_start);
-        let retained = CODE_EDGE_LINES * 2 + signature_positions.len();
-        let omitted = content_lines.saturating_sub(retained);
-        if omitted == 0 {
-            for line in &lines[position..=close] {
-                output.push_str(line);
-            }
-            position = close + 1;
-            continue;
-        }
+		let first_end = content_start + CODE_EDGE_LINES;
+		let last_start = close - CODE_EDGE_LINES;
+		let signature_positions = signature_line_positions(&lines, first_end, last_start);
+		let retained = CODE_EDGE_LINES * 2 + signature_positions.len();
+		let omitted = content_lines.saturating_sub(retained);
+		if omitted == 0 {
+			for line in &lines[position..=close] {
+				output.push_str(line);
+			}
+			position = close + 1;
+			continue;
+		}
+
+		let mut omitted_bytes = 0usize;
+		for line in &lines[first_end..last_start] {
+			omitted_bytes += line.len();
+		}
+		for signature_position in &signature_positions {
+			omitted_bytes = omitted_bytes.saturating_sub(lines[*signature_position].len());
+		}
+		tracing::debug!(
+			omitted_lines = omitted,
+			omitted_bytes,
+			"Thinned large code block interior"
+		);
 
         output.push_str(lines[position]);
         for line in &lines[content_start..first_end] {
@@ -706,8 +742,13 @@ fn push_unique(values: &mut Vec<usize>, value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compression::ProtectionRuleSet;
     use crate::models::openai::OpenAIRequest;
     use serde_json::{json, Value};
+
+    /// Default `ultra` code-block line threshold (`code_blocks` unprotected).
+    const CODE_THRESHOLD: usize =
+        crate::compression::config::DEFAULT_ULTRA_CODE_BLOCK_LINE_THRESHOLD;
 
     fn payload(value: Value) -> CompressiblePayload {
         let request: OpenAIRequest = serde_json::from_value(value).unwrap();
@@ -716,6 +757,21 @@ mod tests {
 
     fn context() -> CompressionContext {
         CompressionContext::new("gpt-4o", "test")
+    }
+
+    /// Context with every rule active except `code_blocks`.
+    fn context_without_code_block_protection() -> CompressionContext {
+        let mut context = context();
+        context.protection_rules = ProtectionRuleSet::from_config(&[
+            "urls".to_owned(),
+            "file_paths".to_owned(),
+            "json_structures".to_owned(),
+            "identifiers".to_owned(),
+            "math_expressions".to_owned(),
+            "tool_definitions".to_owned(),
+            "structured_tool_output".to_owned(),
+        ]);
+        context
     }
 
     fn message(role: &str, age: usize, content: &str) -> CompressibleMessage {
@@ -880,49 +936,124 @@ mod tests {
         assert!(payload.messages[1].has_cache_marker());
     }
 
-    #[test]
-    fn thins_only_large_code_blocks_with_exact_edges_signatures_and_marker() {
-        let mut content = (0..60)
-            .map(|line| format!("line {line}: value\n"))
-            .collect::<Vec<_>>();
-        content[25] = "pub async fn retained_signature(value: usize) -> usize {\n".to_owned();
-        let code = format!("before\n```rust\n{}```\nafter", content.concat());
+#[test]
+fn thins_only_large_code_blocks_with_exact_edges_signatures_and_marker() {
+    let mut content = (0..60)
+        .map(|line| format!("line {line}: value\n"))
+        .collect::<Vec<_>>();
+    content[25] = "pub async fn retained_signature(value: usize) -> usize {\n".to_owned();
+    let code = format!("before\n```rust\n{}```\nafter", content.concat());
 
-        let thinned = thin_large_code_blocks_in_text(&code);
+    let thinned = thin_large_code_blocks_in_text(&code, CODE_THRESHOLD);
 
-        assert!(thinned.starts_with("before\n```rust\n"));
-        assert!(thinned.ends_with("```\nafter"));
-        for line in &content[..10] {
-            assert!(thinned.contains(line));
-        }
-        for line in &content[50..] {
-            assert!(thinned.contains(line));
-        }
-        assert!(thinned.contains(&content[25]));
-        assert!(thinned.contains("[... 39 lines omitted ...]"));
-        assert!(!thinned.contains(&content[24]));
+    assert!(thinned.starts_with("before\n```rust\n"));
+    assert!(thinned.ends_with("```\nafter"));
+    for line in &content[..10] {
+        assert!(thinned.contains(line));
     }
-
-    #[test]
-    fn leaves_small_blocks_and_non_code_regions_byte_exact() {
-        let content = (0..50)
-            .map(|line| format!("small {line}\n"))
-            .collect::<String>();
-        let text = format!("outside  bytes\n~~~rust\n{content}~~~\ntail  bytes");
-        assert_eq!(thin_large_code_blocks_in_text(&text), text);
+    for line in &content[50..] {
+        assert!(thinned.contains(line));
     }
+    assert!(thinned.contains(&content[25]));
+    assert!(thinned.contains("[... 39 lines omitted ...]"));
+    assert!(!thinned.contains(&content[24]));
+}
 
-    #[test]
-    fn code_thinning_supports_crlf_and_tilde_fences() {
-        let content = (0..51)
-            .map(|line| format!("line {line}\r\n"))
-            .collect::<String>();
-        let text = format!("~~~ts\r\n{content}~~~\r\n");
-        let thinned = thin_large_code_blocks_in_text(&text);
-        assert!(thinned.contains("[... 31 lines omitted ...]\r\n"));
-        assert!(thinned.starts_with("~~~ts\r\nline 0\r\n"));
-        assert!(thinned.ends_with("line 50\r\n~~~\r\n"));
-    }
+#[tokio::test]
+async fn code_block_thinning_runs_only_when_code_blocks_are_unprotected() {
+    let mut content = (0..60)
+        .map(|line| format!("line {line}: value\n"))
+        .collect::<Vec<_>>();
+    content[25] = "pub async fn retained_signature(value: usize) -> usize {\n".to_owned();
+    let code = format!("before\n```rust\n{}```\nafter", content.concat());
+    let make_payload = || {
+        payload(json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "policy", "name": "system"},
+                {"role": "user", "content": code, "name": "latest"}
+            ]
+        }))
+    };
+
+    let mut protected_payload = make_payload();
+    let protected = UltraEngine::with_relevance_threshold(1.0)
+        .compress(&mut protected_payload, &context())
+        .await;
+
+    assert_eq!(
+        protected_payload.messages[1].content.as_value(),
+        &Value::String(code.clone())
+    );
+    assert!(!protected.applied);
+    assert!(protected.strategies_applied.is_empty());
+
+    let mut unprotected_payload = make_payload();
+    let unprotected = UltraEngine::with_relevance_threshold(1.0)
+        .compress(
+            &mut unprotected_payload,
+            &context_without_code_block_protection(),
+        )
+        .await;
+
+    let thinned = unprotected_payload.messages[1]
+        .content
+        .as_value()
+        .as_str()
+        .unwrap();
+    assert!(thinned.contains("[... 39 lines omitted ...]"));
+    assert!(unprotected.applied);
+    assert_eq!(unprotected.strategies_applied, ["code_block_thinning"]);
+    assert!(unprotected.tokens_after <= unprotected.tokens_before);
+}
+
+#[tokio::test]
+async fn code_block_thinning_uses_the_configured_threshold() {
+    let code = format!(
+        "```rust\n{}```",
+        (0..30)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>()
+    );
+    let mut payload = payload(json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": code, "name": "latest"}]
+    }));
+
+    let mut context = context_without_code_block_protection();
+    context.limits.ultra_code_block_line_threshold = 10;
+    UltraEngine::with_relevance_threshold(1.0)
+        .compress(&mut payload, &context)
+        .await;
+
+    assert!(payload.messages[0]
+        .content
+        .as_value()
+        .as_str()
+        .unwrap()
+        .contains("lines omitted"));
+}
+
+#[test]
+fn leaves_small_blocks_and_non_code_regions_byte_exact() {
+    let content = (0..50)
+        .map(|line| format!("small {line}\n"))
+        .collect::<String>();
+    let text = format!("outside bytes\n~~~rust\n{content}~~~\ntail bytes");
+    assert_eq!(thin_large_code_blocks_in_text(&text, CODE_THRESHOLD), text);
+}
+
+#[test]
+fn code_thinning_supports_crlf_and_tilde_fences() {
+    let content = (0..51)
+        .map(|line| format!("line {line}\r\n"))
+        .collect::<String>();
+    let text = format!("~~~ts\r\n{content}~~~\r\n");
+    let thinned = thin_large_code_blocks_in_text(&text, CODE_THRESHOLD);
+    assert!(thinned.contains("[... 31 lines omitted ...]\r\n"));
+    assert!(thinned.starts_with("~~~ts\r\nline 0\r\n"));
+    assert!(thinned.ends_with("line 50\r\n~~~\r\n"));
+}
 
     #[test]
     fn binary_search_finds_minimum_fitting_cut_and_maximizes_recent_context() {
@@ -1012,16 +1143,17 @@ mod tests {
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": code}]
         }));
-        let original = payload.clone();
+    let original = payload.clone();
 
-        let result = UltraEngine::with_relevance_threshold(0.0)
-            .compress(&mut payload, &context())
-            .await;
+    let result = UltraEngine::with_relevance_threshold(0.0)
+        .compress(&mut payload, &context_without_code_block_protection())
+        .await;
 
-        assert_eq!(payload, original);
-        assert!(!result.applied);
-        assert_eq!(result.tokens_after, result.tokens_before);
-    }
+    assert_eq!(payload, original);
+    assert!(!result.applied);
+    assert_eq!(result.tokens_after, result.tokens_before);
+    assert!(result.strategies_applied.is_empty());
+}
 
     #[tokio::test]
     async fn reports_accurate_counts_and_never_increases_tokens() {

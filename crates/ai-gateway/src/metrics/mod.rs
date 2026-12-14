@@ -176,8 +176,11 @@ pub struct Metrics {
     compression_tokens_saved: Arc<DashMap<CompressionMetricKey, AtomicU64>>,
     /// Compression ratio histogram, keyed by bounded (level, provider).
     compression_ratio: Arc<DashMap<CompressionMetricKey, CompressionHistogram>>,
-    /// Compression duration histogram, keyed by bounded (level, provider).
-    compression_duration_seconds: Arc<DashMap<CompressionMetricKey, CompressionHistogram>>,
+/// Compression duration histogram, keyed by bounded (level, provider).
+compression_duration_seconds: Arc<DashMap<CompressionMetricKey, CompressionHistogram>>,
+/// Compression time-budget timeouts, keyed by bounded outcome label
+/// (`partial` = some savings survived, `none` = nothing saved).
+compression_timeouts_total: Arc<DashMap<String, AtomicU64>>,
     /// Tool compression requests total, keyed by (model_group, level).
     tool_compression_requests_total: Arc<DashMap<ToolCompressionMetricKey, AtomicU64>>,
     /// Tool compression tokens saved total, keyed by (model_group, level).
@@ -1137,6 +1140,7 @@ impl Metrics {
             compression_tokens_saved: Arc::new(DashMap::new()),
             compression_ratio: Arc::new(DashMap::new()),
             compression_duration_seconds: Arc::new(DashMap::new()),
+ compression_timeouts_total: Arc::new(DashMap::new()),
             tool_compression_requests_total: Arc::new(DashMap::new()),
             tool_compression_tokens_saved_total: Arc::new(DashMap::new()),
             tool_compression_ratio: Arc::new(DashMap::new()),
@@ -2370,13 +2374,27 @@ Total unicode_stego provider detections by category and phase\n",
             .entry(key.clone())
             .or_insert_with(|| CompressionHistogram::new(COMPRESSION_RATIO_BUCKETS.len()))
             .observe(ratio, &COMPRESSION_RATIO_BUCKETS);
-        self.compression_duration_seconds
-            .entry(key)
-            .or_insert_with(|| {
-                CompressionHistogram::new(COMPRESSION_DURATION_BUCKETS_SECONDS.len())
-            })
-            .observe(duration_seconds, &COMPRESSION_DURATION_BUCKETS_SECONDS);
-    }
+ self.compression_duration_seconds
+ .entry(key)
+ .or_insert_with(|| {
+ CompressionHistogram::new(COMPRESSION_DURATION_BUCKETS_SECONDS.len())
+ })
+ .observe(duration_seconds, &COMPRESSION_DURATION_BUCKETS_SECONDS);
+ if stats.timed_out {
+ let outcome = if !stats.engines_applied.is_empty()
+ || stats.compressed_tokens < stats.original_tokens
+ {
+ "partial"
+ } else {
+ "none"
+ };
+ let counter = self
+ .compression_timeouts_total
+ .entry(outcome.to_owned())
+ .or_insert_with(|| AtomicU64::new(0));
+ saturating_atomic_add(counter.value(), 1);
+ }
+}
 
     /// Record tool compression pipeline metrics for one request.
     #[allow(dead_code)]
@@ -2886,14 +2904,31 @@ pub fn record_output_cap_applied(&self, trace_id: &str) {
             &self.compression_ratio,
             &COMPRESSION_RATIO_BUCKETS,
         );
-        self.write_compression_histogram(
-            out,
-            "obey_compression_duration_seconds",
-            "Compression operation duration in seconds",
-            &self.compression_duration_seconds,
-            &COMPRESSION_DURATION_BUCKETS_SECONDS,
-        );
-    }
+ self.write_compression_histogram(
+ out,
+ "obey_compression_duration_seconds",
+ "Compression operation duration in seconds",
+ &self.compression_duration_seconds,
+ &COMPRESSION_DURATION_BUCKETS_SECONDS,
+ );
+ if !self.compression_timeouts_total.is_empty() {
+ let mut rows: Vec<(String, u64)> = self
+ .compression_timeouts_total
+ .iter()
+ .map(|entry| (entry.key().clone(), entry.value().load(Ordering::Relaxed)))
+ .collect();
+ rows.sort_by(|left, right| left.0.cmp(&right.0));
+ out.push_str("# HELP obey_compression_timeouts_total Compression runs that hit the time budget, by outcome (partial = some savings kept, none = no savings)\n");
+ out.push_str("# TYPE obey_compression_timeouts_total counter\n");
+ for (outcome, value) in rows {
+ out.push_str(&format!(
+ "obey_compression_timeouts_total{{outcome=\"{}\"}} {}\n",
+ escape_prometheus_label(&outcome),
+ value
+ ));
+ }
+ }
+}
 
     fn write_compression_histogram(
         &self,
@@ -4089,6 +4124,7 @@ mod tests {
             request_id: "metrics-test".to_owned(),
             level,
             engines_applied: Vec::new(),
+            strategies_applied: Vec::new(),
             original_tokens,
             compressed_tokens,
             savings_percent: if original_tokens == 0 {
@@ -4210,13 +4246,43 @@ mod tests {
         assert_eq!(escape_prometheus_label("a\\\"\n\r"), "a\\\\\\\"\\n\\r");
     }
 
-    #[test]
-    fn compression_prometheus_is_empty_before_recording() {
-        let metrics = Metrics::new();
-        let mut out = String::new();
-        metrics.write_compression_prometheus(&mut out);
-        assert!(out.is_empty());
-    }
+#[test]
+fn compression_prometheus_is_empty_before_recording() {
+ let metrics = Metrics::new();
+ let mut out = String::new();
+ metrics.write_compression_prometheus(&mut out);
+ assert!(out.is_empty());
+}
+
+#[test]
+fn compression_timeouts_counter_separates_partial_from_none() {
+ let metrics = Metrics::new();
+
+ let mut partial = compression_stats(CompressionLevel::Ultra, "openai", 100, 60, 2_000);
+ partial.timed_out = true;
+ metrics.record_compression(&partial);
+
+ let mut none = compression_stats(CompressionLevel::Ultra, "openai", 100, 100, 2_000);
+ none.timed_out = true;
+ metrics.record_compression(&none);
+
+ // A run that finished within budget must not touch the timeout counter.
+ metrics.record_compression(&compression_stats(
+ CompressionLevel::Ultra,
+ "openai",
+ 100,
+ 90,
+ 10,
+ ));
+
+ let mut out = String::new();
+ metrics.write_compression_prometheus(&mut out);
+
+ assert!(out.contains("# TYPE obey_compression_timeouts_total counter"));
+ assert!(out.contains("obey_compression_timeouts_total{outcome=\"partial\"} 1"));
+ assert!(out.contains("obey_compression_timeouts_total{outcome=\"none\"} 1"));
+ assert!(!out.contains("obey_compression_timeouts_total{outcome=\"partial\"} 2"));
+}
 
     // Property 33: Cost Calculation
     // **Validates: Requirements 30.1, 30.2**

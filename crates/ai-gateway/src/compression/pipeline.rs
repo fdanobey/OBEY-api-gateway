@@ -19,9 +19,10 @@ use super::{
         standard::StandardEngine,
         tool_def::{ToolDefinitionCompressionReport, ToolDefinitionEngine},
         ultra::UltraEngine,
-        CompressiblePayload, CompressionContext, CompressionEngine, CompressionLevel, EngineResult,
+        CompressiblePayload, CompressionContext, CompressionEngine, CompressionLevel, EngineLimits,
+        EngineResult,
     },
-    protection::ProtectionScanner,
+    protection::{ProtectionRuleSet, ProtectionScanner},
     token_counter::TokenCounter,
 };
 
@@ -161,6 +162,8 @@ pub struct CompressionPipelineResult {
     pub original_tokens: u32,
     pub final_tokens: u32,
     pub engines_applied: Vec<String>,
+    /// Lossy strategy names aggregated from every applied engine result.
+    pub strategies_applied: Vec<&'static str>,
     pub duration_ms: u64,
     pub timed_out: bool,
     pub error: bool,
@@ -194,6 +197,7 @@ impl CompressionPipelineResult {
             original_tokens,
             final_tokens: original_tokens,
             engines_applied: Vec::new(),
+            strategies_applied: Vec::new(),
             duration_ms: elapsed_millis(started),
             timed_out: false,
             error: !errors.is_empty(),
@@ -239,6 +243,8 @@ pub struct CompressionPipeline {
     engines: HashMap<String, RegisteredEngine>,
     token_counter: Arc<TokenCounter>,
     protection_scanner: Arc<ProtectionScanner>,
+    protection_rules: ProtectionRuleSet,
+    engine_limits: EngineLimits,
     config: SharedCompressionConfig,
 }
 
@@ -269,12 +275,29 @@ impl CompressionPipeline {
     }
 
     /// Builds a pipeline with injected engines for deterministic orchestration tests.
+    ///
+    /// Protection rules and engine limits are derived from the supplied config
+    /// snapshot when the lock is not currently held, so injected-engine
+    /// pipelines honor configured rules.
     pub fn with_engines(
         config: SharedCompressionConfig,
         token_counter: Arc<TokenCounter>,
         protection_scanner: Arc<ProtectionScanner>,
         engines: HashMap<String, Arc<dyn CompressionEngine>>,
     ) -> Self {
+        let (protection_rules, engine_limits) = config
+            .try_read()
+            .map(|snapshot| {
+                (
+                    ProtectionRuleSet::from_config(&snapshot.protection_rules),
+                    EngineLimits {
+                        ultra_code_block_line_threshold: snapshot.ultra_code_block_line_threshold,
+                        aggressive_tool_result_digest_tokens: snapshot
+                            .aggressive_tool_result_digest_tokens,
+                    },
+                )
+            })
+            .unwrap_or_else(|_| (ProtectionRuleSet::all(), EngineLimits::default()));
         Self {
             engines: engines
                 .into_iter()
@@ -282,13 +305,26 @@ impl CompressionPipeline {
                 .collect(),
             token_counter,
             protection_scanner,
+            protection_rules,
+            engine_limits,
             config,
         }
     }
 
-    fn from_shared_config(config: SharedCompressionConfig, snapshot: &CompressionConfig) -> Self {
-        let token_counter = Arc::new(TokenCounter::new());
-        let protection_scanner = Arc::new(ProtectionScanner::default());
+fn from_shared_config(config: SharedCompressionConfig, snapshot: &CompressionConfig) -> Self {
+    let token_counter = Arc::new(TokenCounter::new());
+    let protection_rules = ProtectionRuleSet::from_config(&snapshot.protection_rules);
+    if snapshot.protection_rules.is_empty() {
+        tracing::warn!(
+            "compression.protection_rules is empty: no content will be preserved verbatim; \
+            code, URLs, paths, JSON, and structured tool output can all be altered by \
+            compression engines"
+        );
+    }
+        let protection_scanner = Arc::new(
+        ProtectionScanner::with_rules(&protection_rules)
+            .expect("built-in protection regexes must compile"),
+        );
         let perplexity_config = PerplexityEngineConfig::try_from(&snapshot.perplexity)
             .unwrap_or_else(|_| PerplexityEngineConfig::default());
         let tool_definitions = Arc::new(ToolDefinitionEngine::default());
@@ -323,6 +359,11 @@ impl CompressionPipeline {
             engines,
             token_counter,
             protection_scanner,
+            protection_rules,
+            engine_limits: EngineLimits {
+                ultra_code_block_line_threshold: snapshot.ultra_code_block_line_threshold,
+                aggressive_tool_result_digest_tokens: snapshot.aggressive_tool_result_digest_tokens,
+            },
             config,
         }
     }
@@ -493,6 +534,8 @@ impl CompressionPipeline {
 
         context.token_counter = Arc::clone(&self.token_counter);
         context.protection_scanner = Arc::clone(&self.protection_scanner);
+        context.protection_rules = self.protection_rules.clone();
+        context.limits = self.engine_limits;
         context.language.clone_from(&config.language);
 
         let budget_level = if effective.level == CompressionLevel::None {
@@ -508,12 +551,26 @@ impl CompressionPipeline {
         let mut current_tokens = original_tokens;
         let mut engine_results = Vec::new();
         let mut engines_applied = Vec::new();
+        let mut strategies_applied = Vec::new();
         let mut errors = Vec::new();
         let mut tool_definitions_tokens_saved = 0u32;
         let mut tool_definitions_compressed = false;
         let mut tool_definitions_cache_hit = false;
+        let mut timed_out = false;
 
         for engine_name in engine_names {
+            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                timed_out = true;
+                warn_time_budget_exceeded(
+                &metadata,
+                "pending",
+                budget_ms,
+                &engines_applied,
+                original_tokens,
+                current_tokens,
+                );
+            break;
+            }
             let Some(engine) = self.engines.get(&engine_name).cloned() else {
                 errors.push(CompressionPipelineError::InvalidCustomPipeline {
                     name: metadata
@@ -550,20 +607,23 @@ impl CompressionPipeline {
                         task.handle.abort();
                         let _ = task.handle.await;
                     }
-                        tracing::warn!(
-                            request_id = %metadata.request_id,
-                            engine = %task_engine_name,
-                            budget_ms = budget_ms.unwrap_or_default(),
-                            "Compression time budget exceeded; forwarding original payload"
+                        warn_time_budget_exceeded(
+                        &metadata,
+                        &task_engine_name,
+                        budget_ms,
+                        &engines_applied,
+                        original_tokens,
+                        current_tokens,
                         );
                         return CompressionPipelineResult {
-                            payload: original,
+                            payload: current,
                             request_id: metadata.request_id,
                             level: effective.level,
                             engine_results,
                             original_tokens,
-                            final_tokens: original_tokens,
+                            final_tokens: current_tokens,
                             engines_applied,
+                            strategies_applied,
                             duration_ms: elapsed_millis(started),
                             timed_out: true,
                             error: false,
@@ -583,7 +643,7 @@ impl CompressionPipeline {
             task.handle.await
         };
 
-            let (candidate, _reported, tool_report) = match task_result {
+            let (candidate, reported, tool_report) = match task_result {
                 Ok(completed) => completed,
                 Err(join_error) => {
                     let error = join_error_to_pipeline_error(&engine_name, &join_error);
@@ -606,13 +666,17 @@ impl CompressionPipeline {
             } else {
                 before_tokens
             };
-            let normalized = EngineResult {
-                engine_name: engine_name.clone(),
-                tokens_before: before_tokens,
-                tokens_after,
-                duration_ms: elapsed_millis(engine_started),
-                applied,
-            };
+        let mut normalized = EngineResult {
+            strategies_applied: reported.strategies_applied,
+            engine_name: engine_name.clone(),
+            tokens_before: before_tokens,
+            tokens_after,
+            duration_ms: elapsed_millis(engine_started),
+            applied,
+        };
+        if !applied {
+            normalized.strategies_applied.clear();
+        }
 
             if accepted {
                 current = candidate;
@@ -625,7 +689,8 @@ impl CompressionPipeline {
                 }
             }
             if applied {
-                engines_applied.push(engine_name);
+                engines_applied.push(engine_name.clone());
+                strategies_applied.extend(normalized.strategies_applied.iter().copied());
             }
             engine_results.push(normalized);
 
@@ -641,6 +706,7 @@ impl CompressionPipeline {
             current = original;
             current_tokens = original_tokens;
             engines_applied.clear();
+            strategies_applied.clear();
             tool_definitions_tokens_saved = 0;
             tool_definitions_compressed = false;
             tool_definitions_cache_hit = false;
@@ -665,6 +731,7 @@ impl CompressionPipeline {
             auto_triggered = auto_trigger_decision
                 .is_some_and(|decision| decision.auto_triggered),
             cache_downgrade_applied = cache_downgrade.is_some(),
+            timed_out,
             "Compression pipeline completed"
         );
 
@@ -676,8 +743,9 @@ impl CompressionPipeline {
             original_tokens,
             final_tokens: current_tokens,
             engines_applied,
+            strategies_applied,
             duration_ms: elapsed_millis(started),
-            timed_out: false,
+            timed_out,
             error: !errors.is_empty(),
             errors,
             auto_triggered: auto_trigger_decision.is_some_and(|decision| decision.auto_triggered),
@@ -907,6 +975,36 @@ fn elapsed_millis(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
+/// Warns that the time budget expired, distinguishing a partial result
+/// (at least one engine's savings survive) from no savings at all.
+fn warn_time_budget_exceeded(
+    metadata: &CompressionRequestMetadata,
+    engine: &str,
+    budget_ms: Option<u64>,
+    engines_applied: &[String],
+    original_tokens: u32,
+    current_tokens: u32,
+) {
+    if engines_applied.is_empty() || current_tokens >= original_tokens {
+        tracing::warn!(
+            request_id = %metadata.request_id,
+            engine = %engine,
+            budget_ms = budget_ms.unwrap_or_default(),
+            "Compression time budget exceeded without token savings; forwarding the current payload"
+        );
+    } else {
+        tracing::warn!(
+            request_id = %metadata.request_id,
+            engine = %engine,
+            budget_ms = budget_ms.unwrap_or_default(),
+            original_tokens,
+            partial_tokens = current_tokens,
+            engines_applied = ?engines_applied,
+            "Compression time budget exceeded; forwarding partial savings"
+        );
+    }
+}
+
 fn join_error_to_pipeline_error(engine: &str, error: &JoinError) -> CompressionPipelineError {
     if error.is_panic() {
         CompressionPipelineError::EnginePanicked {
@@ -996,6 +1094,7 @@ enum TestAction {
                 tokens_after: after,
                 duration_ms: 0,
                 applied: before != after,
+                strategies_applied: Vec::new(),
             }
         }
     }
@@ -1422,9 +1521,98 @@ enum TestAction {
             )
             .await;
 
- assert!(result.timed_out);
- assert_eq!(result.payload, original);
- assert_eq!(result.final_tokens, result.original_tokens);
+        assert!(result.timed_out);
+        assert_eq!(result.payload, original);
+        assert_eq!(result.final_tokens, result.original_tokens);
+}
+
+/// A deadline that expires after one engine completed keeps that engine's
+/// accepted output instead of discarding the savings.
+///
+/// `start_paused` makes the deadline deterministic: the deliberately slow
+/// `standard` engine sleeps on virtual time, so Tokio auto-advances the clock
+/// past the 10 ms budget exactly when the pipeline goes idle waiting on it.
+#[tokio::test(start_paused = true)]
+async fn timeout_after_first_engine_returns_partial_savings() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut config = CompressionConfig::default();
+    config.time_budget_ms = TimeBudgetConfig {
+        lite: 10,
+        standard: 10,
+        ..TimeBudgetConfig::default()
+    };
+        let pipeline = injected_pipeline(
+            config,
+            vec![
+                (
+                    "lite",
+                        Arc::new(TestEngine::new(
+                            "lite",
+                            TestAction::Replace("tiny".to_owned()),
+                            Arc::clone(&calls),
+                            )),
+                ),
+                (
+                    "standard",
+                        Arc::new(TestEngine::new(
+                            "standard",
+                            TestAction::Sleep(std::time::Duration::from_millis(100)),
+                            Arc::clone(&calls),
+                            )),
+                ),
+            ],
+        );
+        let result = pipeline
+            .compress(
+                payload(),
+                context(None),
+                effective(CompressionLevel::Standard),
+                CompressionRequestMetadata::default(),
+            )
+            .await;
+
+        assert!(result.timed_out);
+        assert_eq!(*calls.lock().unwrap(), ["lite", "standard"]);
+        assert_eq!(result.engines_applied, ["lite"]);
+        assert_eq!(result.final_tokens, result.engine_results[0].tokens_after);
+        assert!(result.final_tokens < result.original_tokens);
+}
+
+/// A deadline that expires before any engine completes still forwards the
+/// original payload.
+#[tokio::test]
+async fn timeout_before_any_engine_completes_forwards_original() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut config = CompressionConfig::default();
+        config.time_budget_ms = TimeBudgetConfig {
+        lite: 10,
+        ..TimeBudgetConfig::default()
+        };
+        let pipeline = injected_pipeline(
+            config,
+            vec![(
+                "lite",
+                    Arc::new(TestEngine::new(
+                        "lite",
+                        TestAction::Sleep(std::time::Duration::from_millis(100)),
+                        calls,
+                        )),
+            )],
+        );
+        let original = payload();
+        let result = pipeline
+            .compress(
+                original.clone(),
+                context(None),
+                effective(CompressionLevel::Lite),
+                CompressionRequestMetadata::default(),
+            )
+            .await;
+
+        assert!(result.timed_out);
+        assert_eq!(result.payload, original);
+        assert_eq!(result.final_tokens, result.original_tokens);
+        assert!(result.engines_applied.is_empty());
 }
 
 /// Above the offload threshold the engine runs inside `spawn_blocking`,
@@ -1433,41 +1621,42 @@ enum TestAction {
 /// immediately instead of awaiting the uncancellable work.
 #[tokio::test]
 async fn offloaded_engine_timeout_detaches_blocking_task_and_forwards_original() {
- let calls = Arc::new(Mutex::new(Vec::new()));
- let mut config = CompressionConfig::default();
- config.time_budget_ms = TimeBudgetConfig {
- lite: 10,
- ..TimeBudgetConfig::default()
- }; let pipeline = injected_pipeline(
- config,
- vec![(
- "lite",
- Arc::new(TestEngine::new(
- "lite",
- TestAction::Block(std::time::Duration::from_millis(1_500)),
- calls,
- )),
- )],
- );
- let original = threshold_payload(CPU_OFFLOAD_MIN_BYTES + 1);
- assert!(estimated_payload_bytes(&original) >= CPU_OFFLOAD_MIN_BYTES);
- let started = Instant::now();
- let result = pipeline
- .compress(
- original.clone(),
- context(None),
- effective(CompressionLevel::Lite),
- CompressionRequestMetadata::default(),
- )
- .await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut config = CompressionConfig::default();
+        config.time_budget_ms = TimeBudgetConfig {
+        lite: 10,
+        ..TimeBudgetConfig::default()
+        };
+        let pipeline = injected_pipeline(
+            config,
+            vec![(
+                "lite",
+                    Arc::new(TestEngine::new(
+                        "lite",
+                        TestAction::Block(std::time::Duration::from_millis(1_500)),
+                        calls,
+                        )),
+            )],
+        );
+        let original = threshold_payload(CPU_OFFLOAD_MIN_BYTES + 1);
+        assert!(estimated_payload_bytes(&original) >= CPU_OFFLOAD_MIN_BYTES);
+        let started = Instant::now();
+        let result = pipeline
+            .compress(
+                original.clone(),
+                context(None),
+                effective(CompressionLevel::Lite),
+                CompressionRequestMetadata::default(),
+            )
+            .await;
 
- assert!(result.timed_out);
- assert_eq!(payload_wire_bytes(&result.payload), payload_wire_bytes(&original));
- assert_eq!(result.final_tokens, result.original_tokens);
- // The deadline is honored: the uncancellable blocking engine work is
- // detached, not awaited, so the call returns near the 10 ms budget
- // rather than after the engine finishes.
- assert!(started.elapsed() < std::time::Duration::from_millis(1_000));
+        assert!(result.timed_out);
+        assert_eq!(payload_wire_bytes(&result.payload), payload_wire_bytes(&original));
+        assert_eq!(result.final_tokens, result.original_tokens);
+        // The deadline is honored: the uncancellable blocking engine work is
+        // detached, not awaited, so the call returns near the 10 ms budget
+        // rather than after the engine finishes.
+        assert!(started.elapsed() < std::time::Duration::from_millis(1_000));
 }
 
 #[tokio::test]

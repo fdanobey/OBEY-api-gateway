@@ -277,6 +277,7 @@ svg.vk-chart .vk-chart-xlabel{fill:var(--text-muted);font-size:10px}
 /* Token compression */
 .compression-note{padding:.75rem 1rem;margin-bottom:1rem;border:1px solid rgba(13,110,253,.25);border-radius:var(--radius);background:rgba(13,110,253,.05);font-size:.82rem;color:var(--text)}
 .compression-note strong{display:block;margin-bottom:.2rem}
+.compression-warning{padding:.6rem .9rem;margin-bottom:.75rem;border:1px solid #ffe69c;border-radius:var(--radius);background:#fff3cd;color:#664d03;font-size:.82rem}
 .onnx-asset-panel{margin-top:.8rem;padding:.85rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg)}
 .onnx-asset-grid{display:grid;grid-template-columns:1fr 1fr;gap:.5rem;margin-bottom:.65rem}
 .onnx-asset-state{display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.5rem .65rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);font-size:.78rem}
@@ -1900,16 +1901,21 @@ body.sec-banner-active{padding-top:3.2rem}
     <h2>Token Compression</h2>
     <div class="error" id="compression-validation-summary" role="alert"></div>
     <div class="compression-note"><strong>Compression is disabled by default.</strong> Enable it only after selecting and testing a suitable level. The Perplexity / ONNX section can install its approved model and runtime directly into the configured gateway path.</div>
-    <fieldset><legend>Global Behavior</legend>
-      <div class="form-check"><input type="checkbox" id="compression-enabled"><label for="compression-enabled">Enable token compression globally</label></div>
-      <div class="form-row">
+<fieldset><legend>Global Behavior</legend>
+<div class="form-check"><input type="checkbox" id="compression-enabled"><label for="compression-enabled">Enable token compression globally</label></div>
+<div class="hint" style="margin-bottom:.75rem">Levels run cumulative engine chains: lite = lite; standard = lite + standard; aggressive = lite + standard + aggressive; ultra = lite + standard + aggressive + ultra; rtk = rtk; stacked = rtk + standard. Eight engines exist in total (lite, standard, aggressive, ultra, rtk, perplexity, tool_def, language_pack); stacked is a level, not an engine.</div>
+<div class="form-row">
         <div class="form-group"><label for="compression-default-level">Default level</label><select id="compression-default-level"><option value="none">None</option><option value="lite">Lite</option><option value="standard">Standard</option><option value="aggressive">Aggressive</option><option value="ultra">Ultra</option><option value="rtk">RTK</option><option value="stacked">Stacked</option></select></div>
         <div class="form-group"><label for="compression-threshold">Automatic threshold (tokens)</label><input type="number" id="compression-threshold" min="0" value="0"><div class="hint">0 means compression is explicit for every enabled request; a positive value enables automatic compression at that token count.</div><div class="error" role="alert"></div></div>
       </div>
-      <div class="form-row">
-        <div class="form-group"><label for="compression-language">Language</label><input type="text" id="compression-language" value="en" autocomplete="off"><div class="error" role="alert"></div></div>
-        <div class="form-group"><label for="compression-language-packs-dir">Language packs directory</label><input type="text" id="compression-language-packs-dir" value="./language_packs" autocomplete="off"><div class="error" role="alert"></div></div>
-      </div>
+<div class="form-row">
+<div class="form-group"><label for="compression-language">Language</label><input type="text" id="compression-language" value="en" autocomplete="off"><div class="error" role="alert"></div></div>
+<div class="form-group"><label for="compression-language-packs-dir">Language packs directory</label><input type="text" id="compression-language-packs-dir" value="./language_packs" autocomplete="off"><div class="error" role="alert"></div></div>
+</div>
+<div class="form-row">
+<div class="form-group"><label for="compression-ultra-code-block-lines">Ultra code-block line threshold</label><input type="number" id="compression-ultra-code-block-lines" min="20" value="50"><div class="hint">Minimum content lines before the ultra engine thins a fenced code block interior (min 20, default 50). Only applies when Code blocks is not a protection rule.</div><div class="error" role="alert"></div></div>
+<div class="form-group"><label for="compression-aggressive-digest-tokens">Aggressive tool-result digest threshold (tokens)</label><input type="number" id="compression-aggressive-digest-tokens" min="1" value="500"><div class="hint">Plain-text tool results above this token count may be replaced by a digest (min 1, default 500). Only applies when Structured tool output is not a protection rule.</div><div class="error" role="alert"></div></div>
+</div>
       <div class="form-check"><input type="checkbox" id="compression-caveman"><label for="compression-caveman">Use terse “caveman” output</label></div>
     </fieldset>
     <fieldset><legend>Time Budgets (milliseconds)</legend>
@@ -1923,9 +1929,10 @@ body.sec-banner-active{padding-top:3.2rem}
         <div class="form-group"><label for="compression-budget-stacked">Stacked</label><input type="number" id="compression-budget-stacked" min="1" value="2000"><div class="error" role="alert"></div></div>
       </div>
     </fieldset>
-    <fieldset><legend>Protection Rules</legend>
-      <div class="hint" style="margin-bottom:.75rem">Selected structures remain protected while messages are compressed.</div>
-      <div class="compression-rule-grid">
+<fieldset><legend>Protection Rules</legend>
+<div class="hint" style="margin-bottom:.75rem">Checked structures remain protected while messages are compressed. Rules are enforced: unchecking a rule disables that protection for subsequent requests, and a saved configuration applies via hot reload without a restart.</div>
+<div class="compression-warning" id="compression-rules-warning" role="alert" style="display:none"></div>
+<div class="compression-rule-grid">
         <div class="form-check"><input type="checkbox" id="compression-rule-code-blocks" data-compression-rule="code_blocks"><label for="compression-rule-code-blocks">Code blocks</label></div>
         <div class="form-check"><input type="checkbox" id="compression-rule-urls" data-compression-rule="urls"><label for="compression-rule-urls">URLs</label></div>
         <div class="form-check"><input type="checkbox" id="compression-rule-file-paths" data-compression-rule="file_paths"><label for="compression-rule-file-paths">File paths</label></div>
@@ -1933,10 +1940,10 @@ body.sec-banner-active{padding-top:3.2rem}
         <div class="form-check"><input type="checkbox" id="compression-rule-identifiers" data-compression-rule="identifiers"><label for="compression-rule-identifiers">Identifiers</label></div>
         <div class="form-check"><input type="checkbox" id="compression-rule-math" data-compression-rule="math_expressions"><label for="compression-rule-math">Math expressions</label></div>
         <div class="form-check"><input type="checkbox" id="compression-rule-tool-definitions" data-compression-rule="tool_definitions"><label for="compression-rule-tool-definitions">Tool definitions</label></div>
-        <div class="form-check"><input type="checkbox" id="compression-rule-tool-output" data-compression-rule="structured_tool_output"><label for="compression-rule-tool-output">Structured tool output</label></div>
-      </div>
-    </fieldset>
-    <fieldset><legend>RTK</legend>
+<div class="form-check"><input type="checkbox" id="compression-rule-tool-output" data-compression-rule="structured_tool_output"><label for="compression-rule-tool-output">Structured tool output</label></div>
+</div>
+</fieldset>
+<fieldset><legend>RTK</legend>
       <div class="form-group"><label for="compression-rtk-grouping">Grouping strategy</label><select id="compression-rtk-grouping"><option value="aggressive">Aggressive</option><option value="balanced">Balanced</option><option value="conservative">Conservative</option></select></div>
     </fieldset>
     <fieldset><legend>Perplexity / ONNX</legend>
@@ -4048,12 +4055,12 @@ function refreshModelGroupModels() {
     return value;
   }
 
-  function validateCompressionInteger(input, label, allowZero) {
-    var value = Number(input.value);
-    var minimum = allowZero ? 0 : 1;
-    if (!Number.isInteger(value) || value < minimum) { showError(input, label + (allowZero ? ' must be a non-negative integer' : ' must be a positive integer')); return false; }
-    clearError(input); return true;
-  }
+function validateCompressionInteger(input, label, allowZero, minimum) {
+var value = Number(input.value);
+var min = minimum != null ? minimum : (allowZero ? 0 : 1);
+if (!Number.isInteger(value) || value < min) { showError(input, minimum != null ? (label + ' must be an integer of at least ' + min) : (label + (allowZero ? ' must be a non-negative integer' : ' must be a positive integer'))); return false; }
+clearError(input); return true;
+}
 
   function validateCompressionOverride(card, prefix) {
     if (!card.querySelector('.' + prefix + '-compression-use').checked) return true;
@@ -4254,6 +4261,8 @@ function refreshModelGroupModels() {
     summary.textContent = '';
     summary.classList.remove('visible');
     if (!validateCompressionInteger(document.getElementById('compression-threshold'), 'Automatic threshold', true)) ok = false;
+if (!validateCompressionInteger(document.getElementById('compression-ultra-code-block-lines'), 'Ultra code-block line threshold', false, 20)) ok = false;
+if (!validateCompressionInteger(document.getElementById('compression-aggressive-digest-tokens'), 'Aggressive tool-result digest threshold', false, 1)) ok = false;
     ['lite','standard','aggressive','ultra','rtk','stacked'].forEach(function(level) {
       if (!validateCompressionInteger(document.getElementById('compression-budget-' + level), level + ' budget', false)) ok = false;
     });
@@ -5371,11 +5380,22 @@ if (provSel) {
   var COMPRESSION_RULES = ['code_blocks','urls','file_paths','json_structures','identifiers','math_expressions','tool_definitions','structured_tool_output'];
   var COMPRESSION_DEFAULTS = {
     enabled:false,default_level:'lite',auto_threshold_tokens:0,caveman_output:false,language:'en',language_packs_dir:'./language_packs',
+ultra_code_block_line_threshold:50,aggressive_tool_result_digest_tokens:500,
     time_budget_ms:{lite:500,standard:500,aggressive:2000,ultra:2000,rtk:2000,stacked:2000},protection_rules:COMPRESSION_RULES.slice(),precompressed_contexts:[],
     rtk:{grouping_strategy:'balanced'},perplexity:{enabled:false,redundancy_threshold:0.5,compression_ratio_target:5,model_path:'./models/perplexity_scorer.onnx'},custom_pipelines:{}
   };
 
   var compressionRowId = 0;
+
+function updateCompressionRulesWarning() {
+var warning = document.getElementById('compression-rules-warning');
+if (!warning) return;
+var anyChecked = !!document.querySelector('[data-compression-rule]:checked');
+warning.textContent = anyChecked ? '' : 'All protection rules are unchecked. No content will be preserved verbatim: code blocks, URLs, file paths, JSON, identifiers, math, tool definitions and structured tool output can all be altered by compression engines.';
+warning.style.display = anyChecked ? 'none' : 'block';
+}
+
+document.querySelectorAll('[data-compression-rule]').forEach(function(input) { input.addEventListener('change', updateCompressionRulesWarning); });
 
   function compressionField(className, labelText, value, placeholder) {
     compressionRowId += 1;
@@ -5419,10 +5439,13 @@ if (provSel) {
     document.getElementById('compression-caveman').checked = !!compression.caveman_output;
     document.getElementById('compression-language').value = compression.language != null ? compression.language : 'en';
     document.getElementById('compression-language-packs-dir').value = compression.language_packs_dir != null ? compression.language_packs_dir : './language_packs';
+document.getElementById('compression-ultra-code-block-lines').value = compression.ultra_code_block_line_threshold != null ? compression.ultra_code_block_line_threshold : COMPRESSION_DEFAULTS.ultra_code_block_line_threshold;
+document.getElementById('compression-aggressive-digest-tokens').value = compression.aggressive_tool_result_digest_tokens != null ? compression.aggressive_tool_result_digest_tokens : COMPRESSION_DEFAULTS.aggressive_tool_result_digest_tokens;
     var budgets = compression.time_budget_ms || COMPRESSION_DEFAULTS.time_budget_ms;
     ['lite','standard','aggressive','ultra','rtk','stacked'].forEach(function(level) { document.getElementById('compression-budget-' + level).value = budgets[level] != null ? budgets[level] : COMPRESSION_DEFAULTS.time_budget_ms[level]; });
-    var selectedRules = Array.isArray(compression.protection_rules) ? compression.protection_rules : COMPRESSION_RULES;
-    document.querySelectorAll('[data-compression-rule]').forEach(function(input) { input.checked = selectedRules.indexOf(input.dataset.compressionRule) !== -1; });
+var selectedRules = Array.isArray(compression.protection_rules) ? compression.protection_rules : COMPRESSION_RULES;
+document.querySelectorAll('[data-compression-rule]').forEach(function(input) { input.checked = selectedRules.indexOf(input.dataset.compressionRule) !== -1; });
+updateCompressionRulesWarning();
     document.getElementById('compression-rtk-grouping').value = (compression.rtk && compression.rtk.grouping_strategy) || 'balanced';
     var perplexity = compression.perplexity || COMPRESSION_DEFAULTS.perplexity;
     document.getElementById('compression-perplexity-enabled').checked = !!perplexity.enabled;
@@ -5452,6 +5475,7 @@ if (provSel) {
     return {
       enabled:document.getElementById('compression-enabled').checked,default_level:document.getElementById('compression-default-level').value,auto_threshold_tokens:parseInt(document.getElementById('compression-threshold').value,10),
       caveman_output:document.getElementById('compression-caveman').checked,language:document.getElementById('compression-language').value.trim(),language_packs_dir:document.getElementById('compression-language-packs-dir').value.trim(),
+ ultra_code_block_line_threshold:(function(v){var n=parseInt(v,10);return Number.isFinite(n)?n:COMPRESSION_DEFAULTS.ultra_code_block_line_threshold;})(document.getElementById('compression-ultra-code-block-lines').value),aggressive_tool_result_digest_tokens:(function(v){var n=parseInt(v,10);return Number.isFinite(n)?n:COMPRESSION_DEFAULTS.aggressive_tool_result_digest_tokens;})(document.getElementById('compression-aggressive-digest-tokens').value),
       time_budget_ms:budgets,protection_rules:Array.from(document.querySelectorAll('[data-compression-rule]:checked')).map(function(input) { return input.dataset.compressionRule; }),precompressed_contexts:contexts,
       rtk:{grouping_strategy:document.getElementById('compression-rtk-grouping').value},perplexity:{enabled:document.getElementById('compression-perplexity-enabled').checked,redundancy_threshold:parseFloat(document.getElementById('compression-redundancy-threshold').value),compression_ratio_target:parseInt(document.getElementById('compression-ratio-target').value,10),model_path:document.getElementById('compression-model-path').value.trim()},custom_pipelines:pipelines
     };

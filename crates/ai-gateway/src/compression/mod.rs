@@ -13,6 +13,8 @@ pub mod token_counter;
 #[cfg(test)]
 mod aging_property_tests;
 #[cfg(test)]
+mod configured_scanner_tests;
+#[cfg(test)]
 mod critical_property_tests;
 #[cfg(test)]
 mod no_increase_property_tests;
@@ -34,3 +36,4 @@ mod tool_schema_property_tests;
 pub use engines::{
     CompressiblePayload, CompressionContext, CompressionEngine, CompressionLevel, EngineResult,
 };
+pub use protection::{ProtectionRule, ProtectionRuleSet, ProtectionScanner};

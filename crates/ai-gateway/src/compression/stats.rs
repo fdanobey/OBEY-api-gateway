@@ -52,6 +52,9 @@ pub struct CompressionStats {
     pub request_id: String,
     pub level: CompressionLevel,
     pub engines_applied: Vec<String>,
+    /// Lossy strategy names aggregated from every applied engine.
+    #[serde(default)]
+    pub strategies_applied: Vec<String>,
     pub original_tokens: u32,
     pub compressed_tokens: u32,
     pub savings_percent: f64,
@@ -87,6 +90,11 @@ impl CompressionStats {
                 .engines_applied
                 .iter()
                 .map(|engine| sanitize_operational_metadata(engine, MAX_ENGINE_LABEL_LEN))
+                .collect(),
+            strategies_applied: result
+                .strategies_applied
+                .iter()
+                .map(|strategy| sanitize_operational_metadata(strategy, MAX_ENGINE_LABEL_LEN))
                 .collect(),
             original_tokens: result.original_tokens,
             compressed_tokens: result.final_tokens,
@@ -139,6 +147,11 @@ impl CompressionStats {
             .iter()
             .map(|engine| sanitize_operational_metadata(engine, MAX_ENGINE_LABEL_LEN))
             .collect::<Vec<_>>();
+        let sanitized_strategies_applied = self
+            .strategies_applied
+            .iter()
+            .map(|strategy| sanitize_operational_metadata(strategy, MAX_ENGINE_LABEL_LEN))
+            .collect::<Vec<_>>();
         let sanitized_engine_results = self
             .engine_results
             .iter()
@@ -151,6 +164,8 @@ impl CompressionStats {
             .collect::<Vec<_>>();
         let engines_applied =
             serde_json::to_string(&sanitized_engines_applied).unwrap_or_else(|_| "[]".to_owned());
+        let strategies_applied =
+            serde_json::to_string(&sanitized_strategies_applied).unwrap_or_else(|_| "[]".to_owned());
         let engine_results =
             serde_json::to_string(&sanitized_engine_results).unwrap_or_else(|_| "[]".to_owned());
 
@@ -172,6 +187,7 @@ impl CompressionStats {
             timed_out = self.timed_out,
             error = self.error,
             engines_applied = %engines_applied,
+            strategies_applied = %strategies_applied,
             engine_results = %engine_results,
             "Compression statistics"
         );
@@ -218,6 +234,11 @@ impl Serialize for CompressionStats {
             .iter()
             .map(|engine| sanitize_operational_metadata(engine, MAX_ENGINE_LABEL_LEN))
             .collect::<Vec<_>>();
+        let strategies_applied = self
+            .strategies_applied
+            .iter()
+            .map(|strategy| sanitize_operational_metadata(strategy, MAX_ENGINE_LABEL_LEN))
+            .collect::<Vec<_>>();
         let engine_results = self
             .engine_results
             .iter()
@@ -229,13 +250,14 @@ impl Serialize for CompressionStats {
             })
             .collect::<Vec<_>>();
 
-        let mut state = serializer.serialize_struct("CompressionStats", 18)?;
+        let mut state = serializer.serialize_struct("CompressionStats", 19)?;
         state.serialize_field(
             "request_id",
             &sanitize_operational_metadata(&self.request_id, MAX_REQUEST_ID_LEN),
         )?;
         state.serialize_field("level", &self.level)?;
         state.serialize_field("engines_applied", &engines_applied)?;
+        state.serialize_field("strategies_applied", &strategies_applied)?;
         state.serialize_field("original_tokens", &self.original_tokens)?;
         state.serialize_field("compressed_tokens", &self.compressed_tokens)?;
         state.serialize_field("tokens_saved", &self.tokens_saved())?;
@@ -389,6 +411,7 @@ mod tests {
                     tokens_after: 800,
                     duration_ms: 5,
                     applied: true,
+                    strategies_applied: Vec::new(),
                 },
                 EngineResult {
                     engine_name: "standard".to_owned(),
@@ -396,11 +419,13 @@ mod tests {
                     tokens_after: 600,
                     duration_ms: 7,
                     applied: true,
+                    strategies_applied: Vec::new(),
                 },
             ],
             original_tokens: 1_000,
             final_tokens: 600,
             engines_applied: vec!["lite".to_owned(), "standard".to_owned()],
+            strategies_applied: Vec::new(),
             duration_ms: 12,
             timed_out: false,
             error: false,

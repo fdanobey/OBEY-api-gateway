@@ -4791,8 +4791,38 @@ updates: Default::default(),
         assert!(html.contains("config=cfg;populateFromConfig(cfg);setStatus('Configuration saved')"));
     }
 
-    #[test]
-    fn token_compression_admin_ui_round_trips_global_and_overrides() {
+#[test]
+fn compression_engine_chain_help_text_matches_pipeline_levels() {
+ use crate::compression::pipeline::CompressionPipeline;
+ use crate::compression::CompressionLevel;
+
+ let asset = AdminAssets::get("index.html").expect("index embedded");
+ let html = std::str::from_utf8(&asset.data).unwrap();
+ let normalized = html.split_whitespace().collect::<Vec<_>>().join(" ");
+
+ for level in [
+ CompressionLevel::Lite,
+ CompressionLevel::Standard,
+ CompressionLevel::Aggressive,
+ CompressionLevel::Ultra,
+ CompressionLevel::Rtk,
+ CompressionLevel::Stacked,
+ ] {
+ let level_label = serde_json::to_value(level)
+ .ok()
+ .and_then(|value| value.as_str().map(str::to_owned))
+ .unwrap_or_default();
+ let chain = CompressionPipeline::engine_names_for_level(level).join(" + ");
+ let expected = format!("{level_label} = {chain}");
+ assert!(
+ normalized.contains(&expected),
+ "engine-chain help text must match engine_names_for_level: expected {expected:?}"
+ );
+ }
+}
+
+#[test]
+fn token_compression_admin_ui_round_trips_global_and_overrides() {
         let asset = AdminAssets::get("index.html").expect("index embedded");
         let html = std::str::from_utf8(&asset.data).unwrap();
 

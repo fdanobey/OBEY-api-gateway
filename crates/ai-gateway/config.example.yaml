@@ -269,8 +269,11 @@ cors:
   allowed_headers: ["Content-Type", "Authorization"]
   allow_credentials: false
 
-# Token compression is opt-in. Provider/model-group `compression` blocks override
-# these defaults field-by-field; `level: none` explicitly disables auto-trigger.
+# Token compression is opt-in. 8 engines (lite, standard, aggressive, ultra, rtk,
+# tool_def, language_pack, perplexity) are composed into named cumulative levels
+# (lite; standard = lite,standard; aggressive = +aggressive; ultra = +ultra;
+# rtk = rtk; stacked = rtk,standard). Provider/model-group `compression` blocks
+# override these defaults field-by-field; `level: none` explicitly disables auto-trigger.
 compression:
   enabled: false
   default_level: lite
@@ -279,6 +282,9 @@ compression:
   compress_tool_definitions: false
   language: en
   language_packs_dir: "./language_packs"
+  # time_budget_ms: per-level budgets. On expiry the pipeline keeps the output of the
+  # last completed engine; if no engine completed, the original is forwarded and
+  # `timed_out` is reported.
   time_budget_ms:
     lite: 500
     standard: 500
@@ -286,6 +292,10 @@ compression:
     ultra: 2000
     rtk: 2000
     stacked: 2000
+  # ultra_code_block_line_threshold: 50 # min 20; only used when code_blocks is NOT in protection_rules
+  # aggressive_tool_result_digest_tokens: 500 # must be > 0; only used when structured_tool_output is NOT in protection_rules
+  # protection_rules are ENFORCED: omit a rule to disable that protection (applies on
+  # hot reload). An empty list disables all protection and logs a warning at config load.
   protection_rules:
     - code_blocks
     - urls

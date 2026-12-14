@@ -4,6 +4,8 @@ use super::{
     CompressibleMessage, CompressiblePayload, CompressionContext, CompressionEngine, EngineResult,
 };
 use crate::compression::config::{RtkConfig, RtkGroupingStrategy};
+use crate::compression::protection::ProtectedRange;
+use crate::compression::ProtectionScanner;
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::Value;
@@ -723,40 +725,45 @@ impl CompressionEngine for RtkEngine {
                 continue;
             }
 
-            let hints = command_hints(message);
-            message.content.for_each_text_leaf_mut(|text| {
-                if text.trim().is_empty() || is_structured_json(text) {
-                    return;
-                }
-                let Some(detected) = detect_command(&hints, text) else {
-                    return;
-                };
-                let filtered = filter_output(text, detected, self.grouping_strategy);
-                if filtered != *text && filtered.len() <= text.len() {
-                    *text = filtered;
-                    changed = true;
-                }
-            });
-        }
+ let hints = command_hints(message);
+ message.content.for_each_text_leaf_mut(|text| {
+ if text.trim().is_empty() || is_structured_json(text) {
+ return;
+ }
+ let Some(detected) = detect_command(&hints, text) else {
+ return;
+ };
+ let filtered = filter_output(text, detected, self.grouping_strategy, &context.protection_scanner);
+ if filtered != *text && filtered.len() <= text.len() {
+ *text = filtered;
+ changed = true;
+ }
+ });
+    }
 
-        if changed {
-            payload.refresh_metadata();
-            refresh_message_token_counts(payload, context);
-        }
+    if changed {
+        payload.refresh_metadata();
+        refresh_message_token_counts(payload, context);
+    }
 
-        let tokens_after = count_payload_tokens(payload, context);
-        let applied = changed && tokens_after <= tokens_before;
-        if !applied {
-            *payload = original;
-        }
+    let tokens_after = count_payload_tokens(payload, context);
+    let applied = changed && tokens_after <= tokens_before;
+    if !applied {
+        *payload = original;
+    }
 
-        EngineResult {
-            engine_name: self.name().to_owned(),
-            tokens_before,
-            tokens_after: if applied { tokens_after } else { tokens_before },
-            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-            applied,
-        }
+    EngineResult {
+        engine_name: self.name().to_owned(),
+        tokens_before,
+        tokens_after: if applied { tokens_after } else { tokens_before },
+        duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        applied,
+        strategies_applied: if applied {
+            vec!["tool_output_filter"]
+        } else {
+            Vec::new()
+        },
+    }
     }
 }
 
@@ -886,16 +893,23 @@ fn is_structured_json(text: &str) -> bool {
         .is_ok_and(|value| matches!(value, Value::Array(_) | Value::Object(_)))
 }
 
-fn filter_output(text: &str, detected: DetectedCommand, strategy: RtkGroupingStrategy) -> String {
+fn filter_output(
+    text: &str,
+    detected: DetectedCommand,
+    strategy: RtkGroupingStrategy,
+    scanner: &ProtectionScanner,
+) -> String {
+    let protected = scanner.scan(text);
+    let protected_lines = protected_line_numbers(text, &protected);
     let sanitized = sanitize_output(text);
-    let lines = remove_noise(&sanitized, detected.category);
+    let lines = remove_noise(&sanitized, detected.category, &protected_lines);
     if lines.is_empty() {
         return String::new();
     }
 
     let specialized = match detected.profile {
-        OutputProfile::Search => group_search_results(&lines, strategy),
-        OutputProfile::FileRead => trim_file_read(&lines, strategy),
+        OutputProfile::Search => group_search_results(&lines, strategy, &protected_lines),
+        OutputProfile::FileRead => trim_file_read(&lines, strategy, &protected_lines),
         OutputProfile::Git | OutputProfile::Summary | OutputProfile::Docker => lines.join("\n"),
     };
     let specialized_lines: Vec<String> = specialized.lines().map(str::to_owned).collect();
@@ -905,9 +919,14 @@ fn filter_output(text: &str, detected: DetectedCommand, strategy: RtkGroupingStr
     ) {
         specialized_lines
     } else {
-        compact_repetitions(&specialized_lines, strategy, detected.category)
+        compact_repetitions(
+            &specialized_lines,
+            strategy,
+            detected.category,
+            &protected_lines,
+        )
     };
-    let limited = limit_large_output(&compacted, strategy, detected.category);
+    let limited = limit_large_output(&compacted, strategy, detected.category, &protected_lines);
     let candidate = limited.join("\n");
 
     if candidate.len() <= text.len() {
@@ -917,6 +936,43 @@ fn filter_output(text: &str, detected: DetectedCommand, strategy: RtkGroupingStr
     } else {
         text.to_owned()
     }
+}
+
+/// 1-based line numbers that carry protected bytes.
+///
+/// Sanitizing only removes ANSI/OSC escapes, control characters and secrets,
+/// so line boundaries are preserved and raw-text ranges map onto sanitized
+/// lines by line number. Only structurally protected ranges count: URLs and
+/// file paths must stay byte-identical, while identifier-only matches inside
+/// otherwise filterable lines keep rtk's current filtering behaviour.
+fn protected_line_numbers(raw: &str, protected: &[ProtectedRange]) -> HashSet<usize> {
+    if protected.is_empty() {
+        return HashSet::new();
+    }
+    let mut boundaries = Vec::with_capacity(raw.len() / 40 + 2);
+    boundaries.push(0usize);
+    for (offset, byte) in raw.bytes().enumerate() {
+        if byte == b'\n' {
+            boundaries.push(offset + 1);
+        }
+    }
+    let mut lines = HashSet::new();
+    for range in protected {
+        if !is_structural_protected_region(&raw[range.clone()]) {
+            continue;
+        }
+        let Some(index) = boundaries.iter().position(|&start| start > range.start) else {
+            continue;
+        };
+        lines.insert(index);
+    }
+    lines
+}
+
+/// True when a protected region is a URL or file path rather than a bare
+/// identifier, code fence or JSON fragment.
+fn is_structural_protected_region(region: &str) -> bool {
+    region.contains("://") || path_regex().is_match(region)
 }
 
 fn sanitize_output(text: &str) -> String {
@@ -943,12 +999,17 @@ fn redact_secrets(text: &str) -> String {
         .into_owned()
 }
 
-fn remove_noise(text: &str, category: CommandCategory) -> Vec<String> {
+fn remove_noise(
+    text: &str,
+    category: CommandCategory,
+    protected_lines: &HashSet<usize>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let mut removed = 0usize;
     let mut blank = false;
 
-    for raw_line in text.lines() {
+    for (number, raw_line) in text.lines().enumerate() {
+        let protected = protected_lines.contains(&(number + 1));
         let line = raw_line.trim_end();
         if line.trim().is_empty() {
             if !blank && !lines.is_empty() {
@@ -958,7 +1019,7 @@ fn remove_noise(text: &str, category: CommandCategory) -> Vec<String> {
             continue;
         }
         blank = false;
-        if is_noise_line(line, category) && !is_important_line(line) {
+        if !protected && is_noise_line(line, category) && !is_important_line(line) {
             removed += 1;
             continue;
         }
@@ -1044,7 +1105,11 @@ fn looks_like_repeated_diagnostic_item(lower: &str) -> bool {
         || lower.contains(".java:")
 }
 
-fn group_search_results(lines: &[String], strategy: RtkGroupingStrategy) -> String {
+fn group_search_results(
+    lines: &[String],
+    strategy: RtkGroupingStrategy,
+    protected_lines: &HashSet<usize>,
+) -> String {
     #[derive(Debug)]
     struct MatchLine {
         line_number: String,
@@ -1056,12 +1121,16 @@ fn group_search_results(lines: &[String], strategy: RtkGroupingStrategy) -> Stri
     let mut groups = HashMap::<String, Vec<MatchLine>>::new();
     let mut passthrough = Vec::<String>::new();
 
-    for line in lines {
-        let Some(captures) = search_match_regex().captures(line) else {
-            passthrough.push(line.clone());
-            continue;
-        };
-        let path = captures[1].to_owned();
+ for (index, line) in lines.iter().enumerate() {
+ let Some(captures) = search_match_regex().captures(line) else {
+ passthrough.push(line.clone());
+ continue;
+ };
+ if protected_lines.contains(&(index + 1)) {
+ passthrough.push(line.clone());
+ continue;
+ }
+ let path = captures[1].to_owned();
         if !groups.contains_key(&path) {
             order.push(path.clone());
         }
@@ -1127,7 +1196,11 @@ fn group_search_results(lines: &[String], strategy: RtkGroupingStrategy) -> Stri
     }
 }
 
-fn trim_file_read(lines: &[String], strategy: RtkGroupingStrategy) -> String {
+fn trim_file_read(
+    lines: &[String],
+    strategy: RtkGroupingStrategy,
+    protected_lines: &HashSet<usize>,
+) -> String {
     let limit = match strategy {
         RtkGroupingStrategy::Aggressive => 36,
         RtkGroupingStrategy::Balanced => 64,
@@ -1139,7 +1212,10 @@ fn trim_file_read(lines: &[String], strategy: RtkGroupingStrategy) -> String {
 
     let mut important = HashSet::new();
     for (index, line) in lines.iter().enumerate() {
-        if is_useful_source_line(line) || is_important_line(line) {
+        if is_useful_source_line(line)
+            || is_important_line(line)
+            || protected_lines.contains(&(index + 1))
+        {
             important.insert(index);
         }
     }
@@ -1183,6 +1259,7 @@ fn compact_repetitions(
     lines: &[String],
     strategy: RtkGroupingStrategy,
     category: CommandCategory,
+    protected_lines: &HashSet<usize>,
 ) -> Vec<String> {
     if lines.len() <= EDGE_LINES * 2 + 1 {
         return lines.to_vec();
@@ -1198,9 +1275,10 @@ fn compact_repetitions(
     let mut seen = HashMap::<String, usize>::new();
     for (index, line) in lines.iter().enumerate() {
         let edge = index < EDGE_LINES || index >= lines.len().saturating_sub(EDGE_LINES);
-        let forced = edge
-            || is_important_line(line)
-            || (category == CommandCategory::Git && path_regex().is_match(line));
+ let forced = edge
+ || is_important_line(line)
+ || protected_lines.contains(&(index + 1))
+ || (category == CommandCategory::Git && path_regex().is_match(line));
         let signature = repetition_signature(line, strategy);
         if !forced && !signature.is_empty() {
             if let Some(item_index) = seen.get(&signature).copied() {
@@ -1256,6 +1334,7 @@ fn limit_large_output(
     lines: &[String],
     strategy: RtkGroupingStrategy,
     category: CommandCategory,
+    protected_lines: &HashSet<usize>,
 ) -> Vec<String> {
     let base_limit: usize = match strategy {
         RtkGroupingStrategy::Aggressive => 60,
@@ -1271,11 +1350,13 @@ fn limit_large_output(
         return lines.to_vec();
     }
 
-    let important = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| is_important_line(line).then_some(index))
-        .collect::<HashSet<_>>();
+ let important = lines
+ .iter()
+ .enumerate()
+ .filter_map(|(index, line)| {
+ (is_important_line(line) || protected_lines.contains(&(index + 1))).then_some(index)
+ })
+ .collect::<HashSet<_>>();
     let selected = selected_indices(lines.len(), limit, &important);
     render_selected(lines, &selected, "lines")
         .lines()
