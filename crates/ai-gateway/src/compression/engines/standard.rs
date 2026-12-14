@@ -254,6 +254,7 @@ impl CompressionEngine for StandardEngine {
             tokens_after,
             duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             applied,
+            strategies_applied: Vec::new(),
         }
     }
 }

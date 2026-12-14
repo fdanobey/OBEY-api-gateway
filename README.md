@@ -65,7 +65,7 @@ OBEY API Gateway sits between your application and your AI providers. Point your
 - **Windows system tray** — double-click desktop app with splash screen and tray menu
 - **Structured output validation** — JSON Schema validation of model responses with automatic retry on schema violations, per-model-group policies, and Prometheus metrics (see [Structured Output Validation](#structured-output-validation))
 - **Persistent memory store** — cross-session memory for Chat Completions, Responses, Anthropic and Gemini requests: four memory types (preference, fact, context, decision), per-virtual-key namespaces with project/agent scopes (no memory for keyless requests unless `anonymous_access: shared`), explicit trigger phrases plus optional routed LLM extraction with a bounded queue, best-effort sensitive-content screening (built-in categories, custom patterns, optional guardrail PII provider), bounded lexical retrieval with optional namespace-filtered Qdrant search, inactivity decay and capacity eviction. See the [Persistent Memory wiki page](https://github.com/fdanobey/OBEY-api-gateway/wiki/Persistent-Memory)
-- **Token compression** — 9 multi-engine compression strategies (lite, standard, aggressive, ultra, RTK, stacked, tool_def, language_pack, perplexity) with hierarchical configuration, protection rules, cache-aware downgrades, and Prometheus observability (see [Token Compression](#token-compression))
+- **Token compression** — 8 compression engines (lite, standard, aggressive, ultra, RTK, tool_def, language_pack, perplexity) composed into named cumulative levels (lite, standard, aggressive, ultra, rtk, stacked), with hierarchical configuration, enforced protection rules, cache-aware downgrades, and Prometheus observability (see [Token Compression](#token-compression) and the [Token Compression wiki page](https://github.com/fdanobey/OBEY-api-gateway/wiki/Token-Compression))
 - **Tool definition compression** — 12-stage pipeline for reducing token waste from large `tools` arrays: schema minification, description truncation, deduplication with `$ref`, frequency-based pruning, progressive disclosure with namespace grouping, semantic retrieval (TF-IDF + embeddings), canonical text rewriting, cache-aware placement, and adaptive feedback loop with auto-tuning; provider-aware, per-model-group overrides, zero overhead when disabled (see [Tool Definition Compression](#tool-definition-compression))
 - **Hot config reload** — change settings through the admin UI without restarting
 - **Dynamic request body limit** — configurable `max_request_size_mb` (default 10 MB) enforced per-request; adjustable via admin UI or hot-reload without restart, rejects oversized payloads with HTTP 413 before forwarding
@@ -553,39 +553,67 @@ Since the gateway holds your provider keys, keep an explicit origin allowlist be
 
 Token compression is opt-in and defaults to disabled. When enabled, the gateway can transparently compress request payloads before forwarding to providers, reducing token consumption and costs—especially for applications with large conversation histories or repetitive content.
 
-The system ships with 9 compression engines, each tuned for different content types and use cases. Named levels (lite, standard, aggressive, ultra, rtk, stacked) resolve to ordered engine chains; tool_def, language_pack, and perplexity are standalone engines that can be composed via custom pipelines:
+The system ships with 8 compression engines, each tuned for different content types and use cases. Named levels (lite, standard, aggressive, ultra, rtk, stacked) are not engines themselves: each resolves to a fixed, cumulative engine chain. `tool_def`, `language_pack`, and `perplexity` are standalone engines that can only be composed via custom pipelines.
 
-| Strategy | Use Case | Trade-off |
-|----------|----------|-----------|
-| lite | Minimal compression; best for single-turn requests | Lowest compression ratio; preserves readability |
+| Engine | Use Case | Trade-off |
+|--------|----------|-----------|
+| lite | Minimal compression; drops byte-identical unnamed duplicate system messages, best for single-turn requests | Lowest compression ratio; preserves readability |
 | standard | Balanced compression; default for multi-turn conversations | Good compression + retention of meaning |
 | aggressive | High compression; removes structure and whitespace | Medium compression ratio; may lose formatting context |
 | ultra | Maximum compression; removes all non-essential tokens | High compression; risky for complex logic/code |
 | rtk | Round-trip-knowledge; preserves semantic meaning for cached responses | High compression with semantic safety |
-| stacked | Layered compression; applies RTK + standard sequentially | Highest compression; slowest |
 | tool_def | Optimized for tool/function definitions | Compresses JSON schemas and callable signatures |
 | language_pack | Language-aware compression; detects dominant language | Respects linguistic boundaries |
 | perplexity | Perplexity-model optimized; high compression for long-context requests | Tailored for perplexity models |
+
+### Compression Levels
+
+Named levels resolve to fixed engine chains; each level runs every engine in the level below it first (cumulative):
+
+| Level | Engine Chain |
+|-------|--------------|
+| `none` | No compression |
+| `lite` | lite |
+| `standard` | lite, standard |
+| `aggressive` | lite, standard, aggressive |
+| `ultra` | lite, standard, aggressive, ultra |
+| `rtk` | rtk |
+| `stacked` | rtk, standard |
+
+Savings percentages are workload-dependent and not verified by a benchmark; measure with your own traffic.
+
+Because the chains are cumulative, a higher level inherits every lossy behavior of the levels below it: `standard` and above include `lite`'s tool-result truncation and duplicate-system dropping, and `ultra` additionally includes the `aggressive` tool-result digest. Each lossy transform stays gated by the protection rules described below.
+
+### Lossy transforms and protection rules
+
+Protection rules are enforced. Two engine transforms are lossy and are gated by the active rule set:
+
+- `ultra` may thin large fenced code blocks only when `code_blocks` is absent from `protection_rules`. Blocks with at least `ultra_code_block_line_threshold` content lines (default 50, minimum 20) keep their first and last lines; the interior is replaced with a placeholder.
+- `aggressive` may replace a large plain-text tool result with a digest only when `structured_tool_output` is absent from `protection_rules`. Results above `aggressive_tool_result_digest_tokens` tokens (default 500, must be greater than 0) are digested.
+
+Disabling a rule (omit it from YAML or uncheck it in the admin UI) turns the matching protection off for subsequent requests; hot reload applies the change without a restart. An empty `protection_rules` list disables all protection and logs a warning at config load.
 
 ### Configuration
 
 ```yaml
 compression:
-  enabled: false                         # Enable compression globally (default: false)
-  default_level: lite                    # Default compression level (default: lite)
-  auto_threshold_tokens: 0              # Auto-trigger threshold; 0 = disabled (default: 0)
-  caveman_output: false                  # Collapse output to extreme brevity (default: false)
-  compress_tool_definitions: false       # Compress tool/function definitions (default: false)
-  language: en                           # Language for language_pack engine (default: en)
-  language_packs_dir: ./language_packs   # Directory for language pack files
-  time_budget_ms:                        # Per-level time budgets in milliseconds
+  enabled: false # Enable compression globally (default: false)
+  default_level: lite # Default compression level (default: lite)
+  auto_threshold_tokens: 0 # Auto-trigger threshold; 0 = disabled (default: 0)
+  caveman_output: false # Collapse output to extreme brevity (default: false)
+  compress_tool_definitions: false # Compress tool/function definitions (default: false)
+  language: en # Language for language_pack engine (default: en)
+  language_packs_dir: ./language_packs # Directory for language pack files
+  time_budget_ms: # Per-level time budgets in milliseconds
     lite: 500
     standard: 500
     aggressive: 2000
     ultra: 2000
     rtk: 2000
     stacked: 2000
-  protection_rules:                      # Content patterns never compressed
+  # ultra_code_block_line_threshold: 50 # Min content lines before ultra may thin a code block (min 20; only when code_blocks is not protected)
+  # aggressive_tool_result_digest_tokens: 500 # Token count before aggressive may digest a tool result (> 0; only when structured_tool_output is not protected)
+  protection_rules: # Content patterns never compressed; rules are enforced, omit a rule to disable its protection
     - code_blocks
     - urls
     - file_paths
@@ -594,22 +622,24 @@ compression:
     - math_expressions
     - tool_definitions
     - structured_tool_output
-  precompressed_contexts: []            # Pre-compressed file mappings
+  precompressed_contexts: [] # Pre-compressed file mappings
   rtk:
-    grouping_strategy: balanced         # aggressive | balanced | conservative
+    grouping_strategy: balanced # aggressive | balanced | conservative
   perplexity:
-    enabled: false                       # Requires an ONNX perplexity scorer model
+    enabled: false # Requires an ONNX perplexity scorer model
     redundancy_threshold: 0.5
     compression_ratio_target: 5
     model_path: ./models/perplexity_scorer.onnx
-  custom_pipelines: {}                  # Named custom engine chains
+  custom_pipelines: {} # Named custom engine chains
 ```
 
 Provider and model-group compression blocks override these defaults field-by-field. Setting level: none on a provider or model group explicitly disables compression for that scope.
 
+When a level's time budget expires, the pipeline stops starting engines and keeps the output of the last completed engine (the partial result), with `timed_out: true` in the compression stats record. If the budget expires before any engine completes, the original payload is forwarded unchanged.
+
 ### Custom Pipelines
 
-Administrators can define named custom pipelines that chain any combination of the 9 engines in a specified order:
+Administrators can define named custom pipelines that chain any combination of the 8 engines in a specified order:
 
 ```yaml
 compression:
@@ -634,7 +664,7 @@ Compression execution is fully observable via Prometheus metrics:
 | obey_compression_ratio | histogram | Compressed token ratio (compressed / original; 1.0 when original is zero) |
 | obey_compression_duration_seconds | histogram | Compression operation duration in seconds |
 
-For detailed compression implementation, configuration examples, and performance tuning, see the compression source directory.
+For detailed compression implementation, configuration examples, and performance tuning, see the [Token Compression wiki page](https://github.com/fdanobey/OBEY-api-gateway/wiki/Token-Compression) and the compression source directory.
 
 ## Tool Definition Compression
 

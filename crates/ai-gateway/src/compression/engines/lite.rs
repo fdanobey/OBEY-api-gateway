@@ -7,6 +7,7 @@ use super::{
 use crate::compression::token_counter::TokenCounter;
 use async_trait::async_trait;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::time::Instant;
 
 const TOOL_RESULT_TRIGGER_TOKENS: u32 = 2_000;
@@ -37,46 +38,57 @@ impl CompressionEngine for LiteEngine {
     ) -> EngineResult {
         let started = Instant::now();
         let original = payload.clone();
-        let tokens_before = count_payload_tokens(&original, context);
-        let mut changed = deduplicate_system_prompts(payload);
+		let tokens_before = count_payload_tokens(&original, context);
+		let dropped_duplicate = deduplicate_system_prompts(payload);
+		let mut changed = dropped_duplicate;
+		let mut truncated_tool_result = false;
 
-        for message in &mut payload.messages {
-            if message.cache_protected {
-                continue;
-            }
+		for message in &mut payload.messages {
+			if message.cache_protected {
+				continue;
+			}
 
-            let tool_tokens = if is_tool_result(message) {
-                count_text_leaves(&message.content, context)
-            } else {
-                0
-            };
+			let tool_tokens = if is_tool_result(message) {
+				count_text_leaves(&message.content, context)
+			} else {
+				0
+			};
 
-            message.content.for_each_text_leaf_mut(|text| {
-                let transformed = context
-                    .protection_scanner
-                    .transform_unprotected(text, |segment| {
-                        normalize_whitespace(&replace_long_base64_data_uris(segment))
-                    });
-                if transformed != *text {
-                    *text = transformed;
-                    changed = true;
-                }
-            });
+			message.content.for_each_text_leaf_mut(|text| {
+				let transformed = context
+					.protection_scanner
+					.transform_unprotected(text, |segment| {
+						normalize_whitespace(&replace_long_base64_data_uris(segment))
+					});
+				if transformed != *text {
+					*text = transformed;
+					changed = true;
+				}
+			});
 
-            if tool_tokens > TOOL_RESULT_TRIGGER_TOKENS
-                && truncate_tool_result_text(&mut message.content, context)
-            {
-                changed = true;
-            }
-        }
+			if tool_tokens > TOOL_RESULT_TRIGGER_TOKENS
+				&& truncate_tool_result_text(&mut message.content, context)
+			{
+				changed = true;
+				truncated_tool_result = true;
+			}
+		}
 
-        if changed {
-            payload.refresh_metadata();
-            refresh_message_token_counts(payload, context);
-        }
+		if changed {
+			payload.refresh_metadata();
+			refresh_message_token_counts(payload, context);
+		}
 
-        let (tokens_after, applied) =
-            keep_only_non_increasing(payload, &original, context, tokens_before, changed);
+		let (tokens_after, applied) =
+			keep_only_non_increasing(payload, &original, context, tokens_before, changed);
+
+		let mut strategies_applied = Vec::new();
+		if applied && dropped_duplicate {
+			strategies_applied.push("system_dedup");
+		}
+		if applied && truncated_tool_result {
+			strategies_applied.push("tool_result_truncation");
+		}
 
         EngineResult {
             engine_name: self.name().to_owned(),
@@ -84,6 +96,7 @@ impl CompressionEngine for LiteEngine {
             tokens_after,
             duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             applied,
+            strategies_applied,
         }
     }
 }
@@ -113,29 +126,30 @@ fn keep_only_non_increasing(
 }
 
 fn deduplicate_system_prompts(payload: &mut CompressiblePayload) -> bool {
-    let mut seen = Vec::<MessageContent>::new();
-    let mut changed = false;
+	let mut seen = HashSet::<String>::new();
+	let mut remove_indices = Vec::<usize>::new();
 
-    for message in &mut payload.messages {
-        if !message.is_system() {
-            continue;
-        }
+	for (index, message) in payload.messages.iter().enumerate() {
+		if !message.is_system() {
+			continue;
+		}
 
-        if seen.iter().any(|content| content == &message.content) {
-            if !message.cache_protected {
-                message.content.for_each_text_leaf_mut(|text| {
-                    if !text.is_empty() {
-                        text.clear();
-                        changed = true;
-                    }
-                });
-            }
-        } else {
-            seen.push(message.content.clone());
-        }
+		let canonical = message.content.as_value().to_string();
+		if seen.insert(canonical) {
+			continue;
+		}
+
+		if message.extra.is_empty() && !message.cache_protected {
+			remove_indices.push(index);
+		}
+	}
+
+    let removed = !remove_indices.is_empty();
+    for index in remove_indices.into_iter().rev() {
+        payload.messages.remove(index);
     }
 
-    changed
+    removed
 }
 
 fn is_tool_result(message: &CompressibleMessage) -> bool {
@@ -423,30 +437,90 @@ mod tests {
         assert!(!output.starts_with("Intro  "));
     }
 
-    #[tokio::test]
-    async fn deduplicates_exact_system_content_without_removing_messages_or_fields() {
-        let mut payload = payload(json!({
-            "model": "gpt-4o",
-            "messages": [
-                {"role": "system", "content": "Keep this policy.", "name": "first"},
-                {"role": "user", "content": "Question"},
-                {"role": "system", "content": "Keep this policy.", "name": "duplicate", "vendor": {"kept": true}}
-            ]
-        }));
+#[tokio::test]
+async fn deduplicates_exact_system_content_without_removing_messages_or_fields() {
+    let mut payload = payload(json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "Keep this policy.", "name": "first"},
+            {"role": "user", "content": "Question"},
+            {"role": "system", "content": "Keep this policy."}
+        ]
+    }));
 
-        let result = compress(&mut payload).await;
+    let result = compress(&mut payload).await;
 
-        assert!(result.applied);
-        assert_eq!(payload.messages.len(), 3);
-        assert_eq!(
-            payload.messages[0].content.as_text(),
-            Some("Keep this policy.")
-        );
-        assert_eq!(payload.messages[2].content.as_text(), Some(""));
-        assert_eq!(payload.messages[0].extra["name"], "first");
-        assert_eq!(payload.messages[2].extra["name"], "duplicate");
-        assert_eq!(payload.messages[2].extra["vendor"], json!({"kept": true}));
-    }
+    assert!(result.applied);
+    assert_eq!(result.strategies_applied, ["system_dedup"]);
+    assert_eq!(payload.messages.len(), 2);
+    assert_eq!(
+        payload.messages[0].content.as_text(),
+        Some("Keep this policy.")
+    );
+    assert_eq!(payload.messages[0].extra["name"], "first");
+    assert_eq!(payload.messages[1].content.as_text(), Some("Question"));
+}
+
+#[tokio::test]
+async fn keeps_named_duplicate_system_message_intact() {
+    let mut payload = payload(json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "Keep this policy."},
+            {"role": "system", "content": "Keep this policy.", "name": "duplicate", "vendor": {"kept": true}}
+        ]
+    }));
+
+    let result = compress(&mut payload).await;
+
+    assert!(!result.applied);
+    assert!(result.strategies_applied.is_empty());
+    assert_eq!(payload.messages.len(), 2);
+    assert_eq!(
+        payload.messages[1].content.as_text(),
+        Some("Keep this policy.")
+    );
+    assert_eq!(payload.messages[1].extra["name"], "duplicate");
+    assert_eq!(payload.messages[1].extra["vendor"], json!({"kept": true}));
+}
+
+#[tokio::test]
+async fn drops_unnamed_duplicate_system_message_and_preserves_order() {
+    let mut payload = payload(json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "Keep this policy."},
+            {"role": "user", "content": "Question"},
+            {"role": "system", "content": "Keep this policy."},
+            {"role": "assistant", "content": "Answer"}
+        ]
+    }));
+    let original_indices: Vec<_> = payload
+        .messages
+        .iter()
+        .map(|message| message.original_index)
+        .collect();
+
+    let result = compress(&mut payload).await;
+
+    assert!(result.applied);
+    assert_eq!(result.strategies_applied, ["system_dedup"]);
+    assert_eq!(payload.messages.len(), 3);
+    assert_eq!(
+        payload
+            .messages
+            .iter()
+            .map(|message| message.original_index)
+            .collect::<Vec<_>>(),
+        [original_indices[0], original_indices[1], original_indices[3]]
+    );
+    assert_eq!(
+        payload.messages[0].content.as_text(),
+        Some("Keep this policy.")
+    );
+    assert_eq!(payload.messages[1].content.as_text(), Some("Question"));
+    assert_eq!(payload.messages[2].content.as_text(), Some("Answer"));
+}
 
     #[tokio::test]
     async fn replaces_long_textual_base64_uri_and_preserves_multimodal_uri() {

@@ -494,6 +494,7 @@ impl CompressionEngine for PerplexityEngine {
             tokens_after: candidate_tokens,
             duration_ms: elapsed_millis(started),
             applied: true,
+            strategies_applied: Vec::new(),
         }
     }
 }
@@ -948,6 +949,7 @@ fn unchanged_result(engine_name: &str, tokens: u32, started: Instant) -> EngineR
         tokens_after: tokens,
         duration_ms: elapsed_millis(started),
         applied: false,
+        strategies_applied: Vec::new(),
     }
 }
 

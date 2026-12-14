@@ -1,6 +1,9 @@
 //! Compression-engine interfaces and implementations.
 
-use crate::compression::{protection::ProtectionScanner, token_counter::TokenCounter};
+    use crate::compression::{
+    protection::{ProtectionRuleSet, ProtectionScanner},
+    token_counter::TokenCounter,
+    };
 use crate::models::openai::{Message, OpenAIRequest};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -278,6 +281,31 @@ impl From<CompressiblePayload> for OpenAIRequest {
     }
 }
 
+    /// Engine-specific thresholds that gate lossy transformations.
+    ///
+    /// Resolved once from `CompressionConfig` and carried on
+    /// [`CompressionContext`] so engines never read configuration directly.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EngineLimits {
+    /// Content-line count above which `ultra` may thin a fenced code block
+    /// (only when `code_blocks` is unprotected).
+    pub ultra_code_block_line_threshold: usize,
+    /// Token count above which `aggressive` may digest a plain-text tool
+    /// result (only when `structured_tool_output` is unprotected).
+    pub aggressive_tool_result_digest_tokens: u32,
+    }
+
+    impl Default for EngineLimits {
+    fn default() -> Self {
+        Self {
+            ultra_code_block_line_threshold:
+                crate::compression::config::DEFAULT_ULTRA_CODE_BLOCK_LINE_THRESHOLD,
+            aggressive_tool_result_digest_tokens:
+                crate::compression::config::DEFAULT_AGGRESSIVE_TOOL_RESULT_DIGEST_TOKENS,
+        }
+    }
+    }
+
 /// Contextual information available to compression engines.
 #[derive(Clone)]
 pub struct CompressionContext {
@@ -288,7 +316,13 @@ pub struct CompressionContext {
     pub prompt_caching_enabled: bool,
     pub language: String,
     pub protection_scanner: Arc<ProtectionScanner>,
+    /// Active protection rules. Mirrors the scanner's rule set so engines can
+    /// gate lossy transforms that are not expressible as text-region scans
+    /// (for example, whole-message tool-result digests).
+    pub protection_rules: ProtectionRuleSet,
     pub token_counter: Arc<TokenCounter>,
+    /// Lossy-transformation thresholds resolved from configuration.
+    pub limits: EngineLimits,
     /// When `true`, the tool compression middleware has already processed tool
     /// definitions for this request. Engines that operate on tool descriptions
     /// (e.g. `ToolDefinitionEngine`) should skip their own compression to avoid
@@ -316,7 +350,9 @@ impl Default for CompressionContext {
             prompt_caching_enabled: false,
             language: "en".to_owned(),
             protection_scanner: Arc::new(ProtectionScanner::default()),
+            protection_rules: ProtectionRuleSet::all(),
             token_counter: Arc::new(TokenCounter::default()),
+            limits: EngineLimits::default(),
             tool_compression_applied: false,
         }
     }
@@ -333,6 +369,8 @@ impl fmt::Debug for CompressionContext {
             .field("prompt_caching_enabled", &self.prompt_caching_enabled)
             .field("language", &self.language)
             .field("protection_scanner", &self.protection_scanner)
+            .field("protection_rules", &self.protection_rules)
+            .field("limits", &self.limits)
             .field("token_counter", &"TokenCounter")
             .finish()
     }
@@ -577,6 +615,8 @@ pub struct EngineResult {
     pub tokens_after: u32,
     pub duration_ms: u64,
     pub applied: bool,
+    /// Lossy strategy names actually applied by this engine, in order.
+    pub strategies_applied: Vec<&'static str>,
 }
 
 /// Named compression preset used to resolve an ordered engine chain.

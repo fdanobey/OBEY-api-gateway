@@ -7,11 +7,21 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+use super::engines::ultra::CODE_EDGE_LINES;
 use super::engines::CompressionLevel;
 
 const DEFAULT_LANGUAGE_PACKS_DIR: &str = "./language_packs";
 const DEFAULT_PERPLEXITY_MODEL_PATH: &str = "./models/perplexity_scorer.onnx";
 const MAX_COMPRESSION_RATIO: u8 = 20;
+
+/// Default content-line count before `ultra` may thin a fenced code block.
+pub const DEFAULT_ULTRA_CODE_BLOCK_LINE_THRESHOLD: usize = 50;
+/// Default token count before `aggressive` may digest a plain-text tool result.
+pub const DEFAULT_AGGRESSIVE_TOOL_RESULT_DIGEST_TOKENS: u32 = 500;
+/// Minimum content-line count before `ultra` may thin a fenced code block.
+/// Derived from the engine's retained edge-line count so a retained line is
+/// never removed.
+const ULTRA_CODE_BLOCK_MIN_THRESHOLD: usize = 2 * CODE_EDGE_LINES;
 
 /// Engine names accepted in custom compression pipelines.
 pub const KNOWN_ENGINE_NAMES: &[&str] = &[
@@ -54,6 +64,15 @@ pub struct CompressionConfig {
     pub rtk: RtkConfig,
     pub perplexity: PerplexityConfig,
     pub custom_pipelines: HashMap<String, CustomPipelineConfig>,
+    /// Minimum content-line count before `ultra` may thin a fenced code block
+    /// interior. Only applies when `code_blocks` is absent from
+    /// `protection_rules`. Must be at least twice the retained edge-line count
+    /// (2 × 10) so thinning can never remove a retained line.
+    pub ultra_code_block_line_threshold: usize,
+    /// Token count above which `aggressive` may replace a plain-text tool
+    /// result with a digest. Only applies when `structured_tool_output` is
+    /// absent from `protection_rules`.
+    pub aggressive_tool_result_digest_tokens: u32,
 }
 
 impl Default for CompressionConfig {
@@ -72,6 +91,8 @@ impl Default for CompressionConfig {
             rtk: RtkConfig::default(),
             perplexity: PerplexityConfig::default(),
             custom_pipelines: HashMap::new(),
+            ultra_code_block_line_threshold: DEFAULT_ULTRA_CODE_BLOCK_LINE_THRESHOLD,
+            aggressive_tool_result_digest_tokens: DEFAULT_AGGRESSIVE_TOOL_RESULT_DIGEST_TOKENS,
         }
     }
 }
@@ -117,6 +138,7 @@ impl CompressionConfig {
         self.perplexity.validate(&mut errors);
         self.validate_protection_rules(&mut errors);
         self.validate_custom_pipelines(&mut errors);
+    self.validate_lossy_thresholds(&mut errors);
 
         for (index, entry) in self.precompressed_contexts.iter().enumerate() {
             entry.validate(index, &mut errors);
@@ -146,13 +168,28 @@ impl CompressionConfig {
                         DEFAULT_PROTECTION_RULES.join(", ")
                     ),
                 ));
-            } else if !seen.insert(rule) {
-                errors.push(CompressionConfigError::new(
-                    field,
-                    format!("duplicates protection rule `{rule}`"),
-                ));
-            }
+        } else if !seen.insert(rule) {
+            errors.push(CompressionConfigError::new(
+                field,
+                format!("duplicates protection rule `{rule}`"),
+            ));
         }
+    }
+}
+
+    fn validate_lossy_thresholds(&self, errors: &mut Vec<CompressionConfigError>) {
+    if self.ultra_code_block_line_threshold < ULTRA_CODE_BLOCK_MIN_THRESHOLD {
+        errors.push(CompressionConfigError::new(
+            "ultra_code_block_line_threshold",
+            format!("must be at least {ULTRA_CODE_BLOCK_MIN_THRESHOLD} (2x the retained edge lines)"),
+        ));
+    }
+    if self.aggressive_tool_result_digest_tokens == 0 {
+        errors.push(CompressionConfigError::new(
+            "aggressive_tool_result_digest_tokens",
+            "must be greater than 0",
+        ));
+    }
     }
 
     fn validate_custom_pipelines(&self, errors: &mut Vec<CompressionConfigError>) {

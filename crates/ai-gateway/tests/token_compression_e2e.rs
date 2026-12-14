@@ -46,6 +46,7 @@ impl CompressionEngine for SlowEngine {
             tokens_after,
             duration_ms: 50,
             applied: true,
+            strategies_applied: Vec::new(),
         }
     }
 }

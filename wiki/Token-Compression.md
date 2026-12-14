@@ -12,10 +12,10 @@ Token compression is **opt-in** and defaults to `disabled`. When enabled, it run
 Request ──▶ Protection Rules (preserve code, URLs, JSON, etc.)
                 │
                 ▼
-         Engine Pipeline (ordered by compression level)
-                │
-                ▼
-         Time Budget Check (abort if over budget)
+Engine Pipeline (ordered by compression level)
+│
+▼
+Time Budget Check (keep the last completed engine's output if over budget)
                 │
                 ▼
          Cache-Aware Downgrade (preserve prompt-cache prefixes)
@@ -24,20 +24,20 @@ Request ──▶ Protection Rules (preserve code, URLs, JSON, etc.)
          Compressed Request ──▶ Provider
 ```
 
-1. **Protection rules** identify content that must never be compressed (code blocks, URLs, JSON structures, identifiers, etc.) and mark those regions as exempt.
+1. **Protection rules** identify content that must never be compressed (code blocks, URLs, JSON structures, identifiers, etc.). The rules are enforced: content matched by an active rule passes through verbatim, and a removed or unchecked rule disables that protection.
 2. **Engine pipeline** runs one or more compression engines in sequence based on the resolved compression level.
-3. **Time budget** ensures compression never exceeds a configurable per-level millisecond budget; if time runs out, partial results are used.
+3. **Time budget** ensures compression never exceeds a configurable per-level millisecond budget; if time runs out, the output of the last completed engine is kept.
 4. **Cache-aware downgrade** detects `cache_control` markers (Anthropic Claude) and preserves the cached prefix byte-for-byte, only compressing the suffix.
 
 ---
 
 ## Compression Engines
 
-The system ships with 8 named engines that can be composed into levels or custom pipelines:
+The system ships with 8 named engines that can be composed into levels or custom pipelines. `stacked` is not an engine; it is a named level (see below).
 
 | Engine | Strategy | Best For |
 |--------|----------|----------|
-| `lite` | Light whitespace normalization and redundancy removal | Single-turn, short requests |
+| `lite` | Light whitespace normalization and redundancy removal; drops byte-identical unnamed duplicate system messages (duplicates carrying a `name` or vendor fields are kept) | Single-turn, short requests |
 | `standard` | Balanced semantic compression preserving meaning | Multi-turn conversations |
 | `aggressive` | Structure removal, whitespace stripping, abbreviation | Long contexts where some formatting loss is acceptable |
 | `ultra` | Maximum compression, removes all non-essential tokens | Cost-sensitive batch processing |
@@ -48,17 +48,21 @@ The system ships with 8 named engines that can be composed into levels or custom
 
 ### Named Levels
 
-Named levels resolve to ordered engine chains:
+Named levels resolve to fixed engine chains. The lite/standard/aggressive/ultra levels are cumulative: each level runs every engine of the level below it first.
 
-| Level | Engine Chain | Typical Savings |
+| Level | Engine Chain | Typical Savings (unverified estimates, not benchmark-backed) |
 |-------|-------------|-----------------|
 | `none` | No compression | 0% |
 | `lite` | lite | 5-15% |
-| `standard` | standard | 15-30% |
-| `aggressive` | aggressive | 30-50% |
-| `ultra` | ultra | 50-70% |
+| `standard` | lite, standard | 15-30% |
+| `aggressive` | lite, standard, aggressive | 30-50% |
+| `ultra` | lite, standard, aggressive, ultra | 50-70% |
 | `rtk` | rtk | 40-60% |
-| `stacked` | rtk + standard | 50-70% (highest, slowest) |
+| `stacked` | rtk, standard | 50-70% (highest, slowest) |
+
+The savings ranges above are rough, unverified estimates that vary with content; no named benchmark backs them. Measure savings on your own traffic before relying on them.
+
+Because the chains are cumulative, a higher level inherits every lossy behavior of the levels below it: `standard` and above include `lite`'s tool-result truncation and duplicate-system dropping, and `ultra` additionally includes the `aggressive` tool-result digest. Each lossy transform stays gated by the protection rules described below.
 
 ---
 
@@ -75,8 +79,8 @@ The page is grouped into sections — Global Behavior, Time Budgets, Protection 
 1. **Enable globally** — tick **Enable token compression globally** under *Global Behavior*.
 2. **Pick a default level** — `None`, `Lite`, `Standard`, `Aggressive`, `Ultra`, `RTK`, or `Stacked`. `Standard` is a balanced starting point for multi-turn conversations.
 3. **Set an automatic threshold (optional)** — leave `0` to compress only when a request explicitly opts in, or enter a positive token count to auto-compress larger requests.
-4. **Adjust time budgets (optional)** — each enabled engine needs a positive millisecond budget; heavier levels default to `2000` ms and the light levels to `500` ms.
-5. **Review protection rules** — keep structured content (code blocks, URLs, file paths, JSON, identifiers, math, tool definitions) checked so it is preserved verbatim.
+4. **Adjust time budgets (optional)** — each enabled level needs a positive millisecond budget; heavier levels default to `2000` ms and the light levels to `500` ms. On expiry the pipeline keeps the output of the last completed engine; if no engine completed, the original is forwarded and `timed_out` is reported.
+5. **Review protection rules** — keep structured content (code blocks, URLs, file paths, JSON, identifiers, math, tool definitions, structured tool output) checked so it is preserved verbatim. Rules are enforced: unchecking one disables that protection for subsequent requests (hot reload applies it without a restart).
 6. **Add a custom pipeline (optional)** — click **+ Add Pipeline**, give it a name, and enter ordered, comma-separated engines (for example `rtk, standard, lite`).
 7. **Save** — click **Save**. Changes apply via hot reload; no restart is required.
 
@@ -94,21 +98,23 @@ The screenshot below shows compression enabled with the `Standard` default level
 
 ```yaml
 compression:
-  enabled: false                         # Enable compression globally (default: false)
-  default_level: lite                    # Default compression level
-  auto_threshold_tokens: 0              # Auto-trigger above this token count; 0 = disabled
-  caveman_output: false                  # Collapse output to extreme brevity
-  compress_tool_definitions: false       # Also compress tool/function definitions
-  language: en                           # Language for language_pack engine
-  language_packs_dir: ./language_packs   # Directory for language pack files
-  time_budget_ms:                        # Per-level time budgets (milliseconds)
+  enabled: false # Enable compression globally (default: false)
+  default_level: lite # Default compression level
+  auto_threshold_tokens: 0 # Auto-trigger above this token count; 0 = disabled
+  caveman_output: false # Collapse output to extreme brevity
+  compress_tool_definitions: false # Also compress tool/function definitions
+  language: en # Language for language_pack engine
+  language_packs_dir: ./language_packs # Directory for language pack files
+  time_budget_ms: # Per-level time budgets (milliseconds)
     lite: 500
     standard: 500
     aggressive: 2000
     ultra: 2000
     rtk: 2000
     stacked: 2000
-  protection_rules:                      # Content patterns never compressed
+  # ultra_code_block_line_threshold: 50 # Min content lines before ultra may thin a code block (min 20)
+  # aggressive_tool_result_digest_tokens: 500 # Token count before aggressive may digest a tool result (> 0)
+  protection_rules: # Content patterns never compressed; rules are enforced
     - code_blocks
     - urls
     - file_paths
@@ -117,15 +123,15 @@ compression:
     - math_expressions
     - tool_definitions
     - structured_tool_output
-  precompressed_contexts: []            # Pre-compressed file mappings
+  precompressed_contexts: [] # Pre-compressed file mappings
   rtk:
-    grouping_strategy: balanced         # aggressive | balanced | conservative
+    grouping_strategy: balanced # aggressive | balanced | conservative
   perplexity:
-    enabled: false                       # Requires ONNX perplexity scorer model
-    redundancy_threshold: 0.5           # 0.0-1.0; higher = less aggressive
-    compression_ratio_target: 5         # 1-20
+    enabled: false # Requires ONNX perplexity scorer model
+    redundancy_threshold: 0.5 # 0.0-1.0; higher = less aggressive
+    compression_ratio_target: 5 # 1-20
     model_path: ./models/perplexity_scorer.onnx
-  custom_pipelines: {}                  # Named custom engine chains
+  custom_pipelines: {} # Named custom engine chains
 ```
 
 ### Per-Provider Override
@@ -215,7 +221,12 @@ Protection rules prevent compression from damaging structured or sensitive conte
 | `tool_definitions` | Tool/function definition schemas |
 | `structured_tool_output` | Structured output from tool calls |
 
-Protected regions are passed through verbatim regardless of compression level.
+Protected regions are passed through verbatim regardless of compression level. Rules are enforced: unchecking a rule in the admin UI or omitting it from YAML disables that protection for subsequent requests, and the change applies on hot reload without a restart. An empty `protection_rules` list disables all protection and logs a warning at config load.
+
+Two engine transforms are gated by these rules:
+
+- `ultra` thins large fenced code blocks only when `code_blocks` is absent from `protection_rules`. Blocks with at least `ultra_code_block_line_threshold` content lines (default 50, minimum 20) keep their first and last lines and replace the interior with a placeholder.
+- `aggressive` replaces a large plain-text tool result with a digest only when `structured_tool_output` is absent from `protection_rules`. Results above `aggressive_tool_result_digest_tokens` tokens (default 500, must be greater than 0) are digested.
 
 ---
 
@@ -240,7 +251,7 @@ compression:
   precompressed_contexts:
     - source_path: ./docs/system-prompt.md
       compressed_path: ./docs/system-prompt.compressed.md
-      content_hash: "sha256:abc123..."    # Optional: verify freshness
+      content_hash: "sha256:abc123..." # Optional: verify freshness
 ```
 
 When the gateway detects a message matching the source content, it substitutes the pre-compressed version directly, skipping runtime compression entirely.
@@ -300,7 +311,7 @@ Each compression operation produces a content-free stats record (never logs requ
 {
   "request_id": "req_abc123",
   "level": "standard",
-  "engines_applied": ["standard"],
+  "engines_applied": ["lite", "standard"],
   "original_tokens": 4200,
   "compressed_tokens": 2900,
   "savings_percent": 31.0,
@@ -322,8 +333,9 @@ Each compression operation produces a content-free stats record (never logs requ
 
 Each compression level has a configurable time budget. If compression exceeds the budget:
 
-- The pipeline aborts remaining engines
-- Partial results (from completed engines) are used
+- The pipeline stops starting remaining engines
+- The output of the last completed engine (the partial result) is kept
+- If the budget expires before any engine completes, the original payload is forwarded unchanged
 - The `timed_out` field is set to `true` in stats
 - No error is returned to the caller; the request proceeds with whatever compression was achieved
 
