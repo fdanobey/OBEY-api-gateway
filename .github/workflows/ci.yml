@@ -48,6 +48,10 @@ jobs:
         shell: pwsh
         run: ./scripts/sync-nvidia-nim-fallback.ps1 -ValidateFixtures
 
+      - name: Validate reasoning model catalog fixture
+        shell: pwsh
+        run: ./scripts/sync-reasoning-catalog.ps1 -ValidateFixtures
+
   supply-chain-gate:
     name: Supply-chain gate (cargo-deny)
     # Linux docker image provided by the action; only network use is the

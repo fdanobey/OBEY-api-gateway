@@ -157,6 +157,10 @@ model_groups:
         # deprecation_date: "2026-12-20" # optional operator override (ISO 8601);
         # wins over provider-sourced metadata and feeds model-deprecation alerts
         # replacement_model: "gpt-4.1" # optional successor reported in the alert payload
+        # reasoning_family: openai_reasoning # optional: overrides catalog/heuristic family detection
+        # reasoning_parameter: reasoning_effort # optional: overrides the emitted parameter shape
+        # accepted_efforts: [high, max, none] # optional; blank/absent = catalog default
+        # (values: none, minimal, low, medium, high, xhigh, max)
 
   - name: "local-llama"
     version_fallback_enabled: false

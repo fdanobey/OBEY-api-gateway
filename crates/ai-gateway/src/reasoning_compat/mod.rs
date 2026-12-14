@@ -18,6 +18,7 @@
 //!
 //! Flow: detect → policy → normalize → cost
 
+pub mod catalog;
 pub mod config;
 pub mod cost;
 pub mod detect;
@@ -49,37 +50,39 @@ impl AttemptReport {
     /// emitted shape only), or `None` when the attempt was a no-op
     /// passthrough. Safe for logging: never carries reasoning payloads,
     /// signatures, or redacted data.
-    pub fn actions_json(self) -> Option<String> {
-        let strip_acted = self.strip != policy::StripReport::default();
-        let normalize_acted = self.normalized.emitted_shape != "none";
-        if !strip_acted && !normalize_acted {
-            return None;
-        }
-        Some(
-            serde_json::json!({
-                "action": self.decision.as_str(),
-                "messages_touched": self.strip.messages_touched,
-                "thinking_blocks": self.strip.thinking_blocks,
-                "redacted_thinking_blocks": self.strip.redacted_thinking_blocks,
-                "fields_removed": self.strip.fields_removed,
-                "normalized_shape": self.normalized.emitted_shape,
-            })
-            .to_string(),
-        )
-    }
+ pub fn actions_json(self) -> Option<String> {
+ let strip_acted = self.strip != policy::StripReport::default();
+ let normalize_acted = self.normalized.emitted_shape != "none";
+ if !strip_acted && !normalize_acted {
+ return None;
+ }
+ let mut summary = serde_json::json!({
+ "action": self.decision.as_str(),
+ "messages_touched": self.strip.messages_touched,
+ "thinking_blocks": self.strip.thinking_blocks,
+ "redacted_thinking_blocks": self.strip.redacted_thinking_blocks,
+ "fields_removed": self.strip.fields_removed,
+ "normalized_shape": self.normalized.emitted_shape,
+ });
+ if let Some((requested, emitted)) = self.normalized.effort_mapped {
+ summary["effort_mapped"] = serde_json::json!([requested.as_str(), emitted.as_str()]);
+ }
+ if self.normalized.effort_defaulted {
+ summary["effort_defaulted"] = serde_json::json!(true);
+ }
+ Some(summary.to_string())
+ }
 }
 
 /// Build the policy [`ModelRef`](policy::ModelRef) for a failover target:
-/// the configured `reasoning_family` wins, otherwise the model id is
-/// classified from its name.
+/// the configured `reasoning_family` wins, then the catalog entry for the
+/// model, then classification from the model name.
 pub fn target_model_ref(target: &ProviderModel) -> policy::ModelRef {
-    policy::ModelRef {
-        provider: target.provider.clone(),
-        model: target.model.clone(),
-        family: target
-            .reasoning_family
-            .unwrap_or_else(|| detect::classify_family(&target.model)),
-    }
+ policy::ModelRef {
+ provider: target.provider.clone(),
+ model: target.model.clone(),
+ family: catalog::resolve_target_profile(target).family,
+ }
 }
 
 /// Per-attempt transform: detect → policy → strip → normalize.

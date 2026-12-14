@@ -20,6 +20,18 @@ use serde_json::{json, Map, Value};
 // Fixture helpers
 // ---------------------------------------------------------------------------
 
+/// `ProviderModel` with an optional `accepted_efforts` override.
+fn pm_with_efforts(
+    model: &str,
+    shape: Option<ReasoningParamShape>,
+    accepted_efforts: Option<Vec<String>>,
+) -> ProviderModel {
+    ProviderModel {
+        accepted_efforts,
+        ..pm("test", model, None, shape)
+    }
+}
+
 /// Assistant message with a `thinking` block (signed when `signature` is
 /// true) next to a plain text block.
 fn msg_with_thinking(signature: bool) -> Message {
@@ -102,6 +114,7 @@ fn pm(
         cost_per_million_reasoning_tokens: None,
         reasoning_family: family,
         reasoning_parameter: shape,
+        accepted_efforts: None,
         deprecation_date: None,
         replacement_model: None,
     }
@@ -458,9 +471,12 @@ fn cross_model_clamps_below_floor_manual_budget_to_minimum() {
 
 #[test]
 fn reasoning_effort_round_trips_through_manual_budget_and_back() {
-    let cfg = ReasoningCompatConfig::default();
-    let manual_target = pm("anthropic", "claude-sonnet-4-5", None, None);
-    let openai_target = pm("openai", "gpt-5", None, None);
+ let cfg = ReasoningCompatConfig::default();
+ let manual_target = pm("anthropic", "claude-sonnet-4-5", None, None);
+ // Catalog-free OpenAI-family target (o-series prefix) so the legacy
+ // unconstrained mapping applies (a catalog row would remap xhigh down
+ // to high).
+ let openai_target = pm("openai", "o3-mystery", None, None);
     let matrix = [
         (Effort::Minimal, 1024),
         (Effort::Low, 2048),
@@ -621,4 +637,48 @@ fn claude_adaptive_target_never_receives_type_enabled() {
         Some(&json!({"effort": "high"}))
     );
     assert!(!outgoing.extra.contains_key("reasoning_effort"));
+}
+
+// ---------------------------------------------------------------------------
+// 7. actions_json effort fields
+// ---------------------------------------------------------------------------
+
+#[test]
+fn actions_json_reports_remapped_effort() {
+    let cfg = ReasoningCompatConfig::default();
+    let mut request = req(vec![msg_text("solve it")]);
+    request
+        .extra
+        .insert("reasoning_effort".to_string(), json!("medium"));
+    let target = pm_with_efforts(
+        "z-ai/glm-5.2",
+        None,
+        Some(vec!["low".to_string(), "high".to_string()]),
+    );
+    let mut outgoing = request.clone();
+
+    let report = prepare_attempt(&mut outgoing, &request, None, &target, &cfg);
+
+    let actions = report.actions_json().expect("normalize acted, summary due");
+    assert!(actions.contains("\"normalized_shape\":\"reasoning_effort\""));
+    assert!(actions.contains("\"effort_mapped\":[\"medium\",\"low\"]"));
+    assert!(!actions.contains("effort_defaulted"));
+}
+
+#[test]
+fn actions_json_reports_defaulted_effort() {
+    let cfg = ReasoningCompatConfig::default();
+    let request = req(vec![msg_text("solve it")]);
+    let target = pm("z-ai", "z-ai/glm-5.2", None, None);
+    let mut outgoing = request.clone();
+
+    let report = prepare_attempt(&mut outgoing, &request, None, &target, &cfg);
+
+    let actions = report
+        .actions_json()
+        .expect("mandatory default injection acted, summary due");
+    assert!(actions.contains("\"normalized_shape\":\"reasoning_effort\""));
+    assert!(actions.contains("\"effort_defaulted\":true"));
+    assert!(!actions.contains("effort_mapped"));
+    assert_eq!(outgoing.extra.get("reasoning_effort"), Some(&json!("max")));
 }

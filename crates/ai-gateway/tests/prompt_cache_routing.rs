@@ -152,6 +152,7 @@ fn model(
         cost_per_million_reasoning_tokens: None,
         reasoning_family: None,
         reasoning_parameter: None,
+        accepted_efforts: None,
         deprecation_date: None,
         replacement_model: None,
     }

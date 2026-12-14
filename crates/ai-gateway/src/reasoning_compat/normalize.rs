@@ -32,15 +32,17 @@
 //! combined with thinking (requirement 3.8).
 //!
 //! No-injection rule: when the client sent no reasoning parameter, nothing
-//! is injected for any target (requirement 3.7).
+//! is injected for any target (requirement 3.7) — except when the resolved
+//! catalog profile marks the parameter mandatory and names a default
+//! effort (requirement 4.5).
 
 use crate::config::ProviderModel;
 use crate::models::openai::OpenAIRequest;
+use crate::reasoning_compat::catalog::{self, TargetProfile};
 use crate::reasoning_compat::config::{
-    Effort, EffortBudgetMap, ReasoningCompatConfig, ReasoningFamily, ReasoningParamShape,
-    MIN_REASONING_BUDGET_TOKENS,
+ Effort, EffortBudgetMap, ReasoningCompatConfig, ReasoningFamily, ReasoningParamShape,
+ MIN_REASONING_BUDGET_TOKENS,
 };
-use crate::reasoning_compat::detect::classify_family;
 use serde_json::{json, Value};
 
 /// What the client asked for, in family-neutral form.
@@ -56,45 +58,216 @@ pub struct ReasoningSpec {
     /// Client effort level (from `reasoning_effort`, `output_config.effort`,
     /// or `reasoning.effort`).
     pub effort: Option<Effort>,
+    /// The raw requested effort in the full vocabulary, including `max`
+    /// and `none`, which the legacy [`Effort`] enum cannot represent.
+    pub effort_value: Option<EffortValue>,
     /// Client token budget (from `thinking.budget_tokens` or
     /// `reasoning.max_tokens`).
     pub budget: Option<u32>,
     /// Client explicitly requested Anthropic adaptive thinking.
     pub adaptive: bool,
+    /// Client explicitly sent `reasoning_effort: "none"` (reasoning off).
+    pub explicit_none: bool,
 }
 
 impl ReasoningSpec {
     /// True when the client sent no reasoning parameter at all.
     pub fn is_empty(&self) -> bool {
-        self.effort.is_none() && self.budget.is_none() && !self.adaptive
+        self.effort.is_none()
+            && self.effort_value.is_none()
+            && self.budget.is_none()
+            && !self.adaptive
+            && !self.explicit_none
     }
+}
+
+/// Reasoning effort vocabulary spanning every documented spelling, from
+/// `none` (reasoning off) through `max`.
+///
+/// Ordinal order: `None < Minimal < Low < Medium < High < XHigh < Max`
+/// (see [`EffortValue::ordinal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EffortValue {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl EffortValue {
+    /// All effort values in ascending ordinal order.
+    pub const ALL: [EffortValue; 7] = [
+        EffortValue::None,
+        EffortValue::Minimal,
+        EffortValue::Low,
+        EffortValue::Medium,
+        EffortValue::High,
+        EffortValue::XHigh,
+        EffortValue::Max,
+    ];
+
+    /// Parse an effort string (case-insensitive, whitespace-trimmed).
+    /// Accepts exactly the seven documented spellings; anything else
+    /// yields `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "none" => Some(EffortValue::None),
+            "minimal" => Some(EffortValue::Minimal),
+            "low" => Some(EffortValue::Low),
+            "medium" => Some(EffortValue::Medium),
+            "high" => Some(EffortValue::High),
+            "xhigh" => Some(EffortValue::XHigh),
+            "max" => Some(EffortValue::Max),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase spelling of this effort value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EffortValue::None => "none",
+            EffortValue::Minimal => "minimal",
+            EffortValue::Low => "low",
+            EffortValue::Medium => "medium",
+            EffortValue::High => "high",
+            EffortValue::XHigh => "xhigh",
+            EffortValue::Max => "max",
+        }
+    }
+
+    /// Ascending position of this value: `0..=6` in the order
+    /// `None < Minimal < Low < Medium < High < XHigh < Max`.
+    pub fn ordinal(self) -> u8 {
+        match self {
+            EffortValue::None => 0,
+            EffortValue::Minimal => 1,
+            EffortValue::Low => 2,
+            EffortValue::Medium => 3,
+            EffortValue::High => 4,
+            EffortValue::XHigh => 5,
+            EffortValue::Max => 6,
+        }
+    }
+}
+
+impl std::fmt::Display for EffortValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Map a requested effort onto the set a target model accepts.
+///
+/// Resolution order:
+/// 1. Exact match in `accepted` — returned unchanged.
+/// 2. `aliases` entry whose target is itself accepted — returned as-is,
+///    unless the request is thinking-on and the alias targets `None`.
+/// 3. Nearest ordinal at-or-below the request; when the request is below
+/// every accepted value, the nearest above.
+/// 4. Thinking-on guard: a request of `minimal..=max` never lands on
+/// `None`, neither via an alias nor via ordinal mapping; it is raised to
+/// the lowest accepted thinking-on value instead. An accepted set
+/// containing only `None` still yields `None` (unavoidable).
+///
+/// An empty `accepted` set fails open and returns `requested` unchanged.
+pub fn map_effort_to_accepted(
+    requested: EffortValue,
+    accepted: &[EffortValue],
+    aliases: &std::collections::HashMap<EffortValue, EffortValue>,
+) -> EffortValue {
+    if accepted.is_empty() {
+        return requested;
+    }
+    if accepted.contains(&requested) {
+        return requested;
+    }
+    if let Some(target) = aliases.get(&requested) {
+        if accepted.contains(target) && !(requested != EffortValue::None && *target == EffortValue::None)
+        {
+            return *target;
+        }
+    }
+
+    let mut selected = nearest_by_ordinal(requested, accepted);
+    if requested != EffortValue::None && selected == EffortValue::None {
+        if let Some(lowest_thinking) = accepted
+            .iter()
+            .copied()
+            .filter(|value| *value != EffortValue::None)
+            .min_by_key(|value| value.ordinal())
+        {
+            selected = lowest_thinking;
+        }
+    }
+    selected
+}
+
+/// Nearest accepted value by ordinal: highest at-or-below the request,
+/// otherwise lowest above it. Returns `requested` only when `accepted`
+/// is empty (callers guard that case first).
+fn nearest_by_ordinal(requested: EffortValue, accepted: &[EffortValue]) -> EffortValue {
+    accepted
+        .iter()
+        .copied()
+        .filter(|value| value.ordinal() <= requested.ordinal())
+        .max_by_key(|value| value.ordinal())
+        .or_else(|| {
+            accepted
+                .iter()
+                .copied()
+                .filter(|value| value.ordinal() > requested.ordinal())
+                .min_by_key(|value| value.ordinal())
+        })
+        .unwrap_or(requested)
+}
+
+/// The effort a legacy [`Effort`] level denotes in the full vocabulary.
+pub(crate) fn effort_value(effort: Effort) -> EffortValue {
+ match effort {
+ Effort::Minimal => EffortValue::Minimal,
+ Effort::Low => EffortValue::Low,
+ Effort::Medium => EffortValue::Medium,
+ Effort::High => EffortValue::High,
+ Effort::XHigh => EffortValue::XHigh,
+ }
 }
 
 /// Outcome of normalizing reasoning parameters for one target attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NormalizeReport {
-    /// Shape emitted: `"reasoning_effort"`, `"thinking_enabled"`,
-    /// `"thinking_adaptive"`, `"reasoning_max_tokens"`, or `"none"`.
-    pub emitted_shape: &'static str,
-    /// A budget below the Anthropic 1024 floor was clamped up.
-    pub clamped: bool,
-    /// Conflicting sampling parameters (temperature/top_p/top_k) were
-    /// dropped for an Anthropic thinking attempt.
-    pub sampling_dropped: bool,
-    /// `max_tokens` was raised above the emitted thinking budget.
-    pub max_tokens_raised: bool,
+ /// Shape emitted: `"reasoning_effort"`, `"thinking_enabled"`,
+ /// `"thinking_adaptive"`, `"reasoning_max_tokens"`, or `"none"`.
+ pub emitted_shape: &'static str,
+ /// A budget below the Anthropic 1024 floor was clamped up.
+ pub clamped: bool,
+ /// Conflicting sampling parameters (temperature/top_p/top_k) were
+ /// dropped for an Anthropic thinking attempt.
+ pub sampling_dropped: bool,
+ /// `max_tokens` was raised above the emitted thinking budget.
+ pub max_tokens_raised: bool,
+ /// The client's requested effort was remapped onto the target's accepted
+ /// set: `(requested, emitted)`.
+ pub effort_mapped: Option<(EffortValue, EffortValue)>,
+ /// The mandatory default effort was injected because the client sent no
+ /// reasoning parameter.
+ pub effort_defaulted: bool,
 }
 
 impl NormalizeReport {
-    /// Report for an attempt where no reasoning parameter was emitted.
-    fn none() -> Self {
-        Self {
-            emitted_shape: "none",
-            clamped: false,
-            sampling_dropped: false,
-            max_tokens_raised: false,
-        }
-    }
+ /// Report for an attempt where no reasoning parameter was emitted.
+ fn none() -> Self {
+ Self {
+ emitted_shape: "none",
+ clamped: false,
+ sampling_dropped: false,
+ max_tokens_raised: false,
+ effort_mapped: None,
+ effort_defaulted: false,
+ }
+ }
 }
 
 /// Read the client's reasoning parameter from the outgoing request.
@@ -107,8 +280,10 @@ impl NormalizeReport {
 pub fn read_client_spec(outgoing: &OpenAIRequest) -> ReasoningSpec {
     let mut spec = ReasoningSpec {
         effort: None,
+        effort_value: None,
         budget: None,
         adaptive: false,
+        explicit_none: false,
     };
 
     if let Some(thinking) = outgoing.extra.get("thinking").and_then(Value::as_object) {
@@ -119,35 +294,47 @@ pub fn read_client_spec(outgoing: &OpenAIRequest) -> ReasoningSpec {
             }
             Some("adaptive") => {
                 spec.adaptive = true;
-                spec.effort = outgoing
+                if let Some(value) = outgoing
                     .extra
                     .get("output_config")
                     .and_then(Value::as_object)
                     .and_then(|config| config.get("effort"))
                     .and_then(Value::as_str)
-                    .and_then(Effort::parse);
+                    .and_then(EffortValue::parse)
+                {
+                    spec.effort_value = Some(value);
+                    spec.effort = Effort::parse(value.as_str());
+                    spec.explicit_none = value == EffortValue::None;
+                }
                 return spec;
             }
             _ => {}
         }
     }
 
-    if let Some(effort) = outgoing
+    if let Some(value) = outgoing
         .extra
         .get("reasoning_effort")
         .and_then(Value::as_str)
-        .and_then(Effort::parse)
+        .and_then(EffortValue::parse)
     {
-        spec.effort = Some(effort);
+        spec.effort_value = Some(value);
+        spec.effort = Effort::parse(value.as_str());
+        spec.explicit_none = value == EffortValue::None;
         return spec;
     }
 
     if let Some(reasoning) = outgoing.extra.get("reasoning").and_then(Value::as_object) {
         spec.budget = json_u32(reasoning.get("max_tokens"));
-        spec.effort = reasoning
+        if let Some(value) = reasoning
             .get("effort")
             .and_then(Value::as_str)
-            .and_then(Effort::parse);
+            .and_then(EffortValue::parse)
+        {
+            spec.effort_value = Some(value);
+            spec.effort = Effort::parse(value.as_str());
+            spec.explicit_none = value == EffortValue::None;
+        }
     }
 
     spec
@@ -156,45 +343,136 @@ pub fn read_client_spec(outgoing: &OpenAIRequest) -> ReasoningSpec {
 /// Normalize the client's reasoning spec into the parameter shape the
 /// target model accepts.
 ///
-/// Target resolution:
-/// - family: `target.reasoning_family` or [`classify_family`] of the
-///   target model id
-/// - shape: `target.reasoning_parameter` or the family-derived default
+/// Target resolution follows the catalog precedence: configured
+/// `reasoning_family` / `reasoning_parameter` / `accepted_efforts` win,
+/// then the catalog entry for the model, then name heuristics
+/// ([`crate::reasoning_compat::detect::classify_family`]) with the
+/// family-derived default shape.
 ///
 /// Empty spec → nothing is emitted and nothing is removed (no-injection
-/// rule, requirement 3.7). Budget violations are clamped and logged via
-/// `tracing::debug!`, never forwarded (requirement 3.6).
+/// rule, requirement 3.7), unless the resolved profile marks the parameter
+/// mandatory with a default effort (requirement 4.5). Budget violations
+/// are clamped and logged via `tracing::debug!`, never forwarded
+/// (requirement 3.6).
 pub fn emit_for_target(
-    outgoing: &mut OpenAIRequest,
-    spec: ReasoningSpec,
-    target: &ProviderModel,
-    cfg: &ReasoningCompatConfig,
+ outgoing: &mut OpenAIRequest,
+ spec: ReasoningSpec,
+ target: &ProviderModel,
+ cfg: &ReasoningCompatConfig,
 ) -> NormalizeReport {
-    let family = target
-        .reasoning_family
-        .unwrap_or_else(|| classify_family(&target.model));
-    let shape = target
-        .reasoning_parameter
-        .unwrap_or_else(|| family_default_shape(family));
+ let profile = catalog::resolve_target_profile(target);
 
-    if spec.is_empty() {
+ if spec.is_empty() {
+ return inject_mandatory_default(outgoing, &profile);
+ }
+
+ match profile.shape {
+ ReasoningParamShape::ReasoningEffort => {
+ emit_reasoning_effort(outgoing, spec, cfg, &profile)
+ }
+ ReasoningParamShape::ThinkingBudget => emit_thinking_budget(outgoing, spec, cfg),
+ ReasoningParamShape::Adaptive => emit_adaptive(outgoing, spec),
+ ReasoningParamShape::ReasoningMaxTokens => emit_reasoning_max_tokens(outgoing, spec, cfg),
+ ReasoningParamShape::None => {
+ log_dropped_spec(outgoing, target);
+ remove_reasoning_params(outgoing, ReasoningParamShape::None);
+ NormalizeReport::none()
+ }
+ }
+}
+
+/// Mandatory-default injection (requirement 4.5): when the client sent no
+/// reasoning parameter and the resolved profile both requires the
+/// parameter and names a default effort, emit that default (mapped onto
+/// the accepted set when one is constrained). Anything else leaves the
+/// request untouched. ThinkingBudget and ReasoningMaxTokens shapes are
+/// skipped: they have no effort vocabulary semantics. A `none` default is
+/// skipped when the effective accepted list excludes `none`, because
+/// raising it to a thinking-on effort would turn reasoning on against the
+/// catalog's stated default.
+fn inject_mandatory_default(
+    outgoing: &mut OpenAIRequest,
+    profile: &TargetProfile,
+) -> NormalizeReport {
+    if profile.shape != ReasoningParamShape::ReasoningEffort
+        && profile.shape != ReasoningParamShape::Adaptive
+    {
+        return NormalizeReport::none();
+    }
+    let Some(default_effort) = profile.default_effort else {
+        return NormalizeReport::none();
+    };
+    if !profile.mandatory {
+        return NormalizeReport::none();
+    }
+    if default_effort == EffortValue::None
+        && profile
+            .accepted_efforts
+            .as_ref()
+            .is_some_and(|efforts| !efforts.contains(&EffortValue::None))
+    {
+        tracing::debug!(
+            default_effort = %default_effort,
+            "mandatory default none is not accepted by the target; skipping injection"
+        );
         return NormalizeReport::none();
     }
 
-    match shape {
-        ReasoningParamShape::ReasoningEffort => emit_reasoning_effort(outgoing, spec, cfg),
-        ReasoningParamShape::ThinkingBudget => emit_thinking_budget(outgoing, spec, cfg),
-        ReasoningParamShape::Adaptive => emit_adaptive(outgoing, spec),
-        ReasoningParamShape::ReasoningMaxTokens => emit_reasoning_max_tokens(outgoing, spec, cfg),
-        ReasoningParamShape::None => {
-            remove_reasoning_params(outgoing, ReasoningParamShape::None);
-            NormalizeReport::none()
+    let emitted = match &profile.accepted_efforts {
+        Some(list) => map_effort_to_accepted(default_effort, list, &profile.effort_aliases),
+        None => default_effort,
+    };
+    match profile.shape {
+        ReasoningParamShape::Adaptive => {
+            outgoing
+                .extra
+                .insert("thinking".to_string(), json!({"type": "adaptive"}));
+            outgoing.extra.insert(
+                "output_config".to_string(),
+                json!({"effort": emitted.as_str()}),
+            );
+            let sampling_dropped = drop_sampling_params(outgoing);
+            remove_reasoning_params(outgoing, ReasoningParamShape::Adaptive);
+            return NormalizeReport {
+                emitted_shape: "thinking_adaptive",
+                sampling_dropped,
+                effort_defaulted: true,
+                ..NormalizeReport::none()
+            };
         }
+        _ => {
+            outgoing
+                .extra
+                .insert("reasoning_effort".to_string(), json!(emitted.as_str()));
+            remove_reasoning_params(outgoing, ReasoningParamShape::ReasoningEffort);
+        }
+    }
+
+    NormalizeReport {
+        emitted_shape: "reasoning_effort",
+        effort_defaulted: true,
+        ..NormalizeReport::none()
     }
 }
 
+/// Log a client reasoning spec that is dropped because the target has no
+/// reasoning support (requirement 3.5).
+fn log_dropped_spec(outgoing: &OpenAIRequest, target: &ProviderModel) {
+ let mut dropped: Vec<&str> = Vec::new();
+ for key in ["reasoning_effort", "thinking", "reasoning", "output_config"] {
+ if outgoing.extra.contains_key(key) {
+ dropped.push(key);
+ }
+ }
+ tracing::info!(
+ target_model = %target.model,
+ dropped = ?dropped,
+ "dropping reasoning parameters for a non-reasoning target"
+ );
+}
+
 /// Default parameter shape for a reasoning family.
-fn family_default_shape(family: ReasoningFamily) -> ReasoningParamShape {
+pub(crate) fn family_default_shape(family: ReasoningFamily) -> ReasoningParamShape {
     match family {
         ReasoningFamily::AnthropicManual => ReasoningParamShape::ThinkingBudget,
         ReasoningFamily::AnthropicAdaptive => ReasoningParamShape::Adaptive,
@@ -228,15 +506,27 @@ fn inverse_effort(budget: u32, map: &EffortBudgetMap) -> Effort {
 }
 
 /// Emit `reasoning_effort: "..."` (OpenAI / xAI targets).
+///
+/// With a constrained accepted set (catalog entry or config override) the
+/// requested effort is mapped onto it first and the remap is recorded in
+/// the report (requirement 3.4). An explicit client `none` is emitted as
+/// `none` when the target accepts it; on a non-mandatory target that does
+/// not accept it the reasoning parameters are removed entirely (reasoning
+/// off is the intent), and on a mandatory target it is downgraded to the
+/// lowest accepted thinking-on effort. On the legacy unconstrained path a
+/// raw `max`/`none` is forwarded unchanged (pre-spec passthrough), and
+/// values the legacy enum already handled keep their legacy behavior.
 fn emit_reasoning_effort(
     outgoing: &mut OpenAIRequest,
     spec: ReasoningSpec,
     cfg: &ReasoningCompatConfig,
+    profile: &TargetProfile,
 ) -> NormalizeReport {
-    let effort = match spec.effort {
-        Some(effort) => effort,
+    let requested = match spec.effort_value.or_else(|| spec.effort.map(effort_value)) {
+        Some(value) => value,
         None => match spec.budget {
-            Some(budget) => inverse_effort(budget, &cfg.effort_budget_map),
+            Some(budget) => effort_value(inverse_effort(budget, &cfg.effort_budget_map)),
+            None if spec.explicit_none => EffortValue::None,
             None => {
                 remove_reasoning_params(outgoing, ReasoningParamShape::None);
                 return NormalizeReport::none();
@@ -244,15 +534,77 @@ fn emit_reasoning_effort(
         },
     };
 
-    outgoing
-        .extra
-        .insert("reasoning_effort".to_string(), json!(effort.to_string()));
-    remove_reasoning_params(outgoing, ReasoningParamShape::ReasoningEffort);
+    let emitted = match (&profile.accepted_efforts, spec.explicit_none) {
+        (Some(list), false) => map_effort_to_accepted(requested, list, &profile.effort_aliases),
+        (Some(list), true) => {
+            if !list.contains(&EffortValue::None) && !profile.mandatory {
+                tracing::info!(
+                    target_model = %outgoing.model,
+                    "dropping reasoning parameters: explicit none on a non-mandatory target that does not accept none"
+                );
+                remove_reasoning_params(outgoing, ReasoningParamShape::None);
+                return NormalizeReport::none();
+            }
+            let mapped = map_explicit_none(requested, list, &profile.effort_aliases);
+            if mapped != EffortValue::None {
+                tracing::info!(
+                    target_model = %outgoing.model,
+                    from = %EffortValue::None,
+                    to = %mapped,
+                    "target does not accept reasoning_effort none; downgrading to the lowest thinking effort"
+                );
+            }
+            mapped
+        }
+        (None, true) => {
+            outgoing
+                .extra
+                .insert("reasoning_effort".to_string(), json!(requested.as_str()));
+            remove_reasoning_params(outgoing, ReasoningParamShape::ReasoningEffort);
+            return NormalizeReport {
+                emitted_shape: "reasoning_effort",
+                ..NormalizeReport::none()
+            };
+        }
+        (None, false) => requested,
+    };
 
-    NormalizeReport {
-        emitted_shape: "reasoning_effort",
-        ..NormalizeReport::none()
-    }
+ outgoing
+ .extra
+ .insert("reasoning_effort".to_string(), json!(emitted.as_str()));
+ remove_reasoning_params(outgoing, ReasoningParamShape::ReasoningEffort);
+
+ NormalizeReport {
+ emitted_shape: "reasoning_effort",
+ effort_mapped: (emitted != requested).then_some((requested, emitted)),
+ ..NormalizeReport::none()
+ }
+}
+
+/// Map an explicit client `none` onto the accepted set: `none` when the
+/// target accepts it, otherwise the lowest accepted thinking-on effort
+/// (a downgrade, logged). [`map_effort_to_accepted`] cannot be reused
+/// here because its thinking-on guard only applies to thinking-on
+/// requests.
+fn map_explicit_none(
+ requested: EffortValue,
+ accepted: &[EffortValue],
+ aliases: &std::collections::HashMap<EffortValue, EffortValue>,
+) -> EffortValue {
+ if accepted.contains(&requested) {
+ return requested;
+ }
+ if let Some(target) = aliases.get(&requested) {
+ if accepted.contains(target) {
+ return *target;
+ }
+ }
+ accepted
+ .iter()
+ .copied()
+ .filter(|value| *value != EffortValue::None)
+ .min_by_key(|value| value.ordinal())
+ .unwrap_or(requested)
 }
 
 /// Emit `thinking: {type:"enabled", budget_tokens: N}` (Anthropic manual
@@ -307,12 +659,14 @@ fn emit_thinking_budget(
     let sampling_dropped = drop_sampling_params(outgoing);
     remove_reasoning_params(outgoing, ReasoningParamShape::ThinkingBudget);
 
-    NormalizeReport {
-        emitted_shape: "thinking_enabled",
-        clamped,
-        sampling_dropped,
-        max_tokens_raised,
-    }
+ NormalizeReport {
+ emitted_shape: "thinking_enabled",
+ clamped,
+ sampling_dropped,
+ max_tokens_raised,
+ effort_mapped: None,
+ effort_defaulted: false,
+ }
 }
 
 /// Emit `thinking: {type:"adaptive"}` (+ `output_config.effort` when the
@@ -464,6 +818,7 @@ mod tests {
             cost_per_million_reasoning_tokens: None,
             reasoning_family: family,
             reasoning_parameter: shape,
+            accepted_efforts: None,
             deprecation_date: None,
             replacement_model: None,
         }
@@ -495,13 +850,15 @@ mod tests {
         let (req, spec) = effort_spec("high");
         assert_eq!(
             spec,
-            ReasoningSpec {
-                effort: Some(Effort::High),
-                budget: None,
-                adaptive: false
-            }
-        );
-        assert!(req.extra.contains_key("reasoning_effort"));
+ ReasoningSpec {
+ effort: Some(Effort::High),
+ effort_value: Some(EffortValue::High),
+ budget: None,
+ adaptive: false,
+ explicit_none: false
+ }
+ );
+ assert!(req.extra.contains_key("reasoning_effort"));
     }
 
     #[test]
@@ -509,17 +866,19 @@ mod tests {
         let mut req = request();
         req.extra.insert(
             "thinking".to_string(),
-            json!({"type": "enabled", "budget_tokens": 5000}),
-        );
-        assert_eq!(
-            read_client_spec(&req),
-            ReasoningSpec {
-                effort: None,
-                budget: Some(5000),
-                adaptive: false
-            }
-        );
-    }
+ json!({"type": "enabled", "budget_tokens": 5000}),
+ );
+ assert_eq!(
+ read_client_spec(&req),
+ ReasoningSpec {
+ effort: None,
+ effort_value: None,
+ budget: Some(5000),
+ adaptive: false,
+ explicit_none: false
+ }
+ );
+}
 
     #[test]
     fn reads_thinking_adaptive_with_output_config_effort() {
@@ -530,11 +889,13 @@ mod tests {
             .insert("output_config".to_string(), json!({"effort": "low"}));
         assert_eq!(
             read_client_spec(&req),
-            ReasoningSpec {
-                effort: Some(Effort::Low),
-                budget: None,
-                adaptive: true
-            }
+ ReasoningSpec {
+ effort: Some(Effort::Low),
+ effort_value: Some(EffortValue::Low),
+ budget: None,
+ adaptive: true,
+ explicit_none: false
+ }
         );
     }
 
@@ -542,16 +903,18 @@ mod tests {
     fn reads_openrouter_reasoning_max_tokens() {
         let mut req = request();
         req.extra
-            .insert("reasoning".to_string(), json!({"max_tokens": 4096}));
-        assert_eq!(
-            read_client_spec(&req),
-            ReasoningSpec {
-                effort: None,
-                budget: Some(4096),
-                adaptive: false
-            }
-        );
-    }
+ .insert("reasoning".to_string(), json!({"max_tokens": 4096}));
+ assert_eq!(
+ read_client_spec(&req),
+ ReasoningSpec {
+ effort: None,
+ effort_value: None,
+ budget: Some(4096),
+ adaptive: false,
+ explicit_none: false
+ }
+ );
+}
 
     #[test]
     fn reads_openrouter_reasoning_effort_field() {
@@ -560,11 +923,13 @@ mod tests {
             .insert("reasoning".to_string(), json!({"effort": "medium"}));
         assert_eq!(
             read_client_spec(&req),
-            ReasoningSpec {
-                effort: Some(Effort::Medium),
-                budget: None,
-                adaptive: false
-            }
+ ReasoningSpec {
+ effort: Some(Effort::Medium),
+ effort_value: Some(EffortValue::Medium),
+ budget: None,
+ adaptive: false,
+ explicit_none: false
+ }
         );
     }
 
@@ -572,40 +937,110 @@ mod tests {
     fn reads_nothing_when_absent() {
         assert_eq!(
             read_client_spec(&request()),
-            ReasoningSpec {
-                effort: None,
-                budget: None,
-                adaptive: false
-            }
-        );
-    }
+ ReasoningSpec {
+ effort: None,
+  effort_value: None,
+  budget: None,
+ adaptive: false,
+ explicit_none: false
+ }
+ );
+}
 
-    #[test]
-    fn thinking_takes_precedence_over_reasoning_effort() {
+#[test]
+fn thinking_takes_precedence_over_reasoning_effort() {
         let mut req = request();
         req.extra
             .insert("reasoning_effort".to_string(), json!("high"));
         req.extra.insert(
             "thinking".to_string(),
-            json!({"type": "enabled", "budget_tokens": 2048}),
-        );
-        assert_eq!(
-            read_client_spec(&req),
-            ReasoningSpec {
-                effort: None,
-                budget: Some(2048),
-                adaptive: false
-            }
-        );
-    }
+ json!({"type": "enabled", "budget_tokens": 2048}),
+ );
+ assert_eq!(
+ read_client_spec(&req),
+ ReasoningSpec {
+ effort: None,
+ effort_value: None,
+ budget: Some(2048),
+ adaptive: false,
+ explicit_none: false
+ }
+ );
+}
 
-    #[test]
-    fn unknown_effort_string_yields_empty_spec() {
-        let mut req = request();
-        req.extra
-            .insert("reasoning_effort".to_string(), json!("bogus"));
-        assert!(read_client_spec(&req).is_empty());
-    }
+#[test]
+fn unknown_effort_string_yields_empty_spec() {
+    let mut req = request();
+    req.extra
+        .insert("reasoning_effort".to_string(), json!("bogus"));
+    assert!(read_client_spec(&req).is_empty());
+}
+
+#[test]
+fn reads_max_effort_beyond_legacy_enum() {
+    let (req, spec) = effort_spec("max");
+    assert_eq!(
+        spec,
+        ReasoningSpec {
+            effort: None,
+            effort_value: Some(EffortValue::Max),
+            budget: None,
+            adaptive: false,
+            explicit_none: false
+        }
+    );
+    assert!(!spec.is_empty());
+    assert!(req.extra.contains_key("reasoning_effort"));
+}
+
+#[test]
+fn reads_none_effort_from_every_carrier() {
+    let mut req = request();
+    req.extra
+        .insert("reasoning_effort".to_string(), json!("none"));
+    let spec = read_client_spec(&req);
+    assert_eq!(spec.effort_value, Some(EffortValue::None));
+    assert!(spec.explicit_none);
+    assert!(!spec.is_empty());
+
+    let mut req = request();
+    req.extra
+        .insert("thinking".to_string(), json!({"type": "adaptive"}));
+    req.extra
+        .insert("output_config".to_string(), json!({"effort": "none"}));
+    let spec = read_client_spec(&req);
+    assert_eq!(spec.effort_value, Some(EffortValue::None));
+    assert!(spec.explicit_none);
+    assert!(!spec.is_empty());
+
+    let mut req = request();
+    req.extra
+        .insert("reasoning".to_string(), json!({"effort": "none"}));
+    let spec = read_client_spec(&req);
+    assert_eq!(spec.effort_value, Some(EffortValue::None));
+    assert!(spec.explicit_none);
+    assert!(!spec.is_empty());
+}
+
+#[test]
+fn reads_max_effort_from_output_config_and_reasoning_carriers() {
+    let mut req = request();
+    req.extra
+        .insert("thinking".to_string(), json!({"type": "adaptive"}));
+    req.extra
+        .insert("output_config".to_string(), json!({"effort": "max"}));
+    let spec = read_client_spec(&req);
+    assert_eq!(spec.effort_value, Some(EffortValue::Max));
+    assert_eq!(spec.effort, None);
+    assert!(!spec.explicit_none);
+
+    let mut req = request();
+    req.extra
+        .insert("reasoning".to_string(), json!({"effort": "max"}));
+    let spec = read_client_spec(&req);
+    assert_eq!(spec.effort_value, Some(EffortValue::Max));
+    assert_eq!(spec.effort, None);
+}
 
     // ---- family matrix: reasoning_effort:"high" into every family ----
 
@@ -667,11 +1102,11 @@ mod tests {
         assert!(!req.extra.contains_key("reasoning"));
     }
 
-    #[test]
-    fn effort_high_to_openrouter_emits_reasoning_max_tokens() {
-        let (mut req, spec) = effort_spec("high");
-        let target = target("openrouter/gpt-5.1", None, None);
-        let report = emit_for_target(&mut req, spec, &target, &ReasoningCompatConfig::default());
+#[test]
+fn effort_high_to_openrouter_emits_reasoning_max_tokens() {
+ let (mut req, spec) = effort_spec("high");
+ let target = target("openrouter/mystery-model", None, None);
+ let report = emit_for_target(&mut req, spec, &target, &ReasoningCompatConfig::default());
 
         assert_eq!(report.emitted_shape, "reasoning_max_tokens");
         assert_eq!(
@@ -794,11 +1229,11 @@ mod tests {
             "thinking".to_string(),
             json!({"type": "enabled", "budget_tokens": 16384}),
         );
-        let spec = read_client_spec(&req);
-        let target = target("openrouter/gpt-5.1", None, None);
-        let report = emit_for_target(&mut req, spec, &target, &ReasoningCompatConfig::default());
+ let spec = read_client_spec(&req);
+ let target = target("openrouter/mystery-model", None, None);
+ let report = emit_for_target(&mut req, spec, &target, &ReasoningCompatConfig::default());
 
-        assert_eq!(report.emitted_shape, "reasoning_max_tokens");
+ assert_eq!(report.emitted_shape, "reasoning_max_tokens");
         assert_eq!(
             req.extra.get("reasoning"),
             Some(&json!({"max_tokens": 16384}))
@@ -875,15 +1310,15 @@ mod tests {
     }
 
     #[test]
-    fn custom_effort_map_changes_inverse_lookup() {
-        let mut req = request();
-        req.extra
-            .insert("reasoning".to_string(), json!({"max_tokens": 4096}));
-        let spec = read_client_spec(&req);
-        let target = target("gpt-5.1", None, None);
-        let mut cfg = ReasoningCompatConfig::default();
-        cfg.effort_budget_map = custom_map(4096);
-        let report = emit_for_target(&mut req, spec, &target, &cfg);
+ fn custom_effort_map_changes_inverse_lookup() {
+ let mut req = request();
+ req.extra
+ .insert("reasoning".to_string(), json!({"max_tokens": 4096}));
+ let spec = read_client_spec(&req);
+ let target = target("mystery-model", None, Some(ReasoningParamShape::ReasoningEffort));
+ let mut cfg = ReasoningCompatConfig::default();
+ cfg.effort_budget_map = custom_map(4096);
+ let report = emit_for_target(&mut req, spec, &target, &cfg);
 
         assert_eq!(report.emitted_shape, "reasoning_effort");
         assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("minimal")));
@@ -924,14 +1359,14 @@ mod tests {
         for (model, expected) in [
             ("claude-opus-4-1", "thinking_enabled"),
             ("claude-opus-5", "thinking_adaptive"),
-            ("o3-mini", "reasoning_effort"),
-            ("grok-4", "reasoning_effort"),
-            (
-                "openrouter/anthropic/claude-sonnet-4",
-                "reasoning_max_tokens",
-            ),
-            ("deepseek-r1", "none"),
-        ] {
+ ("o3-mini", "reasoning_effort"),
+ ("grok-4", "reasoning_effort"),
+ (
+ "openrouter/mystery-model",
+ "reasoning_max_tokens",
+ ),
+ ("deepseek-r1", "none"),
+ ] {
             let mut cloned = req.clone();
             let target = target(model, None, None);
             let report = emit_for_target(
@@ -1037,4 +1472,496 @@ mod tests {
             Some(&json!({"effort": "low"}))
         );
     }
+
+    // ---- EffortValue vocabulary ----
+
+    #[test]
+    fn effort_value_parse_as_str_round_trip() {
+        for value in EffortValue::ALL {
+            assert_eq!(EffortValue::parse(value.as_str()), Some(value));
+            assert_eq!(value.to_string(), value.as_str());
+        }
+        assert_eq!(
+            EffortValue::ALL.iter().map(|value| value.as_str()).collect::<Vec<_>>(),
+            vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+    }
+
+    #[test]
+    fn effort_value_parse_is_case_insensitive_and_trims() {
+        assert_eq!(EffortValue::parse("HIGH"), Some(EffortValue::High));
+        assert_eq!(EffortValue::parse("  XHigh "), Some(EffortValue::XHigh));
+        assert_eq!(EffortValue::parse("\tMax\n"), Some(EffortValue::Max));
+        assert_eq!(EffortValue::parse("None"), Some(EffortValue::None));
+    }
+
+    #[test]
+    fn effort_value_parse_rejects_invalid_strings() {
+        for invalid in [
+            "", " ", "bogus", "x-high", "ultra", "medium-high", "0", "highest",
+        ] {
+            assert_eq!(EffortValue::parse(invalid), None, "input {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn effort_value_ordinals_strictly_ascending() {
+        let ordinals = EffortValue::ALL.iter().map(|value| value.ordinal()).collect::<Vec<_>>();
+        assert_eq!(ordinals, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert!(EffortValue::ALL.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    // ---- map_effort_to_accepted ----
+
+    fn accepted(values: &[EffortValue]) -> Vec<EffortValue> {
+        values.to_vec()
+    }
+
+    #[test]
+    fn map_full_set_returns_requested_unchanged() {
+        for requested in EffortValue::ALL {
+            assert_eq!(
+                map_effort_to_accepted(requested, &EffortValue::ALL, &HashMap::new()),
+                requested
+            );
+        }
+    }
+
+    #[test]
+    fn map_high_max_none_set_snaps_to_nearest_ordinal() {
+        let accepted = accepted(&[EffortValue::None, EffortValue::High, EffortValue::Max]);
+        let cases = [
+            (EffortValue::None, EffortValue::None),
+            (EffortValue::Minimal, EffortValue::High),
+            (EffortValue::Low, EffortValue::High),
+            (EffortValue::Medium, EffortValue::High),
+            (EffortValue::High, EffortValue::High),
+            (EffortValue::XHigh, EffortValue::High),
+            (EffortValue::Max, EffortValue::Max),
+        ];
+        for (requested, expected) in cases {
+            assert_eq!(
+                map_effort_to_accepted(requested, &accepted, &HashMap::new()),
+                expected,
+                "requested {requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_low_medium_high_set_prefers_at_or_below() {
+        let accepted = accepted(&[EffortValue::Low, EffortValue::Medium, EffortValue::High]);
+        let cases = [
+            (EffortValue::None, EffortValue::Low),
+            (EffortValue::Minimal, EffortValue::Low),
+            (EffortValue::Low, EffortValue::Low),
+            (EffortValue::Medium, EffortValue::Medium),
+            (EffortValue::High, EffortValue::High),
+            (EffortValue::XHigh, EffortValue::High),
+            (EffortValue::Max, EffortValue::High),
+        ];
+        for (requested, expected) in cases {
+            assert_eq!(
+                map_effort_to_accepted(requested, &accepted, &HashMap::new()),
+                expected,
+                "requested {requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_minimal_only_set_snaps_everything_to_minimal() {
+        let accepted = accepted(&[EffortValue::Minimal]);
+        for requested in EffortValue::ALL {
+            assert_eq!(
+                map_effort_to_accepted(requested, &accepted, &HashMap::new()),
+                EffortValue::Minimal,
+                "requested {requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_none_only_set_yields_none_even_for_thinking_requests() {
+        let accepted = accepted(&[EffortValue::None]);
+        for requested in EffortValue::ALL {
+            assert_eq!(
+                map_effort_to_accepted(requested, &accepted, &HashMap::new()),
+                EffortValue::None,
+                "requested {requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_empty_accepted_set_fails_open() {
+        for requested in EffortValue::ALL {
+            assert_eq!(
+                map_effort_to_accepted(requested, &[], &HashMap::new()),
+                requested
+            );
+        }
+    }
+
+    #[test]
+    fn map_alias_hit_returns_accepted_alias_target() {
+        let accepted = accepted(&[EffortValue::Low, EffortValue::High]);
+        let aliases = HashMap::from([(EffortValue::XHigh, EffortValue::High)]);
+        assert_eq!(
+            map_effort_to_accepted(EffortValue::XHigh, &accepted, &aliases),
+            EffortValue::High
+        );
+    }
+
+#[test]
+fn map_alias_target_not_accepted_falls_through_to_ordinal() {
+    let accepted = accepted(&[EffortValue::Low, EffortValue::Medium]);
+    let aliases = HashMap::from([(EffortValue::XHigh, EffortValue::Max)]);
+    assert_eq!(
+        map_effort_to_accepted(EffortValue::XHigh, &accepted, &aliases),
+        EffortValue::Medium
+    );
 }
+
+#[test]
+fn map_thinking_request_never_takes_alias_to_none() {
+    // A thinking-on request must not land on none via alias either: the
+    // alias is ignored and ordinal mapping picks the lowest accepted
+    // thinking-on value.
+    let accepted = accepted(&[EffortValue::None, EffortValue::High, EffortValue::Max]);
+    let aliases = HashMap::from([(EffortValue::Minimal, EffortValue::None)]);
+    assert_eq!(
+        map_effort_to_accepted(EffortValue::Minimal, &accepted, &aliases),
+        EffortValue::High
+    );
+}
+
+    #[test]
+    fn map_explicit_none_request_stays_none_when_accepted() {
+        let accepted = accepted(&[EffortValue::None, EffortValue::High]);
+        assert_eq!(
+            map_effort_to_accepted(EffortValue::None, &accepted, &HashMap::new()),
+            EffortValue::None
+        );
+    }
+
+    #[test]
+    fn map_thinking_request_never_lands_on_none() {
+        // Requested minimal/low/medium with {none, high, max}: ordinal
+        // mapping alone would pick none; the thinking-on guard raises to
+        // high instead.
+        let accepted = accepted(&[EffortValue::None, EffortValue::High, EffortValue::Max]);
+        for requested in [EffortValue::Minimal, EffortValue::Low, EffortValue::Medium] {
+            assert_eq!(
+                map_effort_to_accepted(requested, &accepted, &HashMap::new()),
+                EffortValue::High,
+                "requested {requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_none_request_with_thinking_only_set_snaps_up() {
+        let accepted = accepted(&[EffortValue::High, EffortValue::Max]);
+        assert_eq!(
+ map_effort_to_accepted(EffortValue::None, &accepted, &HashMap::new()),
+ EffortValue::High
+ );
+}
+
+// ---- catalog-aware emission (z-ai/glm-5.2 fixture row) ----
+
+fn glm_target() -> ProviderModel {
+ target("z-ai/glm-5.2", None, None)
+}
+
+fn emit_glm(level: &str) -> (OpenAIRequest, NormalizeReport) {
+ let (mut req, spec) = effort_spec(level);
+ let report = emit_for_target(&mut req, spec, &glm_target(), &ReasoningCompatConfig::default());
+ (req, report)
+}
+
+#[test]
+fn catalog_glm_high_arrives_unchanged() {
+ let (req, report) = emit_glm("high");
+ assert_eq!(report.emitted_shape, "reasoning_effort");
+ assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("high")));
+ assert_eq!(report.effort_mapped, None);
+ assert!(!report.effort_defaulted);
+}
+
+#[test]
+fn catalog_glm_medium_aliased_to_high() {
+ let (req, report) = emit_glm("medium");
+ assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("high")));
+ assert_eq!(
+ report.effort_mapped,
+ Some((EffortValue::Medium, EffortValue::High))
+ );
+}
+
+#[test]
+fn catalog_glm_xhigh_aliased_to_max() {
+ let (req, report) = emit_glm("xhigh");
+ assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("max")));
+ assert_eq!(
+ report.effort_mapped,
+ Some((EffortValue::XHigh, EffortValue::Max))
+ );
+}
+
+#[test]
+fn catalog_glm_minimal_maps_to_high_not_none() {
+    // GLM's documented alias maps minimal → none, but a thinking-on request
+    // must never land on none via alias: the alias is skipped and ordinal
+    // mapping raises minimal to high (lowest accepted thinking-on).
+    let (req, report) = emit_glm("minimal");
+    assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("high")));
+    assert_eq!(
+        report.effort_mapped,
+        Some((EffortValue::Minimal, EffortValue::High))
+    );
+}
+
+#[test]
+fn catalog_glm_budget_only_spec_maps_through_inverse_map() {
+ let mut req = request();
+ req.extra
+ .insert("reasoning".to_string(), json!({"max_tokens": 16384}));
+ let spec = read_client_spec(&req);
+ let report = emit_for_target(&mut req, spec, &glm_target(), &ReasoningCompatConfig::default());
+ assert_eq!(report.emitted_shape, "reasoning_effort");
+ assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("high")));
+ assert_eq!(report.effort_mapped, None);
+}
+
+#[test]
+fn catalog_glm_empty_spec_injects_mandatory_default() {
+ let mut req = request();
+ let spec = read_client_spec(&req);
+ assert!(spec.is_empty());
+ let report = emit_for_target(&mut req, spec, &glm_target(), &ReasoningCompatConfig::default());
+ assert_eq!(report.emitted_shape, "reasoning_effort");
+ assert!(report.effort_defaulted);
+ assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("max")));
+}
+
+#[test]
+fn catalog_glm_explicit_none_is_emitted() {
+ let (mut req, spec) = effort_spec("none");
+ assert!(spec.explicit_none);
+ assert!(!spec.is_empty());
+ let report = emit_for_target(&mut req, spec, &glm_target(), &ReasoningCompatConfig::default());
+ assert_eq!(report.emitted_shape, "reasoning_effort");
+ assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("none")));
+ assert_eq!(report.effort_mapped, None);
+}
+
+#[test]
+fn explicit_none_without_none_accepted_drops_params_on_non_mandatory_target() {
+    // Catalog row for fireworks/glm-5.2: accepted {low, medium, high}, no
+    // none, not mandatory → explicit none means reasoning off, so the
+    // reasoning parameters are removed entirely instead of upgrading to
+    // a thinking-on effort.
+    let (mut req, spec) = effort_spec("none");
+    let report = emit_for_target(
+        &mut req,
+        spec,
+        &target("fireworks/glm-5.2", None, None),
+        &ReasoningCompatConfig::default(),
+    );
+    assert_eq!(report, NormalizeReport::none());
+    assert!(!req.extra.contains_key("reasoning_effort"));
+}
+
+#[test]
+fn explicit_none_without_none_accepted_stays_thinking_on_for_mandatory_target() {
+    // x-ai/grok-4.5 is mandatory with accepted {low, medium, high}: the
+    // parameter cannot be dropped, so none downgrades to low.
+    let (mut req, spec) = effort_spec("none");
+    let report = emit_for_target(
+        &mut req,
+        spec,
+        &target("x-ai/grok-4.5", None, None),
+        &ReasoningCompatConfig::default(),
+    );
+    assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("low")));
+    assert_eq!(
+        report.effort_mapped,
+        Some((EffortValue::None, EffortValue::Low))
+    );
+}
+
+#[test]
+fn explicit_none_on_legacy_path_is_forwarded_unchanged() {
+    // No catalog entry, no config override: the pre-spec behavior for a
+    // value the legacy enum cannot represent is passthrough, so "none"
+    // (and "max") must reach the provider unchanged.
+    let (mut req, spec) = effort_spec("none");
+    let report = emit_for_target(
+        &mut req,
+        spec,
+        &target("mystery-model", None, Some(ReasoningParamShape::ReasoningEffort)),
+        &ReasoningCompatConfig::default(),
+    );
+    assert_eq!(report.emitted_shape, "reasoning_effort");
+    assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("none")));
+}
+
+#[test]
+fn max_effort_on_legacy_path_is_forwarded_unchanged() {
+    let (mut req, spec) = effort_spec("max");
+    let report = emit_for_target(
+        &mut req,
+        spec,
+        &target("mystery-model", None, Some(ReasoningParamShape::ReasoningEffort)),
+        &ReasoningCompatConfig::default(),
+    );
+    assert_eq!(report.emitted_shape, "reasoning_effort");
+    assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("max")));
+    assert_eq!(report.effort_mapped, None);
+}
+
+#[test]
+fn explicit_none_via_reasoning_object_on_legacy_path_is_forwarded() {
+    let mut req = request();
+    req.extra
+        .insert("reasoning".to_string(), json!({"effort": "none"}));
+    let spec = read_client_spec(&req);
+    assert!(spec.explicit_none);
+    let _ = emit_for_target(
+        &mut req,
+        spec,
+        &target("mystery-model", None, Some(ReasoningParamShape::ReasoningEffort)),
+        &ReasoningCompatConfig::default(),
+    );
+    assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("none")));
+    assert!(!req.extra.contains_key("reasoning"));
+}
+
+#[test]
+fn max_effort_maps_through_catalog_accepted_list() {
+    // A raw max on a target that accepts {none, low, medium, high} must
+    // not leak through unmapped: ordinal mapping snaps it down to high.
+    let (mut req, spec) = effort_spec("max");
+    let report = emit_for_target(
+        &mut req,
+        spec,
+        &target("openai/gpt-5", None, None),
+        &ReasoningCompatConfig::default(),
+    );
+    assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("high")));
+    assert_eq!(
+        report.effort_mapped,
+        Some((EffortValue::Max, EffortValue::High))
+    );
+}
+
+#[test]
+fn non_reasoning_target_drops_all_reasoning_params() {
+    let (mut req, spec) = effort_spec("high");
+    req.extra
+        .insert("output_config".to_string(), json!({"effort": "high"}));
+    let target = target("gpt-4o", None, None);
+    let report = emit_for_target(&mut req, spec, &target, &ReasoningCompatConfig::default());
+    assert_eq!(report, NormalizeReport::none());
+    assert!(!req.extra.contains_key("reasoning_effort"));
+    assert!(!req.extra.contains_key("output_config"));
+}
+
+#[test]
+fn config_accepted_efforts_override_catalog_mapping() {
+    let (mut req, spec) = effort_spec("medium");
+    let mut cfg_target = target(
+        "mystery-model",
+        None,
+        Some(ReasoningParamShape::ReasoningEffort),
+    );
+    cfg_target.accepted_efforts = Some(vec!["low".to_string(), "high".to_string()]);
+    let report =
+        emit_for_target(&mut req, spec, &cfg_target, &ReasoningCompatConfig::default());
+    // No catalog entry → no aliases; nearest at-or-below medium in
+    // {low, high} is low.
+    assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("low")));
+    assert_eq!(
+        report.effort_mapped,
+        Some((EffortValue::Medium, EffortValue::Low))
+    );
+}
+
+#[test]
+fn config_accepted_efforts_override_wins_over_catalog_list_at_emit_layer() {
+    // Catalog target, but the config list replaces the catalog list; the
+    // catalog's aliases (medium → high) must not leak into the override.
+    let (mut req, spec) = effort_spec("medium");
+    let mut cfg_target = target("z-ai/glm-5.2", None, None);
+    cfg_target.accepted_efforts = Some(vec!["low".to_string(), "high".to_string()]);
+    let report =
+        emit_for_target(&mut req, spec, &cfg_target, &ReasoningCompatConfig::default());
+    assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("low")));
+    assert_eq!(
+        report.effort_mapped,
+        Some((EffortValue::Medium, EffortValue::Low))
+    );
+}
+
+#[test]
+fn mandatory_adaptive_profile_injects_adaptive_default() {
+    let mut req = request();
+    let profile = TargetProfile {
+        family: ReasoningFamily::AnthropicAdaptive,
+        shape: ReasoningParamShape::Adaptive,
+        accepted_efforts: Some(vec![EffortValue::Low, EffortValue::High]),
+        effort_aliases: HashMap::new(),
+        mandatory: true,
+        default_effort: Some(EffortValue::High),
+    };
+    let report = inject_mandatory_default(&mut req, &profile);
+    assert_eq!(report.emitted_shape, "thinking_adaptive");
+    assert!(report.effort_defaulted);
+    assert_eq!(
+        req.extra.get("thinking"),
+        Some(&json!({"type": "adaptive"}))
+    );
+    assert_eq!(
+        req.extra.get("output_config"),
+        Some(&json!({"effort": "high"}))
+    );
+    assert!(!req.extra.contains_key("reasoning_effort"));
+}
+
+#[test]
+fn mandatory_none_default_is_injected_as_none() {
+    let mut req = request();
+    let profile = TargetProfile {
+        family: ReasoningFamily::OpenAIReasoning,
+        shape: ReasoningParamShape::ReasoningEffort,
+        accepted_efforts: Some(vec![EffortValue::None, EffortValue::High]),
+        effort_aliases: HashMap::new(),
+        mandatory: true,
+        default_effort: Some(EffortValue::None),
+    };
+    let report = inject_mandatory_default(&mut req, &profile);
+    assert_eq!(report.emitted_shape, "reasoning_effort");
+    assert!(report.effort_defaulted);
+    assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("none")));
+}
+
+#[test]
+fn mandatory_none_default_is_skipped_when_override_excludes_none() {
+    let mut req = request();
+    let profile = TargetProfile {
+        family: ReasoningFamily::OpenAIReasoning,
+        shape: ReasoningParamShape::ReasoningEffort,
+        accepted_efforts: Some(vec![EffortValue::Low, EffortValue::High]),
+        effort_aliases: HashMap::new(),
+        mandatory: true,
+        default_effort: Some(EffortValue::None),
+    };
+    let report = inject_mandatory_default(&mut req, &profile);
+    assert_eq!(report, NormalizeReport::none());
+    assert!(!req.extra.contains_key("reasoning_effort"));
+}
+}
+
+

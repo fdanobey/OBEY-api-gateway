@@ -1250,6 +1250,12 @@ body.sec-banner-active{padding-top:3.2rem}
 <label>Reasoning Cost ($/M tok)</label>
 <input type="number" class="mdl-reasoning-cost" value="" min="0" step="0.01" placeholder="inherit">
 </div>
+<div class="form-group" style="margin:0">
+<label>Accepted Reasoning Efforts</label>
+<input type="text" class="mdl-accepted-efforts" value="" placeholder="e.g. high, max, none (blank = catalog default)">
+<div class="hint">Comma-separated override of the reasoning_effort values this model accepts. Blank uses the catalog default.</div>
+<div class="error" role="alert"></div>
+</div>
 </div>
 </details>
 <details class="mdl-smart-routing-details">
@@ -3922,6 +3928,26 @@ function refreshModelGroupModels() {
     clearError(input); return true;
   }
 
+  // --- Accepted reasoning efforts (per-model override of the effort vocabulary) ---
+  var ACCEPTED_EFFORTS_VOCAB = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+  /** Parse a comma-separated accepted-efforts value into a lowercase token array (empties dropped). */
+  function parseAcceptedEfforts(raw) {
+    return (raw || '').split(',').map(function(t) { return t.trim().toLowerCase(); }).filter(function(t) { return t !== ''; });
+  }
+
+  /** Validate the accepted-efforts input. Returns the parsed array, or null when invalid. */
+  function validateAcceptedEfforts(input) {
+    var tokens = parseAcceptedEfforts(input.value);
+    for (var i = 0; i < tokens.length; i++) {
+      if (ACCEPTED_EFFORTS_VOCAB.indexOf(tokens[i]) === -1) {
+        showError(input, 'Invalid reasoning effort "' + tokens[i] + '". Valid values: ' + ACCEPTED_EFFORTS_VOCAB.join(', ') + '.');
+        return null;
+      }
+    }
+    clearError(input);
+    return tokens;
+  }
   /** Show a non-blocking warning on a field (does not prevent save). */
   function showWarning(container, msg) {
     var warnEl = container.querySelector('.warning');
@@ -4186,10 +4212,12 @@ function refreshModelGroupModels() {
 				var cacheBp = parseInt(cacheBpIn.value, 10);
 				if (isNaN(cacheBp) || cacheBp < 1 || cacheBp > 4) { showError(cacheBpIn, 'Max breakpoints must be between 1 and 4'); ok = false; }
 				else { clearError(cacheBpIn); }
-			} else if (cacheBpIn) {
-				clearError(cacheBpIn);
-			}
-		});
+ } else if (cacheBpIn) {
+ clearError(cacheBpIn);
+ }
+ var acceptedEffortsIn = row.querySelector('.mdl-accepted-efforts');
+ if (acceptedEffortsIn && validateAcceptedEfforts(acceptedEffortsIn) === null) ok = false;
+ });
     });
     return ok;
   }
@@ -5230,6 +5258,7 @@ models.forEach(function(m) {
  row.querySelector('.mdl-reasoning-family').value = data.reasoning_family || '';
  row.querySelector('.mdl-reasoning-param').value = data.reasoning_parameter || '';
  row.querySelector('.mdl-reasoning-cost').value = data.cost_per_million_reasoning_tokens != null ? data.cost_per_million_reasoning_tokens : '';
+row.querySelector('.mdl-accepted-efforts').value = Array.isArray(data.accepted_efforts) ? data.accepted_efforts.join(', ') : '';
 row.querySelector('.mdl-tier').value = data.tier || '';
 row.querySelector('.mdl-context-window').value = data.context_window ? data.context_window : '';
 row.querySelector('.mdl-deprecation-date').value = data.deprecation_date || '';
@@ -5916,7 +5945,7 @@ var csTimeout=parseInt(document.getElementById('codex-search-timeout').value,10)
     var originalProviders = (config && config.providers) || [];
     cfg.providers=[]; document.querySelectorAll('#providers-list .item-card').forEach(function(card,providerIndex){var ttfbVal=card.querySelector('.prov-ttfb-timeout').value.trim();var totalVal=card.querySelector('.prov-total-timeout').value.trim();var originalProvider=findOriginalByName(originalProviders,card.querySelector('.prov-name').value.trim(),providerIndex);var p=originalProvider?JSON.parse(JSON.stringify(originalProvider)):{};Object.assign(p,{name:card.querySelector('.prov-name').value.trim(),type:card.querySelector('.prov-type').value,base_url:card.querySelector('.prov-url').value.trim(),api_key_env:card.querySelector('.prov-key-env').value.trim()||null,api_key_status:card.dataset.apiKeyStatus||'missing',api_key_configured:card.dataset.apiKeyConfigured==='true',timeout_seconds:parseInt(card.querySelector('.prov-timeout').value,10),ttfb_timeout_seconds:ttfbVal?parseInt(ttfbVal,10):null,total_timeout_seconds:totalVal?parseInt(totalVal,10):null,buffered_upstream_streaming:card.querySelector('.prov-buffered-upstream-streaming').checked,disable_parallel_tool_calls:card.querySelector('.prov-disable-parallel-tool-calls').checked,rate_limit_per_minute:parseInt(card.querySelector('.prov-rate').value,10),rate_limit_max_wait_ms:(function(v){return v?parseInt(v,10):null;})(card.querySelector('.prov-rate-max-wait').value.trim()),max_connections:parseInt(card.querySelector('.prov-max-conn').value,10),connection_pool:{max_idle_per_host:parseInt(card.querySelector('.prov-pool-max-idle').value,10),idle_timeout_seconds:parseInt(card.querySelector('.prov-pool-idle-timeout').value,10)}});var r=card.querySelector('.prov-region').value.trim();if(r)p.region=r;if(p.type==='bedrock'){var bedrockRegion=r||'us-east-1';p.base_url='https://bedrock-mantle.'+bedrockRegion+'.api.aws/v1';if(!p.region)p.region=bedrockRegion;}var budgetLimit=card.querySelector('.prov-budget-limit').value.trim();if(budgetLimit){p.budget={limit_usd:parseFloat(budgetLimit),reset_policy:card.querySelector('.prov-budget-reset').value};var budgetThreshold=card.querySelector('.prov-budget-threshold').value.trim();if(budgetThreshold)p.budget.alert_threshold_percent=parseInt(budgetThreshold,10);}else delete p.budget;var mm=card.querySelector('.prov-manual-models').value.split('\n').map(function(s){return s.trim();}).filter(Boolean);if(mm.length)p.manual_models=mm;else delete p.manual_models;if(p.type==='bedrock'){p.global_inference_profile=card.querySelector('.prov-global-inference').checked;p.cross_region_inference=card.querySelector('.prov-cross-region').checked;p.prompt_caching=card.querySelector('.prov-prompt-caching').checked;p.custom_vpc_endpoint=card.querySelector('.prov-custom-vpc').checked;p.reasoning=card.querySelector('.prov-reasoning').checked;}if(p.type==='openai_oauth'){p.type='openai';p.auth_method='oauth';p.base_url='https://api.openai.com/v1';p.api_key_env=null;}if(p.type==='github-copilot'){p.auth_method=card.querySelector('.prov-copilot-auth-method')?card.querySelector('.prov-copilot-auth-method').value:'device-oauth';if(p.auth_method==='device-oauth'){p.api_key_env=null;}if(!p.base_url)p.base_url=null;}var uaVal=card.querySelector('.prov-user-agent').value.trim();if(uaVal)p.user_agent=uaVal;else delete p.user_agent;var hdrMap={};card.querySelectorAll('.prov-header-row').forEach(function(row){var hk=row.querySelector('.prov-header-name').value.trim();var hv=row.querySelector('.prov-header-value').value;if(hk)hdrMap[hk]=hv;});if(Object.keys(hdrMap).length)p.custom_headers=hdrMap;else delete p.custom_headers;p.compression=collectCompressionOverride(card,'prov');if(p.compression===null)delete p.compression;cfg.providers.push(p);});
     var originalGroups = (config && config.model_groups) || [];
-    cfg.model_groups=[]; document.querySelectorAll('#groups-list .item-card').forEach(function(card,groupIndex){var originalGroup=findOriginalByName(originalGroups,card.querySelector('.grp-name').value.trim(),groupIndex);var g=originalGroup?JSON.parse(JSON.stringify(originalGroup)):{};var grpMaxOut=card.querySelector('.grp-max-output-tokens').value.trim();Object.assign(g,{name:card.querySelector('.grp-name').value.trim(),version_fallback_enabled:card.querySelector('.grp-version-fallback').checked,max_output_tokens:grpMaxOut?parseInt(grpMaxOut,10):null,compression:collectCompressionOverride(card,'grp'),models:[]});if(g.max_output_tokens===null)delete g.max_output_tokens;if(g.compression===null)delete g.compression;card.querySelectorAll('.models-container > .form-row').forEach(function(row,modelIndex){var originalModel=(originalGroup&&originalGroup.models&&originalGroup.models[modelIndex])||{};var m=JSON.parse(JSON.stringify(originalModel));Object.assign(m,{provider:(row.querySelector('.mdl-provider')||{}).value||'',model:(row.querySelector('.mdl-name')||{}).value||'',priority:parseInt((row.querySelector('.mdl-priority')||{}).value||'100',10),cost_per_million_input_tokens:parseFloat((row.querySelector('.mdl-cost-in')||{}).value||'0'),cost_per_million_output_tokens:parseFloat((row.querySelector('.mdl-cost-out')||{}).value||'0')});var mdlDepDateVal=(row.querySelector('.mdl-deprecation-date')||{}).value;var mdlReplacementVal=(row.querySelector('.mdl-replacement-model')||{}).value;m.deprecation_date=mdlDepDateVal&&mdlDepDateVal.trim()!==''?mdlDepDateVal.trim():null;m.replacement_model=mdlReplacementVal&&mdlReplacementVal.trim()!==''?mdlReplacementVal.trim():null;var mdlCacheReadVal=(row.querySelector('.mdl-cache-read')||{}).value;var mdlCacheWriteVal=(row.querySelector('.mdl-cache-write')||{}).value;var mdlCacheMinVal=(row.querySelector('.mdl-cache-min-tokens')||{}).value;var mdlCacheSupportVal=(row.querySelector('.mdl-cache-support')||{}).value||'none';m.cost_per_million_cache_read_input_tokens=mdlCacheReadVal!==''?parseFloat(mdlCacheReadVal):null;m.cost_per_million_cache_creation_input_tokens=mdlCacheWriteVal!==''?parseFloat(mdlCacheWriteVal):null;m.cache_min_tokens=mdlCacheMinVal!==''?parseInt(mdlCacheMinVal,10):null;m.cache_support=mdlCacheSupportVal==='explicit'?{type:'explicit',max_breakpoints:parseInt((row.querySelector('.mdl-cache-max-bp')||{}).value||'4',10)}:(mdlCacheSupportVal==='automatic'?{type:'automatic'}:null);var mdlReasoningFamilyVal=(row.querySelector('.mdl-reasoning-family')||{}).value||'';var mdlReasoningParamVal=(row.querySelector('.mdl-reasoning-param')||{}).value||'';var mdlReasoningCostVal=(row.querySelector('.mdl-reasoning-cost')||{}).value;m.reasoning_family=mdlReasoningFamilyVal!==''?mdlReasoningFamilyVal:null;m.reasoning_parameter=mdlReasoningParamVal!==''?mdlReasoningParamVal:null;m.cost_per_million_reasoning_tokens=mdlReasoningCostVal!==''?parseFloat(mdlReasoningCostVal):null;var mdlTierVal=(row.querySelector('.mdl-tier')||{}).value||'';m.tier=mdlTierVal!==''?mdlTierVal:null;var mdlContextVal=(row.querySelector('.mdl-context-window')||{}).value;m.context_window=mdlContextVal!==''&&mdlContextVal!=null?parseInt(mdlContextVal,10):0;m.specializations=Array.prototype.map.call(row.querySelectorAll('.mdl-spec:checked'),function(cb){return cb.value;});g.models.push(m);});cfg.model_groups.push(g);});
+    cfg.model_groups=[]; document.querySelectorAll('#groups-list .item-card').forEach(function(card,groupIndex){var originalGroup=findOriginalByName(originalGroups,card.querySelector('.grp-name').value.trim(),groupIndex);var g=originalGroup?JSON.parse(JSON.stringify(originalGroup)):{};var grpMaxOut=card.querySelector('.grp-max-output-tokens').value.trim();Object.assign(g,{name:card.querySelector('.grp-name').value.trim(),version_fallback_enabled:card.querySelector('.grp-version-fallback').checked,max_output_tokens:grpMaxOut?parseInt(grpMaxOut,10):null,compression:collectCompressionOverride(card,'grp'),models:[]});if(g.max_output_tokens===null)delete g.max_output_tokens;if(g.compression===null)delete g.compression;card.querySelectorAll('.models-container > .form-row').forEach(function(row,modelIndex){var originalModel=(originalGroup&&originalGroup.models&&originalGroup.models[modelIndex])||{};var m=JSON.parse(JSON.stringify(originalModel));Object.assign(m,{provider:(row.querySelector('.mdl-provider')||{}).value||'',model:(row.querySelector('.mdl-name')||{}).value||'',priority:parseInt((row.querySelector('.mdl-priority')||{}).value||'100',10),cost_per_million_input_tokens:parseFloat((row.querySelector('.mdl-cost-in')||{}).value||'0'),cost_per_million_output_tokens:parseFloat((row.querySelector('.mdl-cost-out')||{}).value||'0')});var mdlDepDateVal=(row.querySelector('.mdl-deprecation-date')||{}).value;var mdlReplacementVal=(row.querySelector('.mdl-replacement-model')||{}).value;m.deprecation_date=mdlDepDateVal&&mdlDepDateVal.trim()!==''?mdlDepDateVal.trim():null;m.replacement_model=mdlReplacementVal&&mdlReplacementVal.trim()!==''?mdlReplacementVal.trim():null;var mdlCacheReadVal=(row.querySelector('.mdl-cache-read')||{}).value;var mdlCacheWriteVal=(row.querySelector('.mdl-cache-write')||{}).value;var mdlCacheMinVal=(row.querySelector('.mdl-cache-min-tokens')||{}).value;var mdlCacheSupportVal=(row.querySelector('.mdl-cache-support')||{}).value||'none';m.cost_per_million_cache_read_input_tokens=mdlCacheReadVal!==''?parseFloat(mdlCacheReadVal):null;m.cost_per_million_cache_creation_input_tokens=mdlCacheWriteVal!==''?parseFloat(mdlCacheWriteVal):null;m.cache_min_tokens=mdlCacheMinVal!==''?parseInt(mdlCacheMinVal,10):null;m.cache_support=mdlCacheSupportVal==='explicit'?{type:'explicit',max_breakpoints:parseInt((row.querySelector('.mdl-cache-max-bp')||{}).value||'4',10)}:(mdlCacheSupportVal==='automatic'?{type:'automatic'}:null);var mdlReasoningFamilyVal=(row.querySelector('.mdl-reasoning-family')||{}).value||'';var mdlReasoningParamVal=(row.querySelector('.mdl-reasoning-param')||{}).value||'';var mdlReasoningCostVal=(row.querySelector('.mdl-reasoning-cost')||{}).value;m.reasoning_family=mdlReasoningFamilyVal!==''?mdlReasoningFamilyVal:null;m.reasoning_parameter=mdlReasoningParamVal!==''?mdlReasoningParamVal:null;m.cost_per_million_reasoning_tokens=mdlReasoningCostVal!==''?parseFloat(mdlReasoningCostVal):null;var mdlAcceptedEffortsVal=parseAcceptedEfforts((row.querySelector('.mdl-accepted-efforts')||{}).value||'');if(mdlAcceptedEffortsVal.length){m.accepted_efforts=mdlAcceptedEffortsVal;}else{delete m.accepted_efforts;}var mdlTierVal=(row.querySelector('.mdl-tier')||{}).value||'';m.tier=mdlTierVal!==''?mdlTierVal:null;var mdlContextVal=(row.querySelector('.mdl-context-window')||{}).value;m.context_window=mdlContextVal!==''&&mdlContextVal!=null?parseInt(mdlContextVal,10):0;m.specializations=Array.prototype.map.call(row.querySelectorAll('.mdl-spec:checked'),function(cb){return cb.value;});g.models.push(m);});cfg.model_groups.push(g);});
     var retryMax=parseInt(document.getElementById('retry-max').value,10);
     var retryBackoff=parseFloat(document.getElementById('retry-backoff').value);
     var retryMultiplier=parseFloat(document.getElementById('retry-multiplier').value);
