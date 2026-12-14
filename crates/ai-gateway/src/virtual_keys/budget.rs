@@ -15,7 +15,9 @@
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 
+use super::contracts::AdmissionBounds;
 use super::models::{AuthenticatedKey, BudgetWindow};
+use super::store::DEFAULT_RESERVATION_LEASE_SECS;
 use super::VirtualKeyManager;
 
 /// Budget enforcement errors. Both variants map to HTTP 429 (design error
@@ -70,6 +72,24 @@ pub fn window_expired(
             (now.year(), now.month()) != (window_start.year(), window_start.month())
         }
     }
+}
+
+/// Maximum absolute difference between two USD amounts still considered
+/// equal. Cost values are stored rounded to six decimals, so a tolerance one
+/// order of magnitude below the storage precision keeps threshold comparisons
+/// stable against binary floating-point representation noise without ever
+/// collapsing two distinct six-decimal amounts.
+pub const USD_EPSILON: f64 = 1e-7;
+
+/// Round a USD amount to the storage precision (six decimals, half away from
+/// zero) used by every cost write in the virtual-key store. Settlement and
+/// reservation amounts must pass through this so cumulative counter sums stay
+/// exact at the same precision.
+pub fn round_six(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    (x * 1_000_000.0).round() / 1_000_000.0
 }
 
 /// Multiplier on the base USD budget limit that bounds a carryover key's
@@ -167,6 +187,126 @@ pub fn effective_limit(limit: f64, credit: f64) -> f64 {
         return 0.0;
     }
     limit + clamp_credit(credit, limit)
+}
+
+/// Async [`KeyPolicyAdmission`] adapter over the durable [`KeyStore`].
+///
+/// Every method parks the blocking SQLite transaction on the blocking pool
+/// (`tokio::task::spawn_blocking`), so no async worker is ever blocked on
+/// database I/O and no config lock or DashMap guard is held across the
+/// transaction. The store methods themselves are the single source of
+/// admission and settlement truth (see `store.rs` "Durable admission and
+/// settlement").
+pub struct DurableKeyPolicyAdmission {
+    store: std::sync::Arc<super::store::KeyStore>,
+    /// Reservation lease in seconds; overridable for tests.
+    lease_secs: i64,
+    /// Computes the worst-case USD envelope for a bounded route from the
+    /// caller's bounds (design "Admission and reservation policy" item 3:
+    /// estimated input + enforced max output tokens at the highest eligible
+    /// provider price × max billable attempts). The store owns atomic budget
+    /// math, not price lookup, so the envelope is supplied by the owner of
+    /// the price table. `Err` maps to
+    /// [`super::contracts::PolicyError::StoreUnavailable`] — budgeted
+    /// admission fails closed when the price table cannot be read (review
+    /// finding 3).
+    envelope: std::sync::Arc<dyn Fn(&AdmissionBounds, &str) -> Result<(f64, u64), super::contracts::PolicyError> + Send + Sync>,
+}
+
+impl DurableKeyPolicyAdmission {
+    /// Build the adapter over a shared store with the default lease and an
+    /// envelope function that prices nothing (zero USD, token envelope
+    /// only). Production wiring supplies a price-aware envelope.
+    pub fn new(store: std::sync::Arc<super::store::KeyStore>) -> Self {
+        Self::with_envelope(
+            store,
+            DEFAULT_RESERVATION_LEASE_SECS,
+            std::sync::Arc::new(|bounds: &AdmissionBounds, _resolved_group: &str| {
+                let tokens = bounds
+                    .estimated_input_tokens
+                    .saturating_add(bounds.max_output_tokens)
+                    .saturating_mul(bounds.max_billable_attempts.max(1) as u64);
+                Ok((0.0, tokens))
+            }),
+        )
+    }
+
+    /// Build with an explicit lease and envelope function (tests and
+    /// price-aware production wiring). The envelope receives the resolved
+    /// model group name (review finding 2) and must fail closed (`Err` →
+    /// `PolicyError::StoreUnavailable`, 503) when the price table cannot
+    /// be read (review finding 3).
+    pub fn with_envelope(
+        store: std::sync::Arc<super::store::KeyStore>,
+        lease_secs: i64,
+        envelope: std::sync::Arc<
+            dyn Fn(&AdmissionBounds, &str) -> Result<(f64, u64), super::contracts::PolicyError>
+                + Send
+                + Sync,
+        >,
+    ) -> Self {
+        Self {
+            store,
+            lease_secs,
+            envelope,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl super::contracts::KeyPolicyAdmission for DurableKeyPolicyAdmission {
+    async fn authorize_and_reserve(
+        &self,
+        key_identity: super::contracts::KeyIdentity,
+        resolved_group: &str,
+        route_class: super::contracts::RouteClass,
+        bounds: AdmissionBounds,
+        request_id: &str,
+    ) -> Result<super::contracts::AdmissionPermit, super::contracts::PolicyError> {
+        let store = std::sync::Arc::clone(&self.store);
+        let (reserved_usd, reserved_tokens) =
+            (self.envelope)(&bounds, resolved_group)?;
+        let lease_secs = self.lease_secs;
+        let key_identity = key_identity.clone();
+        let resolved_group = resolved_group.to_string();
+        let request_id = request_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            store.admit_reservation(
+                &key_identity,
+                &resolved_group,
+                route_class,
+                reserved_usd,
+                reserved_tokens,
+                &request_id,
+                lease_secs,
+            )
+            .map(|(permit, _snapshot)| permit)
+        })
+        .await
+        .map_err(|error| super::contracts::PolicyError::StoreUnavailable(error.to_string()))?
+    }
+
+    async fn release_unbilled(
+        &self,
+        permit: super::contracts::AdmissionPermit,
+    ) -> Result<(), super::contracts::PolicyError> {
+        let store = std::sync::Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.release_reservation(&permit))
+            .await
+            .map_err(|error| super::contracts::PolicyError::StoreUnavailable(error.to_string()))?
+    }
+
+    async fn settle(
+        &self,
+        permit: super::contracts::AdmissionPermit,
+        event: super::contracts::BillableUsage,
+    ) -> Result<(), super::contracts::PolicyError> {
+        let store = std::sync::Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.settle_reservation(&permit, &event))
+            .await
+            .map_err(|error| super::contracts::PolicyError::StoreUnavailable(error.to_string()))?
+            .map(|_| ())
+    }
 }
 
 impl VirtualKeyManager {
@@ -1332,9 +1472,114 @@ assert_eq!(accrue_credit(0.0, 100.0, 60.0), 40.0);
             prop_assert!(raised_limit <= CARRYOVER_CAP_MULTIPLIER * (limit + limit_bump) - (limit + limit_bump));
 
             // Monotone non-decreasing in prior_credit, within the same cap.
-            let raised_credit = accrue_credit(prior_credit + credit_bump, limit, prior_spend);
-            prop_assert!(raised_credit >= base);
-            prop_assert!(raised_credit <= cap);
-        }
+        let raised_credit = accrue_credit(prior_credit + credit_bump, limit, prior_spend);
+        prop_assert!(raised_credit >= base);
+        prop_assert!(raised_credit <= cap);
+    }
+    }
+
+    /// Six-decimal rounding helper matches the storage precision used by the
+    /// cost engine and never panics on non-finite input.
+    #[test]
+    fn round_six_matches_storage_precision() {
+        assert_eq!(round_six(0.1234565), 0.123457);
+        assert_eq!(round_six(0.0000004), 0.0);
+        assert_eq!(round_six(-0.0000006), -0.000001);
+        assert_eq!(round_six(f64::NAN), 0.0);
+        assert_eq!(round_six(f64::INFINITY), 0.0);
+        assert!(USD_EPSILON < 0.000_001);
+    }
+
+    /// The async adapter implements the frozen `KeyPolicyAdmission` trait
+    /// over the durable store: admit -> settle releases the reservation;
+    /// duplicate settle is a no-op.
+    #[tokio::test]
+    async fn async_adapter_admits_and_settles_idempotently() {
+        use super::super::contracts::{
+            BillableUsage, KeyIdentity, KeyPolicyAdmission, PermitState, RouteClass,
+            UsageOutcome, UsageSource,
+        };
+        use super::super::store::{KeyStore, StoredVirtualKey};
+        use crate::virtual_keys::models::BudgetWindow;
+        use std::sync::Arc;
+
+        let temp = NamedTempFile::new().unwrap();
+        let store = Arc::new(KeyStore::new(temp.path()).unwrap());
+        let now = Utc::now();
+        let key = StoredVirtualKey {
+            id: "k-async".to_string(),
+            key_hash: "hash-k-async".to_string(),
+            key_prefix: "vk_12345".to_string(),
+            encrypted_key: "enc".to_string(),
+            name: Some("async".to_string()),
+            status: KeyStatus::Active,
+            budget_limit_usd: Some(10.0),
+            token_budget: None,
+            budget_window: Some(BudgetWindow::Daily),
+            current_spend_usd: 0.0,
+            current_tokens_used: 0,
+            window_start: Some(now),
+            requests_per_minute: None,
+            tokens_per_minute: None,
+            max_output_tokens: None,
+            model_access_list: None,
+            loop_detection: None,
+            expires_at: Some(now + Duration::days(1)),
+            created_at: now,
+            last_used_at: None,
+            request_count: 0,
+            priority: 0,
+            budget_carryover: false,
+            carryover_credit: 0.0,
+        };
+        store.create_key(&key).unwrap();
+
+let admission = DurableKeyPolicyAdmission::with_envelope(
+Arc::clone(&store),
+60,
+Arc::new(|bounds: &AdmissionBounds, _resolved_group: &str| {
+Ok((1.0, bounds.estimated_input_tokens + bounds.max_output_tokens))
+}),
+);
+        let permit = admission
+            .authorize_and_reserve(
+                KeyIdentity {
+                    key_id: "k-async".to_string(),
+                    observed_policy_revision: 0,
+                },
+                "gpt-4",
+                RouteClass::BillableBounded,
+                AdmissionBounds {
+                    estimated_input_tokens: 100,
+                    max_output_tokens: 50,
+                    max_billable_attempts: 1,
+                },
+                "req-async",
+            )
+            .await
+            .unwrap();
+        assert_eq!(permit.state, PermitState::Reserved);
+        assert_eq!(permit.reserved_usd, 1.0);
+
+        let event = BillableUsage {
+            request_id: "req-async".to_string(),
+            attempt_id: "req-async#0".to_string(),
+            key_id: "k-async".to_string(),
+            group: "gpt-4".to_string(),
+            responded_model: "gpt-4o".to_string(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cost_usd: 0.5,
+            known_usage: true,
+            window_id: permit.window_id.clone(),
+            source: UsageSource::Upstream,
+            outcome: UsageOutcome::Completed,
+            permit_id: permit.id,
+        };
+        let permit_for_dup = permit.clone();
+        admission.settle(permit, event.clone()).await.unwrap();
+        admission.settle(permit_for_dup, event).await.unwrap();
+        let stored = store.get_key_by_id("k-async").unwrap().unwrap();
+        assert_eq!(stored.current_spend_usd, 0.5);
     }
 }

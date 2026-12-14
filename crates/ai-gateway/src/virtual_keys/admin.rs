@@ -269,9 +269,10 @@ mod tests {
     //! [`VirtualKeyManager`] over a temporary SQLite database. Response bodies
     //! are read with [`axum::body::to_bytes`] and parsed as JSON.
 
-    use super::*;
+use super::*;
+use crate::virtual_keys::models::BudgetWindow;
 
-    use axum::body::Body;
+use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use serde_json::{json, Value};
     use tempfile::NamedTempFile;
@@ -1068,6 +1069,99 @@ async fn carryover_detail_shows_committed_credit_after_lazy_reset() {
 /// Invalidate the auth cache for a raw key value so the next authenticate
 /// re-reads the durable row (mirrors the handler-side invalidations).
 async fn manager_cache_invalidate(mgr: &Arc<VirtualKeyManager>, raw_key: &str) {
- mgr.invalidate_cache(&VirtualKeyManager::hash_key(raw_key));
+mgr.invalidate_cache(&VirtualKeyManager::hash_key(raw_key));
+}
+
+/// Task 5 / Req 4.1: PATCHing a lifetime key to a recurring budget
+/// initializes the durable window anchor atomically with the edit, and the
+/// detail API reflects the new window immediately.
+#[tokio::test]
+async fn patch_lifetime_to_daily_initializes_anchor_atomically() {
+let (mgr, _tmp) = manager();
+let (id, _raw) = create_key(
+&mgr,
+json!({ "name": "lifetime-edit", "budget_limit_usd": 50.0 }),
+)
+.await;
+
+// Seed accrued lifetime usage directly; the edit must preserve it.
+mgr.store
+.update_key(
+&id,
+&crate::virtual_keys::store::KeyUpdates {
+current_spend_usd: Some(20.0),
+..Default::default()
+},
+)
+.unwrap();
+
+let before = chrono::Utc::now();
+let (status, info) = send(
+app(&mgr),
+"PATCH",
+&format!("/{id}"),
+Some(json!({ "budget_window": "daily" })),
+)
+.await;
+let after = chrono::Utc::now();
+assert_eq!(status, StatusCode::OK, "{info}");
+assert_eq!(info["budget_window"], json!("daily"));
+
+let stored = mgr.store.get_key_by_id(&id).unwrap().unwrap();
+let anchor = stored.window_start.expect("anchor initialized by the edit");
+let ts = anchor.timestamp();
+assert!(
+ts >= before.timestamp() && ts <= after.timestamp() + 1,
+"anchor must be ~now"
+);
+// Accrued lifetime usage is preserved, not reset.
+assert_eq!(stored.current_spend_usd, 20.0);
+}
+
+/// Task 5 / Req 4.1: switching the window kind restarts the anchor and
+/// zeroes the window counters. (Clearing a window back to lifetime via
+/// JSON `null` requires a double-option deserializer on
+/// `UpdateKeyParams::budget_window` in models.rs — tracked as a follow-up;
+/// the in-process transition is covered by the lifecycle tests.)
+#[tokio::test]
+async fn patch_window_switch_restarts_anchor_and_zeroes_counters() {
+let (mgr, _tmp) = manager();
+let (id, _raw) = create_key(
+&mgr,
+json!({ "name": "window-switch", "budget_limit_usd": 50.0, "budget_window": "daily" }),
+)
+.await;
+mgr.store
+.update_key(
+&id,
+&crate::virtual_keys::store::KeyUpdates {
+current_spend_usd: Some(30.0),
+..Default::default()
+},
+)
+.unwrap();
+
+let before = chrono::Utc::now();
+let (status, info) = send(
+app(&mgr),
+"PATCH",
+&format!("/{id}"),
+Some(json!({ "budget_window": "monthly" })),
+)
+.await;
+let after = chrono::Utc::now();
+assert_eq!(status, StatusCode::OK, "{info}");
+assert_eq!(info["budget_window"], json!("monthly"));
+
+let stored = mgr.store.get_key_by_id(&id).unwrap().unwrap();
+assert_eq!(stored.budget_window, Some(BudgetWindow::Monthly));
+let anchor = stored.window_start.expect("anchor restarted by the edit");
+let ts = anchor.timestamp();
+assert!(
+ts >= before.timestamp() && ts <= after.timestamp() + 1,
+"anchor must restart at ~now"
+);
+// New window kind starts fresh counters.
+assert_eq!(stored.current_spend_usd, 0.0);
 }
 }

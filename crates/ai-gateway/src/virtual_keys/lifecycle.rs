@@ -44,13 +44,25 @@ const LIST_DEFAULT_LIMIT: u32 = 50;
 const LIST_MAX_LIMIT: u32 = 100;
 
 impl VirtualKeyManager {
-    /// Apply a partial update to the key identified by `id`.
-    ///
-    /// Only fields present in `params` are changed; omitted fields
-    /// (`None`) retain their current values (Req 7.1). A nullable field set to
-    /// `Some(None)` clears the corresponding limit. Increasing a budget never
-    /// resets the current spend/token counters (Req 7.3).
-    ///
+/// Apply a partial update to the key identified by `id`.
+///
+/// Only fields present in `params` are changed; omitted fields
+/// (`None`) retain their current values (Req 7.1). A nullable field set to
+/// `Some(None)` clears the corresponding limit. Increasing a budget never
+/// resets the current spend/token counters (Req 7.3).
+///
+/// Window edits (Task 5, Req 4.1) apply the documented transition
+/// semantics atomically with the edit (see
+/// [`super::store::KeyStore::update_key_with_window_transition`]):
+/// lifetime → recurring initializes the durable anchor at `now` and
+/// preserves accrued usage; switching the window kind restarts the anchor
+/// at `now` and zeroes the window counters while carrying durable
+/// carryover credit across; clearing the window back to lifetime keeps
+/// the accrued counters and zeroes the credit; re-enabling a window on a
+/// lifetime row initializes a fresh anchor. Every edit bumps the policy
+/// revision, so an admission that authenticated against the pre-edit
+/// policy rejects at the admission transaction.
+///
     /// Returns [`KeyError::NotFound`] when `id` is unknown (HTTP 404),
     /// [`KeyError::KeyRevoked`] when the target key is revoked (HTTP 409,
     /// Req 7.8), and [`KeyError::Validation`] when any provided field is out of
@@ -114,8 +126,14 @@ impl VirtualKeyManager {
             carryover_credit: None,
         };
 
-        // 5. Persist.
-        self.store.update_key(id, &updates)?;
+// 5. Persist. Window edits (set, switch, clear, re-enable) go through
+// the atomic lifecycle transition so the durable anchor, counters, and
+// carryover credit follow the documented semantics in ONE transaction
+// with the edit (Task 5, Req 4.1). The transition result is not
+// surfaced here beyond the re-loaded row; the anchor semantics are
+// documented on `KeyStore::update_key_with_window_transition`.
+self.store
+.update_key_with_window_transition(id, &updates)?;
 
         // 6. Invalidate the auth cache (keyed by the SHA-256 hash) and drop the
         // per-key rate limiter so updated RPM/TPM constraints take effect on the
@@ -1314,12 +1332,395 @@ async fn update_max_output_tokens_zero_reports_field_error() {
                 (page.keys.len(), page.total)
             });
 
-            let effective = if limit == 0 { 50 } else { limit.min(100) };
-            let remaining = (n as u32).saturating_sub(offset);
-            let expected = effective.min(remaining) as usize;
+let effective = if limit == 0 { 50 } else { limit.min(100) };
+let remaining = (n as u32).saturating_sub(offset);
+let expected = effective.min(remaining) as usize;
 
-            prop_assert_eq!(page_len, expected);
-            prop_assert_eq!(total, n as u64);
-        }
-    }
+prop_assert_eq!(page_len, expected);
+prop_assert_eq!(total, n as u64);
+}
+}
+
+// --- Task 5: lifecycle window transitions (Req 4.1) ---------------------
+
+/// Seed spend directly on a key so tests do not depend on usage settlement.
+fn seed_spend(mgr: &VirtualKeyManager, key_id: &str, spend: f64, tokens: u64) {
+let updates = KeyUpdates {
+current_spend_usd: Some(spend),
+current_tokens_used: Some(tokens),
+..Default::default()
+};
+mgr.store.update_key(key_id, &updates).unwrap();
+}
+
+fn load_stored(mgr: &VirtualKeyManager, key_id: &str) -> StoredVirtualKey {
+mgr.store
+.get_key_by_id(key_id)
+.unwrap()
+.expect("key must exist")
+}
+
+/// Whole-second bounds for anchor assertions: durable anchors are Unix
+/// seconds, so compare on `timestamp()` values with a one-second cushion
+/// on the upper bound.
+fn anchor_within(
+anchor: chrono::DateTime<Utc>,
+before: chrono::DateTime<Utc>,
+after: chrono::DateTime<Utc>,
+) -> bool {
+let ts = anchor.timestamp();
+ts >= before.timestamp() && ts <= after.timestamp() + 1
+}
+
+/// Lifetime → recurring edit initializes the durable window anchor
+/// atomically with the edit and preserves accrued usage (Req 4.1).
+#[tokio::test]
+async fn lifetime_to_recurring_edit_initializes_anchor_and_preserves_usage() {
+let (mgr, _tmp) = manager();
+let created = mgr
+.create_key(CreateKeyParams {
+budget_limit_usd: Some(100.0),
+token_budget: Some(50_000),
+..create_defaults()
+})
+.await
+.unwrap();
+// A fresh key with no window requested is a lifetime key.
+assert!(load_stored(&mgr, &created.id).budget_window.is_none());
+
+seed_spend(&mgr, &created.id, 25.0, 7_000);
+
+let before = Utc::now();
+let info = mgr
+.update_key(
+&created.id,
+UpdateKeyParams {
+budget_window: Some(Some(BudgetWindow::Daily)),
+..Default::default()
+},
+)
+.await
+.unwrap();
+let after = Utc::now();
+
+assert_eq!(info.budget_window, Some(BudgetWindow::Daily));
+let stored = load_stored(&mgr, &created.id);
+let anchor = stored
+.window_start
+.expect("anchor must be initialized by the edit");
+assert!(anchor_within(anchor, before, after), "anchor must be ~now");
+// Accrued usage is preserved, not reset.
+assert_eq!(stored.current_spend_usd, 25.0);
+assert_eq!(stored.current_tokens_used, 7_000);
+// The edit bumped the policy revision so stale admissions reject.
+let current_revision = mgr
+.store_for_priority()
+.get_policy_revision(&created.id)
+.unwrap()
+.unwrap();
+assert!(current_revision > 0, "edit must bump policy_revision");
+}
+
+/// Daily → monthly switch: anchor restarts at now, counters zero, and
+/// durable carryover credit carries across the kind change (Req 4.1).
+#[tokio::test]
+async fn window_kind_switch_restarts_anchor_zeroes_counters_keeps_credit() {
+let (mgr, _tmp) = manager();
+let created = mgr
+.create_key(CreateKeyParams {
+budget_limit_usd: Some(100.0),
+token_budget: Some(50_000),
+budget_window: Some(BudgetWindow::Daily),
+budget_carryover: Some(true),
+..create_defaults()
+})
+.await
+.unwrap();
+
+seed_spend(&mgr, &created.id, 40.0, 9_000);
+// Seed durable credit like an accrual would.
+mgr.store
+.update_key(
+&created.id,
+&KeyUpdates {
+carryover_credit: Some(12.5),
+..Default::default()
+},
+)
+.unwrap();
+
+let before = Utc::now();
+mgr.update_key(
+&created.id,
+UpdateKeyParams {
+budget_window: Some(Some(BudgetWindow::Monthly)),
+..Default::default()
+},
+)
+.await
+.unwrap();
+let after = Utc::now();
+
+let stored = load_stored(&mgr, &created.id);
+assert_eq!(stored.budget_window, Some(BudgetWindow::Monthly));
+let anchor = stored.window_start.expect("anchor must be restarted");
+assert!(anchor_within(anchor, before, after), "anchor must restart at now");
+// New window kind starts fresh counters.
+assert_eq!(stored.current_spend_usd, 0.0);
+assert_eq!(stored.current_tokens_used, 0);
+// Credit is allowance, not window usage: it carries across.
+assert_eq!(stored.carryover_credit, 12.5);
+}
+
+/// Clearing the window back to lifetime keeps accrued usage and clears the
+/// anchor and any carryover credit (Req 4.1).
+#[tokio::test]
+async fn clear_window_to_lifetime_keeps_usage_and_clears_anchor_and_credit() {
+let (mgr, _tmp) = manager();
+let created = mgr
+.create_key(CreateKeyParams {
+budget_limit_usd: Some(100.0),
+token_budget: Some(50_000),
+budget_window: Some(BudgetWindow::Daily),
+budget_carryover: Some(true),
+..create_defaults()
+})
+.await
+.unwrap();
+
+seed_spend(&mgr, &created.id, 15.0, 2_000);
+mgr.store
+.update_key(
+&created.id,
+&KeyUpdates {
+carryover_credit: Some(5.0),
+..Default::default()
+},
+)
+.unwrap();
+
+mgr.update_key(
+&created.id,
+UpdateKeyParams {
+budget_window: Some(None),
+// Merged-state validation: carryover requires a window, so clearing
+// the window must also disable the flag (validation rejects the
+// carryover-on lifetime state).
+budget_carryover: Some(false),
+..Default::default()
+},
+)
+.await
+.unwrap();
+
+let stored = load_stored(&mgr, &created.id);
+assert!(stored.budget_window.is_none());
+assert!(stored.window_start.is_none(), "lifetime rows carry no anchor");
+// A lifetime budget never resets: accrued usage is preserved.
+assert_eq!(stored.current_spend_usd, 15.0);
+assert_eq!(stored.current_tokens_used, 2_000);
+// Credit only has meaning for a recurring window; a later re-enable must
+// not resurrect stale credit.
+assert_eq!(stored.carryover_credit, 0.0);
+}
+
+/// Re-enabling a window on a lifetime row initializes a fresh anchor and
+/// preserves the accrued (lifetime) usage (Req 4.1).
+#[tokio::test]
+async fn reenable_window_initializes_fresh_anchor_preserving_usage() {
+let (mgr, _tmp) = manager();
+let created = mgr
+.create_key(CreateKeyParams {
+budget_limit_usd: Some(100.0),
+budget_window: Some(BudgetWindow::Daily),
+..create_defaults()
+})
+.await
+.unwrap();
+
+seed_spend(&mgr, &created.id, 10.0, 1_000);
+mgr.update_key(
+&created.id,
+UpdateKeyParams {
+budget_window: Some(None),
+..Default::default()
+},
+)
+.await
+.unwrap();
+
+let before = Utc::now();
+mgr.update_key(
+&created.id,
+UpdateKeyParams {
+budget_window: Some(Some(BudgetWindow::Weekly)),
+..Default::default()
+},
+)
+.await
+.unwrap();
+let after = Utc::now();
+
+let stored = load_stored(&mgr, &created.id);
+assert_eq!(stored.budget_window, Some(BudgetWindow::Weekly));
+let anchor = stored.window_start.expect("re-enable initializes an anchor");
+assert!(anchor_within(anchor, before, after), "anchor must be ~now");
+// Usage accrued while the key was lifetime is preserved.
+assert_eq!(stored.current_spend_usd, 10.0);
+assert_eq!(stored.current_tokens_used, 1_000);
+}
+
+/// Same-kind edit (or a NULL-anchor legacy row healed by a same-kind edit)
+/// leaves counters untouched and initializes the anchor to now without
+/// fabricating history (Req 4.1 safe recovery).
+#[tokio::test]
+async fn null_anchor_same_kind_edit_heals_anchor_without_fabricating_history() {
+let (mgr, _tmp) = manager();
+let created = mgr
+.create_key(CreateKeyParams {
+budget_limit_usd: Some(100.0),
+budget_window: Some(BudgetWindow::Daily),
+..create_defaults()
+})
+.await
+.unwrap();
+seed_spend(&mgr, &created.id, 30.0, 3_000);
+
+// Simulate a legacy row: windowed but with a NULL anchor.
+mgr.store
+.update_key(
+&created.id,
+&KeyUpdates {
+window_start: Some(None),
+..Default::default()
+},
+)
+.unwrap();
+let legacy = load_stored(&mgr, &created.id);
+assert!(legacy.window_start.is_none());
+
+let before = Utc::now();
+mgr.update_key(
+&created.id,
+UpdateKeyParams {
+budget_window: Some(Some(BudgetWindow::Daily)),
+..Default::default()
+},
+)
+.await
+.unwrap();
+let after = Utc::now();
+
+let stored = load_stored(&mgr, &created.id);
+let anchor = stored
+.window_start
+.expect("same-kind edit on NULL anchor heals it to now");
+assert!(anchor_within(anchor, before, after), "healed anchor must be ~now");
+// No fabricated history: counters stay as recorded.
+assert_eq!(stored.current_spend_usd, 30.0);
+assert_eq!(stored.current_tokens_used, 3_000);
+}
+
+/// Edit during in-flight admission: the lifecycle edit bumps the policy
+/// revision, so an admission holding the pre-edit revision rejects instead
+/// of using the stale policy (Req 3.4). The store-level mismatch contract
+/// itself is covered by the store test `policy_revision_mismatch_rejects`;
+/// this test pins the lifecycle side of the race.
+#[tokio::test]
+async fn lifecycle_edit_bumps_policy_revision_so_stale_admission_rejects() {
+use crate::virtual_keys::contracts::{KeyIdentity, RouteClass};
+use crate::virtual_keys::store::DEFAULT_RESERVATION_LEASE_SECS;
+let (mgr, _tmp) = manager();
+let created = mgr
+.create_key(CreateKeyParams {
+budget_limit_usd: Some(10.0),
+budget_window: Some(BudgetWindow::Daily),
+..create_defaults()
+})
+.await
+.unwrap();
+
+// Authentication observed the pre-edit revision ...
+let stale_revision = mgr
+.store_for_priority()
+.get_policy_revision(&created.id)
+.unwrap()
+.expect("key must exist");
+
+// ... the operator edits the key mid-flight ...
+mgr.update_key(
+&created.id,
+UpdateKeyParams {
+budget_limit_usd: Some(Some(20.0)),
+..Default::default()
+},
+)
+.await
+.unwrap();
+
+// ... the in-flight admission presents the stale revision and must reject.
+let identity = KeyIdentity {
+key_id: created.id.clone(),
+observed_policy_revision: stale_revision,
+};
+let err = mgr
+.store_for_priority()
+.admit_reservation(
+&identity,
+"gpt-4",
+RouteClass::BillableBounded,
+1.0,
+10,
+"req-stale-revision",
+DEFAULT_RESERVATION_LEASE_SECS,
+)
+.unwrap_err();
+assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+}
+
+/// Every lifecycle edit — window or not — leaves the durable row
+/// internally consistent: an anchor whenever a window exists, and none
+/// when the row is lifetime.
+#[tokio::test]
+async fn window_and_anchor_stay_consistent_across_edits() {
+let (mgr, _tmp) = manager();
+let created = mgr
+.create_key(CreateKeyParams {
+budget_limit_usd: Some(100.0),
+..create_defaults()
+})
+.await
+.unwrap();
+
+for window in [BudgetWindow::Daily, BudgetWindow::Monthly, BudgetWindow::Weekly] {
+mgr.update_key(
+&created.id,
+UpdateKeyParams {
+budget_window: Some(Some(window.clone())),
+..Default::default()
+},
+)
+.await
+.unwrap();
+let stored = load_stored(&mgr, &created.id);
+assert_eq!(stored.budget_window, Some(window.clone()));
+assert!(
+stored.window_start.is_some(),
+"a windowed row must always carry an anchor"
+);
+}
+
+mgr.update_key(
+&created.id,
+UpdateKeyParams {
+budget_window: Some(None),
+..Default::default()
+},
+)
+.await
+.unwrap();
+let stored = load_stored(&mgr, &created.id);
+assert!(stored.budget_window.is_none());
+assert!(stored.window_start.is_none());
+}
 }

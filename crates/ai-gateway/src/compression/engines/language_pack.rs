@@ -758,6 +758,7 @@ impl CompressionEngine for LanguagePackEngine {
             tokens_after,
             duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             applied,
+            strategies_applied: Vec::new(),
         }
     }
 }
@@ -1032,41 +1033,41 @@ abbreviations:
         }
     }
 
-    fn compress_harness(
-        engine: &LanguagePackEngine,
-        payload: &mut HarnessPayload,
-        configured: Option<&str>,
-    ) -> bool {
-        let before = serde_json::to_string(&json!({
-            "messages": payload.messages.iter().map(|message| json!({
-                "role": message.role,
-                "content": message.content,
-                "extra": message.extra,
-                "cache_protected": message.cache_protected,
-            })).collect::<Vec<_>>(),
-            "tools": payload.tool_definitions,
-        }))
-        .unwrap();
-        let original = payload.clone();
-        let mut changed = false;
-        for message in &mut payload.messages {
-            if message.cache_protected || matches!(message.role.as_str(), "system" | "tool") {
-                continue;
-            }
-            let assistant = message.role == "assistant";
-            let scanner = crate::compression::protection::ProtectionScanner::default();
-            transform_prose_leaves(&mut message.content, &mut |text| {
-                let detection = resolve_language(text, configured);
-                let pack = engine.pack_for(&detection.language);
-                let transformed = scanner.transform_unprotected(text, |segment| {
-                    transform_segment(segment, &pack, engine.level, assistant)
-                });
-                if transformed != *text {
-                    *text = transformed;
-                    changed = true;
-                }
-            });
-        }
+fn compress_harness(
+	engine: &LanguagePackEngine,
+	payload: &mut HarnessPayload,
+	configured: Option<&str>,
+) -> bool {
+	let scanner = &context("en").protection_scanner;
+	let before = serde_json::to_string(&json!({
+		"messages": payload.messages.iter().map(|message| json!({
+			"role": message.role,
+			"content": message.content,
+			"extra": message.extra,
+			"cache_protected": message.cache_protected,
+		})).collect::<Vec<_>>(),
+		"tools": payload.tool_definitions,
+	}))
+	.unwrap();
+	let original = payload.clone();
+	let mut changed = false;
+	for message in &mut payload.messages {
+		if message.cache_protected || matches!(message.role.as_str(), "system" | "tool") {
+			continue;
+		}
+		let assistant = message.role == "assistant";
+		transform_prose_leaves(&mut message.content, &mut |text| {
+			let detection = resolve_language(text, configured);
+			let pack = engine.pack_for(&detection.language);
+			let transformed = scanner.transform_unprotected(text, |segment| {
+				transform_segment(segment, &pack, engine.level, assistant)
+			});
+			if transformed != *text {
+				*text = transformed;
+				changed = true;
+			}
+		});
+	}
         let after = serde_json::to_string(&json!({
             "messages": payload.messages.iter().map(|message| json!({
                 "role": message.role,

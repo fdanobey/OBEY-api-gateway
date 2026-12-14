@@ -9,6 +9,101 @@ pub type ProtectedRange = Range<usize>;
 
 const JSON_VALIDATION_BUDGET_MULTIPLIER: usize = 8;
 
+/// Identifies a single protection rule that gates a scanner detector.
+///
+/// Mirrors the strings in [`DEFAULT_PROTECTION_RULES`](crate::compression::config::DEFAULT_PROTECTION_RULES).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ProtectionRule {
+    CodeBlocks,
+    Urls,
+    FilePaths,
+    JsonStructures,
+    Identifiers,
+    MathExpressions,
+    ToolDefinitions,
+    StructuredToolOutput,
+}
+
+impl ProtectionRule {
+    /// Case-insensitive parse from a config string.
+    pub fn from_config_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "code_blocks" => Some(Self::CodeBlocks),
+            "urls" => Some(Self::Urls),
+            "file_paths" => Some(Self::FilePaths),
+            "json_structures" => Some(Self::JsonStructures),
+            "identifiers" => Some(Self::Identifiers),
+            "math_expressions" => Some(Self::MathExpressions),
+            "tool_definitions" => Some(Self::ToolDefinitions),
+            "structured_tool_output" => Some(Self::StructuredToolOutput),
+            _ => None,
+        }
+    }
+}
+
+/// Every protection rule in declaration order.
+const ALL_RULES: [ProtectionRule; 8] = [
+	ProtectionRule::CodeBlocks,
+	ProtectionRule::Urls,
+	ProtectionRule::FilePaths,
+	ProtectionRule::JsonStructures,
+	ProtectionRule::Identifiers,
+	ProtectionRule::MathExpressions,
+	ProtectionRule::ToolDefinitions,
+	ProtectionRule::StructuredToolOutput,
+];
+
+/// A compact set of [`ProtectionRule`]s resolved once from configuration.
+///
+/// Used to gate individual scanner detectors and engine-level lossy transforms.
+/// An empty set means "no content is protected" — every detector returns no
+/// ranges and every engine lossy path is permitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectionRuleSet {
+    bits: u8,
+}
+
+impl ProtectionRuleSet {
+    /// Resolves a rule set from a list of config strings.
+///
+    /// Unknown strings are silently ignored here; configuration validation
+    /// rejects them at load time so this path is infallible at runtime.
+    pub fn from_config(rules: &[String]) -> Self {
+        let mut bits = 0u8;
+        for rule in rules {
+            if let Some(parsed) = ProtectionRule::from_config_str(rule) {
+                bits |= 1 << (parsed as u8);
+            }
+        }
+        Self { bits }
+    }
+
+	/// A rule set with all default rules active (equivalent to `ProtectionScanner::default()`).
+	pub fn all() -> Self {
+		Self {
+			bits: ALL_RULES.iter().fold(0u8, |bits, rule| bits | 1 << *rule as u8),
+		}
+	}
+
+    /// Returns true if `rule` is active in this set.
+    pub fn contains(&self, rule: ProtectionRule) -> bool {
+        self.bits & (1 << (rule as u8)) != 0
+    }
+
+    /// Returns true if no rules are active.
+pub fn is_empty(&self) -> bool {
+     self.bits == 0
+}
+
+	/// Iterates over the active rules in declaration order.
+	pub fn iter(&self) -> impl Iterator<Item = ProtectionRule> + '_ {
+		ALL_RULES
+			.into_iter()
+			.filter(|rule| self.contains(*rule))
+	}
+}
+
 /// Finds byte ranges that compression engines must preserve verbatim.
 ///
 /// All regular expressions are compiled when the scanner is constructed. The
@@ -24,11 +119,22 @@ pub struct ProtectionScanner {
     identifier: Regex,
     definition_head: Regex,
     tool_marker: Regex,
+    /// Which protection rules are active. An empty set means no content is
+    /// protected; the default all-rules set preserves the legacy behaviour.
+    rules: ProtectionRuleSet,
 }
 
 impl ProtectionScanner {
-    /// Compiles the built-in protection patterns.
+    /// Compiles the built-in protection patterns with all default rules active.
     pub fn new() -> Result<Self, regex::Error> {
+        Self::with_rules(&ProtectionRuleSet::all())
+    }
+
+    /// Compiles the built-in protection patterns gated by `rules`.
+    ///
+    /// Detectors whose rule is absent from the set will not run, returning
+    /// no protected ranges for that content type.
+    pub fn with_rules(rules: &ProtectionRuleSet) -> Result<Self, regex::Error> {
         Ok(Self {
             fenced_code_start: Regex::new(r"(?m)^ {0,3}(?P<fence>`{3,}|~{3,})[^\r\n]*\r?$")?,
             indented_code_start: Regex::new(r"(?m)^ {4}[^\r\n]*(?:\r?\n|$)")?,
@@ -64,21 +170,47 @@ impl ProtectionScanner {
             tool_marker: Regex::new(
                 r#"(?ims)(?:<tool_call\b[^>]*>.*?</tool_call\s*>|<tool_use\b[^>]*>.*?</tool_use\s*>|<function_call\b[^>]*>.*?</function_call\s*>|\b"?(?:tool_use|tool_call|function_call|tool_definition|tools|functions)"?\s*[:=]\s*)"#,
             )?,
+            rules: rules.clone(),
         })
     }
 
+    /// Returns the active protection rule set.
+    pub fn rules(&self) -> &ProtectionRuleSet {
+        &self.rules
+    }
+
     /// Returns sorted, merged, non-overlapping protected byte ranges.
+    ///
+    /// Only detectors whose rule is active in the configured [`ProtectionRuleSet`]
+    /// are run. With all default rules active the output is identical to the
+    /// legacy all-detectors scanner.
     pub fn scan(&self, text: &str) -> Vec<ProtectedRange> {
+        if self.rules.is_empty() {
+            return Vec::new();
+        }
         let mut ranges = Vec::new();
 
+        if self.rules.contains(ProtectionRule::CodeBlocks) {
         self.scan_fenced_code(text, &mut ranges);
         self.scan_indented_code(text, &mut ranges);
+        }
+        if self.rules.contains(ProtectionRule::Urls) {
         self.scan_regex_matches(text, &self.url, None, true, &mut ranges);
+        }
+        if self.rules.contains(ProtectionRule::FilePaths) {
         self.scan_regex_matches(text, &self.unix_path, Some("path"), true, &mut ranges);
         self.scan_regex_matches(text, &self.windows_path, Some("path"), true, &mut ranges);
+        }
+        if self.rules.contains(ProtectionRule::Identifiers) {
         self.scan_regex_matches(text, &self.identifier, None, false, &mut ranges);
+        }
+        if self.rules.contains(ProtectionRule::JsonStructures) {
         self.scan_json(text, &mut ranges);
+        }
+        if self.rules.contains(ProtectionRule::MathExpressions) {
         self.scan_math(text, &mut ranges);
+        }
+        if self.rules.contains(ProtectionRule::ToolDefinitions) {
         self.scan_definitions(text, &mut ranges);
         for captures in self.tool_marker.captures_iter(text) {
             let Some(marker) = captures.get(0) else {
@@ -99,10 +231,11 @@ impl ProtectionScanner {
                 if matches!(text.as_bytes().get(search), Some(b'{') | Some(b'[')) {
                     if let Some(json_range) = find_balanced_json_at(text, search) {
                         end = json_range.end;
+                        }
                     }
                 }
-            }
             ranges.push(marker.start()..end);
+            }
         }
 
         merge_ranges(text, ranges)
@@ -378,6 +511,12 @@ impl Default for ProtectionScanner {
     }
 }
 
+    impl Default for ProtectionRuleSet {
+    fn default() -> Self {
+        Self::all()
+    }
+    }
+
 fn find_balanced_json_at(text: &str, start: usize) -> Option<Range<usize>> {
     let bytes = text.as_bytes();
     let first = *bytes.get(start)?;
@@ -585,10 +724,76 @@ fn complement_ranges(text_len: usize, protected: &[ProtectedRange]) -> Vec<Range
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compression::config::DEFAULT_PROTECTION_RULES;
     use proptest::prelude::*;
-
     fn scanner() -> ProtectionScanner {
         ProtectionScanner::new().unwrap()
+        }
+
+        fn rule_corpus() -> Vec<&'static str> {
+     vec![
+        "```rust\nfn main() {}\n```",
+        "See https://example.com/a?q=1 and /usr/local/bin/tool.",
+        r#"config: {"nested":[1,2]}"#,
+        "camelCase snake_case PascalCase SCREAMING_SNAKE_CASE",
+        "$x + y$ and $$\nE = mc^2\n$$",
+        "fn calculateTotal(value: i64) {",
+        "<tool_use>{\"name\":\"read\"}</tool_use>",
+        ]
+        }
+
+        #[test]
+        fn empty_rule_set_protects_nothing() {
+     let empty = ProtectionRuleSet::from_config(&[]);
+        assert!(empty.is_empty());
+        let scanner = ProtectionScanner::with_rules(&empty).unwrap();
+        for text in rule_corpus() {
+     assert!(scanner.scan(text).is_empty(), "unexpected ranges for {text:?}");
+        assert_eq!(scanner.unprotected_ranges(text), vec![0..text.len()]);
+        }
+        }
+
+        #[test]
+        fn all_rules_match_the_default_scanner_byte_for_byte() {
+     let all = ProtectionRuleSet::from_config(
+        &DEFAULT_PROTECTION_RULES
+        .iter()
+        .map(|rule| (*rule).to_owned())
+        .collect::<Vec<_>>(),
+        );
+        assert!(!all.is_empty());
+        assert_eq!(all, ProtectionRuleSet::all());
+        assert_eq!(
+        all.iter().collect::<Vec<_>>(),
+        vec![
+        ProtectionRule::CodeBlocks,
+        ProtectionRule::Urls,
+        ProtectionRule::FilePaths,
+        ProtectionRule::JsonStructures,
+        ProtectionRule::Identifiers,
+        ProtectionRule::MathExpressions,
+        ProtectionRule::ToolDefinitions,
+        ProtectionRule::StructuredToolOutput,
+        ]
+        );
+        let configured = ProtectionScanner::with_rules(&all).unwrap();
+        for text in rule_corpus() {
+     assert_eq!(configured.scan(text), scanner().scan(text), "mismatch for {text:?}");
+        }
+        }
+
+        #[test]
+        fn from_config_is_case_insensitive_and_skips_unknown_rules() {
+     let rules = ProtectionRuleSet::from_config(&[
+        " CODE_BLOCKS ".to_owned(),
+        "Urls".to_owned(),
+        "not_a_rule".to_owned(),
+        ]);
+        assert!(rules.contains(ProtectionRule::CodeBlocks));
+        assert!(rules.contains(ProtectionRule::Urls));
+        assert!(!rules.contains(ProtectionRule::FilePaths));
+        assert!(!rules.is_empty());
+        assert_eq!(rules.iter().count(), 2);
     }
 
     fn protected_text(text: &str) -> Vec<&str> {

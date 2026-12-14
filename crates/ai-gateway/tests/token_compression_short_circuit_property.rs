@@ -58,6 +58,7 @@ impl CompressionEngine for CountingEngine {
             tokens_after,
             duration_ms: 0,
             applied: tokens_after < tokens_before,
+            strategies_applied: Vec::new(),
         }
     }
 }

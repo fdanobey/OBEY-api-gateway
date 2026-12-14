@@ -59,29 +59,28 @@ impl UsageTracker {
         Self { store }
     }
 
-    /// Persist a single usage record and advance the key's cumulative counters.
-    ///
-    /// Inserts the per-request row into `virtual_key_usage` (Req 9.1), then
-    /// advances the key's `current_spend_usd`, `current_tokens_used`,
-    /// `request_count`, and `last_used_at` via
-    /// [`KeyStore::update_usage_counters`] so budget enforcement sees the new
-    /// totals (Req 3.5, 4.4). The token delta is `input_tokens + output_tokens`.
-    ///
-    /// This method records whatever it is given; handling of missing provider
-    /// usage (skip vs estimate) is the caller's responsibility (see module docs,
-    /// Req 3.6 / 4.5). Re-billed prior-turn reasoning is already embedded in
-    /// `input_tokens` of the consuming request (Req 4.5); the per-request
-    /// reasoning split is persisted in the request log, not here (see module
-    /// docs "Reasoning-token attribution").
-    ///
-    /// _Requirements: 3.5, 4.4, 9.1, 9.6_
-    pub fn record(&self, record: UsageRecord) -> Result<(), KeyStoreError> {
-        self.store.insert_usage_record(&record)?;
-        let tokens_delta = record.input_tokens.saturating_add(record.output_tokens) as i64;
-        self.store
-            .update_usage_counters(&record.key_id, record.cost_usd, tokens_delta)?;
-        Ok(())
-    }
+ /// Persist a single usage record and advance the key's cumulative counters.
+ ///
+ /// Inserts the per-request row into `virtual_key_usage` (Req 9.1), then
+ /// advances the key's `current_spend_usd`, `current_tokens_used`,
+ /// `request_count`, and `last_used_at` in the SAME transaction via
+ /// [`KeyStore::insert_usage_record_with_counters`], so budget enforcement
+ /// can never observe one write without the other (R2.4 atomicity; Req 3.5,
+ /// 4.4). The token delta is `input_tokens + output_tokens`.
+ ///
+ /// This method records whatever it is given; handling of missing provider
+ /// usage (skip vs estimate) is the caller's responsibility (see module docs,
+ /// Req 3.6 / 4.5). Re-billed prior-turn reasoning is already embedded in
+ /// `input_tokens` of the consuming request (Req 4.5); the per-request
+ /// reasoning split is persisted in the request log, not here (see module
+ /// docs "Reasoning-token attribution").
+ ///
+ /// _Requirements: 3.5, 4.4, 9.1, 9.6_
+ pub fn record(&self, record: UsageRecord) -> Result<(), KeyStoreError> {
+ let tokens_delta = record.input_tokens.saturating_add(record.output_tokens) as i64;
+ self.store
+ .insert_usage_record_with_counters(&record, tokens_delta)
+ }
 
     /// Aggregate usage for `key_id` over the inclusive range `[start, end]`.
     ///

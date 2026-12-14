@@ -63,11 +63,10 @@ error_response as gemini_error_response, google_status as gemini_google_status,
 http_status as gemini_http_status,
 };
 
-use super::models::{AuthenticatedKey, CachedKey, KeyStatus, UsageRecord};
+use super::contracts::KeyIdentity;
+use super::models::{AuthenticatedKey, CachedKey, KeyStatus};
 use super::store::StoredVirtualKey;
-use super::{
-    compute_cost, sha256_hex, AccessError, BudgetError, RateLimitError, VirtualKeyManager,
-};
+use super::{sha256_hex, BudgetError, RateLimitError, VirtualKeyManager};
 
 /// Authentication failure for a presented virtual key.
 ///
@@ -514,25 +513,34 @@ fn auth_error_response(err: &AuthError, shape: DoorShape) -> Response {
     }
 }
 
-/// Maximum bytes buffered from a JSON response body when extracting token usage
-/// for post-response recording. Streaming (SSE) responses are never buffered.
-const RESPONSE_USAGE_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
-
-/// Whether the given headers declare a JSON content type.
-fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.to_ascii_lowercase().contains("application/json"))
-        .unwrap_or(false)
+/// Fail-closed 503 for an unreadable admission-affecting store read
+/// (review finding 4). Protocol-shaped per door, mirroring the
+/// `PolicyError::StoreUnavailable` (503) mapping the admission handlers
+/// use: Anthropic `api_error` / Gemini `UNAVAILABLE` / legacy
+/// `{"error": ...}`. The client message is generic; the underlying
+/// store error is logged at the call site, never leaked.
+fn store_unavailable_response(shape: DoorShape) -> Response {
+    let message = "The service is temporarily unavailable.";
+    match shape {
+        DoorShape::Anthropic => anthropic_shaped_error(anthropic_error_types::API_ERROR, message),
+        DoorShape::Gemini => {
+            gemini_shaped_error(gemini_google_status::UNAVAILABLE, message)
+        }
+        DoorShape::Legacy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": message })),
+        )
+            .into_response(),
+    }
 }
 
-/// Run the post-authentication enforcement pipeline for an authenticated key,
-/// forward the request, and record usage from the response.
+/// Run the post-authentication enforcement pipeline for an authenticated key
+/// and forward the request.
 ///
-/// Order (design "Request Flow", Req 6.4): model access → budget → rate limit
-/// → forward. Model access requires the requested model, extracted from JSON
-/// request bodies; non-JSON requests (e.g. multipart audio/file uploads) skip
+/// Order (design "Request Flow", Req 6.4): fine-tuning denial → model access
+/// → budget → rate limit → forward. Model access requires the requested
+/// model, extracted from JSON request bodies; non-JSON requests (e.g.
+/// multipart audio/file uploads) skip
 /// the model-access check but still enforce budget and rate limits. Any
 /// enforcement rejection short-circuits with the mapped 403/429 response.
 ///
@@ -549,7 +557,59 @@ async fn enforce_authenticated(
 ) -> Response {
     let shape = DoorShape::from_path(request.uri().path());
     let path = request.uri().path().to_string();
-    let content_type = request
+
+    // Route matrix (design "Route policy inventory"): fine-tuning is
+    // DeniedForKeys for ANY authenticated virtual key — including
+    // `optional` enforcement with a presented key. Deny BEFORE `next.run`
+    // with the door-shaped 403: no upstream call, no budget or rate debit.
+    if let crate::virtual_keys::access::FineTuningDecision::Deny =
+        crate::virtual_keys::access::fine_tuning_route_decision(
+            request.method().as_str(),
+            &path,
+            true,
+        )
+    {
+        return crate::virtual_keys::access::fine_tuning_denied_response(&path);
+    }
+
+// Durable policy revision snapshot (spec task 6): observed at auth time
+// so admission can detect an edit/revoke landing between authentication
+// and reservation. Fail closed (review finding 4): a failed read must
+// NOT default to revision 0 — that value matches a never-edited key and
+// would admit on a stale/unverifiable policy while the store is
+// unavailable. Budgeted paths never dispatch on an unobservable
+// revision: a read failure returns the door-shaped 503 below (the same
+// `PolicyError::StoreUnavailable` mapping the handlers use), and a key
+// that vanished between authentication and this read denies as unknown.
+let observed_policy_revision = {
+let store = Arc::clone(manager.store_for_priority());
+let key_id = key.id.clone();
+let revision = tokio::task::spawn_blocking(move || store.get_policy_revision(&key_id))
+.await
+.unwrap_or_else(|join_error| {
+Err(crate::virtual_keys::KeyStoreError::InvalidData(format!(
+"policy revision read task failed: {join_error}"
+)))
+});
+match revision {
+Ok(Some(revision)) => revision,
+Ok(None) => {
+// Key vanished between authentication and the revision read:
+// deny as unknown rather than dispatch unauthenticated.
+return auth_error_response(&AuthError::InvalidKey, shape);
+}
+Err(error) => {
+tracing::warn!(
+key_id = %key.id,
+error = %error,
+"virtual key policy revision read failed; denying request (fail closed)"
+);
+return store_unavailable_response(shape);
+}
+}
+};
+
+let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -559,7 +619,7 @@ async fn enforce_authenticated(
     let multipart_body = content_type.starts_with("multipart/form-data");
 
     // Buffer + inspect request bodies to extract the requested model group.
-    let (request, requested_model) = if json_body || multipart_body {
+    let (request, _requested_model) = if json_body || multipart_body {
         // Read from the lock-free snapshot rather than `config.read().await`:
         // this middleware wraps every API route, and the config lock is
         // write-preferring.
@@ -572,7 +632,7 @@ async fn enforce_authenticated(
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "Invalid or oversized request body" })),
                 )
-                .into_response();
+                    .into_response();
             }
         };
         let model = if json_body {
@@ -591,69 +651,99 @@ async fn enforce_authenticated(
                 .or_else(|| gemini_path_model(&path))
         };
 
-        // Req 6.4: model access is checked BEFORE budget / rate limit so denied
-        // requests consume no budget or rate-limit capacity.
-        if let Some(model) = &model {
-            if let Err(err) = manager.check_model_access(&key, model) {
-                return access_denied_response(&err, shape);
-            }
-        }
+        // Req 6.4: model access is checked BEFORE budget / rate limit so
+        // denied requests consume no budget or rate-limit capacity.
+        //
+        // Spec task 6 (design item 2): where the raw name can be resolved
+        // against the configured groups NOW, the decision anchors on the
+        // effective group so a rewrite can never widen a key's scope; the
+        // post-rewrite effective check happens again at dispatch. The raw
+        // name never grants beyond its own resolution: for an
+        // ambiguous/unresolvable name only an explicit raw-name grant
+        // permits (mirroring discovery — unknown ids are never visible),
+        // which `check_effective_model_access` already enforces by treating
+        // `requested == effective` here.
+if let Some(model) = &model {
+    let cfg = state.config.read().await;
+    if let Err(err) = manager.check_effective_model_access(
+        &cfg,
+        &key,
+        &crate::virtual_keys::access::EffectiveModel::unchanged(model.clone()),
+    ) {
+        return effective_access_denied_response(&err, shape);
+    }
+}
 
         (Request::from_parts(parts, Body::from(bytes)), model)
-} else {
-// Gemini GET routes (model get, listing) name the model in the URL,
-// not a body; the listing route names none. Req 6.3: a VK-hidden model
-// is indistinguishable from an unknown one — the listing/get handlers
-// already apply the VK visibility filter and answer 404, so the
-// middleware must NOT 403 here (denial would leak which ids exist).
-// Budget and rate limits below still apply to every GET.
-(request, gemini_path_model(&path))
-};
+    } else {
+        // Gemini GET routes (model get, listing) name the model in the URL,
+        // not a body; the listing route names none. Req 6.3: a VK-hidden model
+        // is indistinguishable from an unknown one — the listing/get handlers
+        // already apply the VK visibility filter and answer 404, so the
+        // middleware must NOT 403 here (denial would leak which ids exist).
+        // Budget and rate limits below still apply to every GET.
+        (request, gemini_path_model(&path))
+    };
 
-// Budget (Req 3.2 / 4.2) then per-key rate limit (Req 5.1-5.5).
-if let Err(err) = manager.check_budget(&key) {
-return budget_exhausted_response(&err, shape);
-}
-if let Err(err) = manager.check_rate_limit(&key) {
-return rate_limited_response(&err, shape);
-}
+    // Budget (Req 3.2 / 4.2) then per-key rate limit (Req 5.1-5.5).
+    if let Err(err) = manager.check_budget(&key) {
+        return budget_exhausted_response(&err, shape);
+    }
+    if let Err(err) = manager.check_rate_limit(&key) {
+        return rate_limited_response(&err, shape);
+    }
 
-    // Carry the authenticated key downstream (Req 2.1) and forward.
+    // Carry the authenticated key downstream (Req 2.1): handlers need the
+    // full key for output caps / ownership, and the admission seam needs
+    // the minimal identity + observed revision for `authorize_and_reserve`.
     let key_id = key.id.clone();
     let mut request = request;
     request.extensions_mut().insert(key);
-    let response = next.run(request).await;
-
-    record_usage_from_response(state, manager, &key_id, requested_model, response).await
+    request.extensions_mut().insert(KeyIdentity {
+        key_id: key_id.clone(),
+        observed_policy_revision,
+    });
+    next.run(request).await
 }
 
-/// Map an [`AccessError`] to its HTTP 403 response (design HTTP Error
-/// Mapping). Anthropic `permission_error` envelope on the Messages front-door
-/// paths (front-door Req 3.3), Gemini `PERMISSION_DENIED` envelope on the
-/// Gemini front-door paths (gemini Req 5.3).
-fn access_denied_response(err: &AccessError, shape: DoorShape) -> Response {
-match shape {
-DoorShape::Anthropic => {
-return anthropic_shaped_error(
-anthropic_error_types::PERMISSION_ERROR,
-err.to_string(),
-)
-}
-DoorShape::Gemini => {
-return gemini_shaped_error(gemini_google_status::PERMISSION_DENIED, err.to_string())
-}
-DoorShape::Legacy => {}
-}
-let AccessError::ModelDenied { model, allowed } = err;
-(
-StatusCode::FORBIDDEN,
-Json(json!({
- "error": "Model not permitted",
- "model": model,
- "allowed": allowed,
-})),
-)
-.into_response()
+/// Map a [`crate::virtual_keys::PolicyDenial`] (effective-group policy) to
+/// its HTTP 403 response. Same shapes as [`access_denied_response`]: the
+/// Anthropic `permission_error` envelope on the Messages front-door paths,
+/// the Gemini `PERMISSION_DENIED` envelope on the Gemini front-door paths,
+/// and the legacy `{"error": "Model not permitted", ...}` body elsewhere.
+fn effective_access_denied_response(
+    err: &crate::virtual_keys::access::PolicyDenial,
+    shape: DoorShape,
+) -> Response {
+    match shape {
+        DoorShape::Anthropic => {
+            return anthropic_shaped_error(
+                anthropic_error_types::PERMISSION_ERROR,
+                err.to_string(),
+            )
+        }
+        DoorShape::Gemini => {
+            return gemini_shaped_error(gemini_google_status::PERMISSION_DENIED, err.to_string())
+        }
+        DoorShape::Legacy => {}
+    }
+    let (model, allowed) = match err {
+        crate::virtual_keys::access::PolicyDenial::ModelDenied { model, allowed } => {
+            (model, allowed)
+        }
+        crate::virtual_keys::access::PolicyDenial::AmbiguousGroup { model, allowed, .. } => {
+            (model, allowed)
+        }
+    };
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "Model not permitted",
+            "model": model,
+            "allowed": allowed,
+        })),
+    )
+        .into_response()
 }
 
 /// Map a [`BudgetError`] to HTTP 429 (design HTTP Error Mapping).
@@ -719,167 +809,7 @@ gemini_google_status::RESOURCE_EXHAUSTED,
 DoorShape::Legacy => {
 (StatusCode::TOO_MANY_REQUESTS, headers, Json(json!({ "error": message }))).into_response()
 }
-}
-}
-
-/// Record usage from a completed provider response, when possible.
-///
-/// Only JSON (non-streaming) responses carry a parseable `usage` object; SSE
-/// streaming responses are passed through untouched and usage is skipped with a
-/// warning (Req 3.6). Recording runs off the response path (spawned) so it does
-/// not add latency. The TPM rolling window is updated inline (Req 5.3).
-async fn record_usage_from_response(
-    state: &AppState,
-    manager: &Arc<VirtualKeyManager>,
-    key_id: &str,
-    requested_model: Option<String>,
-    response: Response,
-) -> Response {
-    // Non-JSON (streaming/multipart) responses lack a parseable usage object.
-    if !is_json_content_type(response.headers()) {
-        tracing::warn!(
-            key_id = %key_id,
-            "virtual key usage not recorded: response is not JSON (streaming responses omit token usage)"
-        );
-        return response;
     }
-    // Without the requested model group we cannot attribute usage.
-    let Some(model_group) = requested_model else {
-        return response;
-    };
-
-    let (parts, body) = response.into_parts();
-    let bytes = match to_bytes(body, RESPONSE_USAGE_BUFFER_LIMIT).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to buffer response body for virtual key usage recording");
-            return Response::from_parts(parts, Body::empty());
-        }
-    };
-
-    if let Some((record, tpm_tokens)) =
-        build_usage_record(state, key_id, &model_group, &bytes).await
-    {
-        let manager = Arc::clone(manager);
-        // TPM rolling window reflects real consumption (Req 5.3).
-        manager.record_tpm_usage(&record.key_id, tpm_tokens);
-        // Persist spend/token/request counters off the response path (Req 3.5).
-        // Budget-alert evaluation (Task 6, Reqs 1.2-1.4) rides this same
-        // spawned task — never the response path (design D4): after the
-        // durable write, resolve the key's durable limit/window facts and
-        // hand them to the shared alert registry.
-        let alerts = state.provider_budget_alerts.clone();
-        let config = state.config.clone();
-        let key_id_for_alerts = key_id.to_string();
-        tokio::spawn(async move {
-            if let Err(e) = manager.record_usage(record).await {
-                tracing::warn!(error = %e, "failed to record virtual key usage");
-                return;
-            }
-            // Alert evaluation (Req 1.2) rides the same off-path spawn
-            // (design D4): shared helper resolves the key's durable limit /
-            // window facts and evaluates. The read-back is a second store
-            // operation after the write, so a reset landing in between can
-            // erase a crossing — accepted residual race, design D11
-            // tolerance style (the next accrual in the fresh window
-            // evaluates correctly); read failures warn (never silently
-            // discarded).
-            manager
-                .evaluate_budget_alerts_after_usage(&alerts, &config, &key_id_for_alerts)
-                .await;
-        });
-    }
-
-    Response::from_parts(parts, Body::from(bytes))
-}
-
-/// Build a [`UsageRecord`] from a buffered JSON response body, or `None` when
-/// token usage is absent (Req 3.6 — skip recording + warn).
-async fn build_usage_record(
-    state: &AppState,
-    key_id: &str,
-    model_group: &str,
-    body: &[u8],
-) -> Option<(UsageRecord, u64)> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let usage = value.get("usage");
-    // OpenAI-shaped counters first; Anthropic Messages bodies carry
-    // `input_tokens`/`output_tokens` instead, so they serve as fallbacks when
-    // the OpenAI spellings are absent or zero (anthropic-messages-front-door:
-    // without this, VK spend/token budgets/TPM were never recorded on the
-    // /v1/messages front door).
-    let input_tokens = usage_tokens(usage, "prompt_tokens", "input_tokens");
-    let output_tokens = usage_tokens(usage, "completion_tokens", "output_tokens");
-
-    // Req 3.6: a response without usage counts is not recorded.
-    // Embedding responses commonly omit completion_tokens; accept input-only usage.
-    let (input_tokens, output_tokens) = match (input_tokens, output_tokens) {
-        (Some(i), Some(o)) if i.saturating_add(o) > 0 => (i, o),
-        (Some(i), None) if i > 0 => (i, 0),
-        (Some(i), Some(0)) if i > 0 => (i, 0),
-        _ => {
-            tracing::warn!(
-                key_id = %key_id,
-                "virtual key usage not recorded: provider response missing token usage"
-            );
-            return None;
-        }
-    };
-
-    // Prefer the gateway-annotated responded model; fall back to the envelope
-    // model, then to the requested model group.
-    let responded_model = value
-        .get("gateway_responded_model")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| value.get("model").and_then(serde_json::Value::as_str))
-        .unwrap_or(model_group)
-        .to_string();
-
-    // Cost via compute_cost using the model group's configured rates for the
-    // responded model; fall back to the router's precomputed `gateway_cost`.
-    let cost_usd = {
-        let cfg = state.config.read().await;
-        match lookup_model_rates(&cfg, model_group, &responded_model) {
-            Some((input_rate, output_rate)) => {
-                compute_cost(input_tokens, output_tokens, input_rate, output_rate)
-            }
-            None => value
-                .get("gateway_cost")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0),
-        }
-    };
-
-    let record = UsageRecord {
-        key_id: key_id.to_string(),
-        model_group: model_group.to_string(),
-        model: responded_model,
-        input_tokens,
-        output_tokens,
-        cost_usd,
-        timestamp: Utc::now(),
-    };
-    Some((record, input_tokens.saturating_add(output_tokens)))
-}
-
-/// Read a token counter from a `usage` object: the primary (OpenAI) key wins
-/// when present and non-zero; otherwise the Anthropic fallback key is
-/// consulted. Returns `None` when neither spelling carries a non-zero count.
-fn usage_tokens(
-    usage: Option<&serde_json::Value>,
-    primary: &str,
-    fallback: &str,
-) -> Option<u64> {
-    let primary = usage
-        .and_then(|u| u.get(primary))
-        .and_then(serde_json::Value::as_u64);
-    if primary.is_some_and(|tokens| tokens > 0) {
-        return primary;
-    }
-usage
-.and_then(|u| u.get(fallback))
-.and_then(serde_json::Value::as_u64)
-.filter(|tokens| *tokens > 0)
 }
 
 /// Resolve `(input_rate, output_rate)` per-million-token cost rates for the
@@ -1415,92 +1345,12 @@ let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
 .await
 .unwrap();
 let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-assert_eq!(json["error"]["status"], "PERMISSION_DENIED");
+    assert_eq!(json["error"]["status"], "PERMISSION_DENIED");
 }
 
 // ---------------------------------------------------------------------
-// Anthropic-shaped usage recording (budget bypass fix)
+// Property-based tests
 // ---------------------------------------------------------------------
-
-/// Minimal YAML config (same shape as the front-door integration harness)
-/// whose `anthropic-group` carries rates `lookup_model_rates` can resolve.
-fn anthropic_usage_test_config() -> crate::config::Config {
-    let mut config: crate::config::Config = serde_yaml::from_str(
-        "server:\n  host: 127.0.0.1\n  port: 0\nproviders:\n  - name: p\n    type: openai\n    base_url: http://localhost\n    timeout_seconds: 30\nmodel_groups:\n  - name: anthropic-group\n    models:\n      - provider: p\n        model: claude-sonnet-4-6\n        cost_per_million_input_tokens: 3.0\n        cost_per_million_output_tokens: 6.0\n",
-    )
-    .unwrap();
-    // Isolated SQLite databases so parallel tests never share ./logs.db.
-    let dir = tempfile::tempdir().unwrap().keep();
-    config.logging.database_path = dir.join("logs.db").to_string_lossy().into_owned();
-    config.virtual_keys.database_path = dir.join("keys.db").to_string_lossy().into_owned();
-    config
-}
-
-/// `build_usage_record` accepts Anthropic Messages `input_tokens`/
-/// `output_tokens` when the OpenAI spellings are absent, so /v1/messages
-/// responses record VK spend/token budgets/TPM instead of silently
-/// skipping (the budget bypass this fixes).
-#[tokio::test]
-async fn anthropic_shaped_usage_is_recorded() {
-    let server = crate::gateway::GatewayServer::new(anthropic_usage_test_config(), None)
-        .await
-        .expect("test server");
-    let body = serde_json::json!({
-        "id": "msg_usage",
-        "type": "message",
-        "role": "assistant",
-        "model": "claude-sonnet-4-6",
-        "content": [{ "type": "text", "text": "hi" }],
-        "usage": { "input_tokens": 21, "output_tokens": 4 }
-    });
-    let bytes = serde_json::to_vec(&body).unwrap();
-    let (record, tpm) = build_usage_record(
-        &server.state,
-        "key_anthropic",
-        "anthropic-group",
-        &bytes,
-    )
-    .await
-    .expect("Anthropic-shaped usage must be recorded");
-    assert_eq!(record.input_tokens, 21);
-    assert_eq!(record.output_tokens, 4);
-    assert_eq!(record.model, "claude-sonnet-4-6");
-    assert_eq!(tpm, 21 + 4);
-    // Rates resolve from the group config: $3/M in, $6/M out.
-    assert!((record.cost_usd - compute_cost(21, 4, 3.0, 6.0)).abs() < 1e-12);
-}
-
-/// A body carrying BOTH spellings prefers the non-zero OpenAI counters.
-#[tokio::test]
-async fn openai_spelling_wins_when_present() {
-    let server = crate::gateway::GatewayServer::new(anthropic_usage_test_config(), None)
-        .await
-        .expect("test server");
-    let body = serde_json::json!({
-        "model": "claude-sonnet-4-6",
-        "usage": {
-            "prompt_tokens": 10,
-            "completion_tokens": 5,
-            "input_tokens": 999,
-            "output_tokens": 999
-        }
-    });
-    let bytes = serde_json::to_vec(&body).unwrap();
-    let (record, _) = build_usage_record(
-        &server.state,
-        "key_mixed",
-        "anthropic-group",
-        &bytes,
-    )
-    .await
-    .expect("mixed-shape usage must be recorded");
-    assert_eq!(record.input_tokens, 10);
-    assert_eq!(record.output_tokens, 5);
-}
-
-    // ---------------------------------------------------------------------
-    // Property-based tests
-    // ---------------------------------------------------------------------
 
     use proptest::prelude::*;
 
@@ -1627,9 +1477,9 @@ async fn openai_spelling_wins_when_present() {
                 mgr.authenticate(&created.key).await
             });
 
-            let err = result.expect_err("expired key must not authenticate");
-            prop_assert_eq!(err.clone(), AuthError::Expired);
-            prop_assert_eq!(err.status_code(), StatusCode::FORBIDDEN);
-        }
-    }
+let err = result.expect_err("expired key must not authenticate");
+    prop_assert_eq!(err.clone(), AuthError::Expired);
+    prop_assert_eq!(err.status_code(), StatusCode::FORBIDDEN);
+}
+}
 }
