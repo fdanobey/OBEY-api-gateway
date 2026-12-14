@@ -853,10 +853,10 @@ async fn redaction_property_list_fetch_diff() {
     // (1) The list endpoint body carries no secret literal.
     let (_, list_body) = send(app.clone(), get_history("/admin/config/history?limit=100")).await;
     let list_text = serde_json::to_string(&list_body).unwrap();
-    for (secret_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
+    for (literal_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
         assert!(
             !list_text.contains(secret),
-            "list response leaks secret literal #{secret_index}"
+            "list response leaks secret literal #{literal_index}"
         );
     }
 
@@ -868,10 +868,10 @@ async fn redaction_property_list_fetch_diff() {
             send(app.clone(), get_history(&format!("/admin/config/history/{id}"))).await;
         assert_eq!(status, StatusCode::OK, "snapshot {id} fetch: {body}");
         let text = serde_json::to_string(&body).unwrap();
-        for (secret_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
+        for (literal_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
             assert!(
                 !text.contains(secret),
-                "snapshot {id} response leaks secret literal #{secret_index}"
+                "snapshot {id} response leaks secret literal #{literal_index}"
             );
         }
         let yaml = body["yaml"].as_str().unwrap_or_default();
@@ -897,10 +897,10 @@ let (status, body) = send(
 .await;
     assert_eq!(status, StatusCode::OK, "diff returns 200: {body}");
     let diff_text = serde_json::to_string(&body).unwrap();
-    for (secret_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
+    for (literal_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
         assert!(
             !diff_text.contains(secret),
-            "diff response leaks secret literal #{secret_index}"
+            "diff response leaks secret literal #{literal_index}"
         );
     }
     // The two snapshot variants differ in a non-secret field that the
@@ -918,10 +918,10 @@ let (status, body) = send(
     .await;
     assert_eq!(status, StatusCode::OK, "current diff returns 200: {body}");
     let current_diff_text = serde_json::to_string(&body).unwrap();
-    for (secret_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
+    for (literal_index, secret) in E2E_SECRET_LITERALS.iter().enumerate() {
         assert!(
             !current_diff_text.contains(secret),
-            "current diff response leaks secret literal #{secret_index}"
+            "current diff response leaks secret literal #{literal_index}"
         );
     }
     let entries = body["entries"].as_array().cloned().unwrap_or_default();
