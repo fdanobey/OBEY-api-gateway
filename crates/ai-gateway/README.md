@@ -128,8 +128,10 @@ circuit_breaker:
   success_threshold: 1
 
 retry:
-  max_retries_per_provider: 1
-  backoff_sequence_seconds: [1, 2, 4]
+max_retries_per_provider: 1
+backoff_sequence_seconds: [1, 2, 4]
+max_rate_limit_cooldown_seconds: 86400 # upper bound for an upstream Retry-After cooldown (default 86400 = 24h)
+default_rate_limit_cooldown_seconds: 30 # cooldown when a 429 carries no usable Retry-After (default 30)
 
 logging:
   level: "info"
@@ -313,6 +315,13 @@ The chat completions endpoint echoes request correlation through the `x-trace-id
 - **Dashboard**: configurable via `dashboard.path`, disabled when `dashboard.enabled: false`
 
 Both are embedded SPAs served from the binary. The admin UI now round-trips the live Rust config schema, including retry backoff arrays, circuit-breaker backoff arrays, semantic cache settings, and context controls. YAML imports are loaded into the form for review and are only applied after an explicit save.
+
+Retry cooldown knobs (Routing Settings → Retry Configuration):
+
+- `retry.max_rate_limit_cooldown_seconds` (default `86400` = 24h): upper bound for an upstream-driven rate-limit cooldown. A provider answering 429 with `Retry-After: 86400` is kept out of failover for at most this long. Per-provider overrides live in `providers[].max_rate_limit_cooldown_seconds` (e.g. `604800` for weekly quotas).
+- `retry.default_rate_limit_cooldown_seconds` (default `30`): cooldown applied when a 429 arrives without a usable `Retry-After` / `retry_after_ms` value.
+
+Saving or reloading a config applies it live and resets runtime state — circuit breakers, rate limiters, retry budgets and the routing sticky cache are cleared, so a provider that was mid-cooldown is eligible again immediately. The save confirmation and the `POST /admin/config/reload` response both disclose this.
 
 The Compression tab also reports optional ONNX model/runtime readiness and can install the pinned Kompress-Small bundle directly on the gateway host. Source and packaged builds use the same workflow. Docker deployments should mount a writable persistent volume at `/app/models`; the default `./models/perplexity_scorer.onnx` resolves there because the image working directory is `/app`.
 

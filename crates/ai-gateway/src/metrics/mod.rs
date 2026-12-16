@@ -317,6 +317,9 @@ struct SmartRoutingMetricState {
     // System One classifier instruments (family label: `jev` | `laya`).
     jev_consults: DashMap<(String, String), AtomicU64>,
     jev_fallbacks: DashMap<(String, String), AtomicU64>,
+    // Classifier-level fallbacks to the heuristic router, keyed by the
+    // bounded configured classifier label (`ml` | `jev` | `laya` | `other`).
+    classifier_fallbacks: DashMap<String, AtomicU64>,
     jev_confidence: DashMap<String, CompressionHistogram>,
     jev_latency: DashMap<String, CompressionHistogram>,
     jev_discovery_refreshes: DashMap<(String, String), AtomicU64>,
@@ -338,6 +341,7 @@ impl SmartRoutingMetricState {
             context_filtered: DashMap::new(),
             jev_consults: DashMap::new(),
             jev_fallbacks: DashMap::new(),
+            classifier_fallbacks: DashMap::new(),
             jev_confidence: DashMap::new(),
             jev_latency: DashMap::new(),
             jev_discovery_refreshes: DashMap::new(),
@@ -1570,6 +1574,28 @@ impl Metrics {
             state
                 .jev_fallbacks
                 .entry((label, smart_routing_family_label(family)))
+                .or_insert_with(|| AtomicU64::new(0))
+                .value(),
+            1,
+        );
+    }
+
+    /// F-31: count a configured classifier falling back to the heuristic
+    /// router. Same bounded-label style as the `jev_fallbacks` family: the
+    /// classifier label comes from a fixed known set, so series cardinality
+    /// stays constant.
+    pub fn record_classifier_fallback(&self, classifier: &str) {
+        let Some(state) = self.smart_routing_state() else {
+            return;
+        };
+        let label = smart_routing_enum_label(
+            classifier,
+            &["heuristic", "ml", "llm", "composite", "jev", "laya"],
+        );
+        saturating_atomic_add(
+            state
+                .classifier_fallbacks
+                .entry(label)
                 .or_insert_with(|| AtomicU64::new(0))
                 .value(),
             1,
@@ -2852,6 +2878,13 @@ pub fn record_output_cap_applied(&self, trace_id: &str) {
             ["reason", "family"],
             &state.jev_fallbacks,
         );
+        write_smart_routing_counter1(
+            out,
+            "obey_api_smart_routing_classifier_fallback_total",
+            "Smart Routing classifier fallbacks to the heuristic router by configured classifier",
+            "classifier",
+            &state.classifier_fallbacks,
+        );
         write_smart_routing_histogram1(
             out,
             "obey_api_smart_routing_jev_confidence",
@@ -3597,18 +3630,28 @@ mod tests {
         metrics.enable_smart_routing();
         metrics.record_jev_consult("private-group", "jev");
         metrics.record_jev_consult("private-group", "laya");
-        metrics.record_jev_fallback("no_jev_at_endpoint", "jev");
-        metrics.record_jev_confidence(0.87, "laya");
-        metrics.record_jev_latency(123.0, "jev");
-        metrics.record_jev_discovery_refresh("success", "laya");
+    metrics.record_jev_fallback("no_jev_at_endpoint", "jev");
+    metrics.record_classifier_fallback("jev");
+    metrics.record_classifier_fallback("not-a-classifier");
+    metrics.record_jev_confidence(0.87, "laya");
+    metrics.record_jev_latency(123.0, "jev");
+    metrics.record_jev_discovery_refresh("success", "laya");
 
-        let mut out = String::new();
-        metrics.write_smart_routing_prometheus(&mut out);
+    let mut out = String::new();
+    metrics.write_smart_routing_prometheus(&mut out);
 
-        assert!(out.contains("obey_api_smart_routing_jev_consults_total"));
-        assert!(out.contains(
+    assert!(out.contains("obey_api_smart_routing_jev_consults_total"));
+    assert!(out.contains(
         "obey_api_smart_routing_jev_fallbacks_total{reason=\"no_jev_at_endpoint\",family=\"jev\"} 1"
     ));
+    assert!(out.contains(
+        "obey_api_smart_routing_classifier_fallback_total{classifier=\"jev\"} 1"
+    ));
+    // Classifier label is bounded to the fixed known set.
+    assert!(out.contains(
+        "obey_api_smart_routing_classifier_fallback_total{classifier=\"other\"} 1"
+    ));
+    assert!(!out.contains("classifier=\"not-a-classifier\""));
         assert!(out.contains("obey_api_smart_routing_jev_confidence_bucket"));
         assert!(out.contains("obey_api_smart_routing_jev_latency_ms_bucket"));
         assert!(out.contains(

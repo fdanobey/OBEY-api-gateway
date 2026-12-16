@@ -202,7 +202,7 @@ fn base_config(provider_uri: &str) -> Config {
         circuit_breaker: CircuitBreakerConfig::default(),
         retry: RetryConfig {
             max_retries_per_provider: 0,
-            backoff_sequence_seconds: vec![0],
+            backoff_sequence_seconds: vec![1],
             jitter_enabled: false,
             ..RetryConfig::default()
         },

@@ -131,6 +131,24 @@ impl RateLimiter {
         }
     }
 
+    /// Create a limiter that starts with an EMPTY bucket instead of the
+    /// full capacity [`Self::new`] grants (routing-failover-remediation
+    /// AC 13.2, F-22). Used on config hot-reload when a provider's
+    /// `rate_limit_per_minute` changed or the provider is new, so a
+    /// config save can never mint a fresh burst; the bucket then
+    /// refills at the configured rate like any exhausted bucket.
+    pub fn with_empty_bucket(requests_per_minute: u32) -> Self {
+        let mut limiter = Self::new(requests_per_minute);
+        limiter.state = Arc::new(Mutex::new(RateLimiterState {
+            tokens: 0.0,
+            last_refill: Some(Instant::now()),
+            cooldown_until: None,
+            waiters: BTreeMap::new(),
+            next_arrival: 0,
+        }));
+        limiter
+    }
+
     /// Returns `Some(remaining)` if the limiter is in an upstream-driven
     /// cooldown, `None` otherwise. Used by failover to skip providers that
     /// recently returned a rate-limit signal without re-issuing the request.
@@ -506,6 +524,42 @@ impl RateLimiter {
         state.tokens
     }
 
+    /// Configured requests-per-minute limit (reload re-key helper).
+    pub fn requests_per_minute(&self) -> u32 {
+        self.requests_per_minute
+    }
+
+    /// Build the replacement limiter for a config hot-reload
+    /// (routing-failover-remediation AC 13.2, F-22): carry the CURRENT
+    /// token balance over so a reload never re-grants a full burst.
+    ///
+    /// This is the ONLY construction path that starts below capacity.
+    /// [`RateLimiter::new`] intentionally starts full (a fresh provider
+    /// deserves its burst); this helper exists for the reload seam where
+    /// the provider already spent part of its window. The new limiter
+    /// keeps the spent balance and a fresh `last_refill` timestamp, so
+    /// refill continues from the reload instant at the rpm rate.
+    ///
+    /// The priority wait-queue and upstream cooldown deadline are
+    /// deliberately NOT carried over: queued waiters hold `Weak` links
+    /// into the OLD limiter's state and re-probe/fail over on their own,
+    /// and the durable cooldown survives in `Metrics`
+    /// (`provider_cooldown_remaining_secs`), which
+    /// `select_provider_order` also consults.
+    pub async fn rebuild_preserving_balance(&self, requests_per_minute: u32) -> RateLimiter {
+        let current = self.get_tokens().await;
+        let rebuilt = RateLimiter::new(requests_per_minute);
+        if requests_per_minute > 0 {
+            // Refill from the reload instant; the balance carried over is
+            // the old bucket's (already refilled-to-now) value, clamped
+            // to the new capacity. Negative balances (ADR 0002 debits)
+            // carry over too, so reload cannot forgive pending debits.
+            let mut state = rebuilt.state.lock().await;
+            state.tokens = current.min(requests_per_minute as f64);
+        }
+        rebuilt
+    }
+
     /// Number of waiters currently parked on the priority queue
     /// (for testing/monitoring).
     #[cfg(test)]
@@ -759,6 +813,81 @@ mod tests {
         let unlimited = RateLimiter::new(0);
         unlimited.debit().await;
         assert!(unlimited.consume().await);
+    }
+
+    /// Reload re-key (routing-failover-remediation AC 13.2, F-22): an
+    /// unchanged rpm carries the spent balance over instead of
+    /// re-granting a full burst.
+    #[tokio::test(start_paused = true)]
+    async fn rebuild_preserving_balance_carries_spent_balance() {
+        let limiter = RateLimiter::new(60);
+        for _ in 0..45 {
+            assert!(limiter.consume().await);
+        }
+        assert!((limiter.get_tokens().await - 15.0).abs() < 1e-6);
+
+        let rebuilt = limiter.rebuild_preserving_balance(60).await;
+        let tokens = rebuilt.get_tokens().await;
+        assert!(
+            (tokens - 15.0).abs() < 1e-6,
+            "spent balance carries over across reload: {tokens}"
+        );
+        // Still rate-limited after the reload: no fresh burst.
+        assert!(!rebuilt.check_available().await || tokens < 60.0);
+        assert!(rebuilt.get_tokens().await < 60.0);
+    }
+
+    /// A negative (ADR 0002 debited) balance is carried too: reload
+    /// never forgives pending debits.
+    #[tokio::test(start_paused = true)]
+    async fn rebuild_preserving_balance_carries_negative_debit_balance() {
+        let limiter = RateLimiter::new(60);
+        for _ in 0..60 {
+            assert!(limiter.consume().await);
+        }
+        limiter.debit().await;
+        limiter.debit().await;
+        assert!((limiter.get_tokens().await + 2.0).abs() < 1e-6);
+
+        let rebuilt = limiter.rebuild_preserving_balance(60).await;
+        let tokens = rebuilt.get_tokens().await;
+        assert!(
+            (tokens + 2.0).abs() < 1e-6,
+            "negative balance carries over across reload: {tokens}"
+        );
+    }
+
+    /// The carried balance is clamped to the new capacity when the rpm
+    /// shrinks on reload (same-rpm preservation is keyed on equality,
+    /// so this documents the clamp inside the helper).
+    #[tokio::test(start_paused = true)]
+    async fn rebuild_preserving_balance_clamps_to_new_capacity() {
+        let limiter = RateLimiter::new(60);
+        assert!(limiter.consume().await);
+        let rebuilt = limiter.rebuild_preserving_balance(10).await;
+        assert!(rebuilt.get_tokens().await <= 10.0);
+    }
+
+    /// `with_empty_bucket` starts at 0 tokens (no fresh burst) and
+    /// refills at the configured rate; unlimited buckets stay usable.
+    #[tokio::test(start_paused = true)]
+    async fn with_empty_bucket_starts_at_zero_and_refills() {
+        let limiter = RateLimiter::with_empty_bucket(60); // one token per second
+        assert!((limiter.get_tokens().await).abs() < 1e-6);
+        assert!(!limiter.check_available().await);
+        assert!(limiter.try_acquire().await.is_err());
+
+        // One second of refill grants exactly one admission.
+        sleep(Duration::from_millis(1100)).await;
+        assert!(limiter.check_available().await);
+        assert!(limiter.consume().await);
+        assert!(!limiter.check_available().await);
+
+        // Unlimited (rpm 0) is unaffected: always available.
+        let unlimited = RateLimiter::with_empty_bucket(0);
+        assert!(unlimited.check_available().await);
+        assert!(unlimited.consume().await);
+        assert!(unlimited.check_available().await);
     }
 
     // ---- Priority wait-queue (spec virtual-key-priority-classes, Req 2) ----

@@ -920,6 +920,21 @@ impl Provider {
         }
     }
 
+    /// Model-agnostic total-timeout fallback mirroring
+    /// [`Provider::effective_total_timeout`] without a model: explicit
+    /// `total_timeout_seconds` > legacy `timeout_seconds` (when non-default)
+    /// > the 300s non-thinking default. Used for config validation, which
+    /// runs before any request (and therefore any model) exists.
+    pub fn effective_total_timeout_default(&self) -> u64 {
+        if let Some(t) = self.total_timeout_seconds {
+            return t;
+        }
+        if self.timeout_seconds != default_request_timeout() {
+            return self.timeout_seconds;
+        }
+        default_total_timeout()
+    }
+
     /// Resolve API key from environment variable at runtime
     /// Returns None if no api_key_env is configured or the environment variable is unset
     pub fn resolve_api_key(&self) -> Option<String> {

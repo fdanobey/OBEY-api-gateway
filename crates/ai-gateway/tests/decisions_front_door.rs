@@ -184,7 +184,7 @@ fn base_config(providers: &[Value], model_groups: &[Value]) -> Config {
     }))
     .expect("decisions test config deserializes");
     config.retry.max_retries_per_provider = 0;
-    config.retry.backoff_sequence_seconds = vec![0];
+    config.retry.backoff_sequence_seconds = vec![1];
     for provider in &mut config.providers {
         provider.resolved_api_key = Some("test-decision-key".to_string());
     }
@@ -919,12 +919,17 @@ async fn exhausted_failover_returns_aggregated_attempts() {
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
     assert_eq!(body["error"]["type"], json!("all_providers_failed"));
-    let attempts = body["error"]["attempts"].as_array().expect("attempts array");
-    assert_eq!(attempts.len(), 2, "every failed try listed: {body}");
-    assert_eq!(attempts[0]["provider"], json!("jev-first"));
-    assert_eq!(attempts[0]["status_code"], json!(429));
-    assert_eq!(attempts[1]["provider"], json!("jev-second"));
-    assert_eq!(attempts[1]["status_code"], json!(429));
+ let attempts = body["error"]["attempts"].as_array().expect("attempts array");
+ assert_eq!(attempts.len(), 2, "every failed try listed: {body}");
+ // Client-visible attempts are content-free (F-04, Req 4.1): class and
+ // status only — provider names live in the internal #attempt rows.
+ for attempt in attempts {
+ assert_eq!(attempt["error_class"], json!("transient"), "{attempt}");
+ assert_eq!(attempt["status_code"], json!(429), "{attempt}");
+ assert!(attempt.get("provider").is_none(), "provider leaked: {body}");
+ assert!(attempt.get("model").is_none(), "model leaked: {body}");
+ assert!(attempt.get("error").is_none(), "raw error leaked: {body}");
+ }
 
     // The outcome row carries the aggregated failure class (Req 4.3).
     let rows = decision_rows(&server);
@@ -963,15 +968,14 @@ async fn terminal_primary_error_returns_without_contacting_secondary() {
  decision_request("jev-1.13.0"),
  )
  .await;
- assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "body: {body}");
- assert_eq!(
- body["error"]["message"]
- .as_str()
- .unwrap_or_default()
- .contains("413"),
- true,
- "terminal 413 shape reaches the client: {body}"
- );
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "body: {body}");
+    // Content-free client body (Req 4.1): the message is generic, not the
+    // raw upstream status text; the status code carries the 413.
+    assert_eq!(
+        body["error"]["message"],
+        "upstream request failed",
+        "terminal error message is content-free: {body}"
+    );
  assert!(
  upstream_posts(&secondary).await.is_empty(),
  "terminal errors never fail over to the secondary (Req 3.3)"
@@ -1011,10 +1015,12 @@ async fn upstream_status_classes_map_to_spec_statuses() {
             json!("provider_error"),
             "deterministic class surfaces directly (no all_providers_failed shape): {body}"
         );
-        let message = body["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains(&format!("HTTP {upstream_status}")),
-            "identifies the upstream status: {body}"
+        // Content-free client body (Req 4.1): the message is generic, not
+        // the raw upstream status text; the class carries the status code.
+        assert_eq!(
+            body["error"]["message"],
+            "upstream request failed",
+            "provider error message is content-free: {body}"
         );
         assert_eq!(
             upstream_posts(&mock).await.len(),

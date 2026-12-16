@@ -1803,9 +1803,9 @@ updates: Default::default(),
             .router
             .get_circuit_breaker("test-provider:gpt-4")
             .await;
-        cb.record_failure().await;
-        cb.record_failure().await;
-        cb.record_failure().await;
+        cb.record_failure(None).await;
+        cb.record_failure(None).await;
+        cb.record_failure(None).await;
 
         let app = server.build_router();
         let response = app

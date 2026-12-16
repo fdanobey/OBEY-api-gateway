@@ -1840,7 +1840,7 @@ async fn extraction_gateway(upstream: &MockServer, queue_capacity: u32) -> Fixtu
             config.providers[0].base_url = Some(upstream_uri);
             config.exact_cache.enabled = false;
             config.retry.max_retries_per_provider = 0;
-            config.retry.backoff_sequence_seconds = vec![0];
+            config.retry.backoff_sequence_seconds = vec![1];
         },
     )
     .await

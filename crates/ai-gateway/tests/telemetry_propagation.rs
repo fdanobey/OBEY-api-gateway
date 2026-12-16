@@ -97,7 +97,7 @@ async fn server_for(
     }))
     .expect("test configuration should deserialize");
     config.retry.max_retries_per_provider = 0;
-    config.retry.backoff_sequence_seconds = vec![0];
+    config.retry.backoff_sequence_seconds = vec![1];
     config.retry.jitter_enabled = false;
     common::isolate_databases(&mut config);
     GatewayServer::new(config, None).await.unwrap()

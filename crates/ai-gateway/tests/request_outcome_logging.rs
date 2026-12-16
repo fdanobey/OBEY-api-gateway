@@ -54,7 +54,7 @@ fn outcome_config(providers: &[(&str, String)], max_retries: u32) -> Config {
     }))
     .expect("test configuration should deserialize");
     config.retry.max_retries_per_provider = max_retries;
-    config.retry.backoff_sequence_seconds = vec![0];
+    config.retry.backoff_sequence_seconds = vec![1];
     config.retry.jitter_enabled = false;
     // Deterministic buffer-and-replay behind the early event.
     config.streaming = Some(StreamingConfig {
@@ -368,16 +368,25 @@ async fn all_providers_failed_logs_attempt_rows() {
     let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap();
-    // The client-visible attempt list keeps its original shape.
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let attempts = json["error"]["attempts"]
-        .as_array()
-        .expect("attempts array");
-    assert_eq!(attempts.len(), 2);
-    for attempt in attempts {
-        assert!(attempt.get("duration_ms").is_none());
-        assert!(attempt.get("error_class").is_none());
-    }
+ // The client-visible attempt list is the content-free projection: only
+ // error_class + status_code + generic message (F-04, Req 4.1). Full
+ // detail (provider/model/error excerpt) lives in the attempt ledger rows.
+ let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+ let attempts = json["error"]["attempts"]
+ .as_array()
+ .expect("attempts array");
+ assert_eq!(attempts.len(), 2);
+ for attempt in attempts {
+ assert!(attempt.get("duration_ms").is_none());
+ assert!(attempt.get("provider").is_none(), "{attempt}");
+ assert!(attempt.get("model").is_none(), "{attempt}");
+ assert!(attempt.get("error").is_none(), "{attempt}");
+ assert_eq!(
+ attempt["error_class"], "upstream_http_500",
+ "content-free class replaces the raw error: {attempt}"
+ );
+ assert_eq!(attempt["message"], "upstream request failed");
+ }
 
     let rows = poll_logs(&server, Duration::from_secs(5), |rows| rows.len() >= 3).await;
     let outcomes: Vec<&LogEntry> = rows.iter().filter(|row| row.path == OUTCOME_PATH).collect();
@@ -441,7 +450,7 @@ fn overflow_outcome_config(policy: &str, small: &str, large: &str) -> Config {
     }))
     .expect("overflow outcome config should deserialize");
     config.retry.max_retries_per_provider = 0;
-    config.retry.backoff_sequence_seconds = vec![0];
+    config.retry.backoff_sequence_seconds = vec![1];
     config.retry.jitter_enabled = false;
     config
 }

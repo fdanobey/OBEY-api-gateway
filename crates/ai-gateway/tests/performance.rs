@@ -1154,7 +1154,7 @@ async fn circuit_breaker_concurrent_contention_measurement() {
             1,
             vec![Duration::from_secs(300)],
         ));
-        cb.record_failure().await;
+        cb.record_failure(None).await;
         assert!(!cb.is_available().await);
         measure_state("open-not-ready", cb, CONCURRENCY, ITERATIONS).await;
     }
@@ -1166,7 +1166,7 @@ async fn circuit_breaker_concurrent_contention_measurement() {
             1,
             vec![Duration::from_millis(10)],
         ));
-        cb.record_failure().await;
+        cb.record_failure(None).await;
         assert!(!cb.is_available().await);
         tokio::time::sleep(Duration::from_millis(20)).await;
         measure_state("open-ready-transition", cb, CONCURRENCY, ITERATIONS).await;
@@ -1178,7 +1178,7 @@ async fn circuit_breaker_concurrent_contention_measurement() {
             1,
             vec![Duration::from_millis(10)],
         ));
-        cb.record_failure().await;
+        cb.record_failure(None).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         let _ = cb.is_available().await; // force transition to HalfOpen
         assert_eq!(cb.get_state().await, CircuitState::HalfOpen);

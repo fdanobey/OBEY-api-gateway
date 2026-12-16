@@ -441,8 +441,8 @@ async fn attempt_count_config(
         "model_groups": [{ "name": "attempt-group", "models": models }]
     }))
     .expect("attempt-count test configuration should deserialize");
-    config.retry.max_retries_per_provider = max_retries;
-    config.retry.backoff_sequence_seconds = vec![0];
+ config.retry.max_retries_per_provider = max_retries;
+ config.retry.backoff_sequence_seconds = vec![1];
     config.retry.jitter_enabled = false;
     common::isolate_databases(&mut config);
     config
@@ -2980,7 +2980,7 @@ async fn relay_routing_error_before_frames_returns_http_error_status() {
     // immediately.
     let mut retry = RetryConfig::default();
     retry.max_retries_per_provider = 0;
-    retry.backoff_sequence_seconds = vec![];
+    retry.backoff_sequence_seconds = vec![1];
     cfg.retry = retry;
 
     let app = build_app(cfg).await;

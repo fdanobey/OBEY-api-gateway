@@ -31,6 +31,7 @@ pub fn classify(err: &GatewayError) -> RetryDecision {
             Some(429 | 503) => RetryDecision::FailOver,
             Some(408) => RetryDecision::RetrySameProvider,
             Some(code) if (400..500).contains(code) => RetryDecision::FailOver,
+            Some(code) if (300..400).contains(code) => RetryDecision::FailOver,
             _ => RetryDecision::RetrySameProvider,
         },
         GatewayError::Network(_) | GatewayError::Http(_) => RetryDecision::RetrySameProvider,
@@ -53,6 +54,8 @@ pub fn classify(err: &GatewayError) -> RetryDecision {
         GatewayError::GuardrailPolicyViolation { .. }
         | GatewayError::GuardrailInvalidAction
         | GatewayError::GuardrailUnavailable(_) => RetryDecision::FailOver,
+        // Refused upstream redirects (F-06) fail over to the next target.
+        GatewayError::RedirectRefused => RetryDecision::FailOver,
     }
 }
 
@@ -202,6 +205,25 @@ mod tests {
         );
         assert_eq!(
             classify(&GatewayError::Serialization(serialization)),
+            RetryDecision::FailOver
+        );
+    }
+
+    #[test]
+    fn redirect_responses_fail_over() {
+        for status in [301u16, 307, 399] {
+            assert_eq!(
+                classify(&provider(Some(status))),
+                RetryDecision::FailOver,
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_redirect_error_fails_over() {
+        assert_eq!(
+            classify(&GatewayError::RedirectRefused),
             RetryDecision::FailOver
         );
     }

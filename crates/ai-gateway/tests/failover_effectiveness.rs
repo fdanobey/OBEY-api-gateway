@@ -86,9 +86,11 @@ fn provider_json(name: &str, base_url: &str, ttfb_timeout_seconds: Option<u64>) 
 }
 
 /// Two-provider scenario config (index 0 = primary at priority 1, index 1 =
-/// fallback at priority 2) with zero backoff and no jitter so batches stay
-/// wall-clock bounded. Retry/budget/classification mechanisms are the
-/// defaults; only the backoff pacing is neutralized.
+/// fallback at priority 2) with minimal backoff (1 s, the smallest value
+/// validation accepts) and no jitter so batches stay wall-clock bounded
+/// (at most 6 in-provider retries per scenario, well inside the 30 s
+/// budget). Retry/budget/classification mechanisms are the defaults; only
+/// the backoff pacing is neutralized.
 fn scenario_config(group: &str, providers: &[serde_json::Value]) -> Config {
     let models: Vec<serde_json::Value> = providers
         .iter()
@@ -108,7 +110,7 @@ fn scenario_config(group: &str, providers: &[serde_json::Value]) -> Config {
     }))
     .expect("failover-effectiveness scenario configuration should deserialize");
  config.retry.max_retries_per_provider = 1;
- config.retry.backoff_sequence_seconds = vec![0];
+ config.retry.backoff_sequence_seconds = vec![1];
  config.retry.jitter_enabled = false;
  // R6: the 30 scenario requests are byte-identical by design, so two
  // default-on request-affinity mechanisms would bypass the primary

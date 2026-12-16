@@ -103,6 +103,12 @@ impl ModelSlotCooldowns {
         }
         false
     }
+
+    /// Drop every `(provider, model)` cooldown (config hot-reload seam,
+    /// routing-failover-remediation AC 13.3, F-28).
+    pub fn clear(&self) {
+        self.until.clear();
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +187,24 @@ mod tests {
         assert!(!store.is_cooling_at("Other", "glm-5.3:dev", now));
         assert!(!store.is_cooling_at("Electron Hub", "glm-5.3:dev", at(2026, 11, 20, 21, 0)));
         assert!(store.until.is_empty(), "expired entry is removed");
+    }
+
+    /// Hot-reload seam (routing-failover-remediation AC 13.3, F-28):
+    /// `clear()` drops every live cooldown so a reload cannot leave a
+    /// pre-reload `provider:model` refusal filtering the reloaded config.
+    #[test]
+    fn clear_drops_all_cooldowns() {
+        let store = ModelSlotCooldowns::default();
+        let now = at(2026, 11, 20, 15, 0);
+        store.mark("Electron Hub", "glm-5.3:dev", at(2026, 11, 20, 21, 0));
+        store.mark("Other", "some-model", at(2026, 11, 22, 21, 0));
+        assert!(store.is_cooling_at("Electron Hub", "glm-5.3:dev", now));
+        assert!(store.is_cooling_at("Other", "some-model", now));
+
+        store.clear();
+
+        assert!(store.until.is_empty(), "clear drops every entry");
+        assert!(!store.is_cooling_at("Electron Hub", "glm-5.3:dev", now));
+        assert!(!store.is_cooling_at("Other", "some-model", now));
     }
 }

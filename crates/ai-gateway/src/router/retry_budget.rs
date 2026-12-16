@@ -11,10 +11,26 @@ use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Per-provider retry budget bookkeeping.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RetryBudgetState {
     /// Concurrent retries currently admitted for this provider.
     in_flight: AtomicU64,
+    /// Generation epoch this entry was created in (unique per entry,
+    /// minted from the [`RetryBudgetMap`] counter). A `RetrySlot`
+    /// admitted before a hot-reload `clear()` compares its epoch
+    /// against the re-created entry's and no-ops on mismatch instead
+    /// of decrementing the fresh counter.
+    epoch: AtomicU64,
+}
+
+impl RetryBudgetState {
+    /// Create a state for the given generation epoch.
+    fn new(epoch: u64) -> Self {
+        Self {
+            in_flight: AtomicU64::new(0),
+            epoch: AtomicU64::new(epoch),
+        }
+    }
 }
 
 /// Registry of per-provider retry budgets.
@@ -25,6 +41,10 @@ struct RetryBudgetState {
 #[derive(Debug, Default)]
 pub struct RetryBudgetMap {
     states: DashMap<String, RetryBudgetState>,
+    /// Monotonic epoch source: every freshly created state entry
+    /// takes a unique value, so a pre-`clear()` slot can never match
+    /// a post-`clear()` entry for the same provider name.
+    next_epoch: AtomicU64,
 }
 
 impl RetryBudgetMap {
@@ -43,7 +63,11 @@ impl RetryBudgetMap {
     /// the budget is exhausted; the caller fails over (Req 4.2).
     pub fn try_acquire_retry(&self, provider: &str, active: u64) -> Option<RetrySlot<'_>> {
         let threshold = RetryBudgetMap::threshold_for(active);
-        let state = self.states.entry(provider.to_string()).or_default();
+        let state = self
+            .states
+            .entry(provider.to_string())
+            .or_insert_with(|| RetryBudgetState::new(self.next_epoch.fetch_add(1, Ordering::Relaxed)));
+        let epoch = state.epoch.load(Ordering::Relaxed);
 
         // CAS loop: only a transition current < threshold -> current + 1
         // admits; races that overshoot the threshold fail their check and
@@ -62,6 +86,7 @@ impl RetryBudgetMap {
                 Ok(_) => {
                     return Some(RetrySlot {
                         provider: provider.to_string(),
+                        epoch,
                         budget: self,
                     })
                 }
@@ -83,8 +108,9 @@ impl RetryBudgetMap {
     /// Drop all per-provider budget entries (config hot-reload seam, the
     /// same reset the circuit breakers / rate limiters / sticky cache get).
     /// Renamed or removed providers otherwise leak their entries across
-    /// reloads; live in-flight slots still release via `RetrySlot::drop`
-    /// because `Drop` tolerates a missing entry.
+    /// reloads; live in-flight slots still release via `RetrySlot::drop`,
+    /// which no-ops against a missing entry and against an entry that a
+    /// post-clear re-admission re-created under a new generation epoch.
     pub fn clear(&self) {
         self.states.clear();
     }
@@ -105,23 +131,33 @@ impl RetryBudgetMap {
 /// Cloning is deliberately not implemented: exactly one release per acquire.
 pub struct RetrySlot<'a> {
     provider: String,
+    /// Generation epoch of the state entry this slot was admitted
+    /// against; a mismatch with the live entry means a hot-reload
+    /// `clear()` replaced it and the drop must not decrement.
+    epoch: u64,
     budget: &'a RetryBudgetMap,
 }
 
 impl Drop for RetrySlot<'_> {
     fn drop(&mut self) {
-        if let Some(state) = self.budget.states.get(&self.provider) {
-            // Saturating: a hot-reload `clear()` between acquire and drop
-            // replaces the entry, and the stale slot must not underflow
-            // the fresh counter (0 stays 0, admission caps still hold).
-        // `let _ =` discards the impossible-failure result (closure always
-        // returns Some); on a `clear()`-replaced entry the closure clamps.
+        let Some(state) = self.budget.states.get(&self.provider) else {
+            // `clear()` removed the entry entirely: nothing to release.
+            return;
+        };
+        // Epoch guard (AC 13.1): a hot-reload `clear()` between acquire
+        // and drop re-creates the entry with a new epoch, and the stale
+        // slot must leave the fresh counter untouched (the previous
+        // saturating decrement could still steal a freshly admitted
+        // slot's release). `let _ =` discards the impossible-failure
+        // result (closure always returns Some).
+        if state.epoch.load(Ordering::Acquire) != self.epoch {
+            return;
+        }
         let _ = state.in_flight.try_update(
             Ordering::AcqRel,
             Ordering::Relaxed,
             |current| Some(current.saturating_sub(1)),
         );
-        }
     }
 }
 
@@ -281,6 +317,38 @@ fn test_clear_evicts_all_provider_entries() {
     drop(third);
     assert_eq!(budget.in_flight("kept"), 0);
     assert_eq!(budget.in_flight("renamed-away"), 0);
+}
+
+/// Epoch guard (routing-failover-remediation AC 13.1, F-21): a slot
+/// admitted before a hot-reload `clear()` must NOT decrement the
+/// re-created entry's fresh counter when it drops afterwards.
+#[test]
+fn test_stale_slot_drop_does_not_decrement_fresh_counter() {
+    let budget = RetryBudgetMap::new();
+
+    // Pre-reload generation: one admitted retry still in flight.
+    let stale = budget.try_acquire_retry("prov", 10).unwrap();
+    assert_eq!(budget.in_flight("prov"), 1);
+
+    // Hot-reload seam: the entry is dropped, then re-created by fresh
+    // admission under a new epoch (threshold 3 -> two more fit).
+    budget.clear();
+    let fresh = budget.try_acquire_retry("prov", 10).unwrap();
+    let fresh_two = budget.try_acquire_retry("prov", 10).unwrap();
+    assert_eq!(budget.in_flight("prov"), 2);
+
+    // The stale pre-reload slot releases: the fresh count is untouched.
+    drop(stale);
+    assert_eq!(
+        budget.in_flight("prov"),
+        2,
+        "stale slot must not decrement the fresh counter"
+    );
+
+    // Fresh-generation drops still release normally.
+    drop(fresh);
+    drop(fresh_two);
+    assert_eq!(budget.in_flight("prov"), 0);
 }
 
     /// N threads race on the same provider while holding their slots;

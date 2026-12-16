@@ -53,7 +53,7 @@ model_groups:
         model: {PROVIDER_MODEL}
 retry:
   max_retries_per_provider: 0
-  backoff_sequence_seconds: [0]
+  backoff_sequence_seconds: [1]
   jitter_enabled: false
 structured_output:
   enabled: true

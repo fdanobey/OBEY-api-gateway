@@ -177,7 +177,7 @@ async fn app_and_server_with(
     common::isolate_databases(&mut config);
     config.web_search = web_search;
     config.retry.max_retries_per_provider = 1;
-    config.retry.backoff_sequence_seconds = vec![0];
+    config.retry.backoff_sequence_seconds = vec![1];
     config.retry.jitter_enabled = false;
     // The round rows carry the truncated query in `response_body`, which
     // the writer only persists when response-body logging is enabled.
@@ -626,7 +626,7 @@ async fn failover_preserves_injected_search_state() {
     common::isolate_databases(&mut config);
     config.web_search = Some(web_search_config());
     config.retry.max_retries_per_provider = 1;
-    config.retry.backoff_sequence_seconds = vec![0];
+    config.retry.backoff_sequence_seconds = vec![1];
     config.retry.jitter_enabled = false;
     let server = GatewayServer::new(config, None).await.unwrap();
     server
@@ -690,7 +690,7 @@ async fn mid_round_provider_failure_fails_over_with_search_state() {
     common::isolate_databases(&mut config);
     config.web_search = Some(web_search_config());
     config.retry.max_retries_per_provider = 1;
-    config.retry.backoff_sequence_seconds = vec![0];
+    config.retry.backoff_sequence_seconds = vec![1];
     config.retry.jitter_enabled = false;
     let server = GatewayServer::new(config, None).await.unwrap();
     server
@@ -807,7 +807,7 @@ async fn hot_reload_disable_mid_round_still_strips_on_exit() {
     common::isolate_databases(&mut config);
     config.web_search = Some(web_search_config());
     config.retry.max_retries_per_provider = 1;
-    config.retry.backoff_sequence_seconds = vec![0];
+    config.retry.backoff_sequence_seconds = vec![1];
     config.retry.jitter_enabled = false;
     let server = GatewayServer::new(config, None).await.unwrap();
     let (round_started, mut round_started_rx) = tokio::sync::watch::channel(false);

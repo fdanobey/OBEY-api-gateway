@@ -2801,12 +2801,19 @@ if new_max_snapshots > 0 && new_max_snapshots < previous_max_snapshots {
         .router
         .reload_compression_runtime(compression, precompressed_manager);
 state.router.clear_circuit_breakers();
-state.router.clear_rate_limiters();
+state.router.clear_rate_limiters().await;
 state.router.clear_retry_budgets();
 state.router.clear_sticky_cache();
 state.router.clear_http_clients();
 state.router.reset_web_search_coordinator().await;
 state.router.clear_model_capabilities();
+state.router.clear_model_slot_cooldowns();
+// Model-group resolution index (routing-failover-remediation F-15):
+// rebuild the name→group / model→group maps from the reloaded config
+// so `find_model_group` hits the new groups. The rebuild copies the
+// groups out and drops the config read lock before building, so no
+// config lock is held across the (potentially large) index build.
+state.router.rebuild_model_group_index();
 // Model-deprecation reload sweep (model-deprecation-alerts,
 // Req 5.2): drop deprecation registry entries for providers
 // removed from the config AND clear runtime-gone marks for
@@ -5042,9 +5049,9 @@ updates: Default::default(),
 
                        // 2. Populate circuit breakers by recording failures on the initial provider
                        let cb = server.state.router.get_circuit_breaker(&initial_provider_name).await;
-                       cb.record_failure().await;
-                       cb.record_failure().await;
-                       cb.record_failure().await;
+                       cb.record_failure(None).await;
+                       cb.record_failure(None).await;
+                       cb.record_failure(None).await;
                        // After 3 failures (default threshold), circuit should be open
                        let was_available_before = cb.is_available().await;
                        prop_assert!(

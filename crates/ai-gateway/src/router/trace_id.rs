@@ -1,5 +1,8 @@
 use uuid::Uuid;
 
+/// Maximum length accepted for a client-supplied X-Request-Id
+const MAX_CLIENT_TRACE_ID_LEN: usize = 128;
+
 /// Generate a unique trace ID for a request
 ///
 /// Uses X-Request-Id header if provided by client, otherwise generates UUID v4
@@ -7,14 +10,23 @@ use uuid::Uuid;
 /// Requirements: 33.1, 33.7
 pub fn generate_trace_id(request_id_header: Option<&str>) -> String {
     match request_id_header {
-        Some(id) if !id.is_empty() => id.to_string(),
+        Some(id) if is_sanitized_client_trace_id(id) => id.to_string(),
         _ => Uuid::new_v4().to_string(),
     }
+}
+
+/// A client-supplied id is accepted only when it is non-empty, at most
+/// [`MAX_CLIENT_TRACE_ID_LEN`] bytes, and printable ASCII (0x20..=0x7E)
+fn is_sanitized_client_trace_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_CLIENT_TRACE_ID_LEN
+        && id.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn test_generate_trace_id_from_header() {
@@ -45,8 +57,43 @@ mod tests {
         assert_ne!(trace_id1, trace_id2);
     }
 
+    #[test]
+    fn test_generate_trace_id_accepts_exactly_128_chars() {
+        let request_id = "a".repeat(128);
+        let trace_id = generate_trace_id(Some(&request_id));
+        assert_eq!(trace_id, request_id);
+    }
+
+    #[test]
+    fn test_generate_trace_id_rejects_129_chars() {
+        let request_id = "a".repeat(129);
+        let trace_id = generate_trace_id(Some(&request_id));
+        // Oversized id falls back to a generated UUID
+        assert!(Uuid::parse_str(&trace_id).is_ok());
+        assert_ne!(trace_id, request_id);
+    }
+
+    #[test]
+    fn test_generate_trace_id_rejects_control_characters() {
+        for control in ["\n", "\r", "\0", "\u{1f}"] {
+            let request_id = format!("abc{}def", control);
+            let trace_id = generate_trace_id(Some(&request_id));
+            assert!(
+                Uuid::parse_str(&trace_id).is_ok(),
+                "control character {:?} must fall back to generated UUID",
+                control
+            );
+        }
+    }
+
+    #[test]
+    fn test_generate_trace_id_rejects_non_ascii() {
+        let request_id = "caf\u{e9}-123";
+        let trace_id = generate_trace_id(Some(request_id));
+        assert!(Uuid::parse_str(&trace_id).is_ok());
+    }
+
     // Property-based tests
-    use proptest::prelude::*;
 
     // Property 13: Trace ID Propagation
     //
@@ -101,6 +148,28 @@ mod tests {
                     trace_id, trace_id2,
                     "Trace ID must be deterministic when X-Request-Id is provided"
                 );
+            }
+        }
+
+        #[test]
+        fn prop_trace_id_rejects_unsanitized_client_ids(
+            request_id in ".{1,200}",
+        ) {
+            let is_sanitized = !request_id.is_empty()
+                && request_id.len() <= MAX_CLIENT_TRACE_ID_LEN
+                && request_id.bytes().all(|b| (0x20..=0x7E).contains(&b));
+
+            let trace_id = generate_trace_id(Some(&request_id));
+
+            if is_sanitized {
+                prop_assert_eq!(&trace_id, &request_id);
+            } else {
+                prop_assert!(
+                    uuid::Uuid::parse_str(&trace_id).is_ok(),
+                    "unsanitized id must fall back to generated UUID, got: {}",
+                    trace_id
+                );
+                prop_assert_ne!(trace_id, request_id);
             }
         }
     }

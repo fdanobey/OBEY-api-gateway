@@ -2588,7 +2588,14 @@ impl IntoResponse for GatewayError {
                     "error": {
                         "message": "All providers failed to process the request",
                         "type": "all_providers_failed",
-                        "attempts": agg.attempts,
+                        // Client-visible projection only: class + status + generic
+                        // message. Provider/model names and raw upstream bodies
+                        // stay in the request log (Req 4.1, 4.3).
+                        "attempts": agg
+                        .attempts
+                        .iter()
+                        .map(ProviderAttempt::client_view)
+                        .collect::<Vec<_>>(),
                     }
                 }),
             ),
@@ -2608,19 +2615,25 @@ impl IntoResponse for GatewayError {
                 StatusCode::GATEWAY_TIMEOUT,
                 serde_json::json!({ "error": { "message": format!("Provider stopped sending data for {}s (inter-chunk timeout).", secs), "type": "chunk_timeout_error" } }),
             ),
-            GatewayError::Provider {
-                provider: _,
-                message: _,
-                status_code,
-            } => {
-                let sc = status_code
-                    .and_then(|c| StatusCode::from_u16(c).ok())
-                    .unwrap_or(StatusCode::BAD_GATEWAY);
-                (
-                    sc,
-                    serde_json::json!({ "error": { "message": self.to_string(), "type": "provider_error" } }),
-                )
-            }
+        GatewayError::Provider {
+            provider: _,
+            message: _,
+            status_code,
+        } => {
+            let sc = status_code
+                .and_then(|c| StatusCode::from_u16(c).ok())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            (
+                sc,
+                serde_json::json!({
+                    "error": {
+                        "message": crate::error::CLIENT_ATTEMPT_MESSAGE,
+                        "type": "provider_error",
+                        "error_class": crate::error::error_class_for(&self),
+                    }
+                }),
+            )
+        }
             // Guardrail policy block (pre- or post-call): 403 with the
             // triggering category only, never the raw content (Req 2.2, 3.1).
             GatewayError::GuardrailPolicyViolation { category } => (
@@ -2637,10 +2650,17 @@ impl IntoResponse for GatewayError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 serde_json::json!({ "error": { "message": msg, "type": "guardrail_unavailable" } }),
             ),
-            _ => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({ "error": { "message": self.to_string(), "type": "server_error" } }),
-            ),
+        // Transport failures (Req 4.2): the variant payload is reqwest
+        // Display output and embeds the upstream URL / query string, so it
+        // never reaches the client. Only the content-free class is exposed.
+        GatewayError::Network(_) | GatewayError::Http(_) => (
+            self.status_code(),
+            serde_json::json!({ "error": { "message": "Upstream request failed (network_error)", "type": "network_error" } }),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": { "message": self.to_string(), "type": "server_error" } }),
+        ),
         };
 
         let mut response = (status, Json(body)).into_response();
@@ -3425,13 +3445,14 @@ fn build_active_request_info(
         origin: None,
         smart_routing_logged: false,
         failed_attempts: Vec::new(),
-        attempt_rows_total: 0,
-        rate_limit_wait_done: false,
-        outcome_logged: false,
-        breaker_skips_recorded: false,
-        reasoning_relay: None,
-        suppress_reasoning_content_relay: false,
-    }
+attempt_rows_total: 0,
+rate_limit_wait_done: false,
+outcome_logged: false,
+breaker_skips_recorded: false,
+deprecation_skips_recorded: false,
+reasoning_relay: None,
+suppress_reasoning_content_relay: false,
+}
 }
 
 /// Dispatch a gateway-internal chat request (memory consolidation or
@@ -6289,8 +6310,8 @@ let stream = async_stream::stream! {
  handle.mark_terminal();
  }
  }
- Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, .. }) => {
-                                    // True streaming pass-through (Req 3.1, 3.2). The early event
+ Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, dispatched_at, .. }) => {
+ // True streaming pass-through (Req 3.1, 3.2). The early event
                                     // above already reset the client idle timer; now relay the
                                     // upstream chunks verbatim.
                                     //
@@ -6361,11 +6382,14 @@ let stream = async_stream::stream! {
                                     let retry_on_stream_truncation =
                                         streaming_config.retry_on_stream_truncation;
                                     let mut stream_truncation_retried: Vec<String> = Vec::new();
-                                        let mut _current_concurrency_permit = Some(concurrency_permit);
-                                        let mut current_stream = byte_stream;
-                                    let mut current_provider = provider;
-                                    let mut current_model = model;
-                                    let mut current_compression = compression;
+ let mut _current_concurrency_permit = Some(concurrency_permit);
+ let mut current_stream = byte_stream;
+ let mut current_provider = provider;
+ let mut current_model = model;
+ let mut current_compression = compression;
+ // Dispatch instant of the live pass-through send (review finding
+ // 9): threaded into the breaker success/failure recorders.
+ let mut current_dispatched_at = dispatched_at;
 
                                     'failover: loop {
                                         let relay_start = Instant::now();
@@ -6480,17 +6504,18 @@ let duration = start.elapsed();
 // billed variant emits the BillableUsage event that settles the
 // admission permit (review finding 1; pass-through streams
 // bypass the router's buffered emission).
-let cost = state
-.router
-.record_streaming_success_billed(
-&request,
-_guard.active_handle(),
-&current_provider,
-&current_model,
-duration,
-&usage,
-)
-.await;
+ let cost = state
+ .router
+ .record_streaming_success_billed(
+ &request,
+ _guard.active_handle(),
+ &current_provider,
+ &current_model,
+ duration,
+ &usage,
+ Some(current_dispatched_at),
+ )
+ .await;
                                 let duration_ms = duration.as_millis() as u64;
                                 let log_context = RequestLogContext::from_streaming_success(
                                     &request,
@@ -6531,15 +6556,16 @@ duration,
                                                     relay_start.elapsed(),
                                                 ));
 log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-state
-.router
-.record_streaming_failure(
-&current_provider,
-&current_model,
-Some(reason.clone()),
-)
-.await;
-// Post-content failure closes the billable ledger as failed (review
+ state
+ .router
+ .record_streaming_failure(
+ &current_provider,
+ &current_model,
+ Some(reason.clone()),
+ Some(current_dispatched_at),
+ )
+ .await;
+ // Post-content failure closes the billable ledger as failed (review
 // finding 1): unresolved sends emit their terminal event so the
 // permit never waits for lease expiry.
 state.router.finalize_billable_request(
@@ -6556,17 +6582,18 @@ reason = %reason,
 break 'failover;
 }
                                             // Pre-content failure — transparently fail over.
-                                            RelayOutcome::FailedBeforeContent(reason) => {
-                                                // Req 4.5: account the failed attempt against the
-                                                // circuit breaker before retrying.
-                                                state
-                                                    .router
-                                                    .record_streaming_failure(
-                                                        &current_provider,
-                                                        &current_model,
-                                                        Some(reason.clone()),
-                                                    )
-                                                    .await;
+ RelayOutcome::FailedBeforeContent(reason) => {
+ // Req 4.5: account the failed attempt against the
+ // circuit breaker before retrying.
+ state
+ .router
+ .record_streaming_failure(
+ &current_provider,
+ &current_model,
+ Some(reason.clone()),
+ Some(current_dispatched_at),
+ )
+ .await;
 
                                                 let current_key =
                                                     format!("{}:{}", current_provider, current_model);
@@ -6620,12 +6647,13 @@ break 'failover;
         )
         .await
         {
-        Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, .. }) => {
+        Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, dispatched_at, .. }) => {
         _current_concurrency_permit = Some(concurrency_permit);
         current_stream = byte_stream;
         current_provider = provider;
         current_model = model;
         current_compression = compression;
+        current_dispatched_at = dispatched_at;
         continue 'failover;
         }
         // No eligible pass-through provider (e.g. the
@@ -6736,15 +6764,16 @@ reason = %reason,
         // Another eligible provider — relay it,
                                                     // reusing the SAME early-event id (Req 4.4:
                                                     // do NOT emit a second role event).
-                Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, .. }) => {
-                _current_concurrency_permit = Some(concurrency_permit);
-                current_stream = byte_stream;
-                                                        current_provider = provider;
-                                                        current_model = model;
-                                                        current_compression = compression;
-                                                        continue 'failover;
-                                                    }
-        // No eligible pass-through provider remains —
+ Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, dispatched_at, .. }) => {
+ _current_concurrency_permit = Some(concurrency_permit);
+ current_stream = byte_stream;
+ current_provider = provider;
+ current_model = model;
+ current_compression = compression;
+ current_dispatched_at = dispatched_at;
+ continue 'failover;
+ }
+ // No eligible pass-through provider remains —
         // replay the buffered fallback after the early
         // event, then terminate. Same suppression rule as
         // the truncation-retry fallback above.
@@ -7886,16 +7915,17 @@ async fn stream_eager_structured_output(
         .await
     {
         Ok(StreamingResponse::Buffered(response)) => response,
-        Ok(StreamingResponse::PassThrough {
-            byte_stream,
-            provider,
-            model,
-            compression,
-            concurrency_permit,
-            smart_routing,
-        }) => {
-        let _concurrency_permit = concurrency_permit;
-        let mut buffer = guardrail_stream::SseBuffer::with_default_cap();
+ Ok(StreamingResponse::PassThrough {
+ byte_stream,
+ provider,
+ model,
+ compression,
+ concurrency_permit,
+ smart_routing,
+ ..
+ }) => {
+ let _concurrency_permit = concurrency_permit;
+ let mut buffer = guardrail_stream::SseBuffer::with_default_cap();
         let mut bytes = byte_stream.bytes_stream();
         // Handler-side reassembly of the upstream SSE: the client sees
         // nothing until the full body is buffered (same silent wait as the
@@ -9576,11 +9606,17 @@ fn classify_stream_error(e: &GatewayError) -> (&'static str, String) {
                     "chunk_timeout_error",
                     "Provider stopped sending data before the response completed".to_string(),
                 )
-            } else {
-                ("stream_error", e.to_string())
-            }
+        } else {
+            ("stream_error", "Upstream request failed".to_string())
         }
-        other => ("stream_error", other.to_string()),
+    }
+    GatewayError::Network(_) | GatewayError::Http(_) => {
+        ("network_error", "Upstream request failed".to_string())
+    }
+    GatewayError::Provider { .. } => {
+        ("provider_error", crate::error::CLIENT_ATTEMPT_MESSAGE.to_string())
+    }
+    _ => ("stream_error", "Upstream request failed".to_string()),
     }
 }
 
@@ -12603,15 +12639,16 @@ request_guard.complete();
         );
         sse
     }
-    Ok(StreamingResponse::PassThrough {
-byte_stream,
-provider,
-model,
-compression,
-concurrency_permit: _,
-smart_routing: _,
-}) => {
-        let stream_trace_id = trace_id.clone();
+ Ok(StreamingResponse::PassThrough {
+ byte_stream,
+ provider,
+ model,
+ compression,
+ concurrency_permit: _,
+ smart_routing: _,
+ dispatched_at,
+ }) => {
+ let stream_trace_id = trace_id.clone();
         let (stream_inbound_telemetry, _stream_emission) = {
             let (inbound, emission) = request_guard.inbound_and_emission();
             (inbound.cloned(), emission)
@@ -12938,6 +12975,7 @@ Some(&active_handle),
 &model,
 start.elapsed(),
 &billed_usage,
+Some(dispatched_at),
 )
 .await;
 let log_context = RequestLogContext::from_streaming_success(
@@ -14539,13 +14577,14 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
             sse
         }
         Ok(StreamingResponse::PassThrough {
-            byte_stream,
-            provider,
-            model: responded_model,
-            compression,
-            concurrency_permit: _,
-            smart_routing: _,
-        }) => {
+ byte_stream,
+ provider,
+ model: responded_model,
+ compression,
+ concurrency_permit: _,
+ smart_routing: _,
+ dispatched_at,
+ }) => {
             let stream_trace_id = trace_id.clone();
             let (stream_inbound_telemetry, _stream_emission) = {
                 let (inbound, emission) = request_guard.inbound_and_emission();
@@ -14770,6 +14809,7 @@ Some(&active_handle),
 &responded_model,
 start.elapsed(),
 &billed_usage,
+Some(dispatched_at),
 )
 .await;
 let log_context = RequestLogContext::from_streaming_success(
@@ -18838,18 +18878,44 @@ RouteClass::BillableUnbounded,
 Ok(permit) => permit,
 Err(response) => return response,
 };
-// BillableUnbounded claims no hard budget, so a permit here means the
-// key passed the door checks; settlement happens post-response below.
-let result = state
-.router
-.route_provider_pass_through(endpoint, &model, &content_type, body.to_vec())
-.await;
-let duration_ms = started.elapsed().as_millis() as u64;
-// Root-span emission for pass-through endpoints (Req 2.1): the
-// pass-through path records no attempt ledger, so a root-only
-// span (method/route/status/model-group attributes) is emitted
-// at completion; fail-open by construction.
-emit_pass_through_telemetry(&state, &trace_id, endpoint, &model, duration_ms, &result);
+    // BillableUnbounded claims no hard budget, so a permit here means the
+    // key passed the door checks; settlement happens post-response below.
+    // F-11: pass-through upstream tries are real requests — register an
+    // in-flight handle so every failed target lands in the attempt ledger
+    // (drained into `#attempt` rows below) exactly like chat-path tries.
+    let active_handle = state.active_requests.register(build_active_request_info(
+        &trace_id,
+        &model,
+        authenticated_key.map(|key| key.id.as_str()),
+        crate::active_requests::RequestKind::Chat,
+    ));
+    let result = state
+        .router
+        .route_provider_pass_through(
+            endpoint,
+            &model,
+            &content_type,
+            body.to_vec(),
+            Some(&active_handle),
+        )
+        .await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    // Drain the pass-through attempt ledger into `#attempt` rows (Req
+    // 11.1): same writer and row shape as the chat path, so failed
+    // embeddings/images/audio tries surface in the Errors tab.
+    log_failed_attempts(
+        &state.logger,
+        &state.metrics,
+        &trace_id,
+        &active_handle.take_failed_attempts(),
+        None,
+    );
+    state.active_requests.deregister(&trace_id);
+    // Root-span emission for pass-through endpoints (Req 2.1): the
+    // pass-through path records no chat outcome row, so a root-only
+    // span (method/route/status/model-group attributes) is emitted
+    // at completion; fail-open by construction.
+    emit_pass_through_telemetry(&state, &trace_id, endpoint, &model, duration_ms, &result);
 match result {
 Ok(response) => {
 tracing::info!(
@@ -22781,14 +22847,15 @@ async fn responses_create_stream(
         sse
     }
     Ok(StreamingResponse::PassThrough {
-        byte_stream,
-        provider,
-        model,
-        compression: _,
-        concurrency_permit: _,
-        smart_routing: _,
-    }) => {
-        let store = request.store;
+ byte_stream,
+ provider,
+ model,
+ compression: _,
+ concurrency_permit: _,
+ smart_routing: _,
+ dispatched_at,
+ }) => {
+ let store = request.store;
         let request_model = request.model.clone();
         let instructions = request.instructions.clone();
         let metadata = request.metadata.clone();
@@ -22819,11 +22886,15 @@ let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
 // so the producer owns the BillableUsage event and ledger close. The
 // drop guard covers the macro's early `return` paths (client gone and
 // no journal to continue into) so the permit never strands.
-let producer_handle = active_handle.clone();
-let producer_request = chat_request.clone();
-let producer_router = state.router.clone();
-let producer_started = std::time::Instant::now();
-tokio::spawn(async move {
+ let producer_handle = active_handle.clone();
+ let producer_request = chat_request.clone();
+ let producer_router = state.router.clone();
+ let producer_started = std::time::Instant::now();
+ // Upstream send instant (review finding 9): threaded into the
+ // breaker success recorder so a stale result cannot bypass the
+ // opened-at guard.
+ let producer_dispatched_at = dispatched_at;
+ tokio::spawn(async move {
 let mut _guard = request_guard;
 struct ProducerBillableClose {
 router: std::sync::Arc<crate::router::router::Router>,
@@ -23022,15 +23093,16 @@ completion_tokens: u32::try_from(usage.output_tokens).unwrap_or(u32::MAX),
 .unwrap_or_default();
 producer_close
 .router
-.record_streaming_success_billed(
-&producer_request,
-producer_close.handle.as_ref(),
-&serving_provider,
-&model,
-producer_started.elapsed(),
-&producer_usage,
-)
-.await;
+ .record_streaming_success_billed(
+ &producer_request,
+ producer_close.handle.as_ref(),
+ &serving_provider,
+ &model,
+ producer_started.elapsed(),
+ &producer_usage,
+ Some(producer_dispatched_at),
+ )
+ .await;
 producer_close.settled = true;
 
                 forward!(responses_journal_event(&journal, "[DONE]", None, None));
@@ -23827,13 +23899,14 @@ fn abandon_protocol_path_override_wins_over_chat_defaults() {
         origin: None,
         smart_routing_logged: false,
         failed_attempts: Vec::new(),
-        attempt_rows_total: 0,
-        rate_limit_wait_done: false,
-        outcome_logged: false,
-        breaker_skips_recorded: false,
-        reasoning_relay: None,
-    suppress_reasoning_content_relay: false,
-    });
+attempt_rows_total: 0,
+rate_limit_wait_done: false,
+outcome_logged: false,
+breaker_skips_recorded: false,
+deprecation_skips_recorded: false,
+reasoning_relay: None,
+suppress_reasoning_content_relay: false,
+});
 
     // Chat default (no override): protocol falls back to "chat" and the
     // hardcoded chat path (byte-identical behavior).

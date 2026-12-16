@@ -60,7 +60,7 @@ use std::error::Error as StdError;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, RwLock};
 use tracing::{debug, info, warn};
 
@@ -387,32 +387,41 @@ struct GeminiDispatchClient {
 const GEMINI_DISPATCH_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
 impl GeminiDispatchClient {
-    fn new(
-        name: String,
-        base_url: Option<String>,
-        api_key: String,
-        max_connections: Option<u32>,
-        timeout_seconds: Option<u64>,
-        custom_headers: std::collections::HashMap<String, String>,
-    ) -> Result<Self, GatewayError> {
-        let adapter = crate::providers::gemini::GeminiProvider::new(
-            name.clone(),
-            base_url.clone(),
-            api_key.clone(),
-            max_connections,
-            timeout_seconds,
-            custom_headers.clone(),
-        )?;
-        let pool_size = max_connections.unwrap_or(100) as usize;
-        let timeout = Duration::from_secs(timeout_seconds.unwrap_or(30));
-        let http_client = reqwest::Client::builder()
-            .pool_max_idle_per_host(pool_size)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .timeout(timeout)
-            .build()
-            .map_err(|e| {
-                GatewayError::Configuration(format!("Failed to create HTTP client: {}", e))
-            })?;
+ fn new(
+ name: String,
+ base_url: Option<String>,
+ api_key: String,
+ max_connections: Option<u32>,
+ timeout_seconds: Option<u64>,
+ custom_headers: std::collections::HashMap<String, String>,
+ outbound_fetch_config: crate::security::outbound_fetch::OutboundFetchConfig,
+ ) -> Result<Self, GatewayError> {
+ let adapter = crate::providers::gemini::GeminiProvider::new(
+ name.clone(),
+ base_url.clone(),
+ api_key.clone(),
+ max_connections,
+ timeout_seconds,
+ custom_headers.clone(),
+ )?;
+ let pool_size = max_connections.unwrap_or(100) as usize;
+ let timeout = Duration::from_secs(timeout_seconds.unwrap_or(30));
+ // Redirect-based SSRF guard (routing-failover-remediation Task 4,
+ // F-06): same per-hop revalidating policy as
+ // security/outbound_fetch.rs — the passthrough arm POSTs client
+ // bodies, so a 30x must never retarget them at internal addresses.
+ let http_client = reqwest::Client::builder()
+ .pool_max_idle_per_host(pool_size)
+ .pool_idle_timeout(Duration::from_secs(90))
+ .timeout(timeout)
+ .redirect(crate::security::outbound_fetch::guarded_redirect_policy(
+ outbound_fetch_config,
+ std::sync::Arc::new(crate::security::outbound_fetch::std_resolve_host),
+ ))
+ .build()
+ .map_err(|e| {
+ GatewayError::Configuration(format!("Failed to create HTTP client: {}", e))
+ })?;
         let base_url = base_url
             .unwrap_or_else(|| GEMINI_DISPATCH_DEFAULT_BASE_URL.to_string())
             .trim_end_matches('/')
@@ -562,15 +571,27 @@ impl GeminiDispatchClient {
         for (key, value) in &ctx.user_headers {
             request_builder = request_builder.header(key.as_str(), value.as_str());
         }
-        let response = request_builder.json(&ctx.body).send().await.map_err(|error| {
-            tracing::warn!(
-                provider = %self.name,
-                %url,
-                error = %error,
-                "Gemini passthrough: transport error (no HTTP response)"
-            );
-            GatewayError::Network(format!("Request to {} failed: {}", url, error))
-        })?;
+let response = request_builder.json(&ctx.body).send().await.map_err(|error| {
+tracing::warn!(
+provider = %self.name,
+%url,
+error = %error,
+"Gemini passthrough: transport error (no HTTP response)"
+);
+// F-06/F-23: a guarded-redirect refusal keeps the dedicated
+// RedirectRefused variant instead of a generic Network error.
+match classify_send_error(error) {
+GatewayError::RedirectRefused => GatewayError::RedirectRefused,
+other => GatewayError::Network(format!(
+"Request to {} failed: {}",
+url,
+match other {
+GatewayError::Network(message) => message,
+_ => other.to_string(),
+}
+)),
+}
+})?;
         let status = response.status();
         if !status.is_success() {
             // Byte-for-byte upstream Google-RPC error relay: the raw body
@@ -816,6 +837,20 @@ fn attempt_status_for(err: &GatewayError) -> u16 {
     }
 }
 
+/// Classify a provider-send transport failure (F-06/F-23): a refusal from
+/// the guarded redirect policy becomes the dedicated, content-free
+/// `GatewayError::RedirectRefused` (class `redirect_refused`, FailOver per
+/// the retry table); every other transport failure stays a `Network` error.
+/// The single mapping point for every send site that uses a client built
+/// with `security::outbound_fetch::guarded_redirect_policy`.
+fn classify_send_error(e: reqwest::Error) -> GatewayError {
+    if crate::security::outbound_fetch::is_redirect_refused_error(&e) {
+        GatewayError::RedirectRefused
+    } else {
+        GatewayError::Network(e.to_string())
+    }
+}
+
 /// DD10: timeout-class failures fail over immediately instead of retrying the
 /// same provider. A long generation that timed out once (router TTFB / total /
 /// chunk timeout, or an upstream gateway 504/524) almost always times out
@@ -1024,6 +1059,14 @@ fn body_looks_like_sse(body: &str) -> bool {
     false
 }
 
+/// Extra loop iterations granted to mechanism one-shots (OAuth 401
+/// refresh, image strip, reasoning strip, stream-param fallback,
+/// context truncation) on top of `max_retries_per_provider`, so a
+/// documented fallback still fires at `max_retries_per_provider: 0`
+/// (routing-failover-remediation, F-08/F-32). Bounded: each
+/// mechanism is additionally gated by its own one-shot flag.
+const MECHANISM_RETRY_ALLOWANCE: u32 = 5;
+
 /// Request shapes whose response cannot be rebuilt from SSE deltas, because
 /// reassembly only rebuilds `choices[0]` text, tool calls and reasoning:
 /// `n > 1`, `logprobs`/`top_logprobs`, and audio output. These stay on
@@ -1059,6 +1102,42 @@ struct UpstreamBodyLimits {
     total_secs: u64,
 }
 
+/// F-07 / F-10: a capped upstream body read aborted because the assembled
+/// buffer would exceed `guardrail::stream::MAX_STREAM_BUFFER_BYTES`. Carries
+/// the `body_too_large` class via `error_class_for` (message prefix) and
+/// maps to 502 like every other body-read failure (DD8), so it flows
+/// through the existing body-read error path: `#attempt` ledger row,
+/// same-provider retry budget, then failover.
+fn body_too_large_error(provider_name: &str, status_code: u16) -> GatewayError {
+    GatewayError::Provider {
+        provider: provider_name.to_string(),
+        message: format!(
+            "Upstream response body exceeded the {} byte limit",
+            crate::guardrail::stream::MAX_STREAM_BUFFER_BYTES
+        ),
+        // The upstream HTTP status (often 200) would otherwise be relayed
+        // as the client-visible status for a failed read.
+        status_code: Some(if (200..300).contains(&status_code) {
+            502
+        } else {
+            status_code
+        }),
+    }
+}
+
+/// F-17: redact credential spans from an upstream-body excerpt before it
+/// reaches a routing error-path `warn!`/`error!` field, then cap it.
+/// Redaction runs before the cap so a key longer than the cap is still
+/// fully redacted — a truncated key prefix would no longer match the
+/// pattern families and could leak. Same convention as the Gemini
+/// passthrough `upstream_body` field.
+fn redacted_upstream_excerpt(text: &str, max_chars: usize) -> String {
+    crate::security::redact::redact_secrets(text)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 /// Read an upstream response body chunk by chunk, enforcing the
 /// first-byte, inter-chunk idle and total deadlines in `limits`.
 ///
@@ -1082,6 +1161,28 @@ async fn read_upstream_body(
     // The relay tap scans raw bytes directly: offsets stay pure byte counts
     // (lossy decoding of invalid UTF-8 would misalign them), and each
     // completed line is decoded on its own before classification.
+    fn relay_line(line: &[u8], relay: &crate::reasoning_relay::RelayHandle) {
+        let mut line = line;
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        let line = String::from_utf8_lossy(line);
+        if let Some(payload) = crate::reasoning_relay::sse_data_payload(&line) {
+            if payload != "[DONE]" {
+                // NFR: cheap pre-gate before the full JSON parse — only
+                // lines containing `"reasoning` (covers both field
+                // spellings; JSON keys are quoted) reach the classifier.
+                if payload.contains("\"reasoning") {
+                    if let Some(text) =
+                        crate::reasoning_relay::classify_reasoning_frame(payload)
+                    {
+                        relay.try_relay(crate::reasoning_relay::RelayFrame::Reasoning { text });
+                    }
+                }
+            }
+        }
+    }
+
     fn relay_completed_lines(
         buf: &[u8],
         scan_from: &mut usize,
@@ -1090,25 +1191,7 @@ async fn read_upstream_body(
         let mut offset = (*scan_from).min(buf.len());
         while let Some(newline) = buf[offset..].iter().position(|b| *b == b'\n') {
             let end = offset + newline;
-            let mut line = &buf[offset..end];
-            if line.last() == Some(&b'\r') {
-                line = &line[..line.len() - 1];
-            }
-            let line = String::from_utf8_lossy(line);
-            if let Some(payload) = crate::reasoning_relay::sse_data_payload(&line) {
-                if payload != "[DONE]" {
-                    // NFR: cheap pre-gate before the full JSON parse — only
-                    // lines containing `"reasoning` (covers both field
-                    // spellings; JSON keys are quoted) reach the classifier.
-                    if payload.contains("\"reasoning") {
-                        if let Some(text) =
-                            crate::reasoning_relay::classify_reasoning_frame(payload)
-                        {
-                            relay.try_relay(crate::reasoning_relay::RelayFrame::Reasoning { text });
-                        }
-                    }
-                }
-            }
+            relay_line(&buf[offset..end], relay);
             offset = end + 1;
         }
         *scan_from = offset;
@@ -1154,20 +1237,43 @@ async fn read_upstream_body(
             Ok(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
                     got_first_chunk = true;
-                    buf.extend_from_slice(&chunk);
-                    if let Some(relay) = relay {
-                        relay_completed_lines(&buf, &mut relay_scan_offset, relay);
+                    // F-07: cap the assembled SSE buffer so a hostile or
+                    // runaway provider cannot grow gateway memory without
+                    // bound. The abort reuses the body-read error path
+                    // (502 attempt row, same-provider retry budget, then
+                    // failover); deadlines are untouched.
+                    if buf.len().saturating_add(chunk.len())
+                        > crate::guardrail::stream::MAX_STREAM_BUFFER_BYTES
+                    {
+                        return Err(body_too_large_error(provider_name, status_code));
                     }
+                buf.extend_from_slice(&chunk);
+                if let Some(relay) = relay {
+                    relay_completed_lines(&buf, &mut relay_scan_offset, relay);
                 }
             }
-            Ok(Some(Err(e))) => {
-                return Err(GatewayError::Provider {
-                    provider: provider_name.to_string(),
-                    message: format!("Failed to read response body: {}", e),
-                    status_code: Some(status_code),
-                });
+        }
+        Ok(Some(Err(e))) => {
+            return Err(GatewayError::Provider {
+                provider: provider_name.to_string(),
+                message: format!("Failed to read response body: {}", e),
+                status_code: Some(status_code),
+            });
+        }
+        Ok(None) => {
+            // F-30: the stream ended with an unterminated trailing line —
+            // a final reasoning frame the provider closed without a
+            // newline. Flush it so it is relayed before the buffered
+            // response is emitted (transport-only; nothing is consumed
+            // and the buffer is returned unchanged).
+            if let Some(relay) = relay {
+                relay_completed_lines(&buf, &mut relay_scan_offset, relay);
+                if relay_scan_offset < buf.len() {
+                    relay_line(&buf[relay_scan_offset..], relay);
+                }
             }
-            Ok(None) => break,
+            break;
+        }
             Err(_) => return Err(on_timeout),
         }
     }
@@ -1241,6 +1347,52 @@ fn smart_routing_task_name(task: crate::smart_routing::tier::TaskType) -> &'stat
         crate::smart_routing::tier::TaskType::Summarization => "summarization",
         crate::smart_routing::tier::TaskType::General => "general",
     }
+}
+
+/// Name→group and model→group resolution index
+/// (routing-failover-remediation F-15). Built from a config snapshot by
+/// [`Router::rebuild_model_group_index`].
+///
+/// `by_model` maps a member model name to its owning group's index into
+/// the snapshot's `model_groups`, or `None` when the model appears in
+/// more than one group — ambiguity is a hard error the caller must
+/// surface, never resolved by the index. Group-name lookups are exact,
+/// so a group named like a member model keeps the scan's precedence
+/// (group name wins).
+#[derive(Debug, Default)]
+struct ModelGroupIndex {
+groups: Vec<ModelGroup>,
+by_name: std::collections::HashMap<String, usize>,
+by_model: std::collections::HashMap<String, Option<usize>>,
+}
+
+impl ModelGroupIndex {
+/// Resolve `model` against the index, mirroring the precedence and
+/// error semantics of the linear scan in
+/// [`Router::resolve_model_group_from_config`]: group-name match first,
+/// then a member match that must be unambiguous.
+fn resolve(&self, model: &str) -> Option<Result<&ModelGroup, GatewayError>> {
+if let Some(idx) = self.by_name.get(model) {
+return self.groups.get(*idx).map(Ok);
+}
+match self.by_model.get(model) {
+Some(Some(idx)) => self.groups.get(*idx).map(Ok),
+Some(None) => {
+let groups: Vec<String> = self
+.groups
+.iter()
+.filter(|g| g.models.iter().any(|pm| pm.model == model))
+.map(|g| g.name.clone())
+.collect();
+Some(Err(GatewayError::InvalidRequest(format!(
+"Model '{}' is ambiguous across model groups {:?}; request an explicit group or an unambiguous model",
+model, groups
+))))
+}
+// Not in the index: miss (stale/missing entry or genuinely unknown).
+None => None,
+}
+}
 }
 
 /// Intelligent router for provider selection and request routing
@@ -1370,10 +1522,22 @@ pub struct Router {
     )>,
  /// Per-`provider:model` cooldowns from Electron Hub DevPass
  /// `model_slots_exceeded` refusals (see [`crate::router::model_slots`]).
- /// Kept across config hot-reload: the refusal is an upstream account
- /// state that a local config save does not change.
+ /// Cleared on config hot-reload by [`Router::clear_model_slot_cooldowns`]
+ /// (routing-failover-remediation AC 13.3): a reload is the operator's
+ /// reset seam for resilience state, so a refusal recorded against the
+ /// pre-reload provider set must not keep filtering the reloaded one.
  model_slot_cooldowns: Arc<ModelSlotCooldowns>,
-    /// Per-request billable-attempt ledgers keyed by the gateway-internal
+ /// Name→group and model→group resolution index
+ /// (routing-failover-remediation F-15): replaces the per-request
+ /// linear scan over `config.model_groups` in
+ /// [`Self::resolve_model_group_from_config`] / [`Self::find_model_group`].
+ /// Rebuilt by [`Self::rebuild_model_group_index`] on construction and
+ /// on config hot-reload (`apply_runtime_config_update`); the linear
+ /// scan remains the fallback for a missing/stale entry, and ambiguous
+ /// member names are stored as `None` so they still error exactly as
+ /// the scan does.
+ model_group_index: Arc<std::sync::RwLock<ModelGroupIndex>>,
+ /// Per-request billable-attempt ledgers keyed by the gateway-internal
     /// request-handle identity (the `Arc` address of the handle's
     /// `ActiveRequestInfo` — one per registered request, never
     /// client-controllable), spec `virtual-keys-enterprise-readiness`
@@ -1467,17 +1631,21 @@ struct BillableSendState {
 /// Requirements: 3.1, 3.8, 3.9
 // Consumed by the streaming handler wired up in task 5.5.
 pub enum StreamingResponse {
-    /// True streaming pass-through: forward the upstream SSE body as-is.
-    PassThrough {
-        byte_stream: reqwest::Response,
-        provider: String,
-        model: String,
-        compression: CompressionStats,
-        concurrency_permit: ProviderConcurrencyPermit,
-        /// Smart Routing decision when Smart Routing applied (not bypassed);
-        /// `None` otherwise. Response cascade never runs for pass-through.
-        smart_routing: Option<crate::smart_routing::tier::RoutingDecision>,
-    },
+ /// True streaming pass-through: forward the upstream SSE body as-is.
+ PassThrough {
+ byte_stream: reqwest::Response,
+ provider: String,
+ model: String,
+ compression: CompressionStats,
+ concurrency_permit: ProviderConcurrencyPermit,
+ /// Smart Routing decision when Smart Routing applied (not bypassed);
+ /// `None` otherwise. Response cascade never runs for pass-through.
+ smart_routing: Option<crate::smart_routing::tier::RoutingDecision>,
+ /// Instant the upstream send started (review finding 9): threaded
+ /// into the breaker recorders so a stale in-flight result cannot
+ /// bypass the opened-at guard with `None`.
+ dispatched_at: Instant,
+ },
     /// Buffer-and-replay fallback: a complete response the handler re-chunks.
     Buffered(OpenAIResponse),
 }
@@ -1647,6 +1815,7 @@ impl Router {
                                     path = %ml_model_path,
                                     "Smart-routing ONNX ML classifier unavailable; falling back to heuristic"
                                 );
+                                metrics.record_classifier_fallback("ml");
                             }
                         }
                     }
@@ -1685,11 +1854,13 @@ impl Router {
                         error = ?error,
                         "Smart-routing Jev classifier unavailable; falling back to heuristic"
                     );
+                    metrics.record_classifier_fallback("jev");
                 }
                 None => {
                     tracing::warn!(
                         "Smart-routing Jev classifier API key unresolvable; falling back to heuristic"
                     );
+                    metrics.record_classifier_fallback("jev");
                 }
             }
         }
@@ -1727,11 +1898,13 @@ impl Router {
                         error = ?error,
                         "Smart-routing Laya classifier unavailable; falling back to heuristic"
                     );
+                    metrics.record_classifier_fallback("laya");
                 }
                 None => {
                     tracing::warn!(
                         "Smart-routing Laya classifier API key unresolvable; falling back to heuristic"
                     );
+                    metrics.record_classifier_fallback("laya");
                 }
             }
         }
@@ -1811,24 +1984,26 @@ impl Router {
         }
     }
 
-    pub fn new(config: Arc<RwLock<Config>>, metrics: Arc<crate::metrics::Metrics>) -> Self {
-        let (
-            context_config,
-            compression_config,
-            smart_routing_config,
-            cache_aware_routing,
-            reasoning_compat,
-        ) = {
-            let cfg = config.try_read().expect("config lock");
-            (
-                cfg.context.clone(),
-                cfg.compression.clone(),
-                cfg.smart_routing.clone(),
-                cfg.cache_aware_routing.clone(),
-                cfg.reasoning_compat.clone(),
-            )
-        };
-        let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metrics);
+pub fn new(config: Arc<RwLock<Config>>, metrics: Arc<crate::metrics::Metrics>) -> Self {
+let (
+context_config,
+compression_config,
+smart_routing_config,
+cache_aware_routing,
+reasoning_compat,
+) = {
+let cfg = config.try_read().expect("config lock");
+(
+cfg.context.clone(),
+cfg.compression.clone(),
+cfg.smart_routing.clone(),
+cfg.cache_aware_routing.clone(),
+cfg.reasoning_compat.clone(),
+)
+};
+let model_group_index =
+Self::build_model_group_index(config.try_read().expect("config lock").model_groups.clone());
+let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metrics);
         if smart_routing_config.enabled {
             metrics.enable_smart_routing();
         }
@@ -1866,31 +2041,34 @@ impl Router {
         virtual_key_manager: None,
             decision_clients: Arc::new(DashMap::new()),
             decision_discovery: Arc::new(DashMap::new()),
-            deprecation_state: None,
-            deprecation_emission: None,
+ deprecation_state: None,
+ deprecation_emission: None,
  model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
+ model_group_index: Arc::new(std::sync::RwLock::new(model_group_index)),
  billable_ledgers: Arc::new(DashMap::new()),
  billable_usage_sink: None,
  }
  }
-
+ 
  /// Create a new Router with explicit context configuration
-    #[allow(dead_code)]
-    pub fn with_context_config(
-        config: Arc<RwLock<Config>>,
-        context_config: ContextConfig,
-        metrics: Arc<crate::metrics::Metrics>,
-    ) -> Self {
-        let (compression_config, smart_routing_config, cache_aware_routing, reasoning_compat) = {
-            let cfg = config.try_read().expect("config lock");
-            (
-                cfg.compression.clone(),
-                cfg.smart_routing.clone(),
-                cfg.cache_aware_routing.clone(),
-                cfg.reasoning_compat.clone(),
-            )
-        };
-        let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metrics);
+ #[allow(dead_code)]
+ pub fn with_context_config(
+ config: Arc<RwLock<Config>>,
+ context_config: ContextConfig,
+ metrics: Arc<crate::metrics::Metrics>,
+ ) -> Self {
+ let (compression_config, smart_routing_config, cache_aware_routing, reasoning_compat) = {
+ let cfg = config.try_read().expect("config lock");
+ (
+ cfg.compression.clone(),
+ cfg.smart_routing.clone(),
+ cfg.cache_aware_routing.clone(),
+ cfg.reasoning_compat.clone(),
+ )
+ };
+ let model_group_index =
+ Self::build_model_group_index(config.try_read().expect("config lock").model_groups.clone());
+ let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metrics);
         if smart_routing_config.enabled {
             metrics.enable_smart_routing();
         }
@@ -1926,16 +2104,17 @@ impl Router {
             copilot_catalog: None,
             copilot_usage_tracker: None,
         virtual_key_manager: None,
-            decision_clients: Arc::new(DashMap::new()),
-            decision_discovery: Arc::new(DashMap::new()),
-            deprecation_state: None,
-            deprecation_emission: None,
+ decision_clients: Arc::new(DashMap::new()),
+ decision_discovery: Arc::new(DashMap::new()),
+ deprecation_state: None,
+ deprecation_emission: None,
  model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
+ model_group_index: Arc::new(std::sync::RwLock::new(model_group_index)),
  billable_ledgers: Arc::new(DashMap::new()),
  billable_usage_sink: None,
  }
  }
-
+ 
  /// Attach the shared [`VirtualKeyManager`] so the ADR 0002 admission
     /// gate can resolve the authenticated key's priority class
     /// (virtual-key-priority-classes, Task 4). Called once at gateway
@@ -2557,8 +2736,8 @@ Arc::clone(notifier),
             provider,
             model,
             cooldown_until = %until.to_rfc3339(),
-            upstream_hint = hint.is_some(),
-            provider_error = %body.chars().take(300).collect::<String>(),
+        upstream_hint = hint.is_some(),
+        provider_error = %redacted_upstream_excerpt(body, 300),
             "Provider refused the model for lack of concurrent slots (model_slots_exceeded) — skipping this provider:model until the cooldown ends"
         );
     }
@@ -3296,43 +3475,106 @@ pub async fn set_web_search_test_backend(
 /// naming the candidate groups — the gateway never guesses (the caller must
 /// name an explicit group or an unambiguous model).
 pub(crate) fn resolve_model_group_from_config<'a>(
-    config: &'a Config,
-    model: &str,
+config: &'a Config,
+model: &str,
 ) -> Result<&'a ModelGroup, GatewayError> {
-    if let Some(group) = config.model_groups.iter().find(|g| g.name == model) {
-        return Ok(group);
-    }
-    let mut matches = config
-        .model_groups
-        .iter()
-        .filter(|g| g.models.iter().any(|pm| pm.model == model));
-    let Some(first) = matches.next() else {
-        return Err(GatewayError::InvalidRequest(format!(
-            "Model '{}' not found in any model group",
-            model
-        )));
-    };
-    if matches.next().is_some() {
-        let groups: Vec<String> = config
-            .model_groups
-            .iter()
-            .filter(|g| g.models.iter().any(|pm| pm.model == model))
-            .map(|g| g.name.clone())
-            .collect();
-        return Err(GatewayError::InvalidRequest(format!(
-            "Model '{}' is ambiguous across model groups {:?}; request an explicit group or an unambiguous model",
-            model, groups
-        )));
-    }
-    Ok(first)
+if let Some(group) = config.model_groups.iter().find(|g| g.name == model) {
+return Ok(group);
+}
+let mut matches = config
+.model_groups
+.iter()
+.filter(|g| g.models.iter().any(|pm| pm.model == model));
+let Some(first) = matches.next() else {
+return Err(GatewayError::InvalidRequest(format!(
+"Model '{}' not found in any model group",
+model
+)));
+};
+if matches.next().is_some() {
+let groups: Vec<String> = config
+.model_groups
+.iter()
+.filter(|g| g.models.iter().any(|pm| pm.model == model))
+.map(|g| g.name.clone())
+.collect();
+return Err(GatewayError::InvalidRequest(format!(
+"Model '{}' is ambiguous across model groups {:?}; request an explicit group or an unambiguous model",
+model, groups
+)));
+}
+Ok(first)
+}
+
+/// Build a fresh [`ModelGroupIndex`] from a groups snapshot
+/// (routing-failover-remediation F-15). Pure: the caller owns copying
+/// the groups out of the config and storing the result, so no config
+/// read lock is held while the index is built.
+fn build_model_group_index(groups: Vec<ModelGroup>) -> ModelGroupIndex {
+let mut index = ModelGroupIndex {
+groups,
+by_name: std::collections::HashMap::new(),
+by_model: std::collections::HashMap::new(),
+};
+for (idx, group) in index.groups.iter().enumerate() {
+index
+.by_name
+.entry(group.name.clone())
+.or_insert(idx);
+for pm in &group.models {
+match index.by_model.get(&pm.model) {
+// First group listing this model: record it provisionally.
+None => {
+index.by_model.insert(pm.model.clone(), Some(idx));
+}
+// Already owned by one group: same group keeps its entry, a
+// second group marks the model ambiguous (`None`).
+Some(Some(owner)) => {
+if *owner != idx {
+index.by_model.insert(pm.model.clone(), None);
+}
+}
+// Already ambiguous: stays ambiguous.
+Some(None) => {}
+}
+}
+}
+index
+}
+
+/// Rebuild the name→group / model→group index from the current
+/// config snapshot (routing-failover-remediation F-15). Called from
+/// `Router::new` (via the pre-built index) and from
+/// `apply_runtime_config_update` on hot-reload. The groups are copied
+/// out and the config read lock dropped before the index is built, so
+/// the (potentially large) rebuild never blocks config readers.
+pub fn rebuild_model_group_index(&self) {
+let groups = self.config.try_read().expect("config lock").model_groups.clone();
+let index = Self::build_model_group_index(groups);
+*self.model_group_index.write().expect("index lock") = index;
+}
+
+/// Resolve `model` through the prebuilt index, falling back to the
+/// config linear scan when the index has no entry (stale/missing) so
+/// correctness never depends on rebuild timing.
+fn resolve_model_group_with_index<'a>(
+index: &'a ModelGroupIndex,
+config: &'a Config,
+model: &str,
+) -> Result<&'a ModelGroup, GatewayError> {
+match index.resolve(model) {
+Some(resolved) => resolved,
+None => Self::resolve_model_group_from_config(config, model),
+}
 }
 
 /// Find the model group containing the requested model
 ///
 /// Returns the model group if found, or an error if the model is not configured
 pub async fn find_model_group(&self, model: &str) -> Result<ModelGroup, GatewayError> {
-    let config = self.config.read().await;
-    Self::resolve_model_group_from_config(&config, model).cloned()
+let config = self.config.read().await;
+let index = self.model_group_index.read().expect("index lock");
+Self::resolve_model_group_with_index(&index, &config, model).cloned()
 }
 
 /// Resolve the effective model group for `model` from the router's current
@@ -3344,11 +3586,12 @@ pub async fn find_model_group(&self, model: &str) -> Result<ModelGroup, GatewayE
 /// names (member of more than one group): callers must request an explicit
 /// group or an unambiguous model rather than letting the gateway guess.
 pub async fn resolve_effective_model_group(
-    &self,
-    model: &str,
+&self,
+model: &str,
 ) -> Result<ModelGroup, GatewayError> {
-    let config = self.config.read().await;
-    Self::resolve_model_group_from_config(&config, model).cloned()
+let config = self.config.read().await;
+let index = self.model_group_index.read().expect("index lock");
+Self::resolve_model_group_with_index(&index, &config, model).cloned()
 }
 
     async fn smart_routing_plan(
@@ -4033,17 +4276,18 @@ let deprecation_ok = self
  /// re-delivering the same usage cannot emit a second event. Closes the
  /// request's billable ledger.
 pub async fn record_streaming_success_billed(
-    &self,
-    request: &OpenAIRequest,
-    active: Option<&ActiveRequestHandle>,
-    provider: &str,
-    model: &str,
-    duration: std::time::Duration,
-    usage: &Usage,
+ &self,
+ request: &OpenAIRequest,
+ active: Option<&ActiveRequestHandle>,
+ provider: &str,
+ model: &str,
+ duration: std::time::Duration,
+ usage: &Usage,
+ dispatched_at: Option<Instant>,
 ) -> f64 {
-    let cost = self
-        .record_streaming_success(request, provider, model, duration, usage)
-        .await;
+ let cost = self
+ .record_streaming_success(request, provider, model, duration, usage, dispatched_at)
+ .await;
     let (group, price_resolved) = {
         let config = self.config.read().await;
         let group = config
@@ -4110,10 +4354,13 @@ pub async fn record_streaming_success_billed(
             .map(|&s| std::time::Duration::from_secs(s))
             .collect();
 
-        let cb = Arc::new(CircuitBreaker::with_backoff_sequence(
-            config.circuit_breaker.failure_threshold,
-            backoff_sequence,
-        ));
+ let cb = Arc::new(
+ CircuitBreaker::with_backoff_sequence(
+ config.circuit_breaker.failure_threshold,
+ backoff_sequence,
+ )
+ .with_success_threshold(config.circuit_breaker.success_threshold),
+ );
 
         self.circuit_breakers
             .insert(provider.to_string(), cb.clone());
@@ -4135,18 +4382,19 @@ pub async fn record_streaming_success_billed(
     /// [`Metrics::record_provider_failure_with_reason`], keeping the streaming
     /// failure path consistent with the non-streaming failover path. Pass
     /// `None` to leave the previous dashboard reason untouched.
-    pub async fn record_streaming_failure(
-        &self,
-        provider: &str,
-        model: &str,
-        reason: Option<String>,
-    ) {
-        let cb_key = format!("{}:{}", provider, model);
-        let cb = self.get_circuit_breaker(&cb_key).await;
-        cb.record_failure().await;
-        self.metrics
-            .record_provider_failure_with_reason(provider, reason, None);
-    }
+pub async fn record_streaming_failure(
+ &self,
+ provider: &str,
+ model: &str,
+ reason: Option<String>,
+ dispatched_at: Option<Instant>,
+) {
+ let cb_key = format!("{}:{}", provider, model);
+ let cb = self.get_circuit_breaker(&cb_key).await;
+ cb.record_failure(dispatched_at).await;
+ self.metrics
+ .record_provider_failure_with_reason(provider, reason, None);
+}
 
     /// Record a successful true-streaming pass-through relay — the mirror of
     /// [`Self::record_streaming_failure`] for the success path.
@@ -4173,17 +4421,18 @@ pub async fn record_streaming_success_billed(
     /// `request` is the original client request; it is used to upsert the
     /// cache-aware sticky-routing affinity entry (Req 1.1) so the next turn
     /// of the same conversation prefix prefers this provider.
-    pub async fn record_streaming_success(
-        &self,
-        request: &OpenAIRequest,
-        provider: &str,
-        model: &str,
-        duration: std::time::Duration,
-        usage: &Usage,
-    ) -> f64 {
-        let cb_key = format!("{}:{}", provider, model);
-        let cb = self.get_circuit_breaker(&cb_key).await;
-        cb.record_success().await;
+pub async fn record_streaming_success(
+ &self,
+ request: &OpenAIRequest,
+ provider: &str,
+ model: &str,
+ duration: std::time::Duration,
+ usage: &Usage,
+ dispatched_at: Option<Instant>,
+) -> f64 {
+ let cb_key = format!("{}:{}", provider, model);
+ let cb = self.get_circuit_breaker(&cb_key).await;
+ cb.record_success(dispatched_at).await;
 
         let duration_ms = duration.as_millis() as u64;
         self.latency_tracker.update_latency(provider, duration);
@@ -5090,9 +5339,60 @@ pub async fn record_streaming_success_billed(
         results
     }
 
-    /// Clear all rate limiter states (used during config reload)
-    pub fn clear_rate_limiters(&self) {
+    /// Reset per-provider rate limiters for a config hot-reload,
+    /// WITHOUT re-granting a full burst (routing-failover-remediation
+    /// AC 13.2, F-22).
+    ///
+    /// Existing limiters are re-keyed by provider name: when the
+    /// reloaded config keeps the same `rate_limit_per_minute`, the
+    /// live token balance (including negative ADR 0002 debit balances)
+    /// carries over via [`RateLimiter::rebuild_preserving_balance`];
+    /// when the rpm changed (or the provider is new/renamed), the
+    /// limiter is rebuilt at 0 tokens so the new limit is not seeded
+    /// with a burst. Limiters for providers removed from the config are
+    /// dropped.
+    ///
+    /// Upstream-driven cooldowns are not part of the bucket: the durable
+    /// copy in `Metrics` survives this reset and stays enforced by
+    /// `select_provider_order` / `route_with_failover`.
+    ///
+    /// DashMap discipline: each shard guard is released before the
+    /// limiter-state `.await`s (limiters are cloned out of the map
+    /// first; the rebuilt map is swapped in only after all awaits).
+    pub async fn clear_rate_limiters(&self) {
+        let rate_limits: Vec<(String, u32)> = {
+            let config = self.config.read().await;
+            config
+                .providers
+                .iter()
+                .map(|p| (p.name.clone(), p.rate_limit_per_minute))
+                .collect()
+        };
+        let existing: Vec<(String, Arc<RateLimiter>)> = self
+            .rate_limiters
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        let mut rebuilt: Vec<(String, Arc<RateLimiter>)> =
+            Vec::with_capacity(rate_limits.len());
+        for (provider, rpm) in rate_limits {
+            let previous = existing
+                .iter()
+                .find(|(name, _)| name == &provider)
+                .map(|(_, limiter)| limiter);
+            let limiter = match previous {
+                Some(limiter) if limiter.requests_per_minute() == rpm => {
+                    Arc::new(limiter.rebuild_preserving_balance(rpm).await)
+                }
+                Some(_) => Arc::new(RateLimiter::with_empty_bucket(rpm)),
+                None => Arc::new(RateLimiter::with_empty_bucket(rpm)),
+            };
+            rebuilt.push((provider, limiter));
+        }
         self.rate_limiters.clear();
+        for (provider, limiter) in rebuilt {
+            self.rate_limiters.insert(provider, limiter);
+        }
     }
 
     /// Clear all per-provider retry budget entries (used during config
@@ -5214,34 +5514,54 @@ pub async fn record_streaming_success_billed(
             .expect("test slot acquisition must not time out")
     }
 
-    /// Acquire a slot or fail with a 503 describing the saturated provider.
-    async fn acquire_provider_slot_or_reject(
-        &self,
-        provider_cfg: &Provider,
-        model: &str,
-    ) -> Result<ProviderConcurrencyPermit, GatewayError> {
-        let wait = provider_slot_wait(provider_cfg, model);
-        match self
-            .acquire_provider_concurrency_within(
-                &provider_cfg.name,
-                provider_cfg.max_connections,
-                wait,
-            )
-            .await
-        {
-            Some(permit) => Ok(permit),
-            None => {
-                warn!(
-                    provider = %provider_cfg.name,
-                    model = %model,
-                    max_connections = provider_cfg.max_connections,
-                    waited_seconds = wait.as_secs(),
-                    "Provider in-flight slot unavailable within the wait window; rejecting"
+/// Acquire a slot or fail with a 503 describing the saturated provider.
+///
+/// A reject also writes a content-free `slot_saturated` `#attempt` ledger
+/// row (F-12) when a request handle is supplied, mirroring the
+/// `circuit_open_skip` skip rows: the failed try is then operator-visible
+/// in the Errors tab instead of only surfacing as the request's 503.
+async fn acquire_provider_slot_or_reject(
+    &self,
+    provider_cfg: &Provider,
+    model: &str,
+    active: Option<&ActiveRequestHandle>,
+) -> Result<ProviderConcurrencyPermit, GatewayError> {
+    let wait = provider_slot_wait(provider_cfg, model);
+    let started = std::time::Instant::now();
+    match self
+        .acquire_provider_concurrency_within(
+            &provider_cfg.name,
+            provider_cfg.max_connections,
+            wait,
+        )
+        .await
+    {
+        Some(permit) => Ok(permit),
+        None => {
+            warn!(
+                provider = %provider_cfg.name,
+                model = %model,
+                max_connections = provider_cfg.max_connections,
+                waited_seconds = wait.as_secs(),
+                "Provider in-flight slot unavailable within the wait window; rejecting"
+            );
+            if let Some(handle) = active {
+                handle.record_failed_attempt(
+                    ProviderAttempt::new(
+                        provider_cfg.name.clone(),
+                        model.to_string(),
+                        "Provider in-flight slot unavailable within the wait window"
+                            .to_string(),
+                        Some(503),
+                    )
+                    .with_duration(started.elapsed())
+                    .with_error_class("slot_saturated"),
                 );
-                Err(provider_saturated_error(provider_cfg, wait))
             }
+            Err(provider_saturated_error(provider_cfg, wait))
         }
     }
+}
 
     pub fn clear_http_clients(&self) {
         self.http_clients.clear();
@@ -5266,10 +5586,17 @@ pub async fn record_streaming_success_billed(
         self.context_manager.store_models(models);
     }
 
-    /// Clear model capabilities cache (used during config reload)
-    pub fn clear_model_capabilities(&self) {
-        self.context_manager.clear_cache();
-    }
+/// Clear model capabilities cache (used during config reload)
+pub fn clear_model_capabilities(&self) {
+self.context_manager.clear_cache();
+}
+
+/// Clear all per-`provider:model` model-slot cooldowns (used during
+/// config reload, alongside the breaker / rate-limiter / retry-budget
+/// resets — routing-failover-remediation AC 13.3, F-28).
+pub fn clear_model_slot_cooldowns(&self) {
+self.model_slot_cooldowns.clear();
+}
 
     /// Check if an error indicates a context length problem
     pub fn is_context_length_error(&self, status: u16, body: &str) -> bool {
@@ -6282,7 +6609,11 @@ return Ok(response);
  let _concurrency_permit = match concurrency_permit {
  Some(permit) => permit,
  None => {
- self.acquire_provider_slot_or_reject(&provider_cfg, &provider_model.model)
+ self.acquire_provider_slot_or_reject(
+ &provider_cfg,
+ &provider_model.model,
+ active.as_ref(),
+ )
  .await?
  }
  };
@@ -7631,8 +7962,9 @@ provider_name,
 &self.metrics,
 );
 crate::providers::openai_compatible::sanitize_tool_schema_formats(&mut gemini_request);
-apply_parallel_tool_calls_policy(&mut gemini_request, &provider_cfg);
-drop(config);
+ apply_parallel_tool_calls_policy(&mut gemini_request, &provider_cfg);
+ let gemini_outbound_fetch = config.security.outbound_fetch.clone();
+ drop(config);
 let context_reduction = match self
 .enforce_context_budget(
 &gemini_request,
@@ -7648,14 +7980,15 @@ Some(outcome)
 }
 None => None,
 };
-let seam = GeminiDispatchClient::new(
-provider_name.to_string(),
-provider_cfg.base_url.clone(),
-api_key,
-Some(provider_cfg.max_connections),
-Some(provider_cfg.effective_total_timeout(&provider_model.model)),
-provider_cfg.effective_custom_headers(),
-)?;
+ let seam = GeminiDispatchClient::new(
+ provider_name.to_string(),
+ provider_cfg.base_url.clone(),
+ api_key,
+ Some(provider_cfg.max_connections),
+ Some(provider_cfg.effective_total_timeout(&provider_model.model)),
+ provider_cfg.effective_custom_headers(),
+ gemini_outbound_fetch,
+ )?;
 let metered = MeteredClient::new(&seam, rate_limiter.clone(), first_send);
 let mut response = self
 .dispatch_buffered_with_context_retry(&metered, gemini_request)
@@ -8194,10 +8527,28 @@ return Ok(response);
         // below): an Anthropic-style thinking/budget_tokens validation 400
         // triggers one aggressive strip + retry of the same provider.
         let mut reasoning_strip_retry_done = false;
-        // One-shot `stream:false` fallback: a 400 that rejects `stream` /
-        // `stream_options` retries the same provider once without them.
-        let mut stream_fallback_done = false;
-        let mut skip_next_backoff = false;
+ // One-shot `stream:false` fallback: a stream-param 4xx rejects
+ // `stream` / `stream_options`; retry the same provider once
+ // without them.
+ let mut stream_fallback_done = false;
+ // Mechanism one-shot allowance (routing-failover-remediation,
+ // F-08/F-32): each mechanism (OAuth 401 refresh, image strip,
+ // reasoning strip, stream fallback, context truncation) may
+ // fire at most once per request/provider, and its retry iteration
+ // is granted OUTSIDE the transport retry bound so a documented
+ // fallback still fires when `max_retries_per_provider` is 0.
+ // Bounded by construction: every mechanism sets its `*_done`
+ // flag before `continue`, and the loop exits once
+ // `mechanism_budget` is spent.
+ let mut mechanism_budget: u32 = MECHANISM_RETRY_ALLOWANCE;
+ // One-shot OAuth 401 refresh (F-08/F-32): at most one forced
+ // token refresh + re-dispatch per request/provider.
+ let mut oauth_refresh_retry_done = false;
+ // Marks the NEXT iteration as a mechanism retry: admitted outside
+ // the transport retry budget, no backoff, funded by
+ // `mechanism_budget` past the transport bound.
+ let mut mechanism_retry_next = false;
+ let mut skip_next_backoff = false;
         // One-shot bounded Retry-After wait (retry-failover-core-overhaul,
         // Req 3.1-3.9): the primary candidate's first qualifying 429 may wait
         // out the provider's own Retry-Before signal and retry the same
@@ -8230,20 +8581,44 @@ return Ok(response);
             );
         };
 
-        for attempt in 0..=max_retries {
-            let skip_backoff_this_attempt = skip_next_backoff;
-            skip_next_backoff = false;
-            // Concurrent-retry budget (retry-failover-core-overhaul, Req
-            // 4.1-4.5): every retry iteration (=11, including mechanism
-            // one-shots with skipped backoff) must be admitted before it
-            // is scheduled; first attempts (attempt 0) never consult the
-            // budget and are never delayed (Req 4.3). The slot is held
-            // for the whole iteration — covering the retry send — and
-            // released on drop at the end of the iteration (Req 4.4),
-            // on any exit path (success, failover, break, panic).
-            // Exhaustion fails over immediately with a
-            // `retry_budget_exhausted` ledger row (Req 4.2).
-            let _retry_budget_slot = if attempt > 0 {
+// Transport retry bound (F-08/F-32): iterations 0..=max_retries are
+// the configured transport retries; iterations beyond that are
+// mechanism one-shots only, each granted by spending one unit of
+// `mechanism_budget` (bounded: at most MECHANISM_RETRY_ALLOWANCE per
+// request/provider, and each mechanism is additionally gated by its
+// own one-shot flag). A mechanism `continue` past the transport
+// bound therefore still runs its retry send; any other `continue`
+// past the bound exits the loop (the retry-classification tail
+// treats attempts beyond the bound as fail-over, and the body-read
+// / network paths below break out explicitly).
+ let attempt_cap = max_retries.saturating_add(MECHANISM_RETRY_ALLOWANCE);
+ for attempt in 0..=attempt_cap {
+ if attempt > max_retries {
+ if mechanism_budget == 0 {
+ break;
+ }
+ mechanism_budget -= 1;
+ }
+ let skip_backoff_this_attempt = skip_next_backoff;
+ skip_next_backoff = false;
+ let mechanism_this_attempt = mechanism_retry_next;
+ mechanism_retry_next = false;
+ // Concurrent-retry budget (retry-failover-core-overhaul, Req
+ // 4.1-4.5): every retry iteration (=11, including mechanism
+ // one-shots with skipped backoff) must be admitted before it
+ // is scheduled; first attempts (attempt 0) never consult the
+ // budget and are never delayed (Req 4.3). The slot is held
+ // for the whole iteration — covering the retry send — and
+ // is released on drop at the end of the iteration (Req 4.4),
+ // on any exit path (success, failover, break, panic).
+ // Exhaustion fails over immediately with a
+ // `retry_budget_exhausted` ledger row (Req 4.2).
+ // Mechanism one-shots (F-08/F-32) opt out of this admission:
+ // their retry iteration runs on the bounded `mechanism_budget`
+ // allowance instead, so a documented fallback is never starved
+ // by concurrent same-provider retries. They are still real
+ // upstream sends — ADR 0002 debits them below.
+ let _retry_budget_slot = if attempt > 0 && !mechanism_this_attempt {
                 let active = self.provider_active_count(provider_name);
                 match self.retry_budgets.try_acquire_retry(provider_name, active) {
                     Some(slot) => Some(slot),
@@ -8357,18 +8732,26 @@ return Ok(response);
                 req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
             }
 
-            for (k, v) in &custom_headers {
-                if k.eq_ignore_ascii_case(reqwest::header::ACCEPT_ENCODING.as_str()) {
-                    continue;
-                }
-                req_builder = req_builder.header(k.as_str(), v.as_str());
-            }
-            // RequestBuilder::header appends rather than replaces existing values, so
-            // filter any provider-level Accept-Encoding above and add identity exactly
-            // once. Compressed SSE is vulnerable to truncated decoder frames.
-            req_builder = req_builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
+for (k, v) in &custom_headers {
+    if k.eq_ignore_ascii_case(reqwest::header::ACCEPT_ENCODING.as_str()) {
+        continue;
+    }
+    // F-18: the resolved provider key is the only Authorization header
+    // sent upstream (RequestBuilder::header appends), and Content-Type is
+    // fixed by the gateway for the JSON body.
+    if k.eq_ignore_ascii_case(reqwest::header::AUTHORIZATION.as_str())
+        || k.eq_ignore_ascii_case(reqwest::header::CONTENT_TYPE.as_str())
+    {
+        continue;
+    }
+    req_builder = req_builder.header(k.as_str(), v.as_str());
+}
+// RequestBuilder::header appends rather than replaces existing values, so
+// filter any provider-level Accept-Encoding above and add identity exactly
+// once. Compressed SSE is vulnerable to truncated decoder frames.
+req_builder = req_builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
 
-            // ADR 0002: one token per real upstream request. The first send
+// ADR 0002: one token per real upstream request. The first send
             // may be prepaid by the admission gate; every other send (retry,
             // stream:false / repair retry, continuation) is debited here.
             if send_prepaid {
@@ -8463,14 +8846,19 @@ return Ok(response);
                                 // timeouts default to 504.
                                 let status =
                                     matches!(e, GatewayError::Provider { .. }).then_some(502);
-                                record_try(&e, None, status, request_start);
-                                // DD10: TTFB/chunk/total timeouts fail over;
-                                // a body read error keeps the retry budget.
-                                if is_timeout_class(&e) {
-                                    return Err(e);
-                                }
-                                last_error = Some(e);
-                                continue;
+ record_try(&e, None, status, request_start);
+ // DD10: TTFB/chunk/total timeouts fail over;
+ // a body read error keeps the retry budget.
+ if is_timeout_class(&e) {
+ return Err(e);
+ }
+ // Past the transport bound only mechanism one-shots may loop
+ // (F-08/F-32); a streamed body-read retry fails over.
+ if attempt >= max_retries {
+ return Err(e);
+ }
+ last_error = Some(e);
+ continue;
                             }
                         }
                     } else {
@@ -8492,10 +8880,15 @@ return Ok(response);
                                 message: format!("Failed to read response body: {}", e),
                                 status_code: Some(status_code),
                             };
-                            record_try(&err, Some("body_read_error"), Some(502), request_start);
-                            last_error = Some(err);
-                            continue;
-                        }
+ record_try(&err, Some("body_read_error"), Some(502), request_start);
+ // Past the transport bound only mechanism one-shots may loop
+ // (F-08/F-32); a body-read retry fails over.
+ if attempt >= max_retries {
+ return Err(err);
+ }
+ last_error = Some(err);
+ continue;
+ }
                         Err(_) => {
                             warn!(
                                 provider = provider_name,
@@ -8576,15 +8969,16 @@ return Ok(response);
                                         }
                                         removed += tools_removed;
                                     }
-                                    if removed > 0 {
-                                        image_strip_retry_done = true;
-                                        skip_next_backoff = true;
-                                        info!(
-                                            provider = provider_name,
-                                            model = %provider_model.model,
-                                            images_removed = removed,
-                                            "Provider rejected image inputs (in HTTP 200 envelope) — stripped images and retrying same provider"
-                                        );
+ if removed > 0 {
+ image_strip_retry_done = true;
+ skip_next_backoff = true;
+ mechanism_retry_next = true;
+ info!(
+ provider = provider_name,
+ model = %provider_model.model,
+ images_removed = removed,
+ "Provider rejected image inputs (in HTTP 200 envelope) — stripped images and retrying same provider"
+ );
                                         record_try(
                                             &GatewayError::Provider {
                                                 provider: provider_name.to_string(),
@@ -8605,24 +8999,29 @@ return Ok(response);
                                 warn!(
                                     provider = provider_name,
                                     attempt,
-                                    error = %err_msg,
-                                    "Provider returned error inside HTTP 200 — treating as retryable"
+                                error = %redacted_upstream_excerpt(err_msg, 300),
+                                "Provider returned error inside HTTP 200 — treating as retryable"
                                 );
-                                let err = GatewayError::Provider {
-                                    provider: provider_name.to_string(),
-                                    message: format!("Error in 200 response: {}", err_msg),
-                                    status_code: Some(status_code),
-                                };
-                                record_try(&err, None, None, request_start);
-                                last_error = Some(err);
-                                continue;
+let err = GatewayError::Provider {
+ provider: provider_name.to_string(),
+ message: format!("Error in 200 response: {}", err_msg),
+ status_code: Some(status_code),
+};
+record_try(&err, None, None, request_start);
+// Past the transport bound only mechanism one-shots may loop
+// (F-08/F-32); an error-in-200 retry fails over.
+if attempt >= max_retries {
+return Err(err);
+}
+last_error = Some(err);
+continue;
                             }
                         }
 
-                        // Try parsing as a normal JSON response first
-                        if let Ok(mut openai_response) =
-                            serde_json::from_str::<OpenAIResponse>(&body_text)
-                        {
+// Try parsing as a normal JSON response first
+if let Ok(mut openai_response) =
+serde_json::from_str::<OpenAIResponse>(&body_text)
+{
                             // Diagnostic: detect whether the model used native tool_calls
                             // or fell back to XML-style tool use in plain text content.
                             // This is the buffered-path feed of the same adaptive signal the
@@ -8721,10 +9120,15 @@ return Ok(openai_response);
                                         message: SSE_TRUNCATED_ERROR.to_string(),
                                         status_code: Some(status_code),
                                     };
-                                    record_try(&err, None, Some(502), request_start);
-                                    last_error = Some(err);
-                                    continue;
-                                }
+ record_try(&err, None, Some(502), request_start);
+ // Past the transport bound only mechanism one-shots may loop
+ // (F-08/F-32); a truncated-SSE retry fails over.
+ if attempt >= max_retries {
+ return Err(err);
+ }
+ last_error = Some(err);
+ continue;
+ }
                                 Err(SseReassemblyError::ErrorFrame { message, frame })
                                     if Self::is_rate_limited(200, &frame) =>
                                 {
@@ -8753,7 +9157,7 @@ return Ok(openai_response);
                                     warn!(
                                         provider = provider_name,
                                         attempt,
-                                        error = %e,
+                                        error = %redacted_upstream_excerpt(&e.to_string(), 300),
                                         "Provider sent an error inside the SSE stream — treating as retryable"
                                     );
                                     let err = GatewayError::Provider {
@@ -8761,11 +9165,16 @@ return Ok(openai_response);
                                         message: format!("Error in 200 response: {}", e),
                                         status_code: Some(status_code),
                                     };
-                                    record_try(&err, None, None, request_start);
-                                    last_error = Some(err);
-                                    continue;
-                                }
-                                Ok(SseReassembly { mut response, .. }) => {
+ record_try(&err, None, None, request_start);
+ // Past the transport bound only mechanism one-shots may loop
+ // (F-08/F-32); an SSE error-frame retry fails over.
+ if attempt >= max_retries {
+ return Err(err);
+ }
+ last_error = Some(err);
+ continue;
+ }
+ Ok(SseReassembly { mut response, .. }) => {
                                     if has_tools {
                                         response.extra.insert(
                                             "gateway_tool_hint_injected".to_string(),
@@ -8797,7 +9206,7 @@ self.note_runtime_present(provider_name, &provider_model.model);
 return Ok(response);
 }
                                 Err(e) => {
-                                    tracing::error!(provider = provider_name, error = %e, body = %body_text.chars().take(500).collect::<String>(), "Failed to reassemble SSE response");
+                                    tracing::error!(provider = provider_name, error = %e, body = %redacted_upstream_excerpt(&body_text, 500), "Failed to reassemble SSE response");
                                     let err = GatewayError::Provider {
                                         provider: provider_name.to_string(),
                                         message: format!("Failed to parse response: {}", e),
@@ -8810,7 +9219,7 @@ return Ok(response);
                         }
 
                         // Neither JSON nor SSE — log and fail
-                        tracing::error!(provider = provider_name, body = %body_text.chars().take(500).collect::<String>(), "Failed to parse provider response");
+                        tracing::error!(provider = provider_name, body = %redacted_upstream_excerpt(&body_text, 500), "Failed to parse provider response");
                         let err = GatewayError::Provider {
                             provider: provider_name.to_string(),
                             message: "Failed to parse response: not JSON or SSE".to_string(),
@@ -8850,12 +9259,24 @@ return Ok(response);
                                         ),
                                         status_code: Some(status_code),
                                     },
-                                    Some(CONTEXT_WINDOW_EXCEEDED_CLASS),
-                                    None,
-                                    request_start,
-                                );
-                                continue;
-                            }
+ Some(CONTEXT_WINDOW_EXCEEDED_CLASS),
+ None,
+ request_start,
+ );
+ // Context truncation is a mechanism one-shot series bounded
+ // by `max_truncation_retries`; it rides the mechanism
+ // allowance (F-08/F-32), so it also fires at
+ // `max_retries_per_provider: 0`. Past the allowance the
+ // loop cannot continue — surface the overflow error.
+ if context_retry_attempt as u32 > MECHANISM_RETRY_ALLOWANCE {
+ return Err(GatewayError::InvalidRequest(
+ "Request exceeds model context limits and cannot be truncated further".to_string(),
+ ));
+ }
+ skip_next_backoff = true;
+ mechanism_retry_next = true;
+ continue;
+ }
                             Err(e) => {
                                 warn!(
                                     provider = %provider_name,
@@ -8931,29 +9352,34 @@ return Ok(response);
         }
 
 
-                    // Req 6.4 (openai-oauth-login): when an OAuth provider
-                    // returns HTTP 401, force an immediate token refresh
-                    // *before* the circuit breaker's retry path consumes the
-                    // attempt. If the refresh succeeds, update the bearer and
-                    // let the retry loop continue with the fresh token.
-                    if status_code == 401 && is_oauth_provider {
-                        if let Some(ref manager) = self.oauth_manager {
-                            debug!(
-                                provider = provider_name,
-                                attempt,
-                                "OAuth provider returned 401, forcing token refresh before retry"
-                            );
-                            match manager.force_refresh().await {
-                                Ok(new_token) => {
-                                    oauth_bearer = Some(new_token);
-                                    debug!(
-                                        provider = provider_name,
-                                        "OAuth token refreshed successfully, retrying request"
-                                    );
-                                    record_try(&err, None, None, request_start);
-                                    last_error = Some(err);
-                                    continue;
-                                }
+ // Req 6.4 (openai-oauth-login): when an OAuth provider
+ // returns HTTP 401, force an immediate token refresh
+ // *before* the circuit breaker's retry path consumes the
+ // attempt. If the refresh succeeds, update the bearer and
+ // let the retry loop continue with the fresh token. Bounded
+ // to one refresh per request/provider (F-08/F-32): a second
+ // 401 fails over instead of looping on refreshes.
+ if status_code == 401 && is_oauth_provider && !oauth_refresh_retry_done {
+ if let Some(ref manager) = self.oauth_manager {
+ debug!(
+ provider = provider_name,
+ attempt,
+ "OAuth provider returned 401, forcing token refresh before retry"
+ );
+ match manager.force_refresh().await {
+ Ok(new_token) => {
+ oauth_refresh_retry_done = true;
+ oauth_bearer = Some(new_token);
+ skip_next_backoff = true;
+ mechanism_retry_next = true;
+ debug!(
+ provider = provider_name,
+ "OAuth token refreshed successfully, retrying request"
+ );
+ record_try(&err, None, None, request_start);
+ last_error = Some(err);
+ continue;
+ }
                                 Err(e) => {
                                     warn!(
                                         provider = provider_name,
@@ -8971,27 +9397,32 @@ return Ok(response);
                     // 429 (rate limit) should fail over to next provider, not retry same one
                     // 503 (service unavailable) signals provider is down — fail over immediately
                     if status_code >= 400 && status_code < 500 && status_code != 408 {
-                        // The provider rejected the upstream stream request
-                        // (`stream` / `stream_options`). Retry the same provider
-                        // once with plain stream:false, without backoff.
-                        if stream_upstream
-                            && !stream_fallback_done
-                            && status_code == 400
-                            && Self::is_stream_param_rejection(&body_text)
-                        {
-                            stream_fallback_done = true;
-                            stream_upstream = false;
-                            outgoing.stream = false;
-                            if inserted_stream_options {
-                                outgoing.extra.remove("stream_options");
-                            }
-                            skip_next_backoff = true;
+ // The provider rejected the upstream stream request
+ // (`stream` / `stream_options`). Retry the same provider
+ // once with plain stream:false, without backoff. Fires on
+ // 400/404/422 when the body is stream-param shaped
+ // (routing-failover-remediation, F-08/F-14), and runs on the
+ // mechanism allowance so it still fires at
+ // `max_retries_per_provider: 0`.
+ if stream_upstream
+ && !stream_fallback_done
+ && matches!(status_code, 400 | 404 | 422)
+ && Self::is_stream_param_rejection(&body_text)
+ {
+ stream_fallback_done = true;
+ stream_upstream = false;
+ outgoing.stream = false;
+ if inserted_stream_options {
+ outgoing.extra.remove("stream_options");
+ }
+ skip_next_backoff = true;
+ mechanism_retry_next = true;
                             warn!(
                                 provider = provider_name,
                                 model = %provider_model.model,
                                 status = status_code,
-                                provider_error = %body_text.chars().take(300).collect::<String>(),
-                                "Provider rejected the upstream stream request — retrying once with stream:false. Set buffered_upstream_streaming: false for this provider if this repeats"
+                                    provider_error = %redacted_upstream_excerpt(&body_text, 300),
+                                    "Provider rejected the upstream stream request — retrying once with stream:false. Set buffered_upstream_streaming: false for this provider if this repeats"
                             );
                             record_try(&err, None, None, request_start);
                             last_error = Some(err);
@@ -9044,22 +9475,23 @@ return Ok(response);
                                         status = status_code,
                                         tools_had_image_marker = tools_had_marker,
                                         image_marker_locations = ?marker_locations,
-                                        provider_error = %body_text.chars().take(300).collect::<String>(),
+                                        provider_error = %redacted_upstream_excerpt(&body_text, 300),
                                         "Provider rejected image inputs but nothing image-shaped was found in messages or tool schemas — unable to auto-remediate"
                                     );
                                 }
                                 removed += tools_removed;
                             }
-                            if removed > 0 {
-                                image_strip_retry_done = true;
-                                skip_next_backoff = true;
-                                info!(
-                                    provider = provider_name,
-                                    model = %provider_model.model,
-                                    status = status_code,
-                                    images_removed = removed,
-                                    "Provider rejected image inputs — stripped images and retrying same provider"
-                                );
+ if removed > 0 {
+ image_strip_retry_done = true;
+ skip_next_backoff = true;
+ mechanism_retry_next = true;
+ info!(
+ provider = provider_name,
+ model = %provider_model.model,
+ status = status_code,
+ images_removed = removed,
+ "Provider rejected image inputs — stripped images and retrying same provider"
+ );
                                 record_try(&err, None, None, request_start);
                                 last_error = Some(err);
                                 continue;
@@ -9082,13 +9514,14 @@ return Ok(response);
                                 &mut outgoing,
                                 reasoning_compat::policy::StripDecision::StripAll,
                             );
-                            if strip_report.messages_touched > 0 {
-                                reasoning_strip_retry_done = true;
-                                skip_next_backoff = true;
-                                info!(
-                                    provider = provider_name,
-                                    model = %provider_model.model,
-                                    status = status_code,
+ if strip_report.messages_touched > 0 {
+ reasoning_strip_retry_done = true;
+ skip_next_backoff = true;
+ mechanism_retry_next = true;
+ info!(
+ provider = provider_name,
+ model = %provider_model.model,
+ status = status_code,
                                     thinking_blocks = strip_report.thinking_blocks,
                                     redacted_thinking_blocks = strip_report.redacted_thinking_blocks,
                                     fields_removed = strip_report.fields_removed,
@@ -9187,11 +9620,21 @@ return Ok(response);
                                         .acquire_provider_slot_or_reject(
                                             &provider_cfg,
                                             &provider_model.model,
+                                            active.as_ref(),
                                         )
                                         .await?;
-                                    skip_next_backoff = true;
-                                    last_error = Some(err);
-                                    continue;
+// Transport-class retry (429 Retry-After wait): it stays
+// inside the transport bound and normal admission — a
+// waited 429 retry past `max_retries` fails over (F-08/F-32
+// keeps only mechanism one-shots alive past the bound).
+// The 429 try row was already recorded above; do NOT
+// record it again here (one ledger row per real try).
+if attempt >= max_retries {
+return Err(err);
+}
+ skip_next_backoff = true;
+ last_error = Some(err);
+ continue;
                                 }
                                 // Deadline fired (or loomed) during the wait: run
                                 // today's cooldown + failover path below — no
@@ -9287,43 +9730,62 @@ return Ok(response);
                         return Err(err);
                     }
 
-                    warn!(
-                        provider = provider_name,
-                        status = status_code,
-                        attempt,
-                        "Retryable error"
-                    );
-                    record_try(&err, None, None, request_start);
-                    last_error = Some(err);
-                }
-                Err(e) => {
-                    let err = GatewayError::Provider {
-                        provider: provider_name.to_string(),
-                        message: format!("Request failed: {}", e),
-                        status_code: None,
-                    };
-                    // Log full error chain for network diagnostics
-                    let mut cause_chain = String::new();
-                    let mut source: Option<&dyn StdError> = std::error::Error::source(&e);
-                    while let Some(cause) = source {
-                        cause_chain.push_str(&format!(" -> {}", cause));
-                        source = std::error::Error::source(cause);
-                    }
-                    warn!(
-                        provider = provider_name,
-                        attempt,
-                        error = %e,
-                        causes = %cause_chain,
-                        is_timeout = e.is_timeout(),
-                        is_connect = e.is_connect(),
-                        "Network error"
-                    );
-                    // Network errors stay in the retry budget (classify ->
-                    // RetrySameProvider; Provider{status_code: None} is transport
-                    // failure, not an HTTP status).
-                    record_try(&err, Some("network_error"), Some(502), request_start);
-                    last_error = Some(err);
-                }
+ warn!(
+ provider = provider_name,
+ status = status_code,
+ attempt,
+ "Retryable error"
+ );
+ record_try(&err, None, None, request_start);
+ // Past the transport bound only mechanism one-shots may loop
+ // (F-08/F-32); a transport-class retryable error fails over.
+ if attempt >= max_retries {
+ return Err(err);
+ }
+ last_error = Some(err);
+ }
+Err(e) => {
+// F-06/F-23: a guarded-redirect refusal is the dedicated
+// RedirectRefused variant (class `redirect_refused`,
+// FailOver without same-provider retry), not a Network error.
+let err = match classify_send_error(e) {
+GatewayError::RedirectRefused => GatewayError::RedirectRefused,
+other => GatewayError::Provider {
+provider: provider_name.to_string(),
+message: format!("Request failed: {}", other),
+status_code: None,
+},
+};
+// Log full error chain for network diagnostics
+let mut cause_chain = String::new();
+let mut source: Option<&dyn StdError> = std::error::Error::source(&err);
+while let Some(cause) = source {
+cause_chain.push_str(&format!(" -> {}", cause));
+source = std::error::Error::source(cause);
+}
+warn!(
+provider = provider_name,
+attempt,
+error = %err,
+causes = %cause_chain,
+"Network error"
+);
+if matches!(err, GatewayError::RedirectRefused) {
+// Refused redirects never retry the same provider.
+record_try(&err, None, None, request_start);
+return Err(err);
+}
+// Network errors stay in the retry budget (classify ->
+// RetrySameProvider; Provider{status_code: None} is transport
+// failure, not an HTTP status).
+record_try(&err, Some("network_error"), Some(502), request_start);
+// Past the transport bound only mechanism one-shots may loop
+// (F-08/F-32); a network retry fails over.
+if attempt >= max_retries {
+return Err(err);
+}
+last_error = Some(err);
+}
             }
         }
 
@@ -9370,29 +9832,31 @@ return Ok(response);
     /// then fall back to the buffered path with that entry excluded, so the
     /// fallback never re-sends to the provider that just failed (mirrors the
     /// 429 path). When no other entry is available, `failure` is returned.
-    async fn passthrough_fallback_excluding(
-        &self,
-        request: &OpenAIRequest,
-        exclude: &[String],
-        active: Option<ActiveRequestHandle>,
-        provider_model: &ProviderModel,
-        failure: GatewayError,
-        compression_restore: ToolCompressionRestore,
-    ) -> Result<StreamingResponse, GatewayError> {
-        let reason = match &failure {
-            GatewayError::Provider {
-                status_code,
-                message,
-                ..
-            } => Self::friendly_failure_reason(*status_code, message),
-            other => other.to_string(),
-        };
-        self.record_streaming_failure(
-            &provider_model.provider,
-            &provider_model.model,
-            Some(reason),
-        )
-        .await;
+async fn passthrough_fallback_excluding(
+ &self,
+ request: &OpenAIRequest,
+ exclude: &[String],
+ active: Option<ActiveRequestHandle>,
+ provider_model: &ProviderModel,
+ failure: GatewayError,
+ dispatched_at: Option<Instant>,
+ compression_restore: ToolCompressionRestore,
+) -> Result<StreamingResponse, GatewayError> {
+ let reason = match &failure {
+ GatewayError::Provider {
+ status_code,
+ message,
+ ..
+ } => Self::friendly_failure_reason(*status_code, message),
+ other => other.to_string(),
+ };
+ self.record_streaming_failure(
+ &provider_model.provider,
+ &provider_model.model,
+ Some(reason),
+ dispatched_at,
+ )
+ .await;
         if let Some(handle) = &active {
             handle.set_last_error(&failure.to_string());
         }
@@ -9486,6 +9950,59 @@ return Ok(response);
         }
     }
 
+    /// F-19: record a content-free `deprecation_skip` ledger attempt for
+    /// every group member that provider selection dropped because it is
+    /// marked runtime-gone (`DeprecationState`). Mirrors
+    /// [`Self::record_breaker_skips`]: once per request, `exclude` entries
+    /// were removed by the caller (their failed try is already in the
+    /// ledger), and each row carries only the `deprecation_skip` class.
+    async fn record_deprecation_skips(
+        &self,
+        model_group: &ModelGroup,
+        selected: &[ProviderModel],
+        exclude: &[String],
+        active: Option<&ActiveRequestHandle>,
+    ) {
+        let Some(handle) = active else {
+            return;
+        };
+        let Some(state) = self.deprecation_state.as_ref() else {
+            return;
+        };
+        let now = chrono::Utc::now();
+        let mut skipped = Vec::new();
+        for m in &model_group.models {
+            if selected
+                .iter()
+                .any(|s| s.provider == m.provider && s.model == m.model)
+            {
+                continue;
+            }
+            let key = format!("{}:{}", m.provider, m.model);
+            if exclude.iter().any(|k| k == &key) {
+                continue;
+            }
+            if state.is_gone_at(&m.provider, &m.model, now) {
+                skipped.push(m);
+            }
+        }
+if skipped.is_empty() || !handle.claim_deprecation_skip_recording() {
+return;
+}
+        for m in skipped {
+            handle.record_failed_attempt(
+                ProviderAttempt::new(
+                    m.provider.clone(),
+                    m.model.clone(),
+                    "Model marked runtime-gone".to_string(),
+                    Some(503),
+                )
+                .with_duration(Duration::ZERO)
+                .with_error_class("deprecation_skip"),
+            );
+        }
+    }
+
     /// Add a failover-level attempt (skip or content failover) to both the
     /// client-visible aggregate and the request's attempt ledger.
     fn push_attempt(
@@ -9499,12 +10016,66 @@ return Ok(response);
         attempts.push(attempt);
     }
 
-    /// True when a 400 body points at the `stream` / `stream_options`
-    /// parameters (ignoring the word "upstream", which proxies use freely).
-    fn is_stream_param_rejection(body: &str) -> bool {
-        let lower = body.to_ascii_lowercase();
-        lower.contains("stream_options") || lower.replace("upstream", "").contains("stream")
-    }
+/// True when an error body points at the `stream` / `stream_options`
+/// request parameters (routing-failover-remediation, F-14).
+///
+/// Token-bounded matching: the body must contain `stream_options`, or
+/// the standalone word `stream` (optionally quoted) — never a longer
+/// word that merely embeds it ("mainstream", "downstream", "upstream",
+/// "streaming"). Quoted variants (`"stream"`, `'stream'`) and
+/// dotted/bracketed paths (`body.stream`, `stream[0]`) match because
+/// the token boundaries are non-word characters.
+///
+/// F-16 tightening: a stream-param cue alone is not enough — the body
+/// must also carry a param-rejection cue (`unsupported`, `not support`,
+/// `invalid`, `unknown`, `extra_body`, `unrecognized`, `not allowed`,
+/// `does not support`), so a legitimate non-stream 400/404/422 whose
+/// text merely mentions "stream" never triggers a pointless
+/// `stream: false` resend.
+fn is_stream_param_rejection(body: &str) -> bool {
+let lower = body.to_ascii_lowercase();
+let has_stream_cue = lower.contains("stream_options") || {
+let mut rest = lower.as_str();
+let mut found = false;
+while let Some(pos) = rest.find("stream") {
+let after = &rest[pos + "stream".len()..];
+// Word boundary on both sides: the preceding char must not be a
+// word character (letter/digit/underscore), and the following
+// char must not be a word character either. Quotes, colons,
+// dots, brackets and spaces are all boundaries.
+let before_is_boundary = rest[..pos]
+.chars()
+.next_back()
+.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+let after_is_boundary = after
+.chars()
+.next()
+.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+if before_is_boundary && after_is_boundary {
+found = true;
+break;
+}
+rest = after;
+}
+found
+};
+if !has_stream_cue {
+return false;
+}
+const PARAM_REJECTION_CUES: [&str; 8] = [
+"unsupported",
+"not support",
+"invalid",
+"unknown",
+"extra_body",
+"unrecognized",
+"not allowed",
+"does not support",
+];
+PARAM_REJECTION_CUES
+.iter()
+.any(|cue| lower.contains(cue))
+}
 
     /// Put a provider whose HTTP 200 response (envelope or mid-stream SSE
     /// frame) was rate-limit shaped into cooldown, and return the 429 error
@@ -9537,8 +10108,8 @@ return Ok(response);
         warn!(
             provider = provider_name,
             cooldown_ms = cooldown.as_millis() as u64,
-            error = %err_msg,
-            "Provider returned rate-limit-shaped HTTP 200, failing over"
+        error = %redacted_upstream_excerpt(err_msg, 300),
+        "Provider returned rate-limit-shaped HTTP 200, failing over"
         );
 
         GatewayError::Provider {
@@ -9645,12 +10216,12 @@ return Ok(response);
                     .get("code")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                tracing::warn!(
-                    error_message = error_msg,
-                    error_status = ?error_status,
-                    error_code = error_code,
-                    "Mid-stream error frame received from provider"
-                );
+        tracing::warn!(
+            error_message = %redacted_upstream_excerpt(error_msg, 300),
+            error_status = ?error_status,
+            error_code,
+            "Mid-stream error frame received from provider"
+        );
                 return Err(SseReassemblyError::ErrorFrame {
                     message: format!("Mid-stream error ({}): {}", error_code, error_msg),
                     frame: json_str.to_string(),
@@ -9666,10 +10237,10 @@ return Ok(response);
                             .and_then(|d| d.get("content"))
                             .and_then(|c| c.as_str())
                             .unwrap_or("Provider returned error finish_reason");
-                        tracing::warn!(
-                            detail = delta_text,
-                            "Provider stream ended with finish_reason=error"
-                        );
+        tracing::warn!(
+            detail = %redacted_upstream_excerpt(delta_text, 300),
+            "Provider stream ended with finish_reason=error"
+        );
                         return Err(SseReassemblyError::ErrorFinish(format!(
                             "Stream error: {}",
                             delta_text
@@ -10517,7 +11088,7 @@ return Ok(response);
                                     .and_then(|c| c.finish_reason.as_deref()),
                                 "Provider returned reasoning with no answer and no tool call; failing over"
                             );
-                            cb.record_failure().await;
+                            cb.record_failure(Some(start)).await;
                             self.metrics.record_provider_failure_with_reason(
                                 &provider_model.provider,
                                 Some(
@@ -10595,7 +11166,7 @@ return Ok(response);
                             model = %provider_model.model,
                             "Provider returned empty response (no assistant content), failing over"
                         );
-                        cb.record_failure().await;
+                        cb.record_failure(Some(start)).await;
                         self.metrics.record_provider_failure_with_reason(
                             &provider_model.provider,
                             Some(
@@ -10643,7 +11214,7 @@ return Ok(response);
                             model = %provider_model.model,
                             "Provider answered with a bare numbered list (e.g. \"(1) 0 (2) 0\"); failing over"
                         );
-                        cb.record_failure().await;
+                        cb.record_failure(Some(start)).await;
                         self.metrics.record_provider_failure_with_reason(
                             &provider_model.provider,
                             Some(
@@ -10707,7 +11278,7 @@ return Ok(response);
                     "Search-round interception failed; treating as a failed attempt and failing over with the augmented request"
                 );
                 if !Self::is_rate_limit_class_error(&search_err) {
-                    cb.record_failure().await;
+                    cb.record_failure(Some(start)).await;
                 }
                 if let Some(handle) = &active {
                     handle.set_last_error(&search_err.to_string());
@@ -10765,7 +11336,7 @@ return Ok(response);
                             max_tokens,
                             "Provider returned a truncated response (finish_reason=length), failing over"
                         );
-                        cb.record_failure().await;
+                        cb.record_failure(Some(start)).await;
                         self.metrics.record_provider_failure_with_reason(
                             &provider_model.provider,
                             Some(format!(
@@ -10836,9 +11407,9 @@ return Ok(response);
                     self.metrics
                         .record_provider_success(&provider_model.provider, duration_ms);
 
-                    cb.record_success().await;
+ cb.record_success(Some(start)).await;
 
-                    // Provider recovered — clear any upstream-driven cooldown
+ // Provider recovered — clear any upstream-driven cooldown
                     // so we don't keep skipping it after it has come back.
                     let rate_limiter = self.get_rate_limiter(&provider_model.provider).await;
                     rate_limiter.clear_cooldown().await;
@@ -11118,7 +11689,7 @@ return Ok(response);
                     // circuit-breaker health also being eroded: three 429s must
                     // not open the breaker on top of the cooldown.
                     if !Self::is_rate_limit_class_error(&e) {
-                        cb.record_failure().await;
+                        cb.record_failure(Some(start)).await;
                     }
 
                     // Surface the failure reason on the in-flight registry so a
@@ -13615,6 +14186,8 @@ pub async fn route_request_pinned(
         let providers = self.select_provider_order(&group).await;
         self.record_breaker_skips(&group, &providers, &[], active.as_ref())
             .await;
+        self.record_deprecation_skips(&group, &providers, &[], active.as_ref())
+            .await;
         if providers.is_empty() {
             return Err(GatewayError::InvalidRequest(
                 "No available providers for model".to_string(),
@@ -13652,58 +14225,70 @@ pub async fn route_request_pinned(
     /// window is near zero. Smart-routing cascade escalation re-derives its
     /// own candidates and is not filtered.
 pub(crate) async fn route_request_with_exclusions(
- &self,
- request: &OpenAIRequest,
- active: Option<ActiveRequestHandle>,
- exclude: &[String],
- compression_restore: ToolCompressionRestore,
+&self,
+request: &OpenAIRequest,
+active: Option<ActiveRequestHandle>,
+exclude: &[String],
+compression_restore: ToolCompressionRestore,
 ) -> Result<OpenAIResponse, GatewayError> {
- let outcome = self
- .route_request_with_exclusions_inner(request, active.clone(), exclude, compression_restore)
- .await;
- // Billable ledger lifecycle (task 4): this is the buffered request's
- // terminal outcome (including the smart-routing escalation cascade
- // inside the inner call). Sends that did billable work but were not
- // delivered (failed candidates, superseded partials) still emit their
- // event — known usage when the router observed it, `Unknown` otherwise —
- // then the per-request ledger is dropped.
- self.finalize_billable_request(
- active.as_ref(),
- &self.find_model_group(&request.model).await.map(|g| g.name).unwrap_or_default(),
- UsageOutcome::Completed,
- );
- outcome
+let (outcome, resolved_group) = self
+.route_request_with_exclusions_inner(request, active.clone(), exclude, compression_restore)
+.await;
+// Billable ledger lifecycle (task 4): this is the buffered request's
+// terminal outcome (including the smart-routing escalation cascade
+// inside the inner call). Sends that did billable work but were not
+// delivered (failed candidates, superseded partials) still emit their
+// event — known usage when the router observed it, `Unknown` otherwise —
+// then the per-request ledger is dropped. The group name comes from
+// the inner call's own resolution (routing-failover-remediation F-15):
+// no second lookup, and an unresolvable model yields the same empty
+// name the previous re-resolve did.
+self.finalize_billable_request(
+active.as_ref(),
+resolved_group.as_deref().unwrap_or_default(),
+UsageOutcome::Completed,
+);
+outcome
 }
 
 /// Body of [`Self::route_request_with_exclusions`] without the billable
-/// ledger finalization wrapper.
+/// ledger finalization wrapper. Returns the outcome plus the model
+/// group name it resolved (empty/`None` when resolution failed before
+/// a group was found).
 async fn route_request_with_exclusions_inner(
- &self,
- request: &OpenAIRequest,
- active: Option<ActiveRequestHandle>,
- exclude: &[String],
- compression_restore: ToolCompressionRestore,
-) -> Result<OpenAIResponse, GatewayError> {
- let prepared_request = request.clone();
+&self,
+request: &OpenAIRequest,
+active: Option<ActiveRequestHandle>,
+exclude: &[String],
+compression_restore: ToolCompressionRestore,
+) -> (Result<OpenAIResponse, GatewayError>, Option<String>) {
+let prepared_request = request.clone();
 
-        // Find model group
-        let model_group = self.find_model_group(&prepared_request.model).await?;
-        debug!(group = %model_group.name, "Found model group");
-        if let Some(handle) = &active {
-            handle.set_group(&model_group.name);
-        }
+// Find model group
+let model_group = match self.find_model_group(&prepared_request.model).await {
+Ok(group) => group,
+Err(error) => return (Err(error), None),
+};
+debug!(group = %model_group.name, "Found model group");
+if let Some(handle) = &active {
+handle.set_group(&model_group.name);
+}
 
-        // Provider order: Smart Routing tier candidates (sticky-promoted),
-        // then context-safe overflow; plain health-gated order otherwise.
-        let RoutedProviders {
-            model_group,
-            providers,
-            decision: mut routing_decision,
-            bypassed: routing_bypassed,
-            diagnostics: routing_diagnostics,
-        } = self
-            .resolve_routed_providers(&prepared_request, model_group, active.as_ref())
-            .await?;
+// Provider order: Smart Routing tier candidates (sticky-promoted),
+// then context-safe overflow; plain health-gated order otherwise.
+let RoutedProviders {
+model_group,
+providers,
+decision: mut routing_decision,
+bypassed: routing_bypassed,
+diagnostics: routing_diagnostics,
+} = match self
+.resolve_routed_providers(&prepared_request, model_group, active.as_ref())
+.await
+{
+Ok(routed) => routed,
+Err(error) => return (Err(error), None),
+};
         // Drop explicitly excluded provider:model entries (streaming 429
         // fallback — see `route_request_streaming_excluding`).
         let providers = if exclude.is_empty() {
@@ -13720,25 +14305,34 @@ async fn route_request_with_exclusions_inner(
         debug!(count = providers.len(), "Selected providers");
         self.record_breaker_skips(&model_group, &providers, exclude, active.as_ref())
             .await;
+        self.record_deprecation_skips(&model_group, &providers, exclude, active.as_ref())
+            .await;
 
-        if providers.is_empty() {
-            return Err(GatewayError::InvalidRequest(
-                "No available providers for model".to_string(),
-            ));
-        }
+if providers.is_empty() {
+return (
+Err(GatewayError::InvalidRequest(
+"No available providers for model".to_string(),
+)),
+Some(model_group.name.clone()),
+);
+}
 
-        // Route with failover and bounded response-quality cascade.
-        let original_request = prepared_request.clone();
-        let mut response = self
-            .route_with_failover_for_group(
-                &prepared_request,
-                &model_group,
-                providers,
-                active.clone(),
-                ActivePhase::Primary,
-                compression_restore.clone(),
-            )
-            .await?;
+// Route with failover and bounded response-quality cascade.
+let original_request = prepared_request.clone();
+let mut response = match self
+.route_with_failover_for_group(
+&prepared_request,
+&model_group,
+providers,
+active.clone(),
+ActivePhase::Primary,
+compression_restore.clone(),
+)
+.await
+{
+Ok(response) => response,
+Err(error) => return (Err(error), Some(model_group.name.clone())),
+};
         if let (Some(smart_router), Some(decision)) =
             (self.smart_router_snapshot(), routing_decision.as_mut())
         {
@@ -13766,7 +14360,16 @@ async fn route_request_with_exclusions_inner(
                 ) else {
                     break;
                 };
-                let context_safe_group = self.find_model_group(&original_request.model).await?;
+                // Reuse the group this call already resolved; re-resolve by model
+// name only when no group was resolved this call (unresolvable
+// before a group was found).
+let context_safe_group = match &model_group.name {
+name if !name.is_empty() => model_group.clone(),
+_ => match self.find_model_group(&original_request.model).await {
+Ok(group) => group,
+Err(error) => return (Err(error), Some(model_group.name.clone())),
+},
+};
                 let next = smart_router.filter_by_tier(
                     &context_safe_group,
                     next_tier,
@@ -13780,16 +14383,20 @@ async fn route_request_with_exclusions_inner(
                 if escalated_providers.is_empty() {
                     break;
                 }
-        response = self
-            .route_with_failover_for_group(
-                &original_request,
-                &next.model_group,
-                escalated_providers,
-                active.clone(),
-                ActivePhase::Cascade,
-                compression_restore.clone(),
-            )
-            .await?;
+response = match self
+.route_with_failover_for_group(
+&original_request,
+&next.model_group,
+escalated_providers,
+active.clone(),
+ActivePhase::Cascade,
+compression_restore.clone(),
+)
+.await
+{
+Ok(response) => response,
+Err(error) => return (Err(error), Some(model_group.name.clone())),
+};
                 self.metrics.record_smart_routing_cascade_transition(
                     smart_routing_tier_name(decision.tier),
                     smart_routing_tier_name(next_tier),
@@ -13799,18 +14406,18 @@ async fn route_request_with_exclusions_inner(
                 decision.escalation_count = decision.escalation_count.saturating_add(1);
             }
         }
-        if let Some(decision) = routing_decision.filter(|_| !routing_bypassed) {
-            self.record_smart_routing_decision_metric(&model_group.name, &decision);
-            SmartRoutingDecisionLog::new(&decision, &routing_diagnostics)
-                .emit(&model_group.name, active.as_ref());
-            response.extra.insert(
-                "gateway_smart_routing".to_string(),
-                serde_json::to_value(decision).unwrap_or(serde_json::Value::Null),
-            );
-        }
+if let Some(decision) = routing_decision.filter(|_| !routing_bypassed) {
+self.record_smart_routing_decision_metric(&model_group.name, &decision);
+SmartRoutingDecisionLog::new(&decision, &routing_diagnostics)
+.emit(&model_group.name, active.as_ref());
+response.extra.insert(
+"gateway_smart_routing".to_string(),
+serde_json::to_value(decision).unwrap_or(serde_json::Value::Null),
+);
+}
 
-        Ok(response)
-    }
+(Ok(response), Some(model_group.name.clone()))
+}
 
     /// Build the native tool-calling system hint inserted into outgoing
     /// requests that carry `tools` for learned XML combos. Shared by the
@@ -14385,6 +14992,10 @@ if is_codex
             )
         };
         let mut last_error: Option<GatewayError> = None;
+// Dispatch instant of the most recent upstream send, threaded into
+// the breaker recorders so a stale in-flight result cannot bypass
+// the opened-at guard with `None` (review finding 9).
+let mut last_dispatched_at: Option<Instant> = None;
         // One-shot backoff skip for the Retry-After waited retry: the wait
         // itself IS the delay, so the loop's own backoff must not stack on top.
         let mut skip_next_backoff = false;
@@ -14518,22 +15129,31 @@ if is_codex
             } else if !api_key.is_empty() {
                 req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
             }
-            for (k, v) in &custom_headers {
-                if k.eq_ignore_ascii_case(reqwest::header::ACCEPT_ENCODING.as_str()) {
-                    continue;
-                }
-                req_builder = req_builder.header(k.as_str(), v.as_str());
-            }
-            // RequestBuilder::header appends rather than replaces existing values, so
-            // filter any provider-level Accept-Encoding above and add identity exactly
-            // once. Compressed SSE is vulnerable to truncated decoder frames.
-            req_builder = req_builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
+for (k, v) in &custom_headers {
+    if k.eq_ignore_ascii_case(reqwest::header::ACCEPT_ENCODING.as_str()) {
+        continue;
+    }
+    // F-18: the resolved provider key is the only Authorization header
+    // sent upstream (RequestBuilder::header appends), and Content-Type is
+    // fixed by the gateway for the JSON body.
+    if k.eq_ignore_ascii_case(reqwest::header::AUTHORIZATION.as_str())
+        || k.eq_ignore_ascii_case(reqwest::header::CONTENT_TYPE.as_str())
+    {
+        continue;
+    }
+    req_builder = req_builder.header(k.as_str(), v.as_str());
+}
+// RequestBuilder::header appends rather than replaces existing values, so
+// filter any provider-level Accept-Encoding above and add identity exactly
+// once. Compressed SSE is vulnerable to truncated decoder frames.
+req_builder = req_builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
 
-            // Apply the TTFB timeout to the initial response headers only. The
-            // inter-chunk timeout is applied to the body by the relay loop (5.3).
-            // The permit acquired during candidate selection moves with the live
-            // response so it remains held until the downstream relay finishes.
+ // Apply the TTFB timeout to the initial response headers only. The
+ // inter-chunk timeout is applied to the body by the relay loop (5.3).
+ // The permit acquired during candidate selection moves with the live
+ // response so it remains held until the downstream relay finishes.
  let request_start = std::time::Instant::now();
+ last_dispatched_at = Some(request_start);
  // Billable-attempt identity (task 4): every send of this loop is a real
  // upstream request, so each gets its own ordinal at send start. The
  // relay's completion hook (`record_streaming_success_billed`) emits
@@ -14547,25 +15167,53 @@ if is_codex
  tokio::time::timeout(ttfb_timeout, req_builder.json(&outgoing).send()).await;
  let resp = match send_result {
                 Ok(Ok(resp)) => resp,
-                Ok(Err(e)) => {
-                    warn!(provider = %provider_model.provider, error = %e, "Streaming pass-through send failed");
-                    let err = GatewayError::Provider {
-                        provider: provider_model.provider.clone(),
-                        message: format!("Request failed: {}", e),
-                        status_code: None,
-                    };
-                    Self::record_try_failure(
-                        active.as_ref(),
-                        &provider_model.provider,
-                        &provider_model.model,
-                        &err,
-                        Some("network_error"),
-                        Some(502),
-                        request_start,
-                    );
-                    last_error = Some(err);
-                    continue;
-                }
+Ok(Err(e)) => {
+warn!(provider = %provider_model.provider, error = %e, "Streaming pass-through send failed");
+// F-06/F-23: guarded-redirect refusals keep their dedicated
+// variant and never retry the same provider.
+let err = match classify_send_error(e) {
+GatewayError::RedirectRefused => GatewayError::RedirectRefused,
+other => GatewayError::Provider {
+provider: provider_model.provider.clone(),
+message: format!("Request failed: {}", other),
+status_code: None,
+},
+};
+if matches!(err, GatewayError::RedirectRefused) {
+drop(concurrency_permit.take());
+Self::record_try_failure(
+active.as_ref(),
+&provider_model.provider,
+&provider_model.model,
+&err,
+None,
+None,
+request_start,
+);
+return self
+.passthrough_fallback_excluding(
+request,
+exclude,
+active,
+&provider_model,
+err,
+last_dispatched_at,
+compression_restore.clone(),
+)
+.await;
+}
+Self::record_try_failure(
+active.as_ref(),
+&provider_model.provider,
+&provider_model.model,
+&err,
+Some("network_error"),
+Some(502),
+request_start,
+);
+last_error = Some(err);
+continue;
+}
                 Err(_) => {
                     warn!(provider = %provider_model.provider, ttfb_timeout_secs, "TTFB timeout (streaming) — falling back to buffered path without this provider");
                     drop(concurrency_permit.take());
@@ -14586,6 +15234,7 @@ if is_codex
                 active,
                 &provider_model,
                 err,
+                last_dispatched_at,
                 compression_restore.clone(),
             )
             .await;
@@ -14661,6 +15310,7 @@ if is_codex
                     active,
                     &provider_model,
                     err,
+                    last_dispatched_at,
                     compression_restore.clone(),
                 )
                 .await;
@@ -14683,6 +15333,7 @@ if is_codex
                     active,
                     &provider_model,
                     err,
+                    last_dispatched_at,
                     compression_restore.clone(),
                 )
                 .await;
@@ -14921,6 +15572,7 @@ if is_codex
                     active,
                     &provider_model,
                     err,
+                    last_dispatched_at,
                     compression_restore.clone(),
                 )
                 .await;
@@ -14953,7 +15605,7 @@ if is_codex
                 );
                 drop(concurrency_permit.take());
                 return self
-                    .passthrough_fallback_excluding(request, exclude, active, &provider_model, err, compression_restore.clone())
+                    .passthrough_fallback_excluding(request, exclude, active, &provider_model, err, last_dispatched_at, compression_restore.clone())
                     .await;
             }
         };
@@ -14973,71 +15625,133 @@ SmartRoutingDecisionLog::new(decision, &routing_diagnostics)
 // Success-side re-arm (Req 4.4): a 2xx pass-through head
 // proves the attempted provider:model serves.
 self.note_runtime_present(&provider_model.provider, &provider_model.model);
-Ok(StreamingResponse::PassThrough {
-    byte_stream: response,
-    provider: provider_model.provider.clone(),
-    model: provider_model.model.clone(),
-    compression,
-    concurrency_permit: concurrency_permit.expect(
-        "a successful pass-through holds its provider permit (re-acquired after any Retry-After wait)",
-    ),
-    smart_routing,
-})
-    }
+ Ok(StreamingResponse::PassThrough {
+ byte_stream: response,
+ provider: provider_model.provider.clone(),
+ model: provider_model.model.clone(),
+ compression,
+ concurrency_permit: concurrency_permit.expect(
+ "a successful pass-through holds its provider permit (re-acquired after any Retry-After wait)",
+ ),
+ smart_routing,
+ dispatched_at: last_dispatched_at.unwrap_or_else(Instant::now),
+ })
+}
 
-    pub async fn route_provider_pass_through(
-        &self,
-        endpoint: ProviderPassThroughEndpoint,
-        requested_model: &str,
-        content_type: &str,
-        body: Vec<u8>,
-    ) -> Result<ProviderPassThroughResponse, GatewayError> {
-        let targets = self.pass_through_targets(endpoint, requested_model).await?;
-        let mut attempts = Vec::new();
-        let mut last_http_response = None;
+/// F-11: build the ledger row for one failed pass-through try. Non-2xx
+/// responses keep the raw upstream status; transport/body-read failures
+/// keep their own status (or the class default) and carry a content-free
+/// class so classified failures (`body_too_large`, timeouts, ...) stay
+/// distinct instead of collapsing into `other`.
+fn pass_through_failed_attempt(
+    provider: &str,
+    model: &str,
+    failure: &GatewayError,
+    started: std::time::Instant,
+) -> ProviderAttempt {
+    let (message, status_code) = match failure {
+        GatewayError::Provider {
+            message,
+            status_code,
+            ..
+        } => (message.clone(), *status_code),
+        other => (other.to_string(), None),
+    };
+    // A `Provider` error without an HTTP status is a transport send
+    // failure (no response was received) — classified explicitly, like
+    // the streaming pass-through sibling in `route_request_streaming`.
+    let class = match failure {
+        GatewayError::Provider {
+            status_code: None, ..
+        } => "network_error".to_string(),
+        other => error_class_for(other),
+    };
+    ProviderAttempt::new(
+        provider.to_string(),
+        model.to_string(),
+        message,
+        Some(status_code.unwrap_or_else(|| attempt_status_for(failure))),
+    )
+    .with_duration(started.elapsed())
+    .with_error_class(&class)
+}
 
-        for target in targets {
-            match self
-                .send_provider_pass_through(endpoint, &target, content_type, body.clone())
-                .await
-            {
-                Ok(response) if (200..300).contains(&response.status) => return Ok(response),
-                Ok(response) => {
-                    attempts.push(ProviderAttempt::new(
-                        target.provider.name.clone(),
-                        target.model.model.clone(),
-                        Self::pass_through_error_message(&response.body, response.status),
-                        Some(response.status),
-                    ));
-                    last_http_response = Some(response);
+pub async fn route_provider_pass_through(
+    &self,
+    endpoint: ProviderPassThroughEndpoint,
+    requested_model: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    active: Option<&ActiveRequestHandle>,
+) -> Result<ProviderPassThroughResponse, GatewayError> {
+    let targets = self.pass_through_targets(endpoint, requested_model).await?;
+    let mut attempts = Vec::new();
+
+    for target in targets {
+        let started = std::time::Instant::now();
+        if let Some(handle) = active {
+            handle.set_target(
+                &target.provider.name,
+                &target.model.model,
+                if attempts.is_empty() {
+                    ActivePhase::Primary
+                } else {
+                    ActivePhase::Failover
+                },
+            );
+        }
+        match self
+            .send_provider_pass_through(endpoint, &target, content_type, body.clone(), active)
+            .await
+        {
+            Ok(response) if (200..300).contains(&response.status) => return Ok(response),
+            Ok(response) => {
+                // F-13: a non-2xx upstream answer is a failed try, never a
+                // success. It becomes a ledger row and, once every target is
+                // exhausted, part of the AllProvidersFailed aggregate.
+                let failure = GatewayError::Provider {
+                    provider: target.provider.name.clone(),
+                    message: Self::pass_through_error_message(&response.body, response.status),
+                    status_code: Some(response.status),
+                };
+                if let Some(handle) = active {
+                    handle.set_last_error(&failure.to_string());
                 }
-                Err(error) => {
-                    let (message, status_code) = match error {
-                        GatewayError::Provider {
-                            message,
-                            status_code,
-                            ..
-                        } => (message, status_code),
-                        other => (other.to_string(), None),
-                    };
-                    attempts.push(ProviderAttempt::new(
-                        target.provider.name.clone(),
-                        target.model.model.clone(),
-                        message,
-                        status_code,
+                attempts.push(Self::pass_through_failed_attempt(
+                    &target.provider.name,
+                    &target.model.model,
+                    &failure,
+                    started,
+                ));
+                if let Some(handle) = active {
+                    handle.record_failed_attempt(attempts.last().cloned().expect(
+                        "a failed pass-through try always pushes its attempt before recording",
+                    ));
+                }
+            }
+            Err(error) => {
+                if let Some(handle) = active {
+                    handle.set_last_error(&error.to_string());
+                }
+                attempts.push(Self::pass_through_failed_attempt(
+                    &target.provider.name,
+                    &target.model.model,
+                    &error,
+                    started,
+                ));
+                if let Some(handle) = active {
+                    handle.record_failed_attempt(attempts.last().cloned().expect(
+                        "a failed pass-through try always pushes its attempt before recording",
                     ));
                 }
             }
         }
-
-        if let Some(response) = last_http_response {
-            return Ok(response);
-        }
-
-        Err(GatewayError::AllProvidersFailed(AggregatedError::new(
-            attempts,
-        )))
     }
+
+    Err(GatewayError::AllProvidersFailed(AggregatedError::new(
+        attempts,
+    )))
+}
 
     // -------------------------------------------------------------------
     // Decision routing (decisions-api spec)
@@ -15076,9 +15790,11 @@ Ok(StreamingResponse::PassThrough {
             let started = std::time::Instant::now();
 
             // Admission 1: provider concurrency slot. A saturated slot
-            // fails over to the next same-family candidate (503 row).
+            // fails over to the next same-family candidate (503 row,
+            // recorded below by this loop — no handle passed, so the
+            // reject site does not double-record).
             let _concurrency_permit = match self
-                .acquire_provider_slot_or_reject(&candidate.provider, &requested_model)
+                .acquire_provider_slot_or_reject(&candidate.provider, &requested_model, None)
                 .await
             {
                 Ok(permit) => permit,
@@ -15550,7 +16266,8 @@ Ok(StreamingResponse::PassThrough {
         let provider_name = provider.name.clone();
         // Fine-tuning dispatch is not model-specific, so the slot wait resolves
         // from the provider's non-thinking default.
-        let _concurrency_permit = self.acquire_provider_slot_or_reject(&provider, "").await?;
+        let _concurrency_permit =
+            self.acquire_provider_slot_or_reject(&provider, "", None).await?;
         let rate_limiter = self.get_rate_limiter(&provider_name).await;
         if !rate_limiter.consume().await {
             return Err(GatewayError::Provider {
@@ -15582,33 +16299,41 @@ Ok(StreamingResponse::PassThrough {
         }
 
         let timeout_seconds = provider.effective_total_timeout("");
+        let started = std::time::Instant::now();
         let upstream = tokio::time::timeout(Duration::from_secs(timeout_seconds), request.send())
             .await
-            .map_err(|_| GatewayError::Provider {
-                provider: provider_name.clone(),
-                message: format!("Request timed out after {timeout_seconds}s"),
-                status_code: Some(504),
-            })?
-            .map_err(|error| GatewayError::Provider {
-                provider: provider_name.clone(),
-                message: error.to_string(),
-                status_code: None,
-            })?;
+.map_err(|_| GatewayError::Provider {
+provider: provider_name.clone(),
+message: format!("Request timed out after {timeout_seconds}s"),
+status_code: Some(504),
+})?
+.map_err(|error| match classify_send_error(error) {
+GatewayError::RedirectRefused => GatewayError::RedirectRefused,
+other => GatewayError::Provider {
+provider: provider_name.clone(),
+message: other.to_string(),
+status_code: None,
+},
+})?;
         let status_code = upstream.status().as_u16();
         let headers = upstream.headers().clone();
-        let bytes = upstream
-            .bytes()
-            .await
-            .map_err(|error| GatewayError::Provider {
-                provider: provider_name,
-                message: format!("Failed to read provider response: {error}"),
-                status_code: Some(status_code),
-            })?;
+        // F-10: the body read shares the send's total_timeout budget
+        // (`started` anchors the deadline) and is byte-capped, so a
+        // trickling or oversized upstream cannot hold the slot forever
+        // or grow memory without bound.
+        let bytes = Self::read_pass_through_body_capped(
+            upstream,
+            &provider_name,
+            status_code,
+            tokio::time::Instant::from_std(started) + Duration::from_secs(timeout_seconds),
+            timeout_seconds,
+        )
+        .await?;
 
         Ok(ProviderPassThroughResponse {
             status: status_code,
             headers,
-            body: bytes.to_vec(),
+            body: bytes,
         })
     }
 
@@ -15685,18 +16410,59 @@ Ok(StreamingResponse::PassThrough {
         }
     }
 
-    async fn send_provider_pass_through(
-        &self,
-        endpoint: ProviderPassThroughEndpoint,
-        target: &ProviderPassThroughTarget,
-        content_type: &str,
-        body: Vec<u8>,
-    ) -> Result<ProviderPassThroughResponse, GatewayError> {
-        let provider_name = &target.provider.name;
-        let model_name = &target.model.model;
-        let _concurrency_permit = self
-            .acquire_provider_slot_or_reject(&target.provider, model_name)
-            .await?;
+    /// F-10: read a pass-through / fine-tuning upstream body incrementally,
+    /// bounded by the remaining `total_timeout` (`deadline`) and the shared
+    /// `guardrail::stream::MAX_STREAM_BUFFER_BYTES` cap. A stalled upstream
+    /// fails with the same 504 as the send-side timeout; an oversized one
+    /// fails with the `body_too_large` class. Raw bytes are preserved:
+    /// multipart/audio bodies must never round-trip through UTF-8.
+    async fn read_pass_through_body_capped(
+        response: reqwest::Response,
+        provider_name: &str,
+        status_code: u16,
+        deadline: tokio::time::Instant,
+        total_secs: u64,
+    ) -> Result<Vec<u8>, GatewayError> {
+        use futures::StreamExt;
+        let mut stream = response.bytes_stream();
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            let next = tokio::time::timeout_at(deadline, stream.next())
+                .await
+                .map_err(|_| GatewayError::Provider {
+                    provider: provider_name.to_string(),
+                    message: format!("Request timed out after {total_secs}s"),
+                    status_code: Some(504),
+                })?;
+            let Some(chunk) = next else { break };
+            let chunk = chunk.map_err(|error| GatewayError::Provider {
+                provider: provider_name.to_string(),
+                message: format!("Failed to read provider response: {error}"),
+                status_code: Some(status_code),
+            })?;
+            if body.len().saturating_add(chunk.len())
+                > crate::guardrail::stream::MAX_STREAM_BUFFER_BYTES
+            {
+                return Err(body_too_large_error(provider_name, status_code));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+async fn send_provider_pass_through(
+&self,
+endpoint: ProviderPassThroughEndpoint,
+target: &ProviderPassThroughTarget,
+content_type: &str,
+body: Vec<u8>,
+active: Option<&ActiveRequestHandle>,
+) -> Result<ProviderPassThroughResponse, GatewayError> {
+let provider_name = &target.provider.name;
+let model_name = &target.model.model;
+let _concurrency_permit = self
+.acquire_provider_slot_or_reject(&target.provider, model_name, active)
+.await?;
         let rate_limiter = self.get_rate_limiter(provider_name).await;
         if !rate_limiter.consume().await {
             return Err(GatewayError::Provider {
@@ -15763,32 +16529,39 @@ Ok(StreamingResponse::PassThrough {
         let timeout_seconds = target.provider.effective_total_timeout(model_name);
         let upstream = tokio::time::timeout(Duration::from_secs(timeout_seconds), request.send())
             .await
-            .map_err(|_| GatewayError::Provider {
-                provider: provider_name.clone(),
-                message: format!("Request timed out after {}s", timeout_seconds),
-                status_code: Some(504),
-            })?
-            .map_err(|error| GatewayError::Provider {
-                provider: provider_name.clone(),
-                message: error.to_string(),
-                status_code: None,
-            })?;
+.map_err(|_| GatewayError::Provider {
+provider: provider_name.clone(),
+message: format!("Request timed out after {}s", timeout_seconds),
+status_code: Some(504),
+})?
+.map_err(|error| match classify_send_error(error) {
+GatewayError::RedirectRefused => GatewayError::RedirectRefused,
+other => GatewayError::Provider {
+provider: provider_name.clone(),
+message: other.to_string(),
+status_code: None,
+},
+})?;
         let status_code = upstream.status().as_u16();
         let headers = upstream.headers().clone();
-        let bytes = upstream
-            .bytes()
-            .await
-            .map_err(|error| GatewayError::Provider {
-                provider: provider_name.clone(),
-                message: format!("Failed to read provider response: {}", error),
-                status_code: Some(status_code),
-            })?;
+        // F-10: the body read shares the send's total_timeout budget
+        // (`started` anchors the deadline) and is byte-capped, so a
+        // trickling or oversized upstream cannot hold the slot forever
+        // or grow memory without bound.
+        let bytes = Self::read_pass_through_body_capped(
+            upstream,
+            provider_name,
+            status_code,
+            tokio::time::Instant::from_std(started) + Duration::from_secs(timeout_seconds),
+            timeout_seconds,
+        )
+        .await?;
 
         let circuit_breaker = self
             .get_circuit_breaker(&format!("{}:{}", provider_name, model_name))
             .await;
-        if (200..300).contains(&status_code) {
-            circuit_breaker.record_success().await;
+ if (200..300).contains(&status_code) {
+ circuit_breaker.record_success(Some(started)).await;
             rate_limiter.clear_cooldown().await;
             self.metrics
                 .record_provider_success(provider_name, started.elapsed().as_millis() as u64);
@@ -15799,47 +16572,49 @@ Ok(StreamingResponse::PassThrough {
             });
         }
 
-        circuit_breaker.record_failure().await;
-        let body_text = String::from_utf8_lossy(&bytes).to_string();
-        self.metrics.record_provider_failure_with_reason(
-            provider_name,
-            Some(Self::friendly_failure_reason(Some(status_code), &body_text)),
-            None,
-        );
+let body_text = String::from_utf8_lossy(&bytes).to_string();
 
-        // Mirror chat routing's 429 semantics: parse Retry-After /
-        // retry_after_ms and place the provider in a bounded cooldown window
-        // so subsequent requests skip it via select_provider_order.
-        if Self::is_rate_limited(status_code, &body_text) {
-            let cooldown = self
-                .parse_rate_limit_cooldown(provider_name, Some(&headers), &body_text)
-                .await;
-            rate_limiter.apply_cooldown(cooldown).await;
-            self.metrics
-                .record_provider_rate_limit_exhausted(provider_name);
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let deadline = now_secs.saturating_add(cooldown.as_secs());
-            self.metrics.set_provider_cooldown(
-                provider_name,
-                Self::friendly_failure_reason(Some(status_code), &body_text),
-                deadline,
-            );
-            tracing::warn!(
-                provider = provider_name,
-                status = status_code,
-                cooldown_ms = cooldown.as_millis() as u64,
-                "Rate limited on pass-through, cooling down provider"
-            );
-        }
+// Mirror chat routing's 429 semantics: rate-limit-class errors apply
+// the dedicated upstream cooldown (RateLimiter + metrics) without
+// eroding the circuit breaker; non-rate-limit failures record a
+// breaker failure exactly as before.
+if Self::is_rate_limited(status_code, &body_text) {
+let cooldown = self
+.parse_rate_limit_cooldown(provider_name, Some(&headers), &body_text)
+.await;
+rate_limiter.apply_cooldown(cooldown).await;
+self.metrics
+.record_provider_rate_limit_exhausted(provider_name);
+let now_secs = SystemTime::now()
+.duration_since(UNIX_EPOCH)
+.map(|d| d.as_secs())
+.unwrap_or(0);
+let deadline = now_secs.saturating_add(cooldown.as_secs());
+self.metrics.set_provider_cooldown(
+provider_name,
+Self::friendly_failure_reason(Some(status_code), &body_text),
+deadline,
+);
+tracing::warn!(
+provider = provider_name,
+status = status_code,
+cooldown_ms = cooldown.as_millis() as u64,
+"Rate limited on pass-through, cooling down provider"
+);
+} else {
+circuit_breaker.record_failure(Some(started)).await;
+self.metrics.record_provider_failure_with_reason(
+provider_name,
+Some(Self::friendly_failure_reason(Some(status_code), &body_text)),
+None,
+);
+}
 
-        Ok(ProviderPassThroughResponse {
-            status: status_code,
-            headers,
-            body: bytes.to_vec(),
-        })
+Ok(ProviderPassThroughResponse {
+status: status_code,
+headers,
+body: bytes.to_vec(),
+})
     }
 
     fn rewrite_pass_through_model(
@@ -15968,28 +16743,44 @@ Ok(StreamingResponse::PassThrough {
             })
     }
 
-    fn get_or_create_http_client(
-        &self,
-        provider_name: &str,
-        pool_config: &crate::config::ProviderConnectionPoolConfig,
-    ) -> Result<reqwest::Client, GatewayError> {
-        if let Some(existing) = self.http_clients.get(provider_name) {
-            return Ok(existing.clone());
-        }
+ fn get_or_create_http_client(
+ &self,
+ provider_name: &str,
+ pool_config: &crate::config::ProviderConnectionPoolConfig,
+ ) -> Result<reqwest::Client, GatewayError> {
+ if let Some(existing) = self.http_clients.get(provider_name) {
+ return Ok(existing.clone());
+ }
 
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .tcp_keepalive(Duration::from_secs(30))
-            .pool_max_idle_per_host(pool_config.max_idle_per_host as usize)
-            .pool_idle_timeout(Duration::from_secs(pool_config.idle_timeout_seconds))
-            .build()
-            .map_err(|e| {
-                GatewayError::Configuration(format!("Failed to build HTTP client: {}", e))
-            })?;
-        self.http_clients
-            .insert(provider_name.to_string(), http_client.clone());
-        Ok(http_client)
-    }
+ // Redirect-based SSRF guard (routing-failover-remediation Task 4,
+ // F-06): upstream 30x responses must not re-POST request bodies to
+ // internal addresses. The SAME per-hop revalidating policy as
+ // security/outbound_fetch.rs is applied — never `Policy::none()`,
+ // which would let a hostile provider bounce the gateway anywhere.
+ // The config snapshot is taken at client-build time; hot-reload
+ // clears `http_clients`, so the next request rebuilds with the
+ // live policy.
+ let outbound_fetch_config = {
+ let config = self.config.try_read().expect("config lock");
+ config.security.outbound_fetch.clone()
+ };
+ let http_client = reqwest::Client::builder()
+ .connect_timeout(Duration::from_secs(10))
+ .tcp_keepalive(Duration::from_secs(30))
+ .pool_max_idle_per_host(pool_config.max_idle_per_host as usize)
+ .pool_idle_timeout(Duration::from_secs(pool_config.idle_timeout_seconds))
+ .redirect(crate::security::outbound_fetch::guarded_redirect_policy(
+ outbound_fetch_config,
+ std::sync::Arc::new(crate::security::outbound_fetch::std_resolve_host),
+ ))
+ .build()
+ .map_err(|e| {
+ GatewayError::Configuration(format!("Failed to build HTTP client: {}", e))
+ })?;
+ self.http_clients
+ .insert(provider_name.to_string(), http_client.clone());
+ Ok(http_client)
+ }
 
     fn calculate_retry_delay(
         base_delay_secs: u64,
@@ -16099,12 +16890,12 @@ mod tests {
         provider_cfg.total_timeout_seconds = Some(1);
 
         let _held = router
-            .acquire_provider_slot_or_reject(&provider_cfg, "gpt-4")
+            .acquire_provider_slot_or_reject(&provider_cfg, "gpt-4", None)
             .await
             .expect("first request should get the only slot");
 
         let error = router
-            .acquire_provider_slot_or_reject(&provider_cfg, "gpt-4")
+            .acquire_provider_slot_or_reject(&provider_cfg, "gpt-4", None)
             .await
             .expect_err("second request must be rejected, not queued forever");
 
@@ -16317,6 +17108,7 @@ mod tests {
                 "test-group",
                 "multipart/form-data; boundary=raw",
                 body,
+                None,
             )
             .await
             .expect("second provider should succeed");
@@ -16354,6 +17146,7 @@ mod tests {
                 "test-group",
                 "application/json",
                 br#"{"model":"test-group","prompt":"draw a lighthouse"}"#.to_vec(),
+                None,
             )
             .await
             .expect("provider should succeed");
@@ -16366,7 +17159,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass_through_returns_terminal_provider_status_and_body() {
+    async fn pass_through_returns_aggregated_error_for_terminal_provider_status() {
         use wiremock::matchers::{body_json, method, path};
 
         let server = MockServer::start().await;
@@ -16386,21 +17179,31 @@ mod tests {
         config.providers = vec![test_provider("provider", server.uri())];
         config.model_groups = vec![test_group(vec![test_model("provider", 1)])];
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
-        let response = router
+        let result = router
             .route_provider_pass_through(
                 ProviderPassThroughEndpoint::Embeddings,
                 "test-group",
                 "application/json",
                 br#"{"model":"test-group","input":"hello"}"#.to_vec(),
+                None,
             )
-            .await
-            .expect("terminal HTTP response should be preserved");
-
-        assert_eq!(response.status, 422);
+            .await;
+        let error = match result {
+            Ok(_) => panic!("a non-2xx terminal response must not be returned as Ok (F-13)"),
+            Err(error) => error,
+        };
+        let GatewayError::AllProvidersFailed(aggregated) = error else {
+            panic!("expected structured aggregate");
+        };
+        assert_eq!(aggregated.attempts.len(), 1);
+        assert_eq!(aggregated.attempts[0].status_code, Some(422));
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["error"]
-                ["message"],
-            "invalid embedding input"
+            aggregated.attempts[0].error_class.as_deref(),
+            Some("upstream_http_422")
+        );
+        assert_eq!(
+            aggregated.attempts[0].error, "invalid embedding input",
+            "the upstream error message stays on the operator surface"
         );
     }
 
@@ -16416,6 +17219,7 @@ mod tests {
                 "test-group",
                 "application/json",
                 br#"{"model":"test-group","input":"hello"}"#.to_vec(),
+                None,
             )
             .await;
         let error = match result {
@@ -16428,7 +17232,17 @@ mod tests {
         assert_eq!(aggregated.attempts.len(), 1);
         assert_eq!(aggregated.attempts[0].provider, "provider");
         assert_eq!(aggregated.attempts[0].model, "upstream-model");
-        assert_eq!(aggregated.attempts[0].status_code, None);
+        // Same shape as chat-path tries (record_try_failure): a concrete
+        // status (502 for network errors) and a content-free class.
+        assert_eq!(aggregated.attempts[0].status_code, Some(502));
+        assert_eq!(
+            aggregated.attempts[0].error_class.as_deref(),
+            Some("network_error")
+        );
+        assert!(
+            aggregated.attempts[0].duration_ms.is_some(),
+            "ledger rows carry the try duration"
+        );
     }
 
     #[tokio::test]
@@ -17282,7 +18096,7 @@ mod tests {
         // A same-provider retry would be allowed for 5xx; this failure must
         // still move straight to the next candidate.
         config.retry.max_retries_per_provider = 1;
-        config.retry.backoff_sequence_seconds = vec![0];
+        config.retry.backoff_sequence_seconds = vec![1];
         config.retry.jitter_enabled = false;
         config.providers = vec![
             test_provider("first", bad.uri()),
@@ -19028,10 +19842,45 @@ updates: Default::default(),
             .await
             .unwrap();
         assert!(body.contains(full.trim()));
-        let frames = drain_relay(rx);
-        assert_eq!(frames, vec!["split brain".to_string()]);
-        assert_eq!(relay.sent(), 1);
-    }
+let frames = drain_relay(rx);
+assert_eq!(frames, vec!["split brain".to_string()]);
+assert_eq!(relay.sent(), 1);
+}
+
+/// F-30: a stream that ends WITHOUT a trailing newline still relays its
+/// final reasoning frame. Before the fix the unterminated tail never
+/// passed through `relay_completed_lines`, so the trailing reasoning was
+/// silently dropped from the live progress relay.
+#[tokio::test]
+async fn trailing_unterminated_reasoning_frame_is_relayed_on_stream_end() {
+let (relay, rx) = crate::reasoning_relay::RelayHandle::new();
+let response = timed_body_response(vec![
+(
+Duration::ZERO,
+"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step one\"}}]}\n\n",
+),
+(
+Duration::from_millis(50),
+"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"trailing thought\"}}]}",
+),
+]);
+let limits = reader_limits(
+Duration::from_secs(1),
+Some(Duration::from_secs(1)),
+Duration::from_secs(5),
+);
+let body = read_upstream_body(response, &limits, "p", Some(&relay))
+.await
+.unwrap();
+// Body returned verbatim, unterminated tail included.
+assert!(body.contains("\"reasoning\":\"trailing thought\""));
+let frames = drain_relay(rx);
+assert_eq!(
+frames,
+vec!["step one".to_string(), "trailing thought".to_string()]
+);
+assert_eq!(relay.sent(), 2);
+}
 
     #[tokio::test]
     async fn buffered_dispatch_relays_only_when_config_enabled() {
@@ -19288,15 +20137,16 @@ updates: Default::default(),
                 origin: None,
                 smart_routing_logged: false,
                 failed_attempts: Vec::new(),
-                attempt_rows_total: 0,
-                rate_limit_wait_done: false,
-                outcome_logged: false,
-                breaker_skips_recorded: false,
-                reasoning_relay: None,
-            suppress_reasoning_content_relay: false,
-            },
-        )
-    }
+attempt_rows_total: 0,
+rate_limit_wait_done: false,
+outcome_logged: false,
+breaker_skips_recorded: false,
+deprecation_skips_recorded: false,
+reasoning_relay: None,
+suppress_reasoning_content_relay: false,
+},
+)
+}
 
 /// Build a request handle whose trace id is exactly `trace_id` (used to
 /// prove client-controllable trace ids never key billable state).
@@ -19325,6 +20175,7 @@ attempt_rows_total: 0,
 rate_limit_wait_done: false,
 outcome_logged: false,
 breaker_skips_recorded: false,
+deprecation_skips_recorded: false,
 reasoning_relay: None,
 suppress_reasoning_content_relay: false,
 },
@@ -19539,7 +20390,7 @@ use wiremock::matchers::{method, path};
             .await;
         let mut config = create_test_config();
         config.retry.max_retries_per_provider = 1;
-        config.retry.backoff_sequence_seconds = vec![0];
+        config.retry.backoff_sequence_seconds = vec![1];
         config.providers = vec![test_provider("provider", server.uri())];
         config.model_groups = vec![test_group(vec![test_model("provider", 1)])];
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
@@ -19558,9 +20409,9 @@ use wiremock::matchers::{method, path};
         assert!(ledger[0].duration_ms.is_some());
     }
 
-    /// Two-provider group ("a" then "b") with one same-provider retry
-    /// allowed and no backoff, as in the live GLM incident. "a" gets a 1 s
-    /// TTFB so a delayed mock trips it.
+/// Two-provider group ("a" then "b") with one same-provider retry
+/// allowed and minimal (1 s) backoff, as in the live GLM incident. "a" gets a 1 s
+/// TTFB so a delayed mock trips it.
     fn failover_pair_router(a: &MockServer, b: &MockServer) -> Router {
         Router::new(
             Arc::new(RwLock::new(failover_pair_config(a, b))),
@@ -19571,7 +20422,7 @@ use wiremock::matchers::{method, path};
     fn failover_pair_config(a: &MockServer, b: &MockServer) -> Config {
         let mut config = create_test_config();
         config.retry.max_retries_per_provider = 1;
-        config.retry.backoff_sequence_seconds = vec![0];
+        config.retry.backoff_sequence_seconds = vec![1];
         let mut provider_a = test_provider("a", a.uri());
         provider_a.ttfb_timeout_seconds = Some(1);
         config.providers = vec![provider_a, test_provider("b", b.uri())];
@@ -20351,7 +21202,7 @@ async fn codex_search_round_restores_original_tools_on_disabled_provider() {
 
         let mut config = create_test_config();
         config.retry.max_retries_per_provider = 1;
-        config.retry.backoff_sequence_seconds = vec![0];
+        config.retry.backoff_sequence_seconds = vec![1];
         let mut provider_a = test_provider("a", a.uri());
         provider_a.max_connections = 32;
         let mut provider_b = test_provider("b", b.uri());
@@ -20411,8 +21262,8 @@ async fn codex_search_round_restores_original_tools_on_disabled_provider() {
     // ADR 0002: provider rate-limit accounting
     // --------------------------------------------------------------------
 
-    /// "primary" (rate limited) then "backup" (unlimited); one same-provider
-    /// retry with no backoff.
+/// "primary" (rate limited) then "backup" (unlimited); one same-provider
+/// retry with minimal (1 s) backoff.
     fn rate_limited_config(
         primary: &MockServer,
         backup: &MockServer,
@@ -20421,7 +21272,7 @@ async fn codex_search_round_restores_original_tools_on_disabled_provider() {
     ) -> Config {
         let mut config = create_test_config();
         config.retry.max_retries_per_provider = 1;
-        config.retry.backoff_sequence_seconds = vec![0];
+        config.retry.backoff_sequence_seconds = vec![1];
         let mut provider = test_provider("primary", primary.uri());
         provider.rate_limit_per_minute = rpm;
         provider.rate_limit_max_wait_ms = max_wait_ms;
@@ -21331,7 +22182,7 @@ extra: Default::default(),
             .await;
         let mut config = create_test_config();
         config.retry.max_retries_per_provider = 1;
-        config.retry.backoff_sequence_seconds = vec![0];
+        config.retry.backoff_sequence_seconds = vec![1];
         config.retry.upstream_retry_after_max_wait_ms = 5_000;
         config.providers = vec![
             test_provider("a", a.uri()),
@@ -21922,9 +22773,9 @@ extra: Default::default(),
         let cb = router
             .get_circuit_breaker(&format!("{}:{}", broken.provider, broken.model))
             .await;
-        for _ in 0..20 {
-            cb.record_failure().await;
-        }
+ for _ in 0..20 {
+ cb.record_failure(None).await;
+ }
         assert!(!cb.is_available().await, "breaker must be open");
         let handle = ledger_handle();
 
@@ -22366,11 +23217,12 @@ extra: Default::default(),
             failed_attempts: Vec::new(),
             attempt_rows_total: 0,
             rate_limit_wait_done: false,
-            outcome_logged: false,
-            breaker_skips_recorded: false,
-            reasoning_relay: None,
-        suppress_reasoning_content_relay: false,
-        })));
+outcome_logged: false,
+breaker_skips_recorded: false,
+deprecation_skips_recorded: false,
+reasoning_relay: None,
+suppress_reasoning_content_relay: false,
+})));
         let result = router
             .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
             .await;
@@ -22974,11 +23826,11 @@ extra: Default::default(),
             .map(|d| d.as_secs())
             .unwrap_or(0);
         metrics.set_provider_cooldown("tier-cooled", "rate limited".to_string(), now_secs + 300);
-        router
-            .get_circuit_breaker("tier-open:m-tier-open")
-            .await
-            .record_failure()
-            .await;
+router
+.get_circuit_breaker("tier-open:m-tier-open")
+.await
+.record_failure(None)
+.await;
 
         let response = router
             .route_request(&smart_routing_request(false), None, ToolCompressionRestore::default())
@@ -23032,14 +23884,15 @@ extra: Default::default(),
                 failed_attempts: Vec::new(),
                 attempt_rows_total: 0,
                 rate_limit_wait_done: false,
-                outcome_logged: false,
-                breaker_skips_recorded: false,
-                reasoning_relay: None,
-            suppress_reasoning_content_relay: false,
-            },
-        );
+outcome_logged: false,
+breaker_skips_recorded: false,
+deprecation_skips_recorded: false,
+reasoning_relay: None,
+suppress_reasoning_content_relay: false,
+},
+);
 
-        let response = router
+let response = router
             .route_request_streaming(&smart_routing_request(true), Some(handle.clone()), ToolCompressionRestore::default())
             .await
             .unwrap();
@@ -24476,42 +25329,45 @@ extra: Default::default(),
             extra: serde_json::Map::new(),
         };
 
-        let cost = router
-            .record_streaming_success(
-                &request,
-                "priced",
-                "upstream-model",
-                std::time::Duration::from_millis(10),
-                &usage,
-            )
-            .await;
-        // 1k input @ $30/M + 500 output @ $60/M = $0.03 + $0.03 = $0.06.
-        assert!((cost - 0.06).abs() < 1e-12, "accrued cost {cost}");
-
-        // Unknown usage (all-zero) accrues nothing and returns 0.0.
-        let unknown = router
-            .record_streaming_success(
-                &request,
-                "priced",
-                "upstream-model",
-                std::time::Duration::from_millis(10),
-                &Usage::default(),
-            )
-            .await;
-        assert_eq!(unknown, 0.0);
-
-        // A provider:model without a rate entry returns 0.0 too.
-        let unpriced = router
-            .record_streaming_success(
-                &request,
-                "priced",
-                "other-model",
-                std::time::Duration::from_millis(10),
+ let cost = router
+ .record_streaming_success(
+ &request,
+ "priced",
+ "upstream-model",
+ std::time::Duration::from_millis(10),
  &usage,
+ None,
+ )
+ .await;
+ // 1k input @ $30/M + 500 output @ $60/M = $0.03 + $0.03 = $0.06.
+ assert!((cost - 0.06).abs() < 1e-12, "accrued cost {cost}");
+
+ // Unknown usage (all-zero) accrues nothing and returns 0.0.
+ let unknown = router
+ .record_streaming_success(
+ &request,
+ "priced",
+ "upstream-model",
+ std::time::Duration::from_millis(10),
+ &Usage::default(),
+ None,
+ )
+ .await;
+ assert_eq!(unknown, 0.0);
+
+ // A provider:model without a rate entry returns 0.0 too.
+ let unpriced = router
+ .record_streaming_success(
+ &request,
+ "priced",
+ "other-model",
+ std::time::Duration::from_millis(10),
+ &usage,
+ None,
  )
  .await;
  assert_eq!(unpriced, 0.0);
- }
+}
 
  // ------------------------------------------------------------------
  // Spec virtual-keys-enterprise-readiness, Task 4 — normalized
@@ -25498,9 +26354,9 @@ async fn gemini_passthrough_failover_sends_each_provider_its_own_key() {
 
 let mut config = create_test_config();
 // Failover immediately: no same-provider retries, no backoff wait.
-config.retry.max_retries_per_provider = 0;
-config.retry.backoff_sequence_seconds = vec![0];
-let mut provider_a = test_provider("gemini-prov-a", server_a.uri());
+ config.retry.max_retries_per_provider = 0;
+ config.retry.backoff_sequence_seconds = vec![1];
+ let mut provider_a = test_provider("gemini-prov-a", server_a.uri());
 provider_a.provider_type = "gemini".to_string();
 provider_a.resolved_api_key = Some("PROVIDER-KEY-A".to_string());
 let mut provider_b = test_provider("gemini-prov-b", server_b.uri());
@@ -25858,6 +26714,40 @@ assert!(
 matches!(outcome, Ok(StreamingResponse::Buffered(_)) | Err(_)),
 "gemini streaming must take the buffered route"
 );
+}
+
+// F-17: every routing error-path warn!/error! field carrying an
+// upstream-body excerpt goes through `redacted_upstream_excerpt`, the
+// same helper the sites share. The helper is exercised directly (a
+// captured-tracing test would race other parallel tests' output).
+#[test]
+fn error_path_upstream_excerpts_are_redacted() {
+let upstream_body = "Invalid API key: sk-abcdefghijklmnopqrstuvwxyz0123456789 rejected (Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig)";
+
+let excerpt = redacted_upstream_excerpt(upstream_body, 500);
+
+assert!(
+!excerpt.contains("sk-abcdefghijklmnopqrstuvwxyz0123456789"),
+"unredacted fake key leaked into the log excerpt: {excerpt}"
+);
+assert!(
+!excerpt.contains("eyJhbGciOiJIUzI1NiJ9.payload.sig"),
+"unredacted bearer token leaked into the log excerpt: {excerpt}"
+);
+assert!(
+excerpt.contains("[…REDACTED…]"),
+"redaction marker missing from the log excerpt: {excerpt}"
+);
+
+// Redaction runs BEFORE the cap: a key longer than the cap must be
+// fully replaced, never truncated into a non-matching prefix.
+let long_key = format!("error: sk-{}", "a".repeat(600));
+let capped = redacted_upstream_excerpt(&long_key, 300);
+assert!(
+!capped.contains("sk-"),
+"capped excerpt leaked a truncated key prefix: {capped}"
+);
+assert!(capped.len() <= 300, "cap must still apply after redaction");
 }
 }
 
@@ -26785,9 +27675,9 @@ fn test_request_output_cap_task_local_scoped() {
             now_secs + 60 * 60 * 23,
         );
 
-        // Now simulate a config hot-reload, which clears the router-side
+        // Now simulate a config hot-reload, which resets the router-side
         // rate_limiters DashMap but leaves the metrics store intact.
-        router.clear_rate_limiters();
+        router.clear_rate_limiters().await;
 
         // The cooldown must STILL be honored — primary stays out of the
         // candidate list. Without the metrics check, primary would be
@@ -27413,10 +28303,14 @@ fn test_request_output_cap_task_local_scoped() {
                 router.reload_compression_runtime(cfg.compression.clone(), None);
             }
             router.clear_circuit_breakers();
-            router.clear_rate_limiters();
+            router.clear_rate_limiters().await;
             router.clear_sticky_cache();
             router.clear_http_clients();
             router.clear_model_capabilities();
+            // Same position as apply_runtime_config_update (gateway/mod.rs):
+            // the name→group index must be rebuilt from the reloaded config
+            // or the renamed "copilot-2" provider misses the model group.
+            router.rebuild_model_group_index();
 
             // Router side: the same manager Arc survived the reload untouched.
             let attached_after = router
