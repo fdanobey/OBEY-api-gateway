@@ -194,7 +194,7 @@ mod tests {
         config.virtual_keys.database_path =
             dir.path().join("keys.db").to_string_lossy().into_owned();
         config.retry.max_retries_per_provider = 0;
-        config.retry.backoff_sequence_seconds = vec![0];
+        config.retry.backoff_sequence_seconds = vec![1];
         config.retry.jitter_enabled = false;
         config.logging.request_body_logging = true;
         let mut memory = MemoryConfig {

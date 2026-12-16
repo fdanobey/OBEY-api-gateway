@@ -195,9 +195,12 @@ pub struct ActiveRequestInfo {
     /// A terminal outcome row was written for this request.
     #[serde(skip)]
     pub outcome_logged: bool,
-    /// Breaker pre-filter skips were already recorded for this request.
-    #[serde(skip)]
-    pub breaker_skips_recorded: bool,
+/// Breaker pre-filter skips were already recorded for this request.
+#[serde(skip)]
+pub breaker_skips_recorded: bool,
+/// Deprecation pre-filter skips were already recorded for this request.
+#[serde(skip)]
+pub deprecation_skips_recorded: bool,
  /// Tap for forwarding buffered reasoning deltas to a waiting client
  /// (never serialized to the dashboard).
  #[serde(skip)]
@@ -403,6 +406,18 @@ pub fn failed_attempt_count(&self) -> usize {
         }
     }
 
+    /// Returns `true` only the first time it is called for this request, so
+    /// deprecation skips are recorded once even across re-routes. Monotonic
+    /// like [`Self::claim_breaker_skip_recording`]: a `take_failed_attempts`
+    /// drain between routing and a fallback re-route cannot reset it (the
+    /// ledger-slice probe `has_error_class` can).
+    pub fn claim_deprecation_skip_recording(&self) -> bool {
+        match self.0.lock() {
+            Ok(mut info) => !std::mem::replace(&mut info.deprecation_skips_recorded, true),
+            Err(_) => false,
+        }
+    }
+
     /// Attach a reasoning relay handle for this request.
     pub fn attach_reasoning_relay(&self, relay: RelayHandle) {
         if let Ok(mut info) = self.0.lock() {
@@ -572,7 +587,8 @@ mod tests {
         attempt_rows_total: 0,
         rate_limit_wait_done: false,
  outcome_logged: false,
- breaker_skips_recorded: false,
+        breaker_skips_recorded: false,
+        deprecation_skips_recorded: false,
  reasoning_relay: None,
  suppress_reasoning_content_relay: false,
  }

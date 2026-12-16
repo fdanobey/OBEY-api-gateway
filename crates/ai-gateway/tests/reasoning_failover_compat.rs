@@ -747,16 +747,8 @@ async fn reasoning_effort_kept_for_openai_reasoning() {
 /// a bedrock reasoning model must emit `budget_tokens: 1024` (the minimal
 /// default) — not the legacy hardcoded 4096.
 ///
-/// #[ignore] — REAL IMPLEMENTATION BUG (observed 2026-08-30): the wire body
-/// carries NO `thinking` parameter at all. The normalizer correctly emits
-/// `thinking: {type:"enabled", budget_tokens:1024}` into the outgoing
-/// request, but `Router::sanitize_request_for_provider(.., "bedrock")`
-/// (router.rs, runs after the normalize/legacy-inject stages) calls
-/// `sanitize_mantle_chat_request`, whose `MANTLE_CHAT_ALLOWED` allowlist
-/// (providers/bedrock.rs) does not include `thinking` (nor `output_config`
-/// or `reasoning`), so the parameter is deleted before the request is sent.
-/// Fix: add the Anthropic reasoning parameter keys to `MANTLE_CHAT_ALLOWED`
-/// (or skip the sanitize pass when reasoning_compat emitted a shape).
+/// Regression guard for the fixed Bedrock thinking-param sanitize bug
+/// (`thinking` was stripped by `sanitize_mantle_chat_request`).
 #[tokio::test]
 async fn budget_replaces_bedrock_hardcode() {
     let upstream = MockServer::start().await;
@@ -800,15 +792,8 @@ async fn budget_replaces_bedrock_hardcode() {
 /// still injects the hardcoded `budget_tokens: 4096` when the provider
 /// enables reasoning (opt-out reproduces old behavior exactly).
 ///
-/// #[ignore] — REAL IMPLEMENTATION BUG (observed 2026-08-30): the legacy
-/// injection (`router.rs` "Inject reasoning/extended thinking parameter for
-/// Bedrock providers" block) writes `thinking: {type:"enabled",
-/// budget_tokens:4096}` into the outgoing request, but the subsequent
-/// `sanitize_mantle_chat_request` pass deletes it because `thinking` is
-/// missing from `MANTLE_CHAT_ALLOWED` (providers/bedrock.rs). The legacy
-/// bedrock thinking injection is dead on this path — the provider never
-/// receives any thinking parameter. Same root cause as
-/// `budget_replaces_bedrock_hardcode`.
+/// Regression guard for the fixed Bedrock thinking-param sanitize bug
+/// (legacy `budget_tokens: 4096` injection was stripped downstream).
 #[tokio::test]
 async fn bedrock_legacy_hardcode_when_compat_disabled() {
     let upstream = MockServer::start().await;

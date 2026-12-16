@@ -196,7 +196,7 @@ categories: String,
          localhost-attack class) where a malicious page on a LAN client reads gateway responses"
     )]
     CorsWildcardWithCredentials { reason: String },
-}
+            }
 
 pub type ValidationResult<T> = Result<T, Vec<ValidationError>>;
 
@@ -222,7 +222,7 @@ pub fn unknown_copilot_models<'a>(
         .filter(|model| !catalog.contains(model.as_str()))
         .cloned()
         .collect()
-}
+            }
 
 /// Parses a `deprecation_date` config value (model-deprecation-alerts,
 /// Req 2.2): an ISO 8601 calendar date (`YYYY-MM-DD`) or a full ISO 8601
@@ -234,7 +234,7 @@ pub(crate) fn parse_deprecation_date(value: &str) -> Option<chrono::NaiveDate> {
     chrono::DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|datetime| datetime.date_naive())
-}
+            }
 
 /// Returns the offending credential channel when wildcard CORS origins are
 /// combined with Authorization-header exposure (black-october-security-
@@ -262,7 +262,7 @@ fn cors_wildcard_credentials_reason(cors: &CorsConfig) -> Option<String> {
     } else {
         None
     }
-}
+            }
 
 /// Whether a literal-IP webhook host falls into a forbidden private
 /// address class (loopback, link-local incl. cloud metadata, CGNAT,
@@ -283,7 +283,7 @@ fn webhook_host_is_private_address(host: &str) -> bool {
         }
         Err(_) => false,
     }
-}
+            }
 
 /// Whether a decision-provider base URL's transport satisfies the same
 /// rule `SystemOneClient::new` enforces (smart_routing/systemone/
@@ -310,7 +310,7 @@ fn decision_base_url_transport_ok(url: &reqwest::Url) -> bool {
         }
         _ => false,
     }
-}
+            }
 
 /// Resolve configuration file path using priority order:
 /// 1. --config CLI flag
@@ -349,7 +349,7 @@ pub fn resolve_config_path(cli_path: Option<PathBuf>) -> PathBuf {
 
     // Default fallback
     local_path
-}
+            }
 
 impl Config {
     pub fn validate(&self) -> ValidationResult<()> {
@@ -441,14 +441,14 @@ impl Config {
                     }
                 }
 Err(_) => {
-errors.push(ValidationError::InvalidValue {
+            errors.push(ValidationError::InvalidValue {
 field: field_path,
 value: endpoint.url.clone(),
 expected: "a valid URL".to_string(),
-});
-}
-}
-}
+            });
+            }
+            }
+            }
 
 // Validate the virtual-key store path (virtual-keys-enterprise-readiness
 // Req 4.2): the path must be non-blank. A *change* to a non-default path
@@ -457,12 +457,12 @@ expected: "a valid URL".to_string(),
 // because the active key store cannot be hot-swapped (see
 // `virtual_keys_database_path_change` below).
 if self.virtual_keys.database_path.trim().is_empty() {
-errors.push(ValidationError::InvalidValue {
+            errors.push(ValidationError::InvalidValue {
 field: "virtual_keys.database_path".to_string(),
 value: self.virtual_keys.database_path.clone(),
 expected: "a non-blank path to the virtual-key SQLite database".to_string(),
-});
-}
+            });
+            }
 
 // Validate OpenTelemetry trace export (opentelemetry-trace-export,
         // Req 1.2, 1.3, 1.5): endpoint required and an http/https URL when
@@ -635,10 +635,32 @@ expected: "a non-blank path to the virtual-key SQLite database".to_string(),
             }
 
             if let Some(t) = provider.total_timeout_seconds {
-                if t == 0 {
-                    errors.push(ValidationError::InvalidTimeout(t));
-                }
+            if t == 0 {
+            errors.push(ValidationError::InvalidTimeout(t));
             }
+            }
+
+        // routing-failover-remediation, F-33: TTFB must not exceed the
+        // effective total timeout — otherwise the gateway would never
+        // reach the total-timeout failover path. When the per-provider
+        // total is unset it inherits the legacy `timeout_seconds` (when
+        // non-default) or the 300s default, so compare against the same
+        // model-agnostic fallback `effective_total_timeout` uses.
+        if let Some(ttfb) = provider.ttfb_timeout_seconds {
+            let total = provider
+                .total_timeout_seconds
+                .unwrap_or_else(|| provider.effective_total_timeout_default());
+            if ttfb > total {
+                errors.push(ValidationError::InvalidValue {
+                    field: format!("providers.{}.ttfb_timeout_seconds", provider.name),
+                    value: ttfb.to_string(),
+                    expected: format!(
+                        "<= providers.{}.total_timeout_seconds ({total} seconds)",
+                        provider.name
+                    ),
+                });
+            }
+        }
 
             if let Some(wait) = provider.rate_limit_max_wait_ms {
                 if wait > MAX_RATE_LIMIT_MAX_WAIT_MS {
@@ -944,13 +966,75 @@ expected: "a non-blank path to the virtual-key SQLite database".to_string(),
             }
         }
 
-        if !self.retry.jitter_ratio.is_finite() || !(0.0..=1.0).contains(&self.retry.jitter_ratio) {
+            if !self.retry.jitter_ratio.is_finite() || !(0.0..=1.0).contains(&self.retry.jitter_ratio) {
             errors.push(ValidationError::InvalidValue {
-                field: "retry.jitter_ratio".to_string(),
-                value: self.retry.jitter_ratio.to_string(),
-                expected: "a number between 0.0 and 1.0".to_string(),
+            field: "retry.jitter_ratio".to_string(),
+            value: self.retry.jitter_ratio.to_string(),
+            expected: "a number between 0.0 and 1.0".to_string(),
             });
-        }
+            }
+
+// routing-failover-remediation, F-01/F-20/F-33: validate circuit
+// breaker and retry ranges so a bad config fails at load AND hot-reload.
+// Circuit breaker backoff sequence must be non-empty and every entry
+// must be in (0, 3600] seconds.
+            if self.circuit_breaker.backoff_sequence_seconds.is_empty() {
+            errors.push(ValidationError::InvalidValue {
+            field: "circuit_breaker.backoff_sequence_seconds".to_string(),
+            value: "[]".to_string(),
+            expected: "a non-empty list of positive seconds (0, 3600]".to_string(),
+            });
+            }
+            for (index, secs) in
+            self.circuit_breaker.backoff_sequence_seconds.iter().enumerate()
+            {
+            if *secs == 0 || *secs > 3600 {
+            errors.push(ValidationError::InvalidValue {
+            field: format!(
+            "circuit_breaker.backoff_sequence_seconds[{index}]"
+            ),
+            value: secs.to_string(),
+            expected: "a value in (0, 3600] seconds".to_string(),
+            });
+            }
+            }
+
+// Circuit breaker thresholds must be at least 1.
+            if self.circuit_breaker.failure_threshold < 1 {
+            errors.push(ValidationError::InvalidValue {
+            field: "circuit_breaker.failure_threshold".to_string(),
+            value: self.circuit_breaker.failure_threshold.to_string(),
+            expected: "an integer >= 1".to_string(),
+            });
+            }
+            if self.circuit_breaker.success_threshold < 1 {
+            errors.push(ValidationError::InvalidValue {
+            field: "circuit_breaker.success_threshold".to_string(),
+            value: self.circuit_breaker.success_threshold.to_string(),
+            expected: "an integer >= 1".to_string(),
+            });
+            }
+
+// Retry backoff sequence: every entry must be in (0, 3600] seconds.
+            for (index, secs) in self.retry.backoff_sequence_seconds.iter().enumerate()
+            {
+            if *secs == 0 || *secs > 3600 {
+errors.push(ValidationError::InvalidValue {
+            field: format!("retry.backoff_sequence_seconds[{index}]"),
+            value: secs.to_string(),
+            expected: "a value in (0, 3600] seconds".to_string(),
+});
+            }
+            }
+
+// Retry max_retries_per_provider must be <= 10.
+            if self.retry.max_retries_per_provider > 10 {
+errors.push(ValidationError::InvalidValue {
+            field: "retry.max_retries_per_provider".to_string(),
+            value: self.retry.max_retries_per_provider.to_string(),
+            expected: "an integer <= 10".to_string(),
+});
+}
 
         // retry-failover-core-overhaul, Req 3.7: Retry-After wait bound.
         if self.retry.upstream_retry_after_max_wait_ms > 60_000 {
@@ -2393,7 +2477,7 @@ updates: Default::default(),
         assert!(config.validate().is_ok());
     }
 
-#[test]
+            #[test]
 fn cors_disabled_wildcard_auth_combo_is_not_flagged() {
     // Validation only guards enabled CORS; a disabled section is inert.
     let mut config = minimal_valid_config();
@@ -2462,6 +2546,179 @@ fn cors_disabled_wildcard_auth_combo_is_not_flagged() {
                 if field.contains("models.gpt-4.accepted_efforts")
         )));
     }
+
+// --- routing-failover-remediation, F-01/F-20/F-33: routing config
+// validation ranges ---
+
+            #[test]
+            fn circuit_breaker_empty_backoff_sequence_is_rejected() {
+            let mut config = minimal_valid_config();
+            config.circuit_breaker.backoff_sequence_seconds = vec![];
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+            if field == "circuit_breaker.backoff_sequence_seconds"
+            )));
+}
+
+            #[test]
+            fn circuit_breaker_backoff_value_zero_is_rejected() {
+            let mut config = minimal_valid_config();
+            config.circuit_breaker.backoff_sequence_seconds = vec![5, 0, 10];
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+            if field == "circuit_breaker.backoff_sequence_seconds[1]"
+            )));
+}
+
+            #[test]
+            fn circuit_breaker_backoff_value_above_3600_is_rejected() {
+            let mut config = minimal_valid_config();
+            config.circuit_breaker.backoff_sequence_seconds = vec![5, 3601];
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+            if field == "circuit_breaker.backoff_sequence_seconds[1]"
+            )));
+}
+
+            #[test]
+            fn circuit_breaker_failure_threshold_zero_is_rejected() {
+            let mut config = minimal_valid_config();
+            config.circuit_breaker.failure_threshold = 0;
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+            if field == "circuit_breaker.failure_threshold"
+            )));
+}
+
+            #[test]
+            fn circuit_breaker_success_threshold_zero_is_rejected() {
+            let mut config = minimal_valid_config();
+            config.circuit_breaker.success_threshold = 0;
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+            if field == "circuit_breaker.success_threshold"
+            )));
+}
+
+            #[test]
+            fn retry_max_retries_per_provider_above_ten_is_rejected() {
+            let mut config = minimal_valid_config();
+            config.retry.max_retries_per_provider = 11;
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+            if field == "retry.max_retries_per_provider"
+            )));
+}
+
+            #[test]
+            fn retry_backoff_value_zero_is_rejected() {
+            let mut config = minimal_valid_config();
+            config.retry.backoff_sequence_seconds = vec![1, 0, 4];
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+            if field == "retry.backoff_sequence_seconds[1]"
+            )));
+}
+
+            #[test]
+            fn retry_backoff_value_above_3600_is_rejected() {
+            let mut config = minimal_valid_config();
+            config.retry.backoff_sequence_seconds = vec![1, 3601];
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+            if field == "retry.backoff_sequence_seconds[1]"
+            )));
+}
+
+            #[test]
+            fn provider_ttfb_greater_than_total_is_rejected() {
+            let mut config = minimal_valid_config();
+            config.providers[0].ttfb_timeout_seconds = Some(30);
+            config.providers[0].total_timeout_seconds = Some(10);
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. }
+            if field == "providers.test-provider.ttfb_timeout_seconds"
+            )));
+}
+
+#[test]
+fn provider_ttfb_less_or_equal_total_is_valid() {
+    let mut config = minimal_valid_config();
+    config.providers[0].ttfb_timeout_seconds = Some(10);
+    config.providers[0].total_timeout_seconds = Some(30);
+    assert!(config.validate().is_ok());
+
+    let mut config = minimal_valid_config();
+    config.providers[0].ttfb_timeout_seconds = Some(30);
+    config.providers[0].total_timeout_seconds = Some(30);
+    assert!(config.validate().is_ok());
+}
+
+/// F-33 (review finding): with no explicit total timeout, TTFB is compared
+/// against the effective fallback (legacy `timeout_seconds` when non-default,
+/// else 300s) — a ttfb of 400 can never reach the total-timeout path.
+#[test]
+fn provider_ttfb_above_effective_default_total_is_rejected() {
+    let mut config = minimal_valid_config();
+    config.providers[0].ttfb_timeout_seconds = Some(400);
+    config.providers[0].total_timeout_seconds = None;
+    config.providers[0].timeout_seconds = 30;
+    let errors = config.validate().unwrap_err();
+    assert!(errors.iter().any(|error| matches!(
+        error,
+        ValidationError::InvalidValue { field, .. }
+        if field == "providers.test-provider.ttfb_timeout_seconds"
+    )));
+}
+
+#[test]
+fn provider_ttfb_below_effective_default_total_is_valid() {
+    let mut config = minimal_valid_config();
+    config.providers[0].ttfb_timeout_seconds = Some(10);
+    config.providers[0].total_timeout_seconds = None;
+    config.providers[0].timeout_seconds = 30;
+    assert!(config.validate().is_ok());
+}
+
+/// The effective-fallback comparison honours a non-default legacy
+/// `timeout_seconds` the same way `effective_total_timeout` does.
+#[test]
+fn provider_ttfb_above_non_default_legacy_total_is_rejected() {
+    let mut config = minimal_valid_config();
+    config.providers[0].ttfb_timeout_seconds = Some(60);
+    config.providers[0].total_timeout_seconds = None;
+    config.providers[0].timeout_seconds = 45;
+    let errors = config.validate().unwrap_err();
+    assert!(errors.iter().any(|error| matches!(
+        error,
+        ValidationError::InvalidValue { field, .. }
+        if field == "providers.test-provider.ttfb_timeout_seconds"
+    )));
+
+    let mut config = minimal_valid_config();
+    config.providers[0].ttfb_timeout_seconds = Some(45);
+    config.providers[0].total_timeout_seconds = None;
+    config.providers[0].timeout_seconds = 45;
+    assert!(config.validate().is_ok());
+}
 
 // --- Webhook config validation (budget-alerts-unified-webhooks,
 // Req 3.1-3.3, 1.8) ---

@@ -58,7 +58,7 @@ fn prompt_api_config(mock_uri: &str) -> Config {
     }))
     .expect("test configuration should deserialize");
     config.retry.max_retries_per_provider = 0;
-    config.retry.backoff_sequence_seconds = vec![0];
+    config.retry.backoff_sequence_seconds = vec![1];
     config.retry.jitter_enabled = false;
     // Identical merged bodies across resolution-form calls must still hit
     // the provider (hit-count assertions), never the exact cache.

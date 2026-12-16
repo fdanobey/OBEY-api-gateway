@@ -2149,6 +2149,15 @@ None => serde_json::json!({
 "message": "Configuration reloaded successfully"
 }),
 };
+// F-34: applying a reload resets runtime state; disclose it so an
+// operator mid-incident knows breaker health was just cleared.
+body["runtime_state_reset"] = serde_json::json!({
+"message": "Applying the reloaded configuration reset runtime state: circuit breakers, rate limiters, retry budgets and the sticky cache were cleared",
+"circuit_breakers": true,
+"rate_limiters": true,
+"retry_budgets": true,
+"sticky_cache": true
+});
 insert_virtual_keys_path_status_into(&mut body, &vk_path_status);
 if vk_path_restart {
 body["message"] = serde_json::Value::String(

@@ -77,10 +77,17 @@ pub enum GatewayError {
     #[error("Invalid guardrail stage action")]
     GuardrailInvalidAction,
 
-    /// A `fail_close` guardrail provider timed out or errored. Maps to HTTP 503
-    /// (Req 2.9, 9.7).
-    #[error("Guardrail unavailable: {0}")]
-    GuardrailUnavailable(String),
+ /// A `fail_close` guardrail provider timed out or errored. Maps to HTTP 503
+ /// (Req 2.9, 9.7).
+ #[error("Guardrail unavailable: {0}")]
+ GuardrailUnavailable(String),
+
+    /// A provider HTTP client refused to follow an upstream redirect because
+    /// the redirect target failed the outbound-fetch (SSRF) guard. Maps to
+    /// HTTP 502. Deliberately carries no destination URL: the refused host
+    /// and reason go to the operator log only (F-06, F-23).
+    #[error("Provider redirect refused by outbound-fetch policy")]
+    RedirectRefused,
 }
 
 /// Aggregated error containing all provider attempts
@@ -130,6 +137,7 @@ impl GatewayError {
             GatewayError::GuardrailPolicyViolation { .. } => StatusCode::FORBIDDEN,
             GatewayError::GuardrailInvalidAction => StatusCode::BAD_REQUEST,
             GatewayError::GuardrailUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+    GatewayError::RedirectRefused => StatusCode::BAD_GATEWAY,
             GatewayError::Provider { status_code, .. } => status_code
                 .and_then(|c| StatusCode::from_u16(c).ok())
                 .unwrap_or(StatusCode::BAD_GATEWAY),
@@ -155,7 +163,39 @@ pub struct ProviderAttempt {
     pub error_class: Option<String>,
 }
 
+/// Client-facing projection of a failed provider try (Req 4.1).
+///
+/// Content-free by construction: only the snake_case failure class, the
+/// upstream status code when one was received, and a generic message.
+/// Never carries the provider, model, raw upstream body, excerpt, URL,
+/// timestamp, duration, or any request id. The full [`ProviderAttempt`]
+/// stays on the operator surface (request log / admin Errors tab).
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderAttemptClientView {
+    pub error_class: String,
+    pub status_code: Option<u16>,
+    pub message: &'static str,
+}
+
+/// Generic message for every client-visible failed try. Deliberately
+/// carries no detail: the class and status code are the whole signal.
+pub const CLIENT_ATTEMPT_MESSAGE: &str = "upstream request failed";
+
 impl ProviderAttempt {
+    /// Content-free projection for client-visible error bodies.
+    ///
+    /// Uses the attempt's recorded class when present, else `other`.
+    pub fn client_view(&self) -> ProviderAttemptClientView {
+        ProviderAttemptClientView {
+            error_class: self
+                .error_class
+                .clone()
+                .unwrap_or_else(|| "other".to_string()),
+            status_code: self.status_code,
+            message: CLIENT_ATTEMPT_MESSAGE,
+        }
+    }
+
     pub fn new(provider: String, model: String, error: String, status_code: Option<u16>) -> Self {
         Self {
             provider,
@@ -188,7 +228,7 @@ impl ProviderAttempt {
 /// `error_in_200`, `rate_limit_skip`, `cooldown_skip`, `circuit_open_skip`,
 /// `budget_skip`, `slot_saturated`, `empty_response`, `reasoning_only`,
 /// `truncated_response`, `context_window_exceeded`, `client_disconnect`,
-/// `gateway_deadline`, `other`.
+/// `gateway_deadline`, `redirect_refused`, `body_too_large`, `other`.
 /// Only the timeout/network/HTTP families can be derived from an error value;
 /// the rest are assigned at the call site that knows the reason.
 pub fn error_class_for(err: &GatewayError) -> String {
@@ -197,6 +237,7 @@ pub fn error_class_for(err: &GatewayError) -> String {
         GatewayError::TotalTimeout(_) => "total_timeout".to_string(),
         GatewayError::ChunkTimeout(_) => "chunk_timeout".to_string(),
         GatewayError::Network(_) | GatewayError::Http(_) => "network_error".to_string(),
+    GatewayError::RedirectRefused => "redirect_refused".to_string(),
         GatewayError::RateLimitExceeded(_) => "rate_limit_skip".to_string(),
         GatewayError::CircuitBreakerOpen(_) => "circuit_open_skip".to_string(),
         GatewayError::SmartRoutingBudgetExceeded { .. } => "budget_skip".to_string(),
@@ -214,8 +255,10 @@ pub fn error_class_for(err: &GatewayError) -> String {
             message,
             status_code,
             ..
-        } => {
-            if message.starts_with("Failed to read response body") {
+            } => {
+            if message.starts_with("Upstream response body exceeded") {
+                "body_too_large".to_string()
+            } else if message.starts_with("Failed to read response body") {
                 "body_read_error".to_string()
             } else if message.starts_with("Error in 200 response") {
                 "error_in_200".to_string()
@@ -415,7 +458,46 @@ mod tests {
     }
 
     #[test]
-    fn error_class_for_maps_router_errors() {
+    fn client_view_is_content_free() {
+        let attempt = ProviderAttempt::new(
+        "secret-provider-name".to_string(),
+        "secret-model-name".to_string(),
+        "HTTP 500: {\"error\":\"secret upstream body\"}".to_string(),
+        Some(500),
+        )
+        .with_duration(std::time::Duration::from_millis(42))
+        .with_error_class("upstream_http_500");
+        let view = attempt.client_view();
+        assert_eq!(view.error_class, "upstream_http_500");
+        assert_eq!(view.status_code, Some(500));
+        assert_eq!(view.message, "upstream request failed");
+
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(
+        !json.contains("secret-provider-name")
+        && !json.contains("secret-model-name")
+        && !json.contains("secret upstream body"),
+        "client view leaked internal detail: {json}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut keys: Vec<&str> = parsed.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["error_class", "message", "status_code"]);
+
+        // Missing class/status degrade to content-free defaults.
+        let bare = ProviderAttempt::new(
+        "secret-provider-name".to_string(),
+        "secret-model-name".to_string(),
+        "secret upstream body".to_string(),
+        None,
+        )
+        .client_view();
+        assert_eq!(bare.error_class, "other");
+        assert_eq!(bare.status_code, None);
+    }
+
+ #[test]
+ fn error_class_for_maps_router_errors() {
         let provider = |message: &str, status_code: Option<u16>| GatewayError::Provider {
             provider: "p".to_string(),
             message: message.to_string(),
@@ -443,8 +525,27 @@ mod tests {
         );
         assert_eq!(error_class_for(&provider("odd", None)), "other");
         assert_eq!(
-            error_class_for(&GatewayError::InvalidRequest("x".to_string())),
-            "other"
+        error_class_for(&GatewayError::InvalidRequest("x".to_string())),
+        "other"
         );
-    }
+        assert_eq!(
+    error_class_for(&GatewayError::RedirectRefused),
+        "redirect_refused"
+        );
+       }
+
+#[test]
+fn redirect_refused_is_content_free_and_distinguishable() {
+    // F-06/F-23: the refusal must be a dedicated variant (Task 15 fails
+    // over on it), not a generic Network error, and its Display must
+    // never carry a URL — the refused host/reason are operator-log only.
+    let err = GatewayError::RedirectRefused;
+    let rendered = err.to_string();
+    assert!(
+    !rendered.contains("http") && !rendered.contains("://"),
+        "redirect refusal must not carry a URL: {rendered}"
+    );
+    assert_eq!(err.status_code(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(!matches!(err, GatewayError::Network(_)));
+   }
 }

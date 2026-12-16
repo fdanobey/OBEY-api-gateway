@@ -307,9 +307,9 @@ async fn failover_skips_provider_with_open_circuit_breaker() {
 
     // Trip provider-b's circuit breaker open (3 failures = threshold).
     let cb = state.router.get_circuit_breaker("provider-b:gpt-4").await;
-    cb.record_failure().await;
-    cb.record_failure().await;
-    cb.record_failure().await;
+    cb.record_failure(None).await;
+    cb.record_failure(None).await;
+    cb.record_failure(None).await;
     assert!(
         !cb.is_available().await,
         "provider-b CB should be open after 3 failures"

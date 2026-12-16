@@ -307,10 +307,30 @@ pub fn std_resolve_host(host: &str) -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
+/// Marker embedded in every guarded-redirect refusal error. Send sites
+/// match this token (not reqwest's opaque wrapper text) to project a
+/// refused redirect onto `GatewayError::RedirectRefused`, whose class
+/// `redirect_refused` fails over without a same-provider retry.
+pub const REDIRECT_REFUSED_MARKER: &str = "obey-redirect-refused";
+
+/// True when a `reqwest` error's display/source chain carries the
+/// [`REDIRECT_REFUSED_MARKER`] token — i.e. the guarded redirect policy
+/// (not the transport) produced this failure.
+pub fn is_redirect_refused_error(error: &reqwest::Error) -> bool {
+    let mut rendered = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        rendered.push_str(&cause.to_string());
+        source = std::error::Error::source(cause);
+    }
+    rendered.contains(REDIRECT_REFUSED_MARKER)
+}
+
 /// Build a `reqwest` redirect policy that re-validates every hop URL with
 /// the same rules as [`validate_outbound_url`]. On violation the attempt is
 /// stopped with an error whose display includes the host only (never
-/// userinfo or credentials).
+/// userinfo or credentials), prefixed with [`REDIRECT_REFUSED_MARKER`] so
+/// send sites can classify the refusal via [`is_redirect_refused_error`].
 pub fn guarded_redirect_policy(
     config: OutboundFetchConfig,
     resolver: HostResolver,
@@ -318,19 +338,30 @@ pub fn guarded_redirect_policy(
     reqwest::redirect::Policy::custom(move |attempt| {
         match validate_outbound_url(attempt.url(), &config, &*resolver) {
             Ok(()) if attempt.previous().len() < 10 => attempt.follow(),
-            Ok(()) => attempt.error("too many redirects"),
+            Ok(()) => attempt.error(too_many_redirects_marker_error()),
             Err(error) => {
                 let (host, reason) = error.host_and_reason();
                 tracing::warn!(
-                target: "security::outbound_fetch",
-                host = %host,
-                reason = %reason,
-                                    "outbound fetch guard rejected redirect hop"
-                                );
-                attempt.error(error)
+                    target: "security::outbound_fetch",
+                    host = %host,
+                    reason = %reason,
+                    "outbound fetch guard rejected redirect hop"
+                );
+                attempt.error(redirect_refused_marker_error(&error))
             }
         }
     })
+}
+
+/// Refusal error carrying the marker plus the host-only guard reason.
+fn redirect_refused_marker_error(error: &OutboundFetchError) -> String {
+    let (host, reason) = error.host_and_reason();
+    format!("{REDIRECT_REFUSED_MARKER}: {host:?} rejected: {reason}")
+}
+
+/// Hop-limit error carrying the marker so it classifies like a refusal.
+fn too_many_redirects_marker_error() -> String {
+    format!("{REDIRECT_REFUSED_MARKER}: too many redirects")
 }
 
 /// Structured rejection warning message: host + reason only — never
