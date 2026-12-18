@@ -3,7 +3,9 @@
 //!
 //! Tokens are persisted to a single file on disk, encrypted with the router's
 //! existing master key via [`crate::secrets::encrypt_provider_secret`] and
-//! [`crate::secrets::decrypt_provider_secret`] (AES-256-GCM, `enc-v1:` format).
+//! [`crate::secrets::decrypt_provider_secret`] (AES-256-GCM,
+//! `enc-v2:provider_secret:<nonce>:<ct>` envelope; legacy `enc-v1:` blobs
+//! remain decryptable but are no longer written).
 //! On Unix platforms the file is created with `0600` permissions mirroring the
 //! pattern used for `master.key` in [`crate::secrets`].
 //!
@@ -28,8 +30,9 @@ const OAUTH_TOKENS_FILENAME: &str = "oauth_tokens.enc";
 /// Plaintext token payload persisted by [`OAuthTokenStore`].
 ///
 /// Serialized as JSON before being handed to
-/// [`crate::secrets::encrypt_provider_secret`]; the resulting `enc-v1:` blob
-/// is what actually lands on disk. Kept `pub(crate)` because callers outside
+/// [`crate::secrets::encrypt_provider_secret`]; the resulting
+/// `enc-v2:provider_secret:<nonce>:<ct>` blob is what actually lands on disk
+/// (`enc-v1:` is legacy read-only). Kept `pub(crate)` because callers outside
 /// the `oauth` module should only ever observe tokens via store methods that
 /// enforce encryption and expiry semantics.
 ///
@@ -125,7 +128,8 @@ impl OAuthTokenStore {
     ///
     /// The payload is serialized to JSON, encrypted with the router's master
     /// key via [`crate::secrets::encrypt_provider_secret`] (AES-256-GCM,
-    /// `enc-v1:` prefix), and written atomically-ish via [`fs::write`]. The
+    /// `enc-v2:provider_secret:<nonce>:<ct>` envelope), and written
+    /// atomically-ish via [`fs::write`]. The
     /// parent directory is created on demand.
     ///
     /// On Unix the file's mode is tightened to `0600` immediately after
@@ -157,8 +161,9 @@ impl OAuthTokenStore {
     /// the on-disk blob is corrupted / undecryptable (Req 4.4).
     ///
     /// The on-disk blob is read as UTF-8, handed to
-    /// [`crate::secrets::decrypt_provider_secret`] (AES-256-GCM, `enc-v1:`
-    /// format), and the resulting JSON is parsed back into [`StoredTokens`].
+    /// [`crate::secrets::decrypt_provider_secret`] (AES-256-GCM,
+    /// `enc-v2:provider_secret:` envelope with `enc-v1:` legacy fallback),
+    /// and the resulting JSON is parsed back into [`StoredTokens`].
     ///
     /// # Corruption handling (Req 4.4)
     ///

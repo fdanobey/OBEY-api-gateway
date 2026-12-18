@@ -1711,6 +1711,8 @@ var trace=$('f-trace').value.trim(); if(trace) params.set('trace_id',trace);
 var protocol=$('f-protocol').value; if(protocol) params.set('client_protocol',protocol);
 var tool=$('f-tool').value; if(tool) params.set('client_tool',tool);
 var compressionLevel=$('f-compression-level').value; if(compressionLevel) params.set('compression_level',compressionLevel);
+params.set('limit','100');
+params.set('include_bodies','false');
 
     $('logs-empty').style.display='block';
     $('logs-empty').textContent='Loading logs…';
@@ -1720,8 +1722,8 @@ var compressionLevel=$('f-compression-level').value; if(compressionLevel) params
       .catch(function(){$('logs-empty').style.display='block';$('logs-empty').textContent='Failed to fetch logs';});
   });
 
-  function loadErrors(){
-    fetch(dashboardBasePath+'/errors')
+function loadErrors(){
+fetch(dashboardBasePath+'/errors?limit=25&include_bodies=false')
       .then(function(r){return r.json();})
       .then(function(data){renderErrors(data.errors||data);})
       .catch(function(){$('errors-empty').style.display='block';$('errors-empty').textContent='Failed to fetch recent errors';});

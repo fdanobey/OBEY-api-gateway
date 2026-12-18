@@ -240,10 +240,14 @@ pub struct ProviderSettings {
     /// Semantic provider: Qdrant collection holding deny-example embeddings.
     #[serde(default)]
     pub deny_collection: Option<String>,
-    /// openai_moderation / lakera provider: env var name (or literal) holding
-    /// the upstream API key.
+    /// openai_moderation / lakera provider: env var name (or legacy literal)
+    /// holding the upstream API key.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// openai_moderation / lakera provider: encrypted API key written by the
+    /// admin save path (`guardrail_key` purpose).
+    #[serde(default)]
+    pub api_key_encrypted: Option<String>,
     /// unicode_stego provider: category toggles and suppression thresholds.
     /// Ignored by other provider types.
     #[serde(default)]

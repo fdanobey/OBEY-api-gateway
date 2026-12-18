@@ -26,48 +26,75 @@ pub use store::{
 /// redacted diff of (disk form, replacing form) becomes the snapshot
 /// summary. A disk file that fails to parse yields an empty summary —
 /// the snapshot payload is the raw bytes, which remain restorable.
+///
+/// Actor identity (finding F-34, Req 18.2): callers with a known
+/// requester use `capture_before_overwrite_by`; this wrapper records
+/// the `"system"` actor for startup/background captures.
 pub async fn capture_before_overwrite(
-state: &crate::gateway::AppState,
-source: SnapshotSource,
-replacing: &crate::config::Config,
+    state: &crate::gateway::AppState,
+    source: SnapshotSource,
+    replacing: &crate::config::Config,
 ) {
-if state.config_history_degraded {
-tracing::warn!(
-"config history: capture skipped (store degraded: running on the in-memory fallback)"
-);
-return;
+    capture_before_overwrite_by(state, source, replacing, "system", None).await;
 }
-let max_snapshots = state.config.read().await.config_history.max_snapshots;
+
+/// `capture_before_overwrite` with an explicit actor identity: `actor`
+/// is the admin Basic-auth username (or `"anonymous"`/`"system"`) and
+/// `peer_ip` the best-effort client address, both persisted on the
+/// snapshot summary row (Req 18.2).
+pub async fn capture_before_overwrite_by(
+    state: &crate::gateway::AppState,
+    source: SnapshotSource,
+    replacing: &crate::config::Config,
+    actor: &str,
+    peer_ip: Option<&str>,
+) {
+    if state.config_history_degraded {
+        tracing::warn!(
+            "config history: capture skipped (store degraded: running on the in-memory fallback)"
+        );
+        return;
+    }
+    let max_snapshots = state.config.read().await.config_history.max_snapshots;
     if max_snapshots == 0 {
         return;
     }
- let config_path = state.config_path.as_ref().clone();
- let store = state.config_history.clone();
- let replacing = replacing.clone();
- let config_path_str = config_path.display().to_string();
- let outcome = tokio::task::spawn_blocking(move || {
- let bytes = match std::fs::read(&config_path) {
- Ok(bytes) => bytes,
- Err(error) => {
- tracing::warn!(
- path = %config_path.display(),
- error = %error,
- "config history: capture skipped (config file unreadable)"
- );
- return;
- }
- };
- let summary = match serde_yaml::from_slice::<crate::config::Config>(&bytes) {
- Ok(disk) => diff::diff_configs(&diff::redact_form(&disk), &diff::redact_form(&replacing)),
- Err(_) => Vec::new(),
- };
- if let Err(error) =
- store.capture(&bytes, source, summary, None, max_snapshots, &config_path_str)
- {
- tracing::warn!(error = %error, "config history: snapshot capture failed");
- }
- })
- .await;
+    let config_path = state.config_path.as_ref().clone();
+    let store = state.config_history.clone();
+    let replacing = replacing.clone();
+    let config_path_str = config_path.display().to_string();
+    let actor = actor.to_string();
+    let peer_ip = peer_ip.map(str::to_string);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let bytes = match std::fs::read(&config_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(
+                    path = %config_path.display(),
+                    error = %error,
+                    "config history: capture skipped (config file unreadable)"
+                );
+                return;
+            }
+        };
+        let summary = match serde_yaml::from_slice::<crate::config::Config>(&bytes) {
+            Ok(disk) => diff::diff_configs(&diff::redact_form(&disk), &diff::redact_form(&replacing)),
+            Err(_) => Vec::new(),
+        };
+        if let Err(error) = store.capture_by(
+            &bytes,
+            source,
+            summary,
+            None,
+            max_snapshots,
+            &config_path_str,
+            &actor,
+            peer_ip.as_deref(),
+        ) {
+            tracing::warn!(error = %error, "config history: snapshot capture failed");
+        }
+    })
+    .await;
     if outcome.is_err() {
         tracing::warn!("config history: capture task failed");
     }

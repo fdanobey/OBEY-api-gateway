@@ -953,26 +953,38 @@ impl Provider {
         })
     }
 
-    pub fn has_encrypted_api_key(&self) -> bool {
-        self.api_key_encrypted
-            .as_deref()
-            .is_some_and(secrets::is_encrypted_secret)
-    }
+ pub fn has_encrypted_api_key(&self) -> bool {
+ self.api_key_encrypted
+ .as_deref()
+ .is_some_and(secrets::is_encrypted_secret)
+ }
 
-    pub fn has_plaintext_api_key_input(&self) -> bool {
-        self.api_key_env
-            .as_deref()
-            .is_some_and(secrets::looks_like_plaintext_secret)
-    }
+ /// True when an encrypted key is stored but cannot be decrypted with the
+ /// current master key (missing or rotated). Decrypt-verified lazily against
+ /// the resolved key; resolves false when no encrypted key is stored.
+ pub fn has_undecryptable_api_key(&self) -> bool {
+ self.has_encrypted_api_key()
+ && self.resolved_api_key.is_none()
+ && self
+ .api_key_encrypted
+ .as_deref()
+ .is_some_and(|encrypted| secrets::decrypt_provider_secret(encrypted).is_err())
+ }
 
-    pub fn has_api_key_configured(&self) -> bool {
-        self.resolve_api_key().is_some()
-            || self.has_encrypted_api_key()
-            || self
-                .api_key_env
-                .as_deref()
-                .is_some_and(secrets::is_env_var_reference)
-    }
+ pub fn has_plaintext_api_key_input(&self) -> bool {
+ self.api_key_env
+ .as_deref()
+ .is_some_and(secrets::looks_like_plaintext_secret)
+ }
+
+ pub fn has_api_key_configured(&self) -> bool {
+ self.resolve_api_key().is_some()
+ || self.has_encrypted_api_key() && !self.has_undecryptable_api_key()
+ || self
+ .api_key_env
+ .as_deref()
+ .is_some_and(secrets::is_env_var_reference)
+ }
 
     /// Resolve API secret from environment variable at runtime
     /// Returns None if no api_secret_env is configured or the environment variable is unset
@@ -992,11 +1004,22 @@ impl Provider {
         })
     }
 
-    pub fn has_encrypted_api_secret(&self) -> bool {
-        self.api_secret_encrypted
-            .as_deref()
-            .is_some_and(secrets::is_encrypted_secret)
-    }
+ pub fn has_encrypted_api_secret(&self) -> bool {
+ self.api_secret_encrypted
+ .as_deref()
+ .is_some_and(secrets::is_encrypted_secret)
+ }
+
+ /// True when an encrypted secret is stored but cannot be decrypted with
+ /// the current master key.
+ pub fn has_undecryptable_api_secret(&self) -> bool {
+ self.has_encrypted_api_secret()
+ && self.resolved_api_secret.is_none()
+ && self
+ .api_secret_encrypted
+ .as_deref()
+ .is_some_and(|encrypted| secrets::decrypt_provider_secret(encrypted).is_err())
+ }
 
     pub fn has_plaintext_api_secret_input(&self) -> bool {
         self.api_secret_env
@@ -1004,14 +1027,14 @@ impl Provider {
             .is_some_and(secrets::looks_like_plaintext_secret)
     }
 
-    pub fn has_api_secret_configured(&self) -> bool {
-        self.resolve_api_secret().is_some()
-            || self.has_encrypted_api_secret()
-            || self
-                .api_secret_env
-                .as_deref()
-                .is_some_and(secrets::is_env_var_reference)
-    }
+ pub fn has_api_secret_configured(&self) -> bool {
+ self.resolve_api_secret().is_some()
+ || self.has_encrypted_api_secret() && !self.has_undecryptable_api_secret()
+ || self
+ .api_secret_env
+ .as_deref()
+ .is_some_and(secrets::is_env_var_reference)
+ }
 
     /// Resolve custom headers with environment variable substitution
     /// Supports ${ENV_VAR} syntax in header values
@@ -1360,8 +1383,11 @@ fn default_upstream_retry_after_max_wait_ms() -> u64 {
 /// Logging configuration
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoggingConfig {
-    #[serde(default = "default_log_level")]
-    pub level: String,
+ /// Fallback tracing filter when `RUST_LOG` is unset (read from the raw
+ /// config file before tracing initializes). Precedence: `RUST_LOG` >
+ /// `logging.level` > `info`.
+ #[serde(default = "default_log_level")]
+ pub level: String,
     #[serde(default = "default_database_path")]
     pub database_path: String,
     #[serde(default)]

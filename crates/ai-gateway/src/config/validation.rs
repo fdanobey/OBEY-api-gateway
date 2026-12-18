@@ -1936,60 +1936,117 @@ pending_database_path: pending.to_string(),
 }
 }
 
+/// True when the configuration carries any encrypted payload protected by
+/// the master key: provider keys/secrets, the web-search key, and guardrail
+/// provider keys (all share the one master key). OAuth/Copilot token blobs
+/// live in separate stores and are deliberately out of scope.
+fn config_has_encrypted_payloads(config: &Config) -> bool {
+ config
+ .providers
+ .iter()
+ .any(|provider| provider.has_encrypted_api_key() || provider.has_encrypted_api_secret())
+ || config.web_search.as_ref().is_some_and(|web_search| {
+ web_search
+ .api_key_encrypted
+ .as_deref()
+ .is_some_and(secrets::is_encrypted_secret)
+ })
+ || config.guardrails.as_ref().is_some_and(|guardrails| {
+ guardrails.providers.iter().any(|provider| {
+ provider
+ .settings
+ .api_key_encrypted
+ .as_deref()
+ .is_some_and(secrets::is_encrypted_secret)
+ })
+ })
+}
+
 pub fn load_and_validate_config(path: &Path) -> Result<Config, String> {
-// Check if file exists (21.1)
-    if !path.exists() {
-        return Err(format!(
-            "Configuration file not found at expected path: {}",
-            path.display()
-        ));
-    }
+ // Check if file exists (21.1)
+ if !path.exists() {
+ return Err(format!(
+ "Configuration file not found at expected path: {}",
+ path.display()
+ ));
+ }
 
-    // Read file
-    let contents = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read configuration file: {}", e))?;
+ // Read file
+ let contents = std::fs::read_to_string(path)
+ .map_err(|e| format!("Failed to read configuration file: {}", e))?;
 
-    // Parse YAML (21.2)
-    let mut config: Config =
-        serde_yaml::from_str(&contents).map_err(|e| format!("Invalid YAML syntax: {}", e))?;
+ // Parse YAML (21.2)
+ let mut config: Config =
+ serde_yaml::from_str(&contents).map_err(|e| format!("Invalid YAML syntax: {}", e))?;
 
-    for provider in &mut config.providers {
-        // Handle api_key
-        provider.resolved_api_key = None;
+ // Req 3.3 (secrets-request-ledger-remediation): detect a master key that
+ // was created fresh by this load while encrypted payloads already exist —
+ // the signature of a lost or rotated master.key. Checked before any
+ // decrypt call so the Fresh signal comes from the key creation itself.
+ let has_encrypted_payloads = config_has_encrypted_payloads(&config);
+ if has_encrypted_payloads {
+ match secrets::load_or_create_master_key_with_status() {
+ Ok((_, secrets::MasterKeyStatus::Fresh)) => {
+ let data_dir = secrets::storage_dir_path()
+ .map(|dir| dir.display().to_string())
+ .unwrap_or_else(|_| "<unresolved data directory>".to_string());
+ tracing::error!(
+ data_dir = %data_dir,
+ "A fresh master key was created but encrypted provider keys already exist in the \
+ configuration. Those keys cannot be decrypted with the new key. Restore the \
+ master.key backup into the data directory, or re-enter the provider keys in \
+ the admin UI. Until then the affected providers are unavailable (undecryptable)."
+ );
+ }
+ Ok(_) => {}
+ Err(error) => {
+ tracing::warn!(
+ error = %error,
+ "Could not load or create the master key while loading configuration"
+ );
+ }
+ }
+ }
 
-        if let Some(encrypted) = provider.api_key_encrypted.as_deref() {
-            match secrets::decrypt_provider_secret(encrypted) {
-                Ok(decrypted) => provider.resolved_api_key = Some(decrypted),
-                Err(error) => tracing::warn!(
-                    provider = %provider.name,
-                    error = %error,
-                    "Failed to decrypt provider API key"
-                ),
-            }
-        } else if let Some(api_key_env) = provider.api_key_env.as_deref() {
-            if secrets::looks_like_plaintext_secret(api_key_env) {
-                provider.resolved_api_key = Some(api_key_env.to_string());
-            }
-        }
+ for provider in &mut config.providers {
+ // Handle api_key
+ provider.resolved_api_key = None;
 
-        // Handle api_secret
-        provider.resolved_api_secret = None;
+ if let Some(encrypted) = provider.api_key_encrypted.as_deref() {
+ match secrets::decrypt_provider_secret(encrypted) {
+ Ok(decrypted) => provider.resolved_api_key = Some(decrypted),
+ Err(error) => tracing::warn!(
+ provider = %provider.name,
+ error = %error,
+ "Failed to decrypt provider API key — the master.key may be missing or \
+ rotated; restore the master.key backup or re-enter the key (undecryptable)"
+ ),
+ }
+ } else if let Some(api_key_env) = provider.api_key_env.as_deref() {
+ if secrets::looks_like_plaintext_secret(api_key_env) {
+ provider.resolved_api_key = Some(api_key_env.to_string());
+ }
+ }
 
-        if let Some(encrypted) = provider.api_secret_encrypted.as_deref() {
-            match secrets::decrypt_provider_secret(encrypted) {
-                Ok(decrypted) => provider.resolved_api_secret = Some(decrypted),
-                Err(error) => tracing::warn!(
-                    provider = %provider.name,
-                    error = %error,
-                    "Failed to decrypt provider API secret"
-                ),
-            }
-        } else if let Some(api_secret_env) = provider.api_secret_env.as_deref() {
-            if secrets::looks_like_plaintext_secret(api_secret_env) {
-                provider.resolved_api_secret = Some(api_secret_env.to_string());
-            }
-        }
-    }
+ // Handle api_secret
+ provider.resolved_api_secret = None;
+
+ if let Some(encrypted) = provider.api_secret_encrypted.as_deref() {
+ match secrets::decrypt_provider_secret(encrypted) {
+ Ok(decrypted) => provider.resolved_api_secret = Some(decrypted),
+ Err(error) => tracing::warn!(
+ provider = %provider.name,
+ error = %error,
+ "Failed to decrypt provider API secret — the master.key may be missing or \
+ rotated; restore the master.key backup or re-enter the secret (undecryptable)"
+ ),
+ }
+ } else if let Some(api_secret_env) = provider.api_secret_env.as_deref() {
+ if secrets::looks_like_plaintext_secret(api_secret_env) {
+ provider.resolved_api_secret = Some(api_secret_env.to_string());
+ }
+ }
+ }
 
     // Validate configuration (21.3, 21.4, 41.2, 41.4)
     config.validate().map_err(|errors| {
@@ -3256,27 +3313,143 @@ model_groups:
         assert_eq!(config.tray, TrayConfig::default());
     }
 
-    #[test]
-    fn test_save_config_persists_tray_fields() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path().join("nested").join("config.yaml");
+#[test]
+fn test_save_config_persists_tray_fields() {
+ let tempdir = tempfile::tempdir().unwrap();
+ let path = tempdir.path().join("nested").join("config.yaml");
 
-        let mut config = minimal_valid_config();
-        config.first_launch_completed = true;
-        config.tray = TrayConfig {
-            show_notifications: false,
-            auto_open_browser: false,
-            splash_duration_ms: 1500,
-        };
+ let mut config = minimal_valid_config();
+ config.first_launch_completed = true;
+ config.tray = TrayConfig {
+ show_notifications: false,
+ auto_open_browser: false,
+ splash_duration_ms: 1500,
+ };
 
-        save_config(&path, &config).unwrap();
+ save_config(&path, &config).unwrap();
 
-        let reloaded = load_and_validate_config(&path).unwrap();
-        assert!(reloaded.first_launch_completed);
-        assert_eq!(reloaded.tray, config.tray);
-    }
+ let reloaded = load_and_validate_config(&path).unwrap();
+ assert!(reloaded.first_launch_completed);
+ assert_eq!(reloaded.tray, config.tray);
+}
 
-    // Feature: ai-gateway, Property 11: API Key Storage
+/// Req 3.3: a fresh master key created while encrypted payloads exist in
+/// config must surface the regeneration signal — the loaded providers stay
+/// undecryptable (resolved key None) rather than silently configured.
+#[test]
+fn test_fresh_master_key_with_encrypted_payloads_leaves_keys_undecryptable() {
+ let scoped = crate::secrets::test_support::scoped_data_dir();
+ let tempdir = tempfile::tempdir().unwrap();
+ let path = tempdir.path().join("config.yaml");
+
+ let mut config = minimal_valid_config();
+ let encrypted = secrets::encrypt_provider_secret("sk-fresh-key-signal-test-value").unwrap();
+ config.providers[0].api_key_env = None;
+ config.providers[0].api_key_encrypted = Some(encrypted.clone());
+ config.providers[0].resolved_api_key = None;
+ save_config(&path, &config).unwrap();
+
+ // Rotate the master key: delete the live one so the next load creates a
+ // fresh key while the encrypted payload is already stored in config.
+ let key_path = secrets::master_key_path().unwrap();
+ std::fs::remove_file(&key_path).unwrap();
+ crate::secrets::test_support::reset_master_key_cache();
+
+ let loaded = load_and_validate_config(&path).unwrap();
+ assert!(
+ loaded.providers[0].resolved_api_key.is_none(),
+ "fresh master key must not decrypt the stored payload"
+ );
+ assert!(loaded.providers[0].has_undecryptable_api_key());
+ assert!(!loaded.providers[0].has_api_key_configured());
+
+ drop(scoped);
+}
+
+/// The fresh-master-key detection scan must cover every encrypted blob in
+/// the config, not only provider keys/secrets: a web-search or guardrail
+/// key must also trigger the regeneration signal.
+#[test]
+fn test_encrypted_payload_scan_covers_web_search_and_guardrail_keys() {
+ let mut config = minimal_valid_config();
+ assert!(
+ !config_has_encrypted_payloads(&config),
+ "no encrypted payloads configured"
+ );
+
+ // A non-encrypted value in the field is not a payload.
+ config.web_search = Some(crate::web_search::config::WebSearchConfig {
+ api_key_encrypted: Some("not-encrypted".to_string()),
+ ..Default::default()
+ });
+ assert!(!config_has_encrypted_payloads(&config));
+
+ let encrypted = secrets::encrypt_for_purpose("web_search_key", "tavily-key-value").unwrap();
+ config.web_search.as_mut().unwrap().api_key_encrypted = Some(encrypted.clone());
+ assert!(
+ config_has_encrypted_payloads(&config),
+ "web_search.api_key_encrypted must be in scope"
+ );
+
+ config.web_search = None;
+ config.guardrails = Some(GuardrailConfig {
+ providers: vec![crate::guardrail::config::GuardrailProviderConfig {
+ name: "moderation".to_string(),
+ provider_type: crate::guardrail::config::GuardrailProviderType::OpenaiModeration,
+ failure_policy: crate::guardrail::config::FailurePolicy::FailClose,
+ timeout_seconds: 5,
+ settings: crate::guardrail::config::ProviderSettings {
+ api_key_encrypted: Some(encrypted.clone()),
+ ..Default::default()
+ },
+ }],
+ ..Default::default()
+ });
+ assert!(
+ config_has_encrypted_payloads(&config),
+ "guardrails providers settings.api_key_encrypted must be in scope"
+ );
+
+ // Provider blobs still count on their own.
+ config.web_search = None;
+ config.guardrails = None;
+ config.providers[0].api_key_encrypted = Some(encrypted);
+ assert!(config_has_encrypted_payloads(&config));
+}
+
+/// End-to-end: a fresh master key created while only a web-search key is
+/// encrypted still enters the regeneration-detection branch (the payload
+/// stays undecryptable after load).
+#[test]
+fn test_fresh_master_key_with_only_web_search_key_is_detected() {
+ let scoped = crate::secrets::test_support::scoped_data_dir();
+ let tempdir = tempfile::tempdir().unwrap();
+ let path = tempdir.path().join("config.yaml");
+
+ let mut config = minimal_valid_config();
+ let encrypted = secrets::encrypt_for_purpose("web_search_key", "tavily-fresh-key-signal").unwrap();
+ config.web_search = Some(crate::web_search::config::WebSearchConfig {
+ backend: Some("tavily".to_string()),
+ api_key_encrypted: Some(encrypted),
+ ..Default::default()
+ });
+ save_config(&path, &config).unwrap();
+
+ let key_path = secrets::master_key_path().unwrap();
+ std::fs::remove_file(&key_path).unwrap();
+ crate::secrets::test_support::reset_master_key_cache();
+
+ let loaded = load_and_validate_config(&path).unwrap();
+ let web_search = loaded.web_search.as_ref().unwrap();
+ assert!(
+ web_search.resolve_api_key().is_none(),
+ "fresh master key must not decrypt the stored web-search payload"
+ );
+
+ drop(scoped);
+}
+
+// Feature: ai-gateway, Property 11: API Key Storage
     // **Validates: Requirements 12.8, 19.2**
     proptest! {
         #[test]
@@ -4640,17 +4813,35 @@ result
         );
     }
 
-    #[test]
-    fn test_github_copilot_api_key_accepted_with_encrypted_key() {
-        let mut config = copilot_config(Some("api-key"));
-        config.providers[0].api_key_encrypted = Some("enc-v1:not-a-real-cipher".to_string());
-        let result = config.validate();
-        assert!(
-            result.is_ok(),
-            "api-key github-copilot provider with encrypted key stored should be accepted: {:?}",
-            result
-        );
-    }
+#[test]
+fn test_github_copilot_api_key_accepted_with_encrypted_key() {
+ let mut config = copilot_config(Some("api-key"));
+ let encrypted = secrets::encrypt_provider_secret("ghp_testtoken123").unwrap();
+ config.providers[0].api_key_encrypted = Some(encrypted);
+ let result = config.validate();
+ assert!(
+ result.is_ok(),
+ "api-key github-copilot provider with encrypted key stored should be accepted: {:?}",
+ result
+ );
+}
+
+/// Req 3.1: an encrypted key that cannot be decrypted no longer counts as
+/// a configured credential source.
+#[test]
+fn test_github_copilot_api_key_rejected_with_undecryptable_key() {
+ let mut config = copilot_config(Some("api-key"));
+ config.providers[0].api_key_encrypted = Some("enc-v1:not-a-real-cipher".to_string());
+ let errors = config.validate().unwrap_err();
+ assert!(
+ errors.iter().any(|e| matches!(
+ e,
+ ValidationError::InvalidValue { field, value, .. }
+ if field == "providers.test-provider.auth_method" && value == "api-key"
+ )),
+ "api-key with an undecryptable stored key should be rejected: {errors:?}"
+ );
+}
 
     #[test]
     fn test_github_copilot_api_key_rejected_without_key() {

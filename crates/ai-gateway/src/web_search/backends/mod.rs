@@ -57,10 +57,23 @@ pub trait SearchBackend: Send + Sync {
 }
 
 /// Resolve an `api_key_env` value following the repo convention: try it as an
-/// environment-variable name first, falling back to the literal value when the
-/// variable is unset.
-pub fn resolve_api_key(api_key_env: &str) -> String {
-    std::env::var(api_key_env).unwrap_or_else(|_| api_key_env.to_string())
+/// environment-variable name first, then decrypt the optional
+/// `api_key_encrypted` blob (`web_search_key` purpose), and fall back to the
+/// literal value when neither resolves.
+pub fn resolve_api_key(api_key_env: &str, api_key_encrypted: Option<&str>) -> String {
+    if let Ok(value) = std::env::var(api_key_env) {
+        if !value.trim().is_empty() {
+            return value;
+        }
+    }
+    if let Some(encrypted) = api_key_encrypted {
+        if let Ok(key) = crate::secrets::decrypt_for_purpose("web_search_key", encrypted) {
+            if !key.trim().is_empty() {
+                return key;
+            }
+        }
+    }
+    api_key_env.to_string()
 }
 
 fn build_client(timeout_seconds: u64) -> Result<reqwest::Client, BackendError> {
@@ -215,11 +228,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_api_key_falls_back_to_literal() {
-        let literal = "web-search-literal-key-OBEY-UNSET";
-        assert_eq!(resolve_api_key(literal), literal);
-    }
+#[test]
+fn resolve_api_key_falls_back_to_literal() {
+    let literal = "web-search-literal-key-OBEY-UNSET";
+    assert_eq!(resolve_api_key(literal, None), literal);
+}
+
+#[test]
+fn resolve_api_key_prefers_env_over_encrypted_blob() {
+    let encrypted =
+        crate::secrets::encrypt_for_purpose("web_search_key", "encrypted-backend-key").unwrap();
+    std::env::set_var("WEB_SEARCH_BACKEND_ENV_KEY", "env-backend-key");
+    let resolved = resolve_api_key("WEB_SEARCH_BACKEND_ENV_KEY", Some(&encrypted));
+    std::env::remove_var("WEB_SEARCH_BACKEND_ENV_KEY");
+    assert_eq!(resolved, "env-backend-key");
+}
+
+#[test]
+fn resolve_api_key_decrypts_encrypted_blob() {
+    let encrypted =
+        crate::secrets::encrypt_for_purpose("web_search_key", "encrypted-backend-key").unwrap();
+    std::env::remove_var("WEB_SEARCH_BACKEND_UNSET_KEY");
+    assert_eq!(
+        resolve_api_key("WEB_SEARCH_BACKEND_UNSET_KEY", Some(&encrypted)),
+        "encrypted-backend-key"
+    );
+    assert_eq!(
+        resolve_api_key("WEB_SEARCH_BACKEND_UNSET_KEY", None),
+        "WEB_SEARCH_BACKEND_UNSET_KEY"
+    );
+}
 
     #[test]
     fn redact_removes_key_occurrences() {

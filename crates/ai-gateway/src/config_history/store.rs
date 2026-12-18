@@ -29,6 +29,10 @@ pub struct SnapshotSummary {
     pub redacted_at_rest: bool,
     pub restored_from: Option<i64>,
     pub config_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +57,13 @@ pub enum HistoryStoreError {
 
     #[error("Corrupt config history row: {0}")]
     Corrupt(String),
+
+    #[error(
+        "Snapshot {id} was stored redacted at rest and cannot be restored: \
+         secret values for these keys were masked at capture time: {keys}. \
+         Restore an earlier snapshot or re-enter the credentials manually."
+    )]
+    RedactedAtRest { id: i64, keys: String },
 }
 
 const SECRET_PAYLOAD_KEYS: [&str; 10] = [
@@ -140,11 +151,13 @@ impl HistoryStore {
  payload_encrypted TEXT NOT NULL,
  yaml_sha256 TEXT NOT NULL,
  size_bytes INTEGER NOT NULL,
- summary_json TEXT NOT NULL,
- redacted_at_rest INTEGER NOT NULL DEFAULT 0,
- restored_from INTEGER,
- config_path TEXT NOT NULL DEFAULT ''
- );
+summary_json TEXT NOT NULL,
+redacted_at_rest INTEGER NOT NULL DEFAULT 0,
+restored_from INTEGER,
+config_path TEXT NOT NULL DEFAULT '',
+actor TEXT NOT NULL DEFAULT '',
+peer_ip TEXT
+);
  CREATE TABLE IF NOT EXISTS applied_state (
  id INTEGER PRIMARY KEY CHECK(id=1),
  yaml_sha256 TEXT,
@@ -162,26 +175,61 @@ impl HistoryStore {
  let columns = stmt
  .query_map([], |row| row.get::<_, String>(1))?
  .collect::<Result<Vec<String>, _>>()?;
- if !columns.iter().any(|column| column == "config_path") {
- tx.execute(
- "ALTER TABLE config_snapshots ADD COLUMN config_path TEXT NOT NULL DEFAULT ''",
- [],
- )?;
- }
- }
- tx.commit()?;
- Ok(())
- }
+if !columns.iter().any(|column| column == "config_path") {
+tx.execute(
+"ALTER TABLE config_snapshots ADD COLUMN config_path TEXT NOT NULL DEFAULT ''",
+[],
+)?;
+}
+if !columns.iter().any(|column| column == "actor") {
+tx.execute(
+"ALTER TABLE config_snapshots ADD COLUMN actor TEXT NOT NULL DEFAULT ''",
+[],
+)?;
+}
+if !columns.iter().any(|column| column == "peer_ip") {
+tx.execute("ALTER TABLE config_snapshots ADD COLUMN peer_ip TEXT", [])?;
+}
+}
+tx.commit()?;
+Ok(())
+}
 
- pub fn capture(
- &self,
- pre_bytes: &[u8],
- source: SnapshotSource,
- summary: Vec<ConfigDiffEntry>,
- restored_from: Option<i64>,
- max: u32,
- config_path: &str,
- ) -> Result<CaptureOutcome, HistoryStoreError> {
+pub fn capture(
+    &self,
+    pre_bytes: &[u8],
+    source: SnapshotSource,
+    summary: Vec<ConfigDiffEntry>,
+    restored_from: Option<i64>,
+    max: u32,
+    config_path: &str,
+) -> Result<CaptureOutcome, HistoryStoreError> {
+    self.capture_by(
+        pre_bytes,
+        source,
+        summary,
+        restored_from,
+        max,
+        config_path,
+        "",
+        None,
+    )
+}
+
+/// `capture` with the actor identity (finding F-34, Req 18.2): `actor`
+/// is the admin username or `"system"`, `peer_ip` the best-effort client
+/// address. Both are stored on the row and surfaced on the summary.
+pub fn capture_by(
+    &self,
+    pre_bytes: &[u8],
+    source: SnapshotSource,
+    summary: Vec<ConfigDiffEntry>,
+    restored_from: Option<i64>,
+    max: u32,
+    config_path: &str,
+    actor: &str,
+    peer_ip: Option<&str>,
+) -> Result<CaptureOutcome, HistoryStoreError> {
         let hash = sha256_hex(pre_bytes);
         if max == 0 {
             return Ok(CaptureOutcome::SkippedDuplicate);
@@ -211,23 +259,25 @@ impl HistoryStore {
         })?;
         let source_str = source_to_str(source)?;
 
- let tx = conn.transaction()?;
- tx.execute(
- "INSERT INTO config_snapshots
- (created_at, source, payload_encrypted, yaml_sha256, size_bytes, summary_json, redacted_at_rest, restored_from, config_path)
- VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
- params![
- Utc::now().timestamp(),
- source_str,
- payload,
- hash,
- pre_bytes.len() as i64,
- summary_json,
- i64::from(redacted_at_rest),
- restored_from,
- config_path
- ],
- )?;
+let tx = conn.transaction()?;
+tx.execute(
+"INSERT INTO config_snapshots
+(created_at, source, payload_encrypted, yaml_sha256, size_bytes, summary_json, redacted_at_rest, restored_from, config_path, actor, peer_ip)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+params![
+Utc::now().timestamp(),
+source_str,
+payload,
+hash,
+pre_bytes.len() as i64,
+summary_json,
+i64::from(redacted_at_rest),
+restored_from,
+config_path,
+actor,
+peer_ip
+],
+)?;
         let id = tx.last_insert_rowid();
         let count: i64 =
             tx.query_row("SELECT COUNT(*) FROM config_snapshots", [], |row| row.get(0))?;
@@ -250,45 +300,49 @@ impl HistoryStore {
         let conn = self.conn.lock().expect("config history mutex poisoned");
         let total: i64 =
             conn.query_row("SELECT COUNT(*) FROM config_snapshots", [], |row| row.get(0))?;
- let mut stmt = conn.prepare(
- "SELECT id, created_at, source, yaml_sha256, size_bytes, summary_json, redacted_at_rest, restored_from, config_path
- FROM config_snapshots
- ORDER BY id DESC
- LIMIT ?1 OFFSET ?2",
- )?;
- let rows = stmt.query_map(params![limit, offset], |row| {
- Ok((
- row.get::<_, i64>(0)?,
- row.get::<_, i64>(1)?,
- row.get::<_, String>(2)?,
- row.get::<_, String>(3)?,
- row.get::<_, i64>(4)?,
- row.get::<_, String>(5)?,
- row.get::<_, i64>(6)?,
- row.get::<_, Option<i64>>(7)?,
- row.get::<_, String>(8)?,
- ))
- })?;
- let mut summaries = Vec::new();
- for row in rows {
- let (id, created_at, source_str, yaml_sha256, size_bytes, summary_json, redacted, restored_from, config_path) =
- row?;
- let source = source_from_str(&source_str)
- .map_err(|e| HistoryStoreError::Corrupt(format!("snapshot {id}: {e}")))?;
- let summary = serde_json::from_str::<Vec<ConfigDiffEntry>>(&summary_json)
- .map_err(|e| HistoryStoreError::Corrupt(format!("snapshot {id}: {e}")))?;
- summaries.push(SnapshotSummary {
- id,
- created_at,
- source,
- yaml_sha256,
- size_bytes,
- summary,
- redacted_at_rest: redacted != 0,
- restored_from,
- config_path,
- });
- }
+let mut stmt = conn.prepare(
+"SELECT id, created_at, source, yaml_sha256, size_bytes, summary_json, redacted_at_rest, restored_from, config_path, actor, peer_ip
+FROM config_snapshots
+ORDER BY id DESC
+LIMIT ?1 OFFSET ?2",
+)?;
+let rows = stmt.query_map(params![limit, offset], |row| {
+Ok((
+row.get::<_, i64>(0)?,
+row.get::<_, i64>(1)?,
+row.get::<_, String>(2)?,
+row.get::<_, String>(3)?,
+row.get::<_, i64>(4)?,
+row.get::<_, String>(5)?,
+row.get::<_, i64>(6)?,
+row.get::<_, Option<i64>>(7)?,
+row.get::<_, String>(8)?,
+row.get::<_, String>(9)?,
+row.get::<_, Option<String>>(10)?,
+))
+})?;
+let mut summaries = Vec::new();
+for row in rows {
+let (id, created_at, source_str, yaml_sha256, size_bytes, summary_json, redacted, restored_from, config_path, actor, peer_ip) =
+row?;
+let source = source_from_str(&source_str)
+.map_err(|e| HistoryStoreError::Corrupt(format!("snapshot {id}: {e}")))?;
+let summary = serde_json::from_str::<Vec<ConfigDiffEntry>>(&summary_json)
+.map_err(|e| HistoryStoreError::Corrupt(format!("snapshot {id}: {e}")))?;
+summaries.push(SnapshotSummary {
+id,
+created_at,
+source,
+yaml_sha256,
+size_bytes,
+summary,
+redacted_at_rest: redacted != 0,
+restored_from,
+config_path,
+actor,
+peer_ip,
+});
+}
  Ok((summaries, total))
  }
 
@@ -298,45 +352,49 @@ impl HistoryStore {
     /// metadata `list` returns. `None` when the id does not exist.
  pub fn get_snapshot_meta(&self, id: i64) -> Result<Option<SnapshotSummary>, HistoryStoreError> {
  let conn = self.conn.lock().expect("config history mutex poisoned");
- let row = conn.query_row(
- "SELECT id, created_at, source, yaml_sha256, size_bytes, summary_json, redacted_at_rest, restored_from, config_path
- FROM config_snapshots WHERE id = ?1",
- params![id],
- |row| {
- Ok((
- row.get::<_, i64>(0)?,
- row.get::<_, i64>(1)?,
- row.get::<_, String>(2)?,
- row.get::<_, String>(3)?,
- row.get::<_, i64>(4)?,
- row.get::<_, String>(5)?,
- row.get::<_, i64>(6)?,
- row.get::<_, Option<i64>>(7)?,
- row.get::<_, String>(8)?,
- ))
- },
- );
- let (id, created_at, source_str, yaml_sha256, size_bytes, summary_json, redacted, restored_from, config_path) =
- match row {
- Ok(row) => row,
- Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
- Err(e) => return Err(e.into()),
- };
- let source = source_from_str(&source_str)
- .map_err(|e| HistoryStoreError::Corrupt(format!("snapshot {id}: {e}")))?;
- let summary = serde_json::from_str::<Vec<ConfigDiffEntry>>(&summary_json)
- .map_err(|e| HistoryStoreError::Corrupt(format!("snapshot {id}: {e}")))?;
- Ok(Some(SnapshotSummary {
- id,
- created_at,
- source,
- yaml_sha256,
- size_bytes,
- summary,
- redacted_at_rest: redacted != 0,
- restored_from,
- config_path,
- }))
+let row = conn.query_row(
+"SELECT id, created_at, source, yaml_sha256, size_bytes, summary_json, redacted_at_rest, restored_from, config_path, actor, peer_ip
+FROM config_snapshots WHERE id = ?1",
+params![id],
+|row| {
+Ok((
+row.get::<_, i64>(0)?,
+row.get::<_, i64>(1)?,
+row.get::<_, String>(2)?,
+row.get::<_, String>(3)?,
+row.get::<_, i64>(4)?,
+row.get::<_, String>(5)?,
+row.get::<_, i64>(6)?,
+row.get::<_, Option<i64>>(7)?,
+row.get::<_, String>(8)?,
+row.get::<_, String>(9)?,
+row.get::<_, Option<String>>(10)?,
+))
+},
+);
+let (id, created_at, source_str, yaml_sha256, size_bytes, summary_json, redacted, restored_from, config_path, actor, peer_ip) =
+match row {
+Ok(row) => row,
+Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+Err(e) => return Err(e.into()),
+};
+let source = source_from_str(&source_str)
+.map_err(|e| HistoryStoreError::Corrupt(format!("snapshot {id}: {e}")))?;
+let summary = serde_json::from_str::<Vec<ConfigDiffEntry>>(&summary_json)
+.map_err(|e| HistoryStoreError::Corrupt(format!("snapshot {id}: {e}")))?;
+Ok(Some(SnapshotSummary {
+id,
+created_at,
+source,
+yaml_sha256,
+size_bytes,
+summary,
+redacted_at_rest: redacted != 0,
+restored_from,
+config_path,
+actor,
+peer_ip,
+}))
  }
 
     pub fn fetch_decrypted(&self, id: i64) -> Result<Option<Vec<u8>>, HistoryStoreError> {
@@ -351,9 +409,12 @@ impl HistoryStore {
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if redacted != 0 {
-            return Ok(Some(payload.into_bytes()));
-        }
+    if redacted != 0 {
+        return Err(HistoryStoreError::RedactedAtRest {
+            id,
+            keys: redacted_key_paths(&payload).join(", "),
+        });
+    }
         match crate::secrets::decrypt_provider_secret(&payload) {
             Ok(text) => Ok(Some(text.into_bytes())),
             Err(e) => Err(HistoryStoreError::Corrupt(format!("snapshot {id}: {e}"))),
@@ -439,6 +500,43 @@ fn redacted_payload(text: &str) -> Result<String, HistoryStoreError> {
         Err(e) => Err(HistoryStoreError::Encrypt(format!(
             "snapshot cannot be encrypted or safely redacted: {e}"
         ))),
+    }
+}
+
+fn redacted_key_paths(payload: &str) -> Vec<String> {
+    let Ok(mut value) = serde_yaml::from_str::<serde_yaml::Value>(payload) else {
+        return vec!["[unparseable redacted payload]".to_string()];
+    };
+    let mut paths = Vec::new();
+    collect_redacted_paths(&mut value, "", &mut paths);
+    paths
+}
+
+fn collect_redacted_paths(value: &mut serde_yaml::Value, path: &str, out: &mut Vec<String>) {
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            for (key, val) in map.iter_mut() {
+                let child_path = match key.as_str() {
+                    Some(k) if path.is_empty() => k.to_string(),
+                    Some(k) => format!("{path}.{k}"),
+                    None => continue,
+                };
+                if let Some(s) = val.as_str() {
+                    let lower = s.to_ascii_lowercase();
+                    if s == "[configured]" || lower == "[redacted]" {
+                        out.push(child_path);
+                        continue;
+                    }
+                }
+                collect_redacted_paths(val, &child_path, out);
+            }
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            for (i, val) in seq.iter_mut().enumerate() {
+                collect_redacted_paths(val, &format!("{path}[{i}]"), out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -662,20 +760,22 @@ mod tests {
  )
  .unwrap();
  }
- let store = HistoryStore::new(&db_path).unwrap();
- let (rows, total) = store.list(0, 10).unwrap();
- assert_eq!(total, 1);
- assert_eq!(rows[0].config_path, "", "legacy row defaults to empty path");
- let id = inserted_id(
- store
- .capture(b"server:\n port: 2\n", SnapshotSource::ApiSave, vec![], None, 10, "C:/up/config.yaml")
- .unwrap(),
- );
- assert_eq!(
- store.get_snapshot_meta(id).unwrap().unwrap().config_path,
- "C:/up/config.yaml"
- );
- }
+let store = HistoryStore::new(&db_path).unwrap();
+let (rows, total) = store.list(0, 10).unwrap();
+assert_eq!(total, 1);
+assert_eq!(rows[0].config_path, "", "legacy row defaults to empty path");
+assert_eq!(rows[0].actor, "", "legacy row defaults to no actor");
+assert_eq!(rows[0].peer_ip, None, "legacy row defaults to no peer ip");
+let id = inserted_id(
+store
+.capture(b"server:\n port: 2\n", SnapshotSource::ApiSave, vec![], None, 10, "C:/up/config.yaml")
+.unwrap(),
+);
+assert_eq!(
+store.get_snapshot_meta(id).unwrap().unwrap().config_path,
+"C:/up/config.yaml"
+);
+}
 
  #[test]
  fn reopen_is_idempotent_and_data_survives() {
@@ -695,8 +795,56 @@ mod tests {
         assert_eq!(reopened.fetch_decrypted(id).unwrap(), Some(bytes.to_vec()));
     }
 
-    #[test]
-    fn identical_content_is_skipped_as_duplicate() {
+#[test]
+fn snapshot_summary_records_actor_and_peer_ip() {
+let (store, _tmp) = temp_store();
+let id = inserted_id(
+store
+.capture_by(
+b"server:\n port: 1\n",
+SnapshotSource::ApiSave,
+vec![sample_entry()],
+None,
+10,
+"config.yaml",
+"admin",
+Some("127.0.0.1"),
+)
+.unwrap(),
+);
+let meta = store.get_snapshot_meta(id).unwrap().unwrap();
+assert_eq!(meta.actor, "admin");
+assert_eq!(meta.peer_ip.as_deref(), Some("127.0.0.1"));
+
+let (rows, _) = store.list(0, 10).unwrap();
+assert_eq!(rows[0].actor, "admin");
+assert_eq!(rows[0].peer_ip.as_deref(), Some("127.0.0.1"));
+
+let json = serde_json::to_value(&rows[0]).unwrap();
+assert_eq!(json["actor"], "admin");
+assert_eq!(json["peer_ip"], "127.0.0.1");
+}
+
+#[test]
+fn snapshot_summary_omits_unknown_actor_fields() {
+let (store, _tmp) = temp_store();
+let id = inserted_id(
+store
+.capture(b"server:\n port: 1\n", SnapshotSource::Startup, vec![], None, 10, "")
+.unwrap(),
+);
+let meta = store.get_snapshot_meta(id).unwrap().unwrap();
+assert_eq!(meta.actor, "");
+assert_eq!(meta.peer_ip, None);
+let json = serde_json::to_value(&meta).unwrap();
+assert!(
+json.get("actor").is_none() && json.get("peer_ip").is_none(),
+"unknown identity must be omitted, not null: {json}"
+);
+}
+
+#[test]
+fn identical_content_is_skipped_as_duplicate() {
         let (store, _tmp) = temp_store();
         let bytes = b"server:\n  port: 1\n";
         inserted_id(
@@ -767,8 +915,123 @@ mod tests {
         assert_eq!(store.fetch_decrypted(id).unwrap(), Some(yaml.into_bytes()));
     }
 
-    #[test]
-    fn redaction_fallback_masks_plaintext_key_via_config_form() {
+#[test]
+fn redacted_at_rest_snapshot_refuses_fetch_and_names_affected_keys() {
+    let (store, _tmp) = temp_store();
+    let yaml = "not_a_config:\n api_key_env: sk-redacted-at-rest-marker-1234567890\n other: keep-me\n";
+    let redacted = redacted_payload(yaml).unwrap();
+    assert!(redacted.contains("[redacted]"));
+    let conn = store.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO config_snapshots
+ (created_at, source, payload_encrypted, yaml_sha256, size_bytes, summary_json, redacted_at_rest, restored_from, config_path)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, NULL, '')",
+        params![
+            Utc::now().timestamp(),
+            "api-save",
+            redacted,
+            sha256_hex(yaml.as_bytes()),
+            yaml.len() as i64,
+            "[]",
+        ],
+    )
+    .unwrap();
+    let id = conn.last_insert_rowid();
+    drop(conn);
+
+    match store.fetch_decrypted(id) {
+        Err(HistoryStoreError::RedactedAtRest { id: error_id, keys }) => {
+            assert_eq!(error_id, id);
+            assert!(
+                keys.contains("not_a_config.api_key_env"),
+                "error must name the affected key, got: {keys}"
+            );
+            assert!(
+                !keys.contains("other"),
+                "non-secret keys are not affected, got: {keys}"
+            );
+        }
+        other => panic!("expected RedactedAtRest, got {:?}", other.err()),
+    }
+    assert_eq!(
+        store.get_snapshot_meta(id).unwrap().unwrap().redacted_at_rest,
+        true,
+        "the snapshot stays listed and inspectable; only the payload read is refused"
+    );
+}
+
+#[test]
+fn redacted_at_rest_refusal_precedes_config_file_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.yaml");
+    let disk_before = b"server:\n port: 8080\n";
+    std::fs::write(&config_path, disk_before).unwrap();
+
+    let store = HistoryStore::new(&dir.path().join("history.db")).unwrap();
+    let yaml = "server:\n  port: 9999\nproviders:\n  - name: p\n    type: openai\n    api_key_env: sk-gated-marker-1234567890\n";
+    let redacted = redacted_payload(yaml).unwrap();
+    let conn = store.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO config_snapshots
+ (created_at, source, payload_encrypted, yaml_sha256, size_bytes, summary_json, redacted_at_rest, restored_from, config_path)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, NULL, ?7)",
+        params![
+            Utc::now().timestamp(),
+            "api-save",
+            redacted,
+            sha256_hex(yaml.as_bytes()),
+            yaml.len() as i64,
+            "[]",
+            config_path.display().to_string(),
+        ],
+    )
+    .unwrap();
+    let id = conn.last_insert_rowid();
+    drop(conn);
+
+    let fetched = store.fetch_decrypted(id);
+    assert!(
+        matches!(fetched, Err(HistoryStoreError::RedactedAtRest { .. })),
+        "the restore read must be refused before any write is attempted"
+    );
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        disk_before.to_vec(),
+        "config.yaml must be byte-identical after the refused restore"
+    );
+    let contents = std::fs::read_to_string(&config_path).unwrap();
+    assert!(
+        !contents.contains("[redacted]") && !contents.contains("[REDACTED]"),
+        "no redaction sentinel may reach config.yaml"
+    );
+}
+
+#[test]
+fn redacted_key_paths_covers_config_form_and_value_walk_markers() {
+    let config_form = "providers:\n  - name: p\n    api_key_env: null\n    api_key_status: encrypted\n    custom_headers:\n      Authorization: '[configured]'\nwebhooks:\n  endpoints:\n    - url: https://x.test/h\n      secret: '[configured]'\n";
+    let paths = redacted_key_paths(config_form);
+    assert_eq!(
+        paths,
+        vec![
+            "providers[0].custom_headers.Authorization".to_string(),
+            "webhooks.endpoints[0].secret".to_string(),
+        ]
+    );
+
+    let value_walk = "smart_routing:\n api_key: '[redacted]'\nplain: untouched\n";
+    assert_eq!(
+        redacted_key_paths(value_walk),
+        vec!["smart_routing.api_key".to_string()]
+    );
+
+    assert_eq!(
+        redacted_key_paths("a: [unclosed"),
+        vec!["[unparseable redacted payload]".to_string()]
+    );
+}
+
+#[test]
+fn redaction_fallback_masks_plaintext_key_via_config_form() {
         let marker = "sk-plaintext-fallback-marker-1234567890";
         let yaml = format!(
             "server:\n  host: 127.0.0.1\n  port: 8080\nproviders:\n  - name: p\n    type: openai\n    api_key_env: {marker}\nmodel_groups: []\n"

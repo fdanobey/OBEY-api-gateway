@@ -3,8 +3,10 @@
 //!
 //! Mirrors [`super::super::store::OAuthTokenStore`]: the payload is
 //! serialized to JSON, encrypted with the router's master key via
-//! [`crate::secrets::encrypt_provider_secret`] (AES-256-GCM, `enc-v1:`
-//! format), and persisted to a single file (`copilot_tokens.enc`) colocated
+//! [`crate::secrets::encrypt_provider_secret`] (AES-256-GCM,
+//! `enc-v2:provider_secret:<nonce>:<ct>` envelope; legacy `enc-v1:` blobs
+//! remain decryptable but are no longer written), and persisted to a single
+//! file (`copilot_tokens.enc`) colocated
 //! with `oauth_tokens.enc` and `master.key` under the router's secure
 //! storage directory. On Unix the file is created with `0600`
 //! permissions via [`crate::secrets::set_owner_only_permissions`],
@@ -18,8 +20,9 @@
 //!
 //! # Security invariants
 //!
-//! - The plaintext JSON never lands on disk; only the `enc-v1:` blob does
-//!   (Req 3.5: tokens persisted encrypted, never plaintext).
+//! - The plaintext JSON never lands on disk; only the `enc-v2:` blob does
+//!   (Req 3.5: tokens persisted encrypted, never plaintext). Legacy
+//!   `enc-v1:` blobs are read-only.
 //! - All token fields are `<redacted>` in `Debug` output (Req 8.4).
 
 use std::fmt;
@@ -39,8 +42,9 @@ const COPILOT_TOKENS_FILENAME: &str = "copilot_tokens.enc";
 /// Credential payload persisted by [`CopilotTokenStore`].
 ///
 /// Serialized as JSON before being handed to
-/// [`crate::secrets::encrypt_provider_secret`]; the resulting `enc-v1:`
-/// blob is what actually lands on disk.
+/// [`crate::secrets::encrypt_provider_secret`]; the resulting
+/// `enc-v2:provider_secret:<nonce>:<ct>` blob is what actually lands on disk
+/// (`enc-v1:` is legacy read-only).
 ///
 /// # Debug redaction
 ///
@@ -135,7 +139,8 @@ impl CopilotTokenStore {
     ///
     /// The payload is serialized to JSON, encrypted with the router's
     /// master key via [`crate::secrets::encrypt_provider_secret`]
-    /// (AES-256-GCM, `enc-v1:` prefix), and written atomically-ish via
+    /// (AES-256-GCM, `enc-v2:provider_secret:<nonce>:<ct>` envelope), and
+    /// written atomically-ish via
     /// [`fs::write`]. The parent directory is created on demand. Only the
     /// ciphertext is written — the plaintext JSON never touches the disk
     /// (Req 3.5).
@@ -290,7 +295,10 @@ updated_at: 1762262400,
         store.save(&sample_credentials()).expect("save");
 
         let raw = fs::read_to_string(store.file_path()).expect("read raw file");
-        assert!(raw.starts_with("enc-v1:"), "file must be an enc-v1 blob");
+        assert!(
+            raw.starts_with("enc-v2:provider_secret:") || raw.starts_with("enc-v1:"),
+            "file must be an enc-v2 provider_secret blob (enc-v1 legacy fallback)"
+        );
         assert!(
             !raw.contains("gho_"),
             "file must not contain the GitHub access token in plaintext"

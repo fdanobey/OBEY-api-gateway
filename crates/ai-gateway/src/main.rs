@@ -73,37 +73,44 @@ impl From<CliCompressionLevel> for compression::CompressionLevel {
 const MAX_CONTEXT_BYTES: u64 = compression::precompressed::DEFAULT_MAX_CONTEXT_FILE_BYTES;
 const OFFLINE_TIME_BUDGET_MS: u64 = 60_000;
 const OFFLINE_MODEL: &str = "gpt-4o";
+const DEFAULT_LOG_LEVEL: &str = "info";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Initialize tracing
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "debug".into()),
-        )
-        .with(tracing_subscriber::fmt::layer().with_target(false))
-        .init();
+ // In tray mode the working directory may not be the exe's directory
+ // (e.g. when launched from a Start Menu shortcut). Normalise it so
+ // that relative paths in config.yaml (logs.db, certs, etc.) resolve
+ // correctly.
+ #[cfg(all(target_os = "windows", feature = "tray"))]
+ {
+ if let Ok(exe) = std::env::current_exe() {
+ if let Some(dir) = exe.parent() {
+ let _ = std::env::set_current_dir(dir);
+ }
+ }
+ }
 
-    // In tray mode the working directory may not be the exe's directory
-    // (e.g. when launched from a Start Menu shortcut). Normalise it so
-    // that relative paths in config.yaml (logs.db, certs, etc.) resolve
-    // correctly.
-    #[cfg(all(target_os = "windows", feature = "tray"))]
-    {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let _ = std::env::set_current_dir(dir);
-            }
-        }
-    }
+ // Parse CLI arguments
+ let cli = Cli::parse();
 
-    // Parse CLI arguments
-    let cli = Cli::parse();
+ // Resolve config path
+ let config_path = config::resolve_config_path(cli.config);
 
-    // Resolve config path
-    let config_path = config::resolve_config_path(cli.config);
-    tracing::info!("Loading configuration from: {}", config_path.display());
+ // tracing must be initialized before the full config load so load-time
+ // warnings are captured, so only `logging.level` is pre-parsed here.
+ let rust_log = std::env::var("RUST_LOG").ok();
+ let config_level = preparse_log_level(&config_path);
+ let filter = resolve_log_filter(rust_log.as_deref(), config_level.as_deref());
+
+ // Initialize tracing
+ tracing_subscriber::registry()
+ .with(tracing_subscriber::EnvFilter::try_new(&filter).unwrap_or_else(|_| {
+ tracing_subscriber::EnvFilter::new(DEFAULT_LOG_LEVEL)
+ }))
+ .with(tracing_subscriber::fmt::layer().with_target(false))
+ .init();
+
+ tracing::info!("Loading configuration from: {}", config_path.display());
 
     if config::bootstrap_config_if_missing(&config_path).map_err(|error| anyhow::anyhow!(error))? {
         tracing::info!("Created default configuration at {}", config_path.display());
@@ -165,13 +172,38 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Pre-parse `logging.level` from the config file before tracing is
+/// initialized. Best-effort: any read or parse failure yields `None`.
+fn preparse_log_level(config_path: &Path) -> Option<String> {
+ let contents = fs::read_to_string(config_path).ok()?;
+ let raw: serde_yaml::Value = serde_yaml::from_str(&contents).ok()?;
+ let level = raw.get("logging")?.get("level")?.as_str()?;
+ let trimmed = level.trim();
+ if trimmed.is_empty() {
+ None
+ } else {
+ Some(trimmed.to_string())
+ }
+}
+
+/// Resolve the tracing filter directive: `RUST_LOG` wins over
+/// `logging.level`, which wins over the documented `info` default.
+fn resolve_log_filter(rust_log: Option<&str>, config_level: Option<&str>) -> String {
+ rust_log
+ .map(str::trim)
+ .filter(|value| !value.is_empty())
+ .or_else(|| config_level.map(str::trim).filter(|value| !value.is_empty()))
+ .unwrap_or(DEFAULT_LOG_LEVEL)
+ .to_string()
+}
+
 /// Startup update hygiene (update-system spec, task 11, req 4.6):
 /// removes stale staging dirs and old rollback backups next to the
 /// running executable, keeping only the newest backup. Runs once,
 /// best-effort — every failure is logged (warn) and never panics or
 /// aborts startup.
 fn run_update_startup_cleanup() {
-    let cleanup = || {
+ let cleanup = || {
         let exe = std::env::current_exe()?;
         let install_dir = exe
             .parent()
@@ -468,12 +500,46 @@ mod tests {
     use compression::precompressed::{metadata_path_for, PrecompressedMetadata};
     use tempfile::TempDir;
 
-    #[test]
-    fn cli_preserves_legacy_config_flag() {
-        let cli = Cli::try_parse_from(["ai-gateway", "--config", "custom.yaml"]).unwrap();
-        assert_eq!(cli.config, Some(PathBuf::from("custom.yaml")));
-        assert!(cli.command.is_none());
-    }
+ #[test]
+ fn cli_preserves_legacy_config_flag() {
+ let cli = Cli::try_parse_from(["ai-gateway", "--config", "custom.yaml"]).unwrap();
+ assert_eq!(cli.config, Some(PathBuf::from("custom.yaml")));
+ assert!(cli.command.is_none());
+ }
+
+ #[test]
+ fn resolve_log_filter_prefers_rust_log_over_config_level() {
+ assert_eq!(
+ resolve_log_filter(Some("debug"), Some("warn")),
+ "debug"
+ );
+ assert_eq!(resolve_log_filter(Some("  "), Some("warn")), "warn");
+ assert_eq!(resolve_log_filter(None, Some("warn")), "warn");
+ assert_eq!(resolve_log_filter(None, None), DEFAULT_LOG_LEVEL);
+ assert_eq!(resolve_log_filter(None, Some("")), DEFAULT_LOG_LEVEL);
+ }
+
+ #[test]
+ fn preparse_log_level_reads_logging_level_from_config_file() {
+ let directory = TempDir::new().unwrap();
+ let config_path = directory.path().join("config.yaml");
+ fs::write(
+ &config_path,
+ "server:\n  port: 8080\nlogging:\n  level: \"debug\"\n  database_path: \"./logs.db\"\n",
+ )
+ .unwrap();
+ assert_eq!(
+ preparse_log_level(&config_path).as_deref(),
+ Some("debug")
+ );
+
+ fs::write(&config_path, "server:\n  port: 8080\n").unwrap();
+ assert_eq!(preparse_log_level(&config_path), None);
+
+ fs::write(&config_path, "logging:\n  level: \"\"\n").unwrap();
+ assert_eq!(preparse_log_level(&config_path), None);
+ assert_eq!(preparse_log_level(&directory.path().join("missing.yaml")), None);
+ }
 
     #[test]
     fn cli_parses_compress_context_options() {

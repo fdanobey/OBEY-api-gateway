@@ -29,6 +29,8 @@ const REDACTED: &str = "[…REDACTED…]";
 /// 6. `Bearer ` prefix (re-emitted verbatim)
 /// 7. AWS access key body
 /// 8. known-prefix token family body
+/// 9. URL-userinfo `scheme://user:` prefix (re-emitted verbatim)
+/// 10. URL-userinfo `@` terminator (re-emitted verbatim)
 static SECRET_SPANS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         // sk-family keys (sk-, sk-proj-, sk-ant-, …): at least 16 body
@@ -36,20 +38,23 @@ static SECRET_SPANS: LazyLock<Regex> = LazyLock::new(|| {
         // does not false-positive on its "sk-…" substring.
         r#"(^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{16,})"#,
         // Authorization header (any case, text or JSON serialized):
-        // keep the key name, redact everything up to the next quote,
-        // comma (JSON), or line break (serialized header blob).
-        r#"|((?i:authorization)[\x22']?\s*[:=]\s*[\x22']?)[^\r\n\x22',}]+"#,
+        // keep the key name, redact everything up to the next unescaped
+        // quote, comma (JSON), or line break (serialized header blob);
+        // `\"` escapes inside a JSON string value are consumed with it so
+        // the value is replaced whole.
+        r#"|((?i:authorization)[\x22']?\s*[:=]\s*[\x22']?)(?:\\.|[^\r\n\x22',}\\])+"#,
         // api_key_env= / api-key-env= params (any of api_key/api-key/
         // apikey spellings): keep the key name, redact the value up to
         // the next separator. Values that are exactly null/true/false
         // (JSON literals, quoted or not) are exempted in the replacement
         // closure so redaction can never corrupt JSON structure.
-        r#"|((?i:api[_-]?key[_-]?env)[\x22']?\s*[:=]\s*[\x22']?)[^\s\x22',$}&]+"#,
+        r#"|((?i:api[_-]?key[_-]?env)[\x22']?\s*[:=]\s*[\x22']?)(?:\\.|[^\s\x22',$}&\\])+"#,
         // api_key= / api-key= / apikey= / x-api-key: same family, same
         // JSON-literal exemption in the closure.
-        r#"|((?i:(?:x-)?api[_-]?key)[\x22']?\s*[:=]\s*[\x22']?)[^\s\x22',$}&]+"#,
-        // Bare Bearer token spans.
-        r#"|((?i:bearer)\s+)[^\s\x22',}]+"#,
+        r#"|((?i:(?:x-)?api[_-]?key)[\x22']?\s*[:=]\s*[\x22']?)(?:\\.|[^\s\x22',$}&\\])+"#,
+        // Bare Bearer token spans; escape-aware so serialized JSON
+        // values containing `\"` are consumed whole.
+        r#"|((?i:bearer)\s+)(?:\\.|[^\s\x22',}\\])+"#,
         // AWS access key IDs (mirror secrets.rs known_prefixes:
         // AKIA/ASIA/AIDA permanent + STS, ABSK Bedrock).
         r#"|((?:AKIA|ASIA|AIDA|ABSK)[A-Z0-9]{16})"#,
@@ -64,10 +69,12 @@ static SECRET_SPANS: LazyLock<Regex> = LazyLock::new(|| {
         r#"|xai-[A-Za-z0-9_-]{16,}"#,
         r#"|AIza[0-9A-Za-z_-]{30,}"#,
         r#"|xox[bp]-[A-Za-z0-9-]{16,})"#,
-        // Credential-bearing URL userinfo (group 9, prefix re-emitted): keep
-        // scheme://user:, redact the password up to the terminator so client
-        // error bodies cannot leak embedded credentials.
-        r#"|([a-z][a-z0-9+.-]*://[^/@:\s]+:)[^@/\s]+"#,
+        // Credential-bearing URL userinfo (groups 9+10, prefix and
+        // terminator re-emitted): keep scheme://user:, redact the
+        // password up to the `@` so client error bodies cannot leak
+        // embedded credentials; the required `@` keeps port-only URLs
+        // (http://localhost:8080) untouched.
+        r#"|([a-z][a-z0-9+.-]*://[^/@:\s]+:)[^@/\s]+(@)"#,
         // Gateway virtual keys: full span replaced.
         r#"|vk_[A-Za-z0-9_-]{8,}"#,
     ))
@@ -102,14 +109,15 @@ pub fn redact_secrets(text: &str) -> String {
                     return format!("{}{}", m.as_str(), REDACTED);
                 }
             }
-            // Credential-bearing URL userinfo (group 9): keep
-            // scheme://user:, redact the password.
-            if let Some(prefix) = caps.get(9) {
-                return format!("{}{}", prefix.as_str(), REDACTED);
-            }
-            // AWS access key (group 7), known-prefix token families
-            // (group 8), and virtual keys (group 10): full span replaced.
-            REDACTED.to_owned()
+        // Credential-bearing URL userinfo (groups 9+10): keep
+        // scheme://user:, redact the password, re-emit the `@`.
+        if let Some(prefix) = caps.get(9) {
+            let terminator = caps.get(10).map_or("", |m| m.as_str());
+            return format!("{}{}{}", prefix.as_str(), REDACTED, terminator);
+        }
+        // AWS access key (group 7) and known-prefix token families
+        // (group 8): full span replaced.
+        REDACTED.to_owned()
         })
         .into_owned()
 }
@@ -324,11 +332,39 @@ fn leaves_json_literal_values_untouched() {
 }
 
 #[test]
+fn redacts_json_values_with_escaped_quotes_to_valid_json() {
+    let json = r#"{"Authorization":"Bearer abc\"def","api_key":"sk-abcdefghijklmnop123\"456","model":"gpt-4"}"#;
+    let redacted = redact_secrets(json);
+    let parsed: serde_json::Value = serde_json::from_str(&redacted)
+        .unwrap_or_else(|e| panic!("redacted output must be valid JSON: {e}: {redacted}"));
+    assert_eq!(parsed["Authorization"], "[…REDACTED…]");
+    assert_eq!(parsed["api_key"], "[…REDACTED…]");
+    assert_eq!(parsed["model"], "gpt-4");
+    assert!(!redacted.contains("abcdef"), "{redacted}");
+    assert!(!redacted.contains("sk-abcdefghijklmnop123"), "{redacted}");
+    assert_eq!(redact_secrets(&redacted), redacted, "redaction must be idempotent");
+}
+
+#[test]
+fn leaves_port_only_urls_untouched() {
+    for text in [
+        "http://localhost:8080",
+        "get http://localhost:8080/v1 now",
+        "https://example.test:8443/path?q=1",
+    ] {
+        assert_eq!(redact_secrets(text), text, "port-only URL redacted: {text}");
+    }
+}
+
+#[test]
 fn redacts_url_userinfo_passwords_keeping_scheme_and_user() {
     let redacted = redact_secrets("upstream https://alice:super-secret@example.test/v1 said no");
+    assert_eq!(
+        redacted,
+        "upstream https://alice:[…REDACTED…]@example.test/v1 said no"
+    );
     assert!(!redacted.contains("super-secret"), "{redacted}");
-    assert!(redacted.contains("https://alice:"), "{redacted}");
-    assert!(redacted.contains("example.test/v1"), "{redacted}");
+    assert_eq!(redact_secrets(&redacted), redacted, "redaction must be idempotent");
 }
 
 #[test]

@@ -97,6 +97,7 @@ mod request_outcome_logging;
 mod responses_endpoints;
 mod responses_property_tests;
 mod responses_translation;
+mod secrets_demo_paths;
 mod structured_output_integration;
 mod structured_output_reload;
 mod streaming_resume;

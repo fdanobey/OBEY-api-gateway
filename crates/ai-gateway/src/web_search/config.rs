@@ -15,6 +15,8 @@ pub struct WebSearchConfig {
     #[serde(default)]
     pub api_key_env: Option<String>,
     #[serde(default)]
+    pub api_key_encrypted: Option<String>,
+    #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
@@ -61,17 +63,14 @@ impl WebSearchConfig {
                     )
                 }
             };
-            if matches!(backend, "tavily" | "brave" | "exa")
-                && self
-                    .api_key_env
-                    .as_deref()
-                    .map_or(true, |key| key.trim().is_empty())
-            {
-                return Err(format!(
-                    "web_search.api_key_env is required when web_search.backend is '{}'",
-                    backend
-                ));
-            }
+if matches!(backend, "tavily" | "brave" | "exa")
+            && !self.has_api_key_configured()
+        {
+            return Err(format!(
+                "web_search.api_key_env is required when web_search.backend is '{}'",
+                backend
+            ));
+        }
             if backend == "searxng"
                 && self
                     .base_url
@@ -107,6 +106,55 @@ impl WebSearchConfig {
 
     pub fn effective_max_iterations(&self) -> u32 {
         self.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS)
+    }
+
+    /// True when any key input is configured: an env var reference, an
+    /// encrypted blob, or a legacy literal in `api_key_env`.
+    pub fn has_api_key_configured(&self) -> bool {
+        let present = |value: &Option<String>| {
+            value
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        present(&self.api_key_env)
+            || self
+                .api_key_encrypted
+                .as_deref()
+                .is_some_and(crate::secrets::is_encrypted_secret)
+    }
+
+    /// Resolve the web-search API key: an env var reference in
+    /// `api_key_env` first (the variable's value; an unset variable falls
+    /// through), then the decrypted `api_key_encrypted` blob, then the
+    /// legacy literal fallback — the `api_key_env` string itself, exactly
+    /// like the pre-encryption `resolve_api_key` behavior.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let non_empty = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        let literal = self.api_key_env.as_deref().and_then(non_empty);
+        if let Some(reference) = literal.as_deref() {
+            if crate::secrets::is_env_var_reference(reference)
+                && !crate::secrets::looks_like_plaintext_secret(reference)
+            {
+                if let Some(value) = std::env::var(reference).ok().as_deref().and_then(non_empty) {
+                    return Some(value);
+                }
+            } else {
+                return Some(reference.to_owned());
+            }
+        }
+        if let Some(encrypted) = self.api_key_encrypted.as_deref() {
+            match crate::secrets::decrypt_for_purpose("web_search_key", encrypted) {
+                Ok(key) => return non_empty(&key),
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "web-search API key could not be decrypted"
+                ),
+            }
+        }
+        literal
     }
 }
 
@@ -415,11 +463,102 @@ mod tests {
         assert_eq!(cfg.max_iterations, None);
     }
 
-    #[test]
-    fn empty_section_deserializes_to_default() {
-        let cfg: WebSearchConfig = serde_yaml::from_str("{}").unwrap();
-        assert_eq!(cfg, WebSearchConfig::default());
-    }
+#[test]
+fn empty_section_deserializes_to_default() {
+    let cfg: WebSearchConfig = serde_yaml::from_str("{}").unwrap();
+    assert_eq!(cfg, WebSearchConfig::default());
+}
+
+#[test]
+fn web_search_key_purpose_round_trips() {
+    let plaintext = "tvly-web-search-round-trip-key-1234567890";
+    let encrypted = crate::secrets::encrypt_for_purpose("web_search_key", plaintext).unwrap();
+    assert!(crate::secrets::is_encrypted_secret(&encrypted));
+    assert_ne!(encrypted, plaintext);
+    assert_eq!(
+        crate::secrets::decrypt_for_purpose("web_search_key", &encrypted).unwrap(),
+        plaintext
+    );
+    assert!(
+        crate::secrets::decrypt_for_purpose("guardrail_key", &encrypted).is_err(),
+        "a web_search_key blob must not decrypt under another purpose"
+    );
+}
+
+#[test]
+fn resolve_api_key_prefers_env_reference() {
+    let cfg = WebSearchConfig {
+        api_key_env: Some("WEB_SEARCH_CONFIG_TEST_ENV_KEY".to_string()),
+        api_key_encrypted: Some(
+            crate::secrets::encrypt_for_purpose("web_search_key", "encrypted-fallback-key")
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    std::env::set_var("WEB_SEARCH_CONFIG_TEST_ENV_KEY", "env-value-key");
+    let resolved = cfg.resolve_api_key();
+    std::env::remove_var("WEB_SEARCH_CONFIG_TEST_ENV_KEY");
+    assert_eq!(resolved.as_deref(), Some("env-value-key"));
+}
+
+#[test]
+fn resolve_api_key_decrypts_encrypted_blob() {
+    let cfg = WebSearchConfig {
+        api_key_env: None,
+        api_key_encrypted: Some(
+            crate::secrets::encrypt_for_purpose("web_search_key", "stored-encrypted-key")
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    assert_eq!(cfg.resolve_api_key().as_deref(), Some("stored-encrypted-key"));
+    assert!(cfg.has_api_key_configured());
+}
+
+#[test]
+fn resolve_api_key_falls_back_to_legacy_literal() {
+    let cfg = WebSearchConfig {
+        api_key_env: Some("legacy-web-search-literal-key".to_string()),
+        api_key_encrypted: None,
+        ..Default::default()
+    };
+    assert_eq!(
+        cfg.resolve_api_key().as_deref(),
+        Some("legacy-web-search-literal-key")
+    );
+}
+
+#[test]
+fn resolve_api_key_unset_env_reference_falls_back_to_encrypted() {
+    let cfg = WebSearchConfig {
+        api_key_env: Some("WEB_SEARCH_CONFIG_TEST_UNSET_KEY".to_string()),
+        api_key_encrypted: Some(
+            crate::secrets::encrypt_for_purpose("web_search_key", "encrypted-second-key")
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    std::env::remove_var("WEB_SEARCH_CONFIG_TEST_UNSET_KEY");
+    assert_eq!(cfg.resolve_api_key().as_deref(), Some("encrypted-second-key"));
+}
+
+#[test]
+fn resolve_api_key_none_when_nothing_configured() {
+    assert_eq!(WebSearchConfig::default().resolve_api_key(), None);
+}
+
+#[test]
+fn keyed_backend_accepts_encrypted_key_without_env_field() {
+    let cfg = WebSearchConfig {
+        backend: Some("tavily".to_string()),
+        api_key_env: None,
+        api_key_encrypted: Some(
+            crate::secrets::encrypt_for_purpose("web_search_key", "encrypted-only-key").unwrap(),
+        ),
+        ..Default::default()
+    };
+    assert!(cfg.validate().is_ok());
+}
 
     proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(100))]

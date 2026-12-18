@@ -3,10 +3,9 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Router,
-};
-use base64::Engine;
+};use base64::Engine;
 use chrono::{DateTime, Utc};
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -20,7 +19,7 @@ virtual_keys_database_path_status, VirtualKeysDatabasePathStatus,
 };
 use crate::config::{load_and_validate_config, save_config, AdminSecurityMode, Config};
 use crate::cost_reporting::csv::render_report_csv;
-use crate::cost_reporting::query::{fetch_reconciliation_async, fetch_report_async};
+use crate::cost_reporting::query::{fetch_reconciliation_async, fetch_report_async, store_is_present};
 use crate::cost_reporting::{
     CostReport, CostReportParams, CostReportValidationError, ReconcileParams, ReportFormat,
 };
@@ -178,9 +177,55 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/cost-reports/reconcile", get(get_cost_reconciliation))
         .route("/telemetry/status", get(get_telemetry_status))
         .route("/security-status", get(security_status_handler))
+        .route("/logs", delete(delete_logs_by_trace_id))
+        .route("/logs/cleanup", post(cleanup_logs))
         .route("/", get(index_handler))
         .route("/{*path}", get(static_handler))
         .route_layer(middleware::from_fn_with_state(state, admin_auth_middleware))
+}
+
+/// Actor identity for admin audit trails (finding F-34, Req 18.1/18.2):
+/// the Basic-auth username when the request carries Basic credentials,
+/// `"anonymous"` otherwise (auth-disabled/loopback modes carry no
+/// username). Only the username is recorded — never the password.
+pub(crate) fn admin_request_actor(headers: &HeaderMap) -> String {
+    let encoded = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Basic "));
+    let Some(encoded) = encoded else {
+        return "anonymous".to_string();
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()
+        .and_then(|decoded| String::from_utf8(decoded).ok())
+        .and_then(|credentials| {
+            credentials
+                .split_once(':')
+                .map(|(user, _)| user.to_string())
+        })
+        .unwrap_or_else(|| "anonymous".to_string())
+}
+
+/// Best-effort client address for audit trails: `X-Forwarded-For` first
+/// hop when present (the gateway is typically behind a proxy), else
+/// `X-Real-IP`. No `ConnectInfo` plumbing exists, so an absent header
+/// yields `None` — the summary then omits the field.
+pub(crate) fn admin_request_peer_ip(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
 }
 
 /// HTTP Basic Authentication middleware for admin panel (Req 35.1-35.7;
@@ -499,14 +544,22 @@ pub(crate) fn redact_config_for_response(config: &Config) -> serde_json::Value {
         );
     }
 
-// Web-search API key (spec provider-agnostic-web-search-injection):
-// classified deterministically, not by secret-shape heuristics. A value
-// matching the env-var-name pattern is a reference (the field resolves
-// env names first) and is safe to echo back; ANY other non-empty value
-// is a literal key and is masked with the `[configured]` sentinel the
-// webhooks GET uses. The PUT path preserves the stored key when the mask
-// comes back unchanged (see `preserve_masked_web_search_key`).
+// Web-search API key (Req 7.1/7.2): classified deterministically, not by
+// secret-shape heuristics. An env-var reference is safe to echo back; a
+// stored encrypted key or a legacy plaintext literal is masked with the
+// `[configured]` sentinel, and the encrypted blob itself is never
+// returned. The PUT path preserves the stored key when the mask comes
+// back unchanged (see `normalize_web_search_key`).
 if let Some(web_search) = body.get_mut("web_search").and_then(|v| v.as_object_mut()) {
+    web_search.remove("api_key_encrypted");
+    let stored = config.web_search.as_ref();
+    let has_key = stored.is_some_and(|stored| {
+        stored.api_key_env.as_deref().is_some_and(|value| !value.trim().is_empty())
+            || stored
+                .api_key_encrypted
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+    });
     if let Some(api_key_env) = web_search.get_mut("api_key_env") {
         let stored_literal = api_key_env.as_str().is_some_and(|value| {
             !value.trim().is_empty() && !secrets::is_env_var_reference(value)
@@ -514,6 +567,61 @@ if let Some(web_search) = body.get_mut("web_search").and_then(|v| v.as_object_mu
         if stored_literal {
             *api_key_env =
                 serde_json::Value::String(crate::webhooks::admin::SECRET_MASK.to_string());
+        } else if api_key_env.is_null() && has_key {
+            *api_key_env =
+                serde_json::Value::String(crate::webhooks::admin::SECRET_MASK.to_string());
+        }
+    } else if has_key {
+        web_search.insert(
+            "api_key_env".to_string(),
+            serde_json::Value::String(crate::webhooks::admin::SECRET_MASK.to_string()),
+        );
+    }
+}
+
+// Guardrail lakera / openai_moderation keys (Req 7.1/7.2): same rule as
+// the web-search key — env-var references survive, encrypted blobs are
+// never returned, and a configured key is represented by the
+// `[configured]` sentinel the PUT path preserves.
+if let Some(providers) = body
+    .get_mut("guardrails")
+    .and_then(|guardrails| guardrails.get_mut("providers"))
+    .and_then(|providers| providers.as_array_mut())
+{
+    let stored_providers = config
+        .guardrails
+        .as_ref()
+        .map(|guardrails| guardrails.providers.as_slice())
+        .unwrap_or_default();
+    for (provider_json, provider) in providers.iter_mut().zip(stored_providers.iter()) {
+        let Some(obj) = provider_json.as_object_mut() else {
+            continue;
+        };
+        obj.remove("api_key_encrypted");
+        let configured = provider
+            .settings
+            .api_key_env
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || provider
+                .settings
+                .api_key_encrypted
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+        let masked = provider
+            .settings
+            .api_key_env
+            .as_deref()
+            .map(|value| !value.trim().is_empty() && !secrets::is_env_var_reference(value))
+            .unwrap_or(false);
+        if configured && (masked || obj.get("api_key_env").is_none_or(serde_json::Value::is_null))
+        {
+            obj.insert(
+                "api_key_env".to_string(),
+                serde_json::Value::String(crate::webhooks::admin::SECRET_MASK.to_string()),
+            );
+        } else if !configured {
+            obj.remove("api_key_env");
         }
     }
 }
@@ -660,54 +768,64 @@ fn redact_laya_credentials(
 }
 
 fn provider_key_status(provider: &crate::config::Provider) -> &'static str {
-    if provider.has_plaintext_api_key_input() {
-        "plaintext"
-    } else if provider.has_encrypted_api_key() {
-        "encrypted"
-    } else if provider
-        .api_key_env
-        .as_deref()
-        .is_some_and(secrets::is_env_var_reference)
-    {
-        "environment"
-    } else {
-        "missing"
-    }
+ if provider.has_plaintext_api_key_input() {
+ "plaintext"
+ } else if provider.has_encrypted_api_key() {
+ if provider.has_undecryptable_api_key() {
+ "undecryptable"
+ } else {
+ "encrypted"
+ }
+ } else if provider
+ .api_key_env
+ .as_deref()
+ .is_some_and(secrets::is_env_var_reference)
+ {
+ "environment"
+ } else {
+ "missing"
+ }
 }
 
 fn provider_secret_status(provider: &crate::config::Provider) -> &'static str {
-    if provider.has_plaintext_api_secret_input() {
-        "plaintext"
-    } else if provider.has_encrypted_api_secret() {
-        "encrypted"
-    } else if provider
-        .api_secret_env
-        .as_deref()
-        .is_some_and(secrets::is_env_var_reference)
-    {
-        "environment"
-    } else {
-        "missing"
-    }
+ if provider.has_plaintext_api_secret_input() {
+ "plaintext"
+ } else if provider.has_encrypted_api_secret() {
+ if provider.has_undecryptable_api_secret() {
+ "undecryptable"
+ } else {
+ "encrypted"
+ }
+ } else if provider
+ .api_secret_env
+ .as_deref()
+ .is_some_and(secrets::is_env_var_reference)
+ {
+ "environment"
+ } else {
+ "missing"
+ }
 }
 
 fn hydrate_provider_runtime_secrets(config: &mut Config) {
-    for provider in &mut config.providers {
-        // Handle api_key
-        provider.resolved_api_key = None;
+ for provider in &mut config.providers {
+ // Handle api_key. An undecryptable encrypted key resolves to None:
+ // requests to this provider take the existing no-key auth-class
+ // attempt path instead of sending an empty Bearer upstream.
+ provider.resolved_api_key = None;
 
-        if let Some(encrypted) = provider.api_key_encrypted.as_deref() {
-            match secrets::decrypt_provider_secret(encrypted) {
-                Ok(value) => provider.resolved_api_key = Some(value),
-                Err(error) => {
-                    tracing::warn!(provider = %provider.name, error = %error, "Failed to decrypt provider api_key in admin flow")
-                }
-            }
-        } else if let Some(value) = provider.api_key_env.as_deref() {
-            if secrets::looks_like_plaintext_secret(value) {
-                provider.resolved_api_key = Some(value.to_string());
-            }
-        }
+ if let Some(encrypted) = provider.api_key_encrypted.as_deref() {
+ match secrets::decrypt_provider_secret(encrypted) {
+ Ok(value) => provider.resolved_api_key = Some(value),
+ Err(error) => {
+ tracing::warn!(provider = %provider.name, error = %error, "Failed to decrypt provider api_key in admin flow")
+ }
+ }
+ } else if let Some(value) = provider.api_key_env.as_deref() {
+ if secrets::looks_like_plaintext_secret(value) {
+ provider.resolved_api_key = Some(value.to_string());
+ }
+ }
 
         // Handle api_secret
         provider.resolved_api_secret = None;
@@ -745,26 +863,35 @@ fn normalize_config_for_storage(
             .map(str::trim)
             .filter(|value| !value.is_empty());
 
-        if let Some(value) = key_input {
-            if secrets::looks_like_plaintext_secret(value) {
-                let encrypted = secrets::encrypt_provider_secret(value).map_err(|error| {
-                    format!(
-                        "Failed to encrypt API key for provider '{}': {}",
-                        provider.name, error
-                    )
-                })?;
-                provider.api_key_encrypted = Some(encrypted);
-                provider.resolved_api_key = Some(value.to_string());
-                provider.api_key_env = None;
-            } else {
-                provider.api_key_encrypted = None;
-                provider.resolved_api_key = None;
+ if let Some(value) = key_input {
+ if secrets::looks_like_plaintext_secret(value) {
+ let encrypted = secrets::encrypt_provider_secret(value).map_err(|error| {
+ format!(
+ "Failed to encrypt API key for provider '{}': {}",
+ provider.name, error
+ )
+ })?;
+ provider.api_key_encrypted = Some(encrypted);
+ provider.resolved_api_key = Some(value.to_string());
+ provider.api_key_env = None;
+ } else if !secrets::is_env_var_reference(value) && !secrets::is_encrypted_secret(value) {
+ // Req 4.1 (secrets-request-ledger-remediation): an unrecognized
+ // key input is rejected, never silently dropped or stored.
+ return Err(format!(
+ "Provider '{}' field 'api_key_env' was rejected: the value is not a \
+ recognized API key, an encrypted secret, or an environment variable \
+ reference (UPPER_SNAKE_CASE). Re-enter the key or use an env var reference.",
+ provider.name
+ ));
+ } else {
+ provider.api_key_encrypted = None;
+ provider.resolved_api_key = None;
 
-                if !secrets::is_env_var_reference(value) {
-                    provider.api_key_env = None;
-                }
-            }
-        } else if provider.has_encrypted_api_key() {
+ if !secrets::is_env_var_reference(value) {
+ provider.api_key_env = None;
+ }
+ }
+ } else if provider.has_encrypted_api_key() {
             if provider.resolved_api_key.is_none() {
                 provider.resolved_api_key = provider
                     .api_key_encrypted
@@ -794,26 +921,33 @@ fn normalize_config_for_storage(
             .map(str::trim)
             .filter(|value| !value.is_empty());
 
-        if let Some(value) = secret_input {
-            if secrets::looks_like_plaintext_secret(value) {
-                let encrypted = secrets::encrypt_provider_secret(value).map_err(|error| {
-                    format!(
-                        "Failed to encrypt API secret for provider '{}': {}",
-                        provider.name, error
-                    )
-                })?;
-                provider.api_secret_encrypted = Some(encrypted);
-                provider.resolved_api_secret = Some(value.to_string());
-                provider.api_secret_env = None;
-            } else {
-                provider.api_secret_encrypted = None;
-                provider.resolved_api_secret = None;
+ if let Some(value) = secret_input {
+ if secrets::looks_like_plaintext_secret(value) {
+ let encrypted = secrets::encrypt_provider_secret(value).map_err(|error| {
+ format!(
+ "Failed to encrypt API secret for provider '{}': {}",
+ provider.name, error
+ )
+ })?;
+ provider.api_secret_encrypted = Some(encrypted);
+ provider.resolved_api_secret = Some(value.to_string());
+ provider.api_secret_env = None;
+ } else if !secrets::is_env_var_reference(value) && !secrets::is_encrypted_secret(value) {
+ return Err(format!(
+ "Provider '{}' field 'api_secret_env' was rejected: the value is not a \
+ recognized API secret, an encrypted secret, or an environment variable \
+ reference (UPPER_SNAKE_CASE). Re-enter the secret or use an env var reference.",
+ provider.name
+ ));
+ } else {
+ provider.api_secret_encrypted = None;
+ provider.resolved_api_secret = None;
 
-                if !secrets::is_env_var_reference(value) {
-                    provider.api_secret_env = None;
-                }
-            }
-        } else if provider.has_encrypted_api_secret() {
+ if !secrets::is_env_var_reference(value) {
+ provider.api_secret_env = None;
+ }
+ }
+ } else if provider.has_encrypted_api_secret() {
             if provider.resolved_api_secret.is_none() {
                 provider.resolved_api_secret = provider
                     .api_secret_encrypted
@@ -869,18 +1003,16 @@ fn normalize_config_for_storage(
  existing_config.map(|cfg| &cfg.opentelemetry),
  );
 
-// Web-search API key (round-trip rule, same convention as the webhook
-// secret mask). `preserve_masked_web_search_key` classifies the incoming
-// `web_search.api_key_env` value explicitly: (a) the `[configured]`
-// sentinel keeps the stored value unchanged; (b) an env-var-name pattern
-// is stored as an env reference; (c) any other non-empty value is a
-// literal key stored in plaintext — the same convention as provider
-// `api_key_env` literals (no encryption change). Because the GET path
-// masks literals deterministically, plaintext keys never round-trip to
-// the UI.
-preserve_masked_web_search_key(&mut config.web_search, existing_config);
+// Web-search API key (Req 7.1): a literal key typed into
+// `web_search.api_key_env` is encrypted into `api_key_encrypted`
+// (`web_search_key` purpose) and never persisted in plaintext; the
+// `[configured]` sentinel and an absent field preserve the stored pair,
+// migrating a legacy plaintext literal to encrypted on save.
+normalize_web_search_key(&mut config.web_search, existing_config)?;
 
-    normalize_smart_routing_credentials(
+normalize_guardrail_credentials(&mut config.guardrails, existing_config)?;
+
+normalize_smart_routing_credentials(
         &mut config.smart_routing,
         existing_config.map(|config| &config.smart_routing),
     )?;
@@ -980,34 +1112,149 @@ fn preserve_masked_telemetry_headers(
  });
  }
 
-/// Classification rule for `web_search.api_key_env` on PUT, mirroring the
-/// deterministic GET mask: (a) the `[configured]` sentinel keeps the stored
-/// value; (b) a value matching the env-var-name pattern is stored as an env
-/// reference; (c) any other non-empty value is a literal key, stored in
-/// plaintext like provider `api_key_env` literals. Empty values and a
-/// sentinel with no stored value clear the field — the mask literal must
-/// never reach the YAML file.
-fn preserve_masked_web_search_key(
+/// Classification rule for `web_search.api_key_env` on PUT (Req 7.1),
+/// mirroring the provider `api_key_env` handling: (a) the `[configured]`
+/// sentinel and an absent/empty field keep the stored key pair (a stored
+/// legacy plaintext literal is encrypted on this save); (b) an env-var
+/// reference is stored as-is and clears any stale encrypted key; (c) an
+/// encrypted blob is kept in `api_key_encrypted`; (d) any other non-empty
+/// value is a literal key, encrypted via the `web_search_key` purpose —
+/// plaintext never reaches the YAML file.
+fn normalize_web_search_key(
     incoming: &mut Option<crate::web_search::config::WebSearchConfig>,
     existing: Option<&Config>,
-) {
-    let Some(web_search) = incoming else { return };
-    let incoming_value = web_search.api_key_env.as_deref().map(str::trim);
-    let Some(value) = incoming_value else { return };
-    if value == crate::webhooks::admin::SECRET_MASK {
-        let stored = existing
-            .and_then(|config| config.web_search.as_ref())
-            .and_then(|stored| stored.api_key_env.as_deref())
-            .map(str::trim)
-            .filter(|stored| !stored.is_empty());
-        web_search.api_key_env = stored.map(|stored| stored.to_string());
-        return;
+) -> Result<(), String> {
+    let Some(web_search) = incoming else {
+        return Ok(());
+    };
+    let stored = existing.and_then(|config| config.web_search.as_ref());
+    let input = web_search
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+
+    if input.as_deref() == Some(crate::webhooks::admin::SECRET_MASK) || input.is_none() {
+        web_search.api_key_env = stored.and_then(|stored| stored.api_key_env.clone());
+        web_search.api_key_encrypted = stored.and_then(|stored| stored.api_key_encrypted.clone());
+        if let Some(literal) = web_search.api_key_env.as_deref().map(str::trim) {
+            if !literal.is_empty()
+                && !secrets::is_env_var_reference(literal)
+                && literal != crate::webhooks::admin::SECRET_MASK
+            {
+                web_search.api_key_encrypted =
+                    Some(secrets::encrypt_for_purpose("web_search_key", literal).map_err(
+                        |error| format!("Failed to encrypt web-search API key: {error}"),
+                    )?);
+                web_search.api_key_env = None;
+            }
+        }
+        if web_search.api_key_env.as_deref() == Some(crate::webhooks::admin::SECRET_MASK) {
+            web_search.api_key_env = None;
+        }
+        return Ok(());
     }
-    if value.is_empty() {
+
+    let value = input.unwrap_or_default();
+    if secrets::is_env_var_reference(&value) && !secrets::looks_like_plaintext_secret(&value) {
+        web_search.api_key_env = Some(value);
+        web_search.api_key_encrypted = None;
+        return Ok(());
+    }
+    if secrets::is_encrypted_secret(&value) {
+        web_search.api_key_encrypted = Some(value);
         web_search.api_key_env = None;
-        return;
+        return Ok(());
     }
-    web_search.api_key_env = Some(value.to_string());
+    web_search.api_key_encrypted = Some(
+        secrets::encrypt_for_purpose("web_search_key", &value)
+            .map_err(|error| format!("Failed to encrypt web-search API key: {error}"))?,
+    );
+    web_search.api_key_env = None;
+    Ok(())
+}
+
+/// Normalize the lakera / openai_moderation guardrail keys for storage
+/// (Req 7.1), mirroring [`normalize_web_search_key`] with the
+/// `guardrail_key` purpose. Providers are matched by name against the
+/// stored config so an unchanged section preserves its encrypted keys.
+fn normalize_guardrail_credentials(
+    guardrails: &mut Option<crate::guardrail::config::GuardrailConfig>,
+    existing: Option<&Config>,
+) -> Result<(), String> {
+    use crate::guardrail::config::GuardrailProviderType;
+
+    let Some(guardrails) = guardrails.as_mut() else {
+        return Ok(());
+    };
+    let stored_providers = existing
+        .and_then(|config| config.guardrails.as_ref())
+        .map(|guardrails| guardrails.providers.as_slice())
+        .unwrap_or_default();
+
+    for provider in &mut guardrails.providers {
+        if !matches!(
+            provider.provider_type,
+            GuardrailProviderType::OpenaiModeration | GuardrailProviderType::Lakera
+        ) {
+            continue;
+        }
+        let stored = stored_providers
+            .iter()
+            .find(|stored| stored.name == provider.name);
+        let input = provider
+            .settings
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+
+        if input.as_deref() == Some(crate::webhooks::admin::SECRET_MASK) || input.is_none() {
+            provider.settings.api_key_env = stored.and_then(|stored| stored.settings.api_key_env.clone());
+            provider.settings.api_key_encrypted =
+                stored.and_then(|stored| stored.settings.api_key_encrypted.clone());
+            if let Some(literal) = provider.settings.api_key_env.as_deref().map(str::trim) {
+                if !literal.is_empty()
+                    && !secrets::is_env_var_reference(literal)
+                    && literal != crate::webhooks::admin::SECRET_MASK
+                {
+                    provider.settings.api_key_encrypted = Some(
+                        secrets::encrypt_for_purpose("guardrail_key", literal)
+                            .map_err(|error| {
+                                format!("Failed to encrypt guardrail API key: {error}")
+                            })?,
+                    );
+                    provider.settings.api_key_env = None;
+                }
+            }
+            if provider.settings.api_key_env.as_deref()
+                == Some(crate::webhooks::admin::SECRET_MASK)
+            {
+                provider.settings.api_key_env = None;
+            }
+            continue;
+        }
+
+        let value = input.unwrap_or_default();
+        if secrets::is_env_var_reference(&value) && !secrets::looks_like_plaintext_secret(&value) {
+            provider.settings.api_key_env = Some(value);
+            provider.settings.api_key_encrypted = None;
+            continue;
+        }
+        if secrets::is_encrypted_secret(&value) {
+            provider.settings.api_key_encrypted = Some(value);
+            provider.settings.api_key_env = None;
+            continue;
+        }
+        provider.settings.api_key_encrypted = Some(
+            secrets::encrypt_for_purpose("guardrail_key", &value)
+                .map_err(|error| format!("Failed to encrypt guardrail API key: {error}"))?,
+        );
+        provider.settings.api_key_env = None;
+    }
+    Ok(())
 }
 
 /// Normalize Jev classifier credentials for storage, mirroring the provider
@@ -1175,6 +1422,7 @@ async fn get_smart_routing_config(State(state): State<AppState>) -> Response {
 
 async fn update_smart_routing_config(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(smart_routing): Json<SmartRoutingConfig>,
 ) -> Response {
     if let Err(errors) = smart_routing.validate() {
@@ -1213,19 +1461,21 @@ async fn update_smart_routing_config(
  // Config-history safety net (config-change-safety-net, Task 4): snapshot
  // the on-disk bytes BEFORE the overwrite, then record the applied hash
  // AFTER save+apply. Best-effort — capture never fails this save.
- crate::config_history::capture_before_overwrite(
- &state,
- crate::config_history::SnapshotSource::ApiSave,
- &candidate,
- )
- .await;
- if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
- return (
- StatusCode::INTERNAL_SERVER_ERROR,
- Json(json!({"error":{"type":"io_error","message":error.to_string()}})),
- )
- .into_response();
- }
+crate::config_history::capture_before_overwrite_by(
+    &state,
+    crate::config_history::SnapshotSource::ApiSave,
+    &candidate,
+    &admin_request_actor(&headers),
+    admin_request_peer_ip(&headers).as_deref(),
+)
+.await;
+if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+    return (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error":{"type":"io_error","message":error.to_string()}})),
+    )
+    .into_response();
+}
  if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
  return rejection.into_response();
  }
@@ -1580,11 +1830,12 @@ async fn get_config(State(state): State<AppState>) -> Response {
     // any pending `virtual_keys.database_path` in the config. A changed path
     // is never activated without a restart, so the operator must be able to
     // see active vs pending values here.
-    let vk_path_status = virtual_keys_database_path_status(
-        state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
-        &config.virtual_keys.database_path,
-    );
-    drop(config);
+let vk_path_status = virtual_keys_database_path_status(
+state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+&config.virtual_keys.database_path,
+);
+let pending_logging_path = config.logging.database_path.clone();
+drop(config);
     // Surface the last guardrail engine rebuild failure (if any) so the
     // operator can tell the active policy from the attempted-but-rejected
     // configuration (guardrail reload visibility). `memory_reload_error`
@@ -1605,9 +1856,10 @@ async fn get_config(State(state): State<AppState>) -> Response {
                     serde_json::Value::String(error),
                 );
             }
-            map.insert("memory_revision".to_string(), serde_json::Value::String(revision));
-            insert_virtual_keys_path_status(&mut map, &vk_path_status);
-            serde_json::Value::Object(map)
+map.insert("memory_revision".to_string(), serde_json::Value::String(revision));
+insert_virtual_keys_path_status(&mut map, &vk_path_status);
+insert_logging_path_status(&mut map, &state, &pending_logging_path);
+serde_json::Value::Object(map)
         }
         _ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
     };
@@ -1666,15 +1918,93 @@ fn path_status_fields(status: &VirtualKeysDatabasePathStatus) -> (String, String
 /// virtual-key database path (Req 4.2): the save succeeds, but the active
 /// store keeps serving until a restart activates the pending path.
 fn restart_required_message(saved_config: &Config, state: &AppState) -> Option<String> {
-    match virtual_keys_database_path_status(
-        state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
-        &saved_config.virtual_keys.database_path,
-    ) {
-        VirtualKeysDatabasePathStatus::Active { .. } => None,
-        VirtualKeysDatabasePathStatus::RestartRequired { .. } => Some(
-            "Configuration updated successfully; the virtual-key database_path change requires a restart (the active key store is unchanged)".to_string(),
-        ),
-    }
+match virtual_keys_database_path_status(
+state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+&saved_config.virtual_keys.database_path,
+) {
+VirtualKeysDatabasePathStatus::Active { .. } => None,
+VirtualKeysDatabasePathStatus::RestartRequired { .. } => Some(
+"Configuration updated successfully; the virtual-key database_path change requires a restart (the active key store is unchanged)".to_string(),
+),
+}
+}
+
+/// Validate that `logging.database_path`'s parent directory exists and is
+/// writable (Req 19.1): the path roots the ledger plus its five sibling
+/// stores, so an unwritable directory is rejected at save time with a 400
+/// instead of a startup failure after the restart it requires. The probe
+/// creates and removes a uniquely named temp file — a bare metadata check
+/// would pass on read-only mounts.
+fn validate_logging_database_path(database_path: &str) -> Result<(), String> {
+let trimmed = database_path.trim();
+if trimmed.is_empty() || trimmed == ":memory:" {
+return Ok(());
+}
+let path = std::path::Path::new(trimmed);
+let parent = path
+.parent()
+.filter(|parent| !parent.as_os_str().is_empty())
+.unwrap_or_else(|| std::path::Path::new("."));
+if !parent.exists() {
+return Err(format!(
+"logging.database_path: parent directory '{}' does not exist",
+parent.display()
+));
+}
+if !parent.is_dir() {
+return Err(format!(
+"logging.database_path: parent '{}' is not a directory",
+parent.display()
+));
+}
+let probe = parent.join(format!(
+".obey-logs-write-probe-{}",
+uuid::Uuid::new_v4().simple()
+));
+match std::fs::write(&probe, b"probe") {
+Ok(()) => {
+let _ = std::fs::remove_file(&probe);
+Ok(())
+}
+Err(error) => Err(format!(
+"logging.database_path: parent directory '{}' is not writable: {error}",
+parent.display()
+)),
+}
+}
+
+/// Merge the request-ledger path status into an admin config response
+/// object (Req 19.1): `restart_required` flips to true only when the
+/// pending config names a path other than the one the live writer was
+/// opened with — the ledger and its sibling stores are startup-opened
+/// and never hot-swapped.
+fn insert_logging_path_status(
+map: &mut serde_json::Map<String, serde_json::Value>,
+state: &AppState,
+pending_database_path: &str,
+) {
+let active = state.logger.database_path().to_string();
+let pending = pending_database_path.trim();
+map.insert(
+"logging_database".to_string(),
+serde_json::json!({
+"active_database_path": active,
+"pending_database_path": pending,
+"restart_required": pending != active,
+}),
+);
+}
+
+/// Same merge for the save/reload mutation responses, which build a
+/// `serde_json::Value` body rather than a map.
+fn insert_logging_path_status_into(
+body: &mut serde_json::Value,
+state: &AppState,
+pending_database_path: &str,
+) {
+if let serde_json::Value::Object(map) = body {
+insert_logging_path_status(map, state, pending_database_path);
+}
 }
 
 /// Header carrying the `memory_revision` a full-config PUT was based on.
@@ -1760,6 +2090,7 @@ fn memory_patch_bad_request(message: String) -> Response {
 /// unchanged.
 async fn patch_memory_config(
     State(state): State<AppState>,
+    headers: HeaderMap,
     payload: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
     let Json(payload) = match payload {
@@ -1832,14 +2163,16 @@ async fn patch_memory_config(
     if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
         return rejection.into_response();
     }
-    crate::config_history::capture_before_overwrite(
-        &state,
-        crate::config_history::SnapshotSource::ApiSave,
-        &candidate,
-    )
-    .await;
-    if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
-        tracing::error!("Failed to write config file: {}", error);
+crate::config_history::capture_before_overwrite_by(
+    &state,
+    crate::config_history::SnapshotSource::ApiSave,
+    &candidate,
+    &admin_request_actor(&headers),
+    admin_request_peer_ip(&headers).as_deref(),
+)
+.await;
+if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+    tracing::error!("Failed to write config file: {}", error);
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -1916,21 +2249,37 @@ async fn update_config(
         }
     }
 
-    // Validate first
-    if let Err(errors) = normalized_config.validate() {
-        let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "message": "Configuration validation failed",
-                    "type": "validation_error",
-                    "details": msgs
-                }
-            })),
-        )
-            .into_response();
-    }
+// Validate first
+if let Err(errors) = normalized_config.validate() {
+let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+return (
+StatusCode::BAD_REQUEST,
+Json(json!({
+"error": {
+"message": "Configuration validation failed",
+"type": "validation_error",
+"details": msgs
+}
+})),
+)
+.into_response();
+}
+
+// Req 19.1: the logging path roots the ledger plus five sibling stores
+// opened only at startup — reject an unwritable destination before the
+// file is touched, mirroring the precheck discipline below.
+if let Err(message) = validate_logging_database_path(&normalized_config.logging.database_path) {
+return (
+StatusCode::BAD_REQUEST,
+Json(json!({
+"error": {
+"message": message,
+"type": "validation_error"
+}
+})),
+)
+.into_response();
+}
 
  // Stamp the resolved security mode (Req 1.10): every save path persists
  // the migrated marker so the on-disk YAML no longer reads as legacy.
@@ -1946,13 +2295,15 @@ async fn update_config(
  // Config-history safety net (config-change-safety-net, Task 4): snapshot
  // the on-disk bytes BEFORE the overwrite, then record the applied hash
  // AFTER save+apply. Best-effort — capture never fails this save.
- crate::config_history::capture_before_overwrite(
- &state,
- crate::config_history::SnapshotSource::ApiSave,
- &normalized_config,
- )
- .await;
- let config_path = state.config_path.as_ref();
+crate::config_history::capture_before_overwrite_by(
+    &state,
+    crate::config_history::SnapshotSource::ApiSave,
+    &normalized_config,
+    &admin_request_actor(&headers),
+    admin_request_peer_ip(&headers).as_deref(),
+)
+.await;
+let config_path = state.config_path.as_ref();
  if let Err(e) = save_config(config_path, &normalized_config) {
  tracing::error!("Failed to write config file: {}", e);
  return (
@@ -2016,17 +2367,23 @@ async fn update_config(
         "warnings": warnings,
         "memory_revision": revision
     });
-    insert_virtual_keys_path_status_into(
-        &mut body,
-        &virtual_keys_database_path_status(
-            state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
-            &normalized_config.virtual_keys.database_path,
-        ),
-    );
-    if let Some(restart) = restart_required_message(&normalized_config, &state) {
-        body["message"] = serde_json::Value::String(restart);
-    }
-    (StatusCode::OK, Json(body)).into_response()
+insert_virtual_keys_path_status_into(
+&mut body,
+&virtual_keys_database_path_status(
+state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+&normalized_config.virtual_keys.database_path,
+),
+);
+insert_logging_path_status_into(&mut body, &state, &normalized_config.logging.database_path);
+if state.logger.database_path() != normalized_config.logging.database_path.trim() {
+body["message"] = serde_json::Value::String(
+"Configuration updated successfully; the logging.database_path change requires a restart (the active request ledger and its sibling stores are unchanged)".to_string(),
+);
+}
+if let Some(restart) = restart_required_message(&normalized_config, &state) {
+body["message"] = serde_json::Value::String(restart);
+}
+(StatusCode::OK, Json(body)).into_response()
 }
 
 /// POST /admin/config/validate — dry-run validation (Req 13.11, 13.16)
@@ -2084,7 +2441,7 @@ async fn get_telemetry_status(State(state): State<AppState>) -> Response {
 ///
 /// Delegates to the same logic as the existing reload handler in
 /// gateway/handlers.rs.
-async fn reload_config(State(state): State<AppState>) -> Response {
+async fn reload_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let config_path = state.config_path.as_ref();
 
     let new_config = match load_and_validate_config(config_path) {
@@ -2109,13 +2466,15 @@ async fn reload_config(State(state): State<AppState>) -> Response {
     // file's PRIOR content vs the incoming loaded config — the same
     // capture_before_overwrite semantics. Snapshot BEFORE apply, then
     // record the applied hash AFTER. Best-effort, never fails the reload.
-    crate::config_history::capture_before_overwrite(
-        &state,
-        crate::config_history::SnapshotSource::Reload,
-        &new_config,
-    )
-    .await;
-    // Virtual-key store path (Req 4.2): classify the loaded path BEFORE the
+crate::config_history::capture_before_overwrite_by(
+    &state,
+    crate::config_history::SnapshotSource::Reload,
+    &new_config,
+    &admin_request_actor(&headers),
+    admin_request_peer_ip(&headers).as_deref(),
+)
+.await;
+// Virtual-key store path (Req 4.2): classify the loaded path BEFORE the
     // config swap so the response can distinguish the store still serving
     // (the startup-opened manager is never hot-swapped) from the pending
     // value the swap persists.
@@ -2338,11 +2697,8 @@ async fn get_model_deprecations(State(state): State<AppState>) -> Response {
  // (WAL mode allows concurrent readers — logger/mod.rs
  // discipline); SUM + GROUP BY aggregates in SQL so request
  // bodies never leave the database.
- let connection = rusqlite::Connection::open_with_flags(
- &ledger_path,
- rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
- )?;
- let cutoff = (Utc::now() - chrono::Duration::hours(168)).timestamp();
+  let cutoff = (Utc::now() - chrono::Duration::hours(168)).timestamp();
+  let connection = crate::logger::read_only_connection(&ledger_path)?;
  let mut statement = connection.prepare(
  "SELECT provider, model, COUNT(*), MAX(timestamp) \
  FROM requests \
@@ -3090,13 +3446,55 @@ async fn get_cost_reconciliation(
     let budgets_db_path = sibling_db_path(std::path::Path::new(&logs_db_path), "budgets.db")
         .to_string_lossy()
         .into_owned();
-    match fetch_reconciliation_async(logs_db_path, budgets_db_path, keys_db_path, range).await {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
-        Err(error) => {
-            tracing::error!(%error, "cost reconciliation query failed");
-            cost_report_query_error("reconciliation query failed")
-        }
-    }
+match fetch_reconciliation_async(logs_db_path, budgets_db_path.clone(), keys_db_path.clone(), range).await {
+Ok(report) => {
+// Req 20.1: a missing/unopenable budgets.db or keys.db must be
+// visible per store, never a silently aligned zero. The query layer
+// already sets the provider-spend caveat for a missing budgets
+// store; the response adds the explicit per-store markers.
+let budgets_present = store_is_present(&budgets_db_path, "provider_budgets");
+let keys_present = store_is_present(&keys_db_path, "virtual_key_usage");
+let body = reconcile_response_with_store_markers(report, budgets_present, keys_present);
+(StatusCode::OK, Json(body)).into_response()
+}
+Err(error) => {
+tracing::error!(%error, "cost reconciliation query failed");
+cost_report_query_error("reconciliation query failed")
+}
+}
+}
+
+/// Shape the reconcile response with per-store presence markers
+/// (Req 20.1): `budgets_store_present` / `keys_store_present` name
+/// which sidecar stores were actually read, and a missing store adds
+/// the top-level `caveat` disclosure so zero spend is never silently
+/// presented as an aligned zero.
+fn reconcile_response_with_store_markers(
+report: crate::cost_reporting::ReconciliationReport,
+budgets_present: bool,
+keys_present: bool,
+) -> serde_json::Value {
+let mut body = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+if let serde_json::Value::Object(map) = &mut body {
+map.insert(
+"budgets_store_present".to_string(),
+serde_json::Value::Bool(budgets_present),
+);
+map.insert(
+"keys_store_present".to_string(),
+serde_json::Value::Bool(keys_present),
+);
+if !budgets_present || !keys_present {
+map.insert(
+"caveat".to_string(),
+serde_json::json!({
+"window_misaligned": true,
+"message": "one or more reconciliation stores are missing or unreadable; their totals read as zero and the comparison is approximate",
+}),
+);
+}
+}
+body
 }
 
 /// POST /admin/circuit-breaker/reset — reset circuit breaker(s).
@@ -3152,6 +3550,226 @@ async fn reset_circuit_breakers(
     }
 }
 
+/// POST /admin/logs/cleanup — run one request-log retention pass
+/// (secrets-request-ledger-remediation, Req 9.1). Returns
+/// `{ "deleted": <n> }`; `0` with 200 when retention is disabled
+/// (Req 9.2 semantics preserved).
+async fn cleanup_logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
+let actor = admin_request_actor(&headers);
+let peer_ip = admin_request_peer_ip(&headers);
+let logger = Arc::clone(&state.logger);
+let deleted = match tokio::task::spawn_blocking(move || logger.cleanup_old_logs()).await {
+Ok(Ok(deleted)) => deleted,
+Ok(Err(error)) => {
+tracing::error!(%error, "admin request log cleanup failed");
+return log_admin_error("request log cleanup failed");
+}
+Err(join_error) => {
+tracing::error!(error = %join_error, "admin request log cleanup task join failed");
+return log_admin_error("request log cleanup failed");
+}
+};
+
+tracing::info!(
+target: "audit",
+action = "logs.cleanup",
+actor = %actor,
+peer_ip = peer_ip.as_deref().unwrap_or("unknown"),
+deleted,
+"Admin endpoint ran request log retention cleanup"
+);
+(StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()
+}
+
+/// DELETE /admin/logs?trace_id=<id> — erase every ledger row for one
+/// trace id (secrets-request-ledger-remediation, Req 9.5). Empty or
+/// missing `trace_id` is rejected 400 so the endpoint can never
+/// truncate the ledger.
+async fn delete_logs_by_trace_id(
+State(state): State<AppState>,
+headers: HeaderMap,
+Query(params): Query<LogErasureParams>,
+) -> Response {
+    let Some(trace_id) = params.trace_id.filter(|id| !id.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "type": "validation_error",
+                    "message": "trace_id query parameter is required and must not be empty"
+                }
+            })),
+        )
+            .into_response();
+    };
+
+    let logger = Arc::clone(&state.logger);
+    let deletion = tokio::task::spawn_blocking({
+        let trace_id = trace_id.clone();
+        move || logger.delete_by_trace_id(&trace_id)
+    })
+    .await;
+    let deleted = match deletion {
+        Ok(Ok(deleted)) => deleted,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "admin request log erasure failed");
+            return log_admin_error("request log erasure failed");
+        }
+        Err(join_error) => {
+            tracing::error!(error = %join_error, "admin request log erasure task join failed");
+            return log_admin_error("request log erasure failed");
+        }
+    };
+
+tracing::info!(
+target: "audit",
+action = "logs.erase",
+actor = %admin_request_actor(&headers),
+peer_ip = admin_request_peer_ip(&headers)
+.as_deref()
+.unwrap_or("unknown"),
+deleted,
+trace_id = %trace_id,
+"Admin endpoint erased request log rows by trace id"
+);
+(StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct LogErasureParams {
+    trace_id: Option<String>,
+}
+
+fn log_admin_error(message: &'static str) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": {
+                "type": "internal_error",
+                "message": message
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Export redaction (Req 7.2): web-search and guardrail key material never
+/// leaves through `GET /admin/config/export`. Encrypted blobs are stripped
+/// entirely; `api_key_env` survives only when it is an env-var reference (a
+/// name, not a secret). Legacy plaintext literals are stripped with the
+/// blobs.
+///
+/// The same masking `redact_config_for_response` applies to the GET path is
+/// mirrored here for the credential-bearing regions it covers: provider
+/// `custom_headers` values classified as credentials are replaced with the
+/// `[configured]` sentinel (non-credential headers survive verbatim), every
+/// OpenTelemetry header VALUE is masked (all are treated as
+/// credential-bearing on GET), and the memory Qdrant / Jev / Laya
+/// `api_key` material is nulled unless it is an env-var reference — null
+/// matches the webhook-secret export convention (clean for re-import).
+fn strip_export_keys(config: &mut Config) {
+if let Some(web_search) = config.web_search.as_mut() {
+web_search.api_key_encrypted = None;
+if web_search
+.api_key_env
+.as_deref()
+.is_some_and(|value| !secrets::is_env_var_reference(value))
+{
+web_search.api_key_env = None;
+}
+}
+if let Some(guardrails) = config.guardrails.as_mut() {
+for provider in &mut guardrails.providers {
+if provider
+.settings
+.api_key_env
+.as_deref()
+.is_some_and(|value| !secrets::is_env_var_reference(value))
+{
+provider.settings.api_key_env = None;
+}
+provider.settings.api_key_encrypted = None;
+}
+}
+// Provider custom headers: same credential classification as the GET
+// masker (`redact_config_for_response`) — value replaced with the
+// `[configured]` sentinel, header name kept.
+for provider in &mut config.providers {
+provider.custom_headers.retain(|name, value| {
+let lower_name = name.to_ascii_lowercase();
+let lower_value = value.to_ascii_lowercase();
+let credential_bearing = lower_name.contains("authorization")
+|| lower_name.contains("x-api-key")
+|| lower_value.contains("authorization")
+|| lower_value.contains("bearer")
+|| lower_value.contains("x-api-key")
+|| secrets::looks_like_plaintext_secret(value)
+|| value.contains("${");
+if credential_bearing {
+*value = crate::webhooks::admin::SECRET_MASK.to_string();
+}
+true
+});
+}
+// OpenTelemetry header values: every VALUE is credential-bearing on GET;
+// mask with the same sentinel.
+for value in config.opentelemetry.headers.values_mut() {
+if !value.is_empty() {
+*value = crate::webhooks::admin::SECRET_MASK.to_string();
+}
+}
+// Memory Qdrant key: same treatment as web-search — env-var reference
+// survives, encrypted blob and legacy plaintext are stripped.
+if let Some(qdrant) = config
+.memory
+.as_mut()
+.and_then(|memory| memory.qdrant.as_mut())
+{
+qdrant.api_key = None;
+qdrant.api_key_encrypted = None;
+if qdrant
+.api_key_env
+.as_deref()
+.is_some_and(|value| !is_qdrant_key_env_reference(value))
+{
+qdrant.api_key_env = None;
+}
+}
+// Jev / Laya classifier keys: same rule.
+if let Some(jev) = config.smart_routing.jev.as_mut() {
+strip_classifier_export_key(
+&mut jev.api_key,
+&mut jev.api_key_encrypted,
+&mut jev.api_key_env,
+);
+}
+if let Some(laya) = config.smart_routing.laya.as_mut() {
+strip_classifier_export_key(
+&mut laya.api_key,
+&mut laya.api_key_encrypted,
+&mut laya.api_key_env,
+);
+}
+}
+
+/// Shared credential strip for the Jev and Laya classifier configs: null the
+/// plaintext and encrypted key material; keep `api_key_env` only when it is
+/// an env-var reference.
+fn strip_classifier_export_key(
+api_key: &mut Option<String>,
+api_key_encrypted: &mut Option<String>,
+api_key_env: &mut Option<String>,
+) {
+*api_key = None;
+*api_key_encrypted = None;
+if api_key_env
+.as_deref()
+.is_some_and(|value| !secrets::is_env_var_reference(value))
+{
+*api_key_env = None;
+}
+}
+
 /// GET /admin/config/export — download current config as YAML (Req 32.1, 32.2, 32.7)
 ///
 /// Returns the current configuration serialized as YAML with a
@@ -3159,13 +3777,23 @@ async fn reset_circuit_breakers(
 /// endpoint secrets are stripped to null in the export payload (the
 /// mask sentinel would survive a round-trip as a literal — null is
 /// clean for re-import: URLs export, secrets never do).
-async fn export_config(State(state): State<AppState>) -> Response {
+async fn export_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let actor = admin_request_actor(&headers);
+    let peer_ip = admin_request_peer_ip(&headers);
+    tracing::info!(
+        target: "audit",
+        action = "config.export",
+        actor = %actor,
+        peer_ip = peer_ip.as_deref().unwrap_or("unknown"),
+        "Admin config export"
+    );
     let config = state.config.read().await;
 
     let mut export_config = config.clone();
     for endpoint in &mut export_config.webhooks.endpoints {
         endpoint.secret = None;
     }
+    strip_export_keys(&mut export_config);
 
     let yaml = match serde_yaml::to_string(&export_config) {
         Ok(y) => y,
@@ -5351,12 +5979,210 @@ retry:
             "sk-round-trip-stored-dummy"
         );
 
-        let _ = std::fs::remove_dir_all(&config_dir);
-    }
+let _ = std::fs::remove_dir_all(&config_dir);
+}
 
-    fn qdrant_section(encrypted: Option<String>, env: Option<&str>) -> crate::memory::MemoryQdrantConfig {
-        crate::memory::MemoryQdrantConfig {
-            qdrant_url: "https://qdrant.example.com:6334".to_string(),
+#[tokio::test]
+async fn admin_config_put_rejects_unwritable_logging_database_path() {
+let config_dir = std::env::temp_dir().join(format!(
+"obey-admin-logging-path-{}",
+uuid::Uuid::new_v4().simple()
+));
+std::fs::create_dir_all(&config_dir).unwrap();
+let config_path = config_dir.join("config.yaml");
+let mut initial = test_config_with_auth(false);
+initial.server.port = 8080;
+let server = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+.await
+.unwrap();
+
+// GET the live config, then point logging.database_path at a parent
+// directory that does not exist.
+let response = tower::ServiceExt::oneshot(
+server.build_router(),
+axum::http::Request::builder()
+.uri("/admin/config")
+.body(axum::body::Body::empty())
+.unwrap(),
+)
+.await
+.unwrap();
+let mut config = smart_routing_response_json(response).await;
+config["logging"]["database_path"] = serde_json::json!(
+config_dir
+.join("missing-dir")
+.join("logs.db")
+.to_string_lossy()
+.into_owned()
+);
+
+let response = tower::ServiceExt::oneshot(
+server.build_router(),
+smart_routing_json_request("PUT", "/admin/config", config),
+)
+.await
+.unwrap();
+let status = response.status();
+let body = smart_routing_response_json(response).await;
+assert_eq!(status, StatusCode::BAD_REQUEST, "unwritable logging path must 400: {body}");
+assert_eq!(body["error"]["type"], "validation_error");
+assert!(
+body["error"]["message"]
+.as_str()
+.is_some_and(|message| message.contains("logging.database_path")),
+"error must name the field: {body}"
+);
+
+let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[tokio::test]
+async fn admin_config_put_reports_restart_required_for_logging_database_path_change() {
+let config_dir = std::env::temp_dir().join(format!(
+"obey-admin-logging-restart-{}",
+uuid::Uuid::new_v4().simple()
+));
+std::fs::create_dir_all(&config_dir).unwrap();
+let config_path = config_dir.join("config.yaml");
+let mut initial = test_config_with_auth(false);
+initial.server.port = 8080;
+// Unique live DB paths so concurrent tests never contend.
+initial.logging.database_path = config_dir.join("logs.db").to_string_lossy().into_owned();
+initial.virtual_keys.database_path = config_dir.join("keys.db").to_string_lossy().into_owned();
+let server = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+.await
+.unwrap();
+
+let response = tower::ServiceExt::oneshot(
+server.build_router(),
+axum::http::Request::builder()
+.uri("/admin/config")
+.body(axum::body::Body::empty())
+.unwrap(),
+)
+.await
+.unwrap();
+let mut config = smart_routing_response_json(response).await;
+let active = config["logging_database"]["active_database_path"]
+.as_str()
+.unwrap()
+.to_string();
+let new_path = config_dir.join("moved-logs.db").to_string_lossy().into_owned();
+config["logging"]["database_path"] = serde_json::json!(new_path.clone());
+
+let response = tower::ServiceExt::oneshot(
+server.build_router(),
+smart_routing_json_request("PUT", "/admin/config", config),
+)
+.await
+.unwrap();
+let status = response.status();
+let body = smart_routing_response_json(response).await;
+assert_eq!(status, StatusCode::OK, "valid logging path change must save: {body}");
+assert_eq!(
+body["logging_database"]["active_database_path"], active,
+"the live ledger keeps serving the startup path"
+);
+assert_eq!(
+body["logging_database"]["pending_database_path"], new_path
+);
+assert_eq!(
+body["logging_database"]["restart_required"], true,
+"a logging.database_path change is restart-required"
+);
+assert!(
+body["message"]
+.as_str()
+.is_some_and(|message| message.contains("logging.database_path")),
+"save message must name the restart-required change: {body}"
+);
+// The live writer still owns the startup path.
+assert_eq!(server.state.logger.database_path(), active);
+
+let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[tokio::test]
+async fn admin_cost_reconcile_marks_missing_stores_not_present() {
+// Response-shaping level: the query layer's missing-store caveat
+// (covered in cost_reporting::query tests) plus the per-store
+// markers must combine into the honest disclosure.
+let dir = tempfile::tempdir().unwrap();
+let logs_db = dir.path().join("logs.db");
+let conn = rusqlite::Connection::open(&logs_db).unwrap();
+conn.execute_batch(
+"CREATE TABLE requests (
+id INTEGER PRIMARY KEY,
+trace_id TEXT NOT NULL,
+timestamp INTEGER NOT NULL,
+method TEXT NOT NULL,
+path TEXT NOT NULL,
+model TEXT NOT NULL,
+provider TEXT NOT NULL,
+status_code INTEGER NOT NULL,
+duration_ms INTEGER NOT NULL,
+cost REAL NOT NULL
+);",
+)
+.unwrap();
+drop(conn);
+let range = crate::cost_reporting::ValidatedRange { start_secs: 0, end_secs: 86_400 };
+let report = fetch_reconciliation_async(
+logs_db.to_string_lossy().into_owned(),
+dir.path().join("budgets.db").to_string_lossy().into_owned(),
+dir.path().join("keys.db").to_string_lossy().into_owned(),
+range,
+)
+.await
+.unwrap();
+
+let budgets_present =
+store_is_present(&dir.path().join("budgets.db").to_string_lossy(), "provider_budgets");
+let keys_present =
+store_is_present(&dir.path().join("keys.db").to_string_lossy(), "virtual_key_usage");
+assert!(!budgets_present, "a never-created budgets.db reads as absent");
+assert!(!keys_present, "a never-created keys.db reads as absent");
+
+let body = reconcile_response_with_store_markers(report, budgets_present, keys_present);
+assert_eq!(body["budgets_store_present"], false, "{body}");
+assert_eq!(body["keys_store_present"], false, "{body}");
+assert_eq!(
+body["provider_spend"]["caveat"], true,
+"the missing provider store sets the query-layer caveat"
+);
+assert_eq!(body["caveat"]["window_misaligned"], true);
+assert!(
+body["caveat"]["message"]
+.as_str()
+.is_some_and(|message| message.contains("missing or unreadable")),
+"{}",
+body["caveat"]["message"]
+);
+
+// Present stores produce no top-level caveat.
+let present = reconcile_response_with_store_markers(
+crate::cost_reporting::ReconciliationReport::new(
+crate::cost_reporting::LedgerTotals { requests: 0, cost_micro_usd: 0 },
+crate::cost_reporting::ProviderSpendTotals {
+cost_micro_usd: 0,
+window_start: 0,
+window_end: 0,
+caveat: false,
+},
+crate::cost_reporting::KeyUsageTotals { cost_micro_usd: 0 },
+0,
+),
+true,
+true,
+);
+assert_eq!(present["budgets_store_present"], true);
+assert_eq!(present["keys_store_present"], true);
+assert!(present.get("caveat").is_none(), "{present}");
+}
+
+fn qdrant_section(encrypted: Option<String>, env: Option<&str>) -> crate::memory::MemoryQdrantConfig {
+crate::memory::MemoryQdrantConfig {
+qdrant_url: "https://qdrant.example.com:6334".to_string(),
             embedding_provider: "test".to_string(),
             embedding_model: "text-embedding-3-small".to_string(),
             api_key_encrypted: encrypted,
@@ -7469,38 +8295,49 @@ async fn admin_config_round_trips_web_search_section() {
  assert_eq!(config["web_search"]["backend"], json!("tavily"));
  assert_eq!(config["web_search"]["api_key_env"], json!("TAVILY_API_KEY"));
 
- // Literal key: GET masks it with the [configured] sentinel, and a
- // GET → PUT round trip of the masked body preserves the stored literal.
- {
- let mut live = server.state.config.write().await;
- let ws = live.web_search.get_or_insert_with(Default::default);
- ws.api_key_env = Some("sk-web-search-literal-round-trip".to_string());
- }
- let response = tower::ServiceExt::oneshot(server.build_router(), get())
- .await
- .unwrap();
- let masked = smart_routing_response_json(response).await;
- assert_eq!(
- masked["web_search"]["api_key_env"],
- json!(crate::webhooks::admin::SECRET_MASK),
- "literal web_search key must be masked in GET /admin/config"
- );
+// Literal key: GET masks it with the [configured] sentinel, and a
+// GET → PUT round trip of the masked body migrates the legacy plaintext
+// literal into an encrypted `api_key_encrypted` blob (Req 7.1) — the
+// key survives, the plaintext does not.
+{
+let mut live = server.state.config.write().await;
+let ws = live.web_search.get_or_insert_with(Default::default);
+ws.api_key_env = Some("sk-web-search-literal-round-trip".to_string());
+}
+let response = tower::ServiceExt::oneshot(server.build_router(), get())
+.await
+.unwrap();
+let masked = smart_routing_response_json(response).await;
+assert_eq!(
+masked["web_search"]["api_key_env"],
+json!(crate::webhooks::admin::SECRET_MASK),
+"literal web_search key must be masked in GET /admin/config"
+);
 
- let response = tower::ServiceExt::oneshot(
- server.build_router(),
- smart_routing_json_request("PUT", "/admin/config", masked),
- )
- .await
- .unwrap();
- let status = response.status();
- let body = smart_routing_response_json(response).await;
- assert_eq!(status, StatusCode::OK, "masked PUT failed: {body}");
- let live = server.state.config.read().await;
- assert_eq!(
- live.web_search.as_ref().unwrap().api_key_env.as_deref(),
- Some("sk-web-search-literal-round-trip"),
- "masked round trip must preserve the stored literal key"
- );
+let response = tower::ServiceExt::oneshot(
+server.build_router(),
+smart_routing_json_request("PUT", "/admin/config", masked),
+)
+.await
+.unwrap();
+let status = response.status();
+let body = smart_routing_response_json(response).await;
+assert_eq!(status, StatusCode::OK, "masked PUT failed: {body}");
+let live = server.state.config.read().await;
+let stored_ws = live.web_search.as_ref().unwrap();
+assert_eq!(
+stored_ws.api_key_env, None,
+"masked round trip must not keep the legacy literal in plaintext"
+);
+assert_eq!(
+secrets::decrypt_for_purpose(
+"web_search_key",
+stored_ws.api_key_encrypted.as_deref().expect("key stored encrypted")
+)
+.unwrap(),
+"sk-web-search-literal-round-trip",
+"masked round trip must preserve the stored key as an encrypted blob"
+);
 
  let _ = std::fs::remove_dir_all(&config_dir);
  }
@@ -7571,13 +8408,411 @@ async fn web_search_status_reports_readiness() {
  .unwrap();
  let response =
  tower::ServiceExt::oneshot(server.build_router(), get_status()).await.unwrap();
- let body = smart_routing_response_json(response).await;
- assert_eq!(body["enabled"], json!(false));
- assert_eq!(body["ready"], json!(false));
- assert_eq!(body["reason"], json!("disabled"));
+let body = smart_routing_response_json(response).await;
+assert_eq!(body["enabled"], json!(false));
+assert_eq!(body["ready"], json!(false));
+assert_eq!(body["reason"], json!("disabled"));
 }
 
-    fn smart_routing_json_request(
+/// Req 7.1/7.2: a web-search key literal saved through PUT is stored as an
+/// `api_key_encrypted` blob (never plaintext in config.yaml), the GET mask
+/// round-trips through PUT without destroying the key, and
+/// `GET /admin/config/export` carries neither the plaintext nor the blob.
+#[tokio::test]
+async fn admin_config_encrypts_web_search_key_and_export_strips_it() {
+let config_dir = std::env::temp_dir().join(format!(
+"obey-admin-web-search-enc-{}",
+uuid::Uuid::new_v4().simple()
+));
+std::fs::create_dir_all(&config_dir).unwrap();
+let config_path = config_dir.join("config.yaml");
+let mut initial = test_config_with_auth(false);
+initial.server.port = 8080;
+let server = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+.await
+.unwrap();
+
+let mut config = smart_routing_response_json(
+tower::ServiceExt::oneshot(
+server.build_router(),
+axum::http::Request::builder()
+.method("GET")
+.uri("/admin/config")
+.body(axum::body::Body::empty())
+.unwrap(),
+)
+.await
+.unwrap(),
+)
+.await;
+
+config["web_search"] = json!({
+"enabled": true,
+"backend": "tavily",
+"api_key_env": "sk-web-search-encrypt-on-save-literal",
+});
+
+let response = tower::ServiceExt::oneshot(
+server.build_router(),
+smart_routing_json_request("PUT", "/admin/config", config),
+)
+.await
+.unwrap();
+let status = response.status();
+let body = smart_routing_response_json(response).await;
+assert_eq!(status, StatusCode::OK, "PUT /admin/config failed: {body}");
+
+let yaml_on_disk = std::fs::read_to_string(&config_path).unwrap();
+assert!(
+!yaml_on_disk.contains("sk-web-search-encrypt-on-save-literal"),
+"config.yaml must not contain the web-search key plaintext: {yaml_on_disk}"
+);
+let saved: Config = serde_yaml::from_str(&yaml_on_disk).unwrap();
+let saved_ws = saved.web_search.expect("web_search persisted");
+assert_eq!(saved_ws.api_key_env, None);
+let blob = saved_ws
+.api_key_encrypted
+.as_deref()
+.expect("web_search key stored encrypted");
+assert!(secrets::is_encrypted_secret(blob), "expected an encrypted blob");
+assert_eq!(
+secrets::decrypt_for_purpose("web_search_key", blob).unwrap(),
+"sk-web-search-encrypt-on-save-literal"
+);
+
+// GET masks the encrypted key with the sentinel and never emits the blob.
+let get = || {
+axum::http::Request::builder()
+.method("GET")
+.uri("/admin/config")
+.body(axum::body::Body::empty())
+.unwrap()
+};
+let masked = smart_routing_response_json(
+tower::ServiceExt::oneshot(server.build_router(), get())
+.await
+.unwrap(),
+)
+.await;
+assert_eq!(
+masked["web_search"]["api_key_env"],
+json!(crate::webhooks::admin::SECRET_MASK)
+);
+assert!(masked["web_search"].get("api_key_encrypted").is_none());
+
+// Masked GET → PUT preserves the stored encrypted key.
+let response = tower::ServiceExt::oneshot(
+server.build_router(),
+smart_routing_json_request("PUT", "/admin/config", masked),
+)
+.await
+.unwrap();
+let status = response.status();
+assert_eq!(status, StatusCode::OK);
+{
+let live = server.state.config.read().await;
+let ws = live.web_search.as_ref().unwrap();
+assert_eq!(ws.api_key_env, None);
+assert_eq!(
+ws.api_key_encrypted.as_deref(),
+Some(blob),
+"masked round trip must preserve the stored encrypted key"
+);
+}
+
+// Export carries neither the plaintext nor the encrypted blob.
+let response = tower::ServiceExt::oneshot(server.build_router(), export_request()).await;
+let response = response.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+let exported = String::from_utf8(bytes.to_vec()).unwrap();
+assert!(
+!exported.contains("sk-web-search-encrypt-on-save-literal"),
+"export leaked the web-search key plaintext: {exported}"
+);
+assert!(
+!exported.contains(blob),
+"export leaked the web-search encrypted blob: {exported}"
+);
+
+let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+/// Req 7.1/7.2: guardrail key literals are encrypted on save and the export
+/// strips both the plaintext and the encrypted blobs while keeping env-var
+/// references (names are not secrets).
+#[tokio::test]
+async fn admin_config_encrypts_guardrail_keys_and_export_strips_them() {
+let config_dir = std::env::temp_dir().join(format!(
+"obey-admin-guardrail-enc-{}",
+uuid::Uuid::new_v4().simple()
+));
+std::fs::create_dir_all(&config_dir).unwrap();
+let config_path = config_dir.join("config.yaml");
+let mut initial = test_config_with_auth(false);
+initial.server.port = 8080;
+initial.guardrails = Some(crate::guardrail::config::GuardrailConfig {
+providers: vec![
+crate::guardrail::config::GuardrailProviderConfig {
+            name: "mod".to_string(),
+            provider_type: crate::guardrail::config::GuardrailProviderType::OpenaiModeration,
+            failure_policy: crate::guardrail::config::FailurePolicy::FailOpen,
+            timeout_seconds: 5,
+            settings: crate::guardrail::config::ProviderSettings {
+                api_key_env: Some("OPENAI_API_KEY".to_string()),
+                ..Default::default()
+            },
+        },
+],
+..Default::default()
+});
+let server = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+.await
+.unwrap();
+
+let mut config = smart_routing_response_json(
+tower::ServiceExt::oneshot(
+server.build_router(),
+axum::http::Request::builder()
+.method("GET")
+.uri("/admin/config")
+.body(axum::body::Body::empty())
+.unwrap(),
+)
+.await
+.unwrap(),
+)
+.await;
+
+// Type a literal key into the moderation provider's api_key_env.
+config["guardrails"]["providers"][0]["api_key_env"] =
+json!("sk-moderation-encrypt-on-save-literal");
+
+let response = tower::ServiceExt::oneshot(
+server.build_router(),
+smart_routing_json_request("PUT", "/admin/config", config),
+)
+.await
+.unwrap();
+let status = response.status();
+let body = smart_routing_response_json(response).await;
+assert_eq!(status, StatusCode::OK, "PUT /admin/config failed: {body}");
+
+let yaml_on_disk = std::fs::read_to_string(&config_path).unwrap();
+assert!(
+!yaml_on_disk.contains("sk-moderation-encrypt-on-save-literal"),
+"config.yaml must not contain the guardrail key plaintext: {yaml_on_disk}"
+);
+let saved: Config = serde_yaml::from_str(&yaml_on_disk).unwrap();
+let blob = saved.guardrails.as_ref().unwrap().providers[0]
+.settings
+.api_key_encrypted
+.as_deref()
+.expect("guardrail key stored encrypted")
+.to_string();
+assert_eq!(
+secrets::decrypt_for_purpose("guardrail_key", &blob).unwrap(),
+"sk-moderation-encrypt-on-save-literal"
+);
+
+// GET masks the encrypted guardrail key and never emits the blob.
+let masked = smart_routing_response_json(
+tower::ServiceExt::oneshot(
+server.build_router(),
+axum::http::Request::builder()
+.method("GET")
+.uri("/admin/config")
+.body(axum::body::Body::empty())
+.unwrap(),
+)
+.await
+.unwrap(),
+)
+.await;
+assert_eq!(
+masked["guardrails"]["providers"][0]["api_key_env"],
+json!(crate::webhooks::admin::SECRET_MASK)
+);
+assert!(masked["guardrails"]["providers"][0]
+.get("api_key_encrypted")
+.is_none());
+
+// Masked GET → PUT preserves the stored encrypted guardrail key.
+let response = tower::ServiceExt::oneshot(
+server.build_router(),
+smart_routing_json_request("PUT", "/admin/config", masked),
+)
+.await
+.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+{
+let live = server.state.config.read().await;
+let stored = &live.guardrails.as_ref().unwrap().providers[0].settings;
+assert_eq!(stored.api_key_env, None);
+assert_eq!(
+stored.api_key_encrypted.as_deref(),
+Some(blob.as_str()),
+"masked round trip must preserve the stored encrypted guardrail key"
+);
+}
+
+// Export strips both plaintext and blobs.
+let response = tower::ServiceExt::oneshot(server.build_router(), export_request())
+.await
+.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+let exported = String::from_utf8(bytes.to_vec()).unwrap();
+assert!(
+!exported.contains("sk-moderation-encrypt-on-save-literal"),
+"export leaked the guardrail key plaintext: {exported}"
+);
+assert!(
+!exported.contains(blob.as_str()),
+"export leaked the guardrail encrypted blob: {exported}"
+);
+assert!(
+exported.contains("openai_moderation"),
+"guardrail provider entries must survive key stripping: {exported}"
+);
+
+let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+/// Req 7.2: env-var references survive export (they are names, not
+/// secrets) while encrypted web-search/guardrail blobs never do.
+#[tokio::test]
+async fn admin_export_keeps_env_references_but_strips_encrypted_keys() {
+let mut config = test_config_with_auth(false);
+config.web_search = Some(crate::web_search::config::WebSearchConfig {
+backend: Some("tavily".to_string()),
+api_key_env: Some("TAVILY_API_KEY".to_string()),
+api_key_encrypted: Some(
+secrets::encrypt_for_purpose("web_search_key", "export-strip-web-search-key")
+.unwrap(),
+),
+..Default::default()
+});
+config.guardrails = Some(crate::guardrail::config::GuardrailConfig {
+providers: vec![crate::guardrail::config::GuardrailProviderConfig {
+name: "lakera".to_string(),
+provider_type: crate::guardrail::config::GuardrailProviderType::Lakera,
+failure_policy: crate::guardrail::config::FailurePolicy::FailOpen,
+timeout_seconds: 5,
+settings: crate::guardrail::config::ProviderSettings {
+api_key_env: Some("LAKERA_API_KEY".to_string()),
+api_key_encrypted: Some(
+secrets::encrypt_for_purpose("guardrail_key", "export-strip-guardrail-key")
+.unwrap(),
+),
+..Default::default()
+},
+}],
+..Default::default()
+});
+let mut export = config.clone();
+strip_export_keys(&mut export);
+
+let yaml = serde_yaml::to_string(&export).unwrap();
+assert!(yaml.contains("TAVILY_API_KEY"), "env reference must survive: {yaml}");
+assert!(yaml.contains("LAKERA_API_KEY"), "env reference must survive: {yaml}");
+assert!(
+!yaml.contains("export-strip-web-search-key"),
+"export leaked web-search plaintext: {yaml}"
+);
+assert!(
+!yaml.contains("export-strip-guardrail-key"),
+"export leaked guardrail plaintext: {yaml}"
+);
+for line in yaml.lines() {
+let trimmed = line.trim_start();
+if let Some(value) = trimmed.strip_prefix("api_key_encrypted:") {
+assert!(
+value.trim().is_empty() || value.trim() == "null",
+"export must not carry encrypted blobs: {line}"
+);
+}
+}
+}
+
+/// Req 7.2: the export mirrors the GET masker for credential-bearing otel
+/// headers, provider custom headers, and the memory Qdrant / Jev classifier
+/// key material. Env-var references survive; nothing secret does.
+#[test]
+fn admin_export_strips_otel_custom_header_and_classifier_key_material() {
+let mut config = test_config_with_auth(false);
+let otel_secret = "otel-export-header-secret";
+config.opentelemetry = crate::telemetry::TelemetryConfig {
+enabled: true,
+endpoint: Some("http://localhost:4318/v1/traces".to_string()),
+headers: [
+("authorization".to_string(), format!("Basic {otel_secret}")),
+("x-custom-header".to_string(), "custom-header-value".to_string()),
+]
+.into_iter()
+.collect(),
+..Default::default()
+};
+let provider = &mut config.providers[0];
+provider.custom_headers.insert(
+"X-Api-Key".to_string(),
+"provider-custom-header-secret".to_string(),
+);
+provider
+.custom_headers
+.insert("X-Tenant".to_string(), "acme".to_string());
+let qdrant_blob = secrets::encrypt_provider_secret("export-strip-qdrant-key").unwrap();
+config.memory = Some(crate::memory::MemoryConfig {
+qdrant: Some(crate::memory::MemoryQdrantConfig {
+api_key: Some("export-strip-qdrant-plaintext".to_string()),
+api_key_encrypted: Some(qdrant_blob.clone()),
+..Default::default()
+}),
+..Default::default()
+});
+let jev_blob = secrets::encrypt_provider_secret("export-strip-jev-key").unwrap();
+config.smart_routing.jev = Some(crate::smart_routing::config::JevConfig {
+api_key: Some("export-strip-jev-plaintext".to_string()),
+api_key_encrypted: Some(jev_blob.clone()),
+..Default::default()
+});
+
+let mut export = config.clone();
+strip_export_keys(&mut export);
+
+let yaml = serde_yaml::to_string(&export).unwrap();
+assert!(!yaml.contains(otel_secret), "export leaked otel header: {yaml}");
+assert!(
+!yaml.contains("x-custom-header-value"),
+"export must mask every otel header value: {yaml}"
+);
+assert!(
+!yaml.contains("provider-custom-header-secret"),
+"export leaked custom header credential: {yaml}"
+);
+assert!(yaml.contains("acme"), "non-credential header must survive: {yaml}");
+assert!(yaml.contains("X-Api-Key"), "header names must survive: {yaml}");
+assert!(
+!yaml.contains("export-strip-qdrant-plaintext"),
+"export leaked qdrant plaintext: {yaml}"
+);
+assert!(!yaml.contains(&qdrant_blob), "export leaked qdrant blob: {yaml}");
+assert!(
+!yaml.contains("export-strip-jev-plaintext"),
+"export leaked jev plaintext: {yaml}"
+);
+assert!(!yaml.contains(&jev_blob), "export leaked jev blob: {yaml}");
+}
+
+fn export_request() -> axum::http::Request<axum::body::Body> {
+axum::http::Request::builder()
+.method("GET")
+.uri("/admin/config/export")
+.body(axum::body::Body::empty())
+.unwrap()
+}
+
+fn smart_routing_json_request(
         method: &str,
         uri: &str,
         body: serde_json::Value,
@@ -7590,13 +8825,109 @@ async fn web_search_status_reports_readiness() {
             .unwrap()
     }
 
-    async fn smart_routing_response_json(response: Response) -> serde_json::Value {
-        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-        serde_json::from_slice(&body).unwrap()
-    }
+async fn smart_routing_response_json(response: Response) -> serde_json::Value {
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
 
-    #[tokio::test]
-    async fn smart_routing_all_endpoint_methods_share_admin_auth() {
+// --- Actor identity for config audit trails (finding F-34, Req 18.1/18.2) ---
+
+#[test]
+fn admin_request_actor_resolves_basic_username_only() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        basic_auth_header("auditor", "secret-password").parse().unwrap(),
+    );
+    let actor = admin_request_actor(&headers);
+    assert_eq!(actor, "auditor");
+    assert!(
+        !actor.contains("secret-password"),
+        "password must never be recorded"
+    );
+}
+
+#[test]
+fn admin_request_actor_falls_back_to_anonymous() {
+    assert_eq!(admin_request_actor(&HeaderMap::new()), "anonymous");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        "Bearer some-token".parse().unwrap(),
+    );
+    assert_eq!(admin_request_actor(&headers), "anonymous");
+    let mut malformed = HeaderMap::new();
+    malformed.insert(header::AUTHORIZATION, "Basic !!!not-base64".parse().unwrap());
+    assert_eq!(admin_request_actor(&malformed), "anonymous");
+}
+
+#[test]
+fn admin_request_peer_ip_prefers_forwarded_for_first_hop() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", "203.0.113.7, 10.0.0.1".parse().unwrap());
+    assert_eq!(
+        admin_request_peer_ip(&headers).as_deref(),
+        Some("203.0.113.7")
+    );
+    let mut real_ip = HeaderMap::new();
+    real_ip.insert("x-real-ip", "198.51.100.9".parse().unwrap());
+    assert_eq!(
+        admin_request_peer_ip(&real_ip).as_deref(),
+        Some("198.51.100.9")
+    );
+    assert_eq!(admin_request_peer_ip(&HeaderMap::new()), None);
+}
+
+#[tokio::test]
+async fn admin_export_emits_audit_event_with_actor_and_peer() {
+    let server = crate::gateway::GatewayServer::new(test_config_with_auth(false), None)
+        .await
+        .unwrap();
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Clone for Capture {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let capture = Capture(output.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || capture.clone())
+        .finish();
+    let app = server.build_router();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut request = export_request();
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        basic_auth_header("export-admin", "secret").parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(_guard);
+    let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("config.export"), "audit event missing: {text}");
+    assert!(text.contains("export-admin"), "audit actor missing: {text}");
+    assert!(text.contains("203.0.113.7"), "audit peer ip missing: {text}");
+    assert!(!text.contains("secret"), "audit event leaked credentials: {text}");
+}
+
+#[tokio::test]
+async fn smart_routing_all_endpoint_methods_share_admin_auth() {
         let user_env = "SMART_ROUTING_ADMIN_TEST_USER";
         let pass_env = "SMART_ROUTING_ADMIN_TEST_PASS";
         std::env::set_var(user_env, "smart-admin");
@@ -7671,8 +9002,12 @@ async fn web_search_status_reports_readiness() {
                 }
                 _ => unreachable!(),
             }
-            let response =
-                update_smart_routing_config(State(server.state.clone()), Json(smart_routing)).await;
+let response = update_smart_routing_config(
+State(server.state.clone()),
+HeaderMap::new(),
+Json(smart_routing),
+)
+.await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
             let body = smart_routing_response_json(response).await;
             assert_eq!(body["error"]["type"], "validation_error");
@@ -9085,9 +10420,135 @@ fn updates_apply_status_mapping_failed_is_bad_gateway() {
     assert_eq!(route_status(&ApplyOutcome::InProgress), StatusCode::CONFLICT);
     assert_eq!(
         route_status(&ApplyOutcome::DockerRefused(apply::DockerRefused {
-            message: "docker".to_string()
-        })),
-        StatusCode::OK
-    );
-}
+ message: "docker".to_string()
+ })),
+ StatusCode::OK
+ );
+ }
+
+ /// Req 3.1: garbage ciphertext reports status "undecryptable" and
+ /// `api_key_configured: false` — never a false "encrypted"/configured.
+ #[test]
+ fn provider_key_status_reports_undecryptable_for_garbage_ciphertext() {
+ let mut config = test_config_with_auth(false);
+ config.providers[0].api_key_env = None;
+ config.providers[0].api_key_encrypted = Some("enc-v2:provider_secret:AAAA:BBBB".to_string());
+ config.providers[0].resolved_api_key = None;
+
+ assert_eq!(provider_key_status(&config.providers[0]), "undecryptable");
+ assert!(!config.providers[0].has_api_key_configured());
+
+ let body = redact_config_for_response(&config);
+ assert_eq!(body["providers"][0]["api_key_status"], "undecryptable");
+ assert_eq!(body["providers"][0]["api_key_configured"], false);
+ }
+
+ /// Req 3.1: a valid encrypted key that decrypts stays "encrypted".
+ #[test]
+ fn provider_key_status_reports_encrypted_for_valid_ciphertext() {
+ let mut config = test_config_with_auth(false);
+ let encrypted = secrets::encrypt_provider_secret("sk-status-valid-key-1234567890").unwrap();
+ config.providers[0].api_key_env = None;
+ config.providers[0].api_key_encrypted = Some(encrypted);
+ config.providers[0].resolved_api_key = None;
+
+ hydrate_provider_runtime_secrets(&mut config);
+ assert_eq!(provider_key_status(&config.providers[0]), "encrypted");
+ assert!(config.providers[0].has_api_key_configured());
+ }
+
+ /// Req 3.4: hydration treats an undecryptable key like "no key" —
+ /// `resolved_api_key` stays None so the router's existing no-key
+ /// auth-class attempt path runs instead of an empty Bearer upstream.
+ #[test]
+ fn hydrate_leaves_undecryptable_key_unresolved() {
+ let mut config = test_config_with_auth(false);
+ config.providers[0].api_key_env = None;
+ config.providers[0].api_key_encrypted = Some("enc-v2:provider_secret:AAAA:BBBB".to_string());
+ config.providers[0].resolved_api_key = Some("stale".to_string());
+
+ hydrate_provider_runtime_secrets(&mut config);
+ assert!(config.providers[0].resolved_api_key.is_none());
+ assert_eq!(config.providers[0].resolve_api_key(), None);
+ }
+
+ /// Req 4.1: an unrecognized literal key input is rejected without
+ /// storing anything, and the message never echoes the submitted value.
+ #[test]
+ fn normalize_rejects_unrecognized_key_input() {
+ let mut config = test_config_with_auth(false);
+ config.providers[0].api_key_env = Some("not-a-key-or-env-ref".to_string());
+ config.providers[0].api_key_encrypted = None;
+ config.providers[0].resolved_api_key = None;
+
+ let error = normalize_config_for_storage(config, None).unwrap_err();
+ assert!(
+ error.contains("api_key_env") && error.contains("test"),
+ "message must name the provider and field: {error}"
+ );
+ assert!(
+ !error.contains("not-a-key-or-env-ref"),
+ "message must not echo the submitted value: {error}"
+ );
+ }
+
+ /// Req 4.1: env-var references and encrypted blobs still pass through.
+ #[test]
+ fn normalize_accepts_env_reference_and_encrypted_blob_inputs() {
+ let mut config = test_config_with_auth(false);
+ config.providers[0].api_key_env = Some("OPENAI_API_KEY".to_string());
+ config.providers[0].api_key_encrypted = None;
+ config.providers[0].resolved_api_key = None;
+ let normalized = normalize_config_for_storage(config, None).unwrap();
+ assert_eq!(
+ normalized.providers[0].api_key_env.as_deref(),
+ Some("OPENAI_API_KEY")
+ );
+ }
+
+ /// Req 4.1 end-to-end: PUT /admin/config with an unrecognized literal
+ /// returns 400 and leaves the stored config unmodified.
+ #[tokio::test]
+ async fn admin_config_put_rejects_unrecognized_key_input() {
+ let mut config = test_config_with_auth(false);
+ config.server.port = 8080;
+ let server = crate::gateway::GatewayServer::new(config, None)
+ .await
+ .unwrap();
+
+ let get_response = tower::ServiceExt::oneshot(
+ server.build_router(),
+ axum::http::Request::builder()
+ .method("GET")
+ .uri("/admin/config")
+ .body(axum::body::Body::empty())
+ .unwrap(),
+ )
+ .await
+ .unwrap();
+ let mut payload = smart_routing_response_json(get_response).await;
+ payload["providers"][0]["api_key_env"] = json!("not-a-key-or-env-ref");
+ let response = tower::ServiceExt::oneshot(
+ server.build_router(),
+ smart_routing_json_request("PUT", "/admin/config", payload),
+ )
+ .await
+ .unwrap();
+ let status = response.status();
+ let body = smart_routing_response_json(response).await;
+ assert_eq!(status, StatusCode::BAD_REQUEST, "PUT must be rejected: {body}");
+ assert!(
+ !body.to_string().contains("not-a-key-or-env-ref"),
+ "400 body must not echo the submitted value: {body}"
+ );
+
+ let live = server.state.config.read().await;
+ assert!(
+ live.providers[0]
+ .api_key_env
+ .as_deref()
+ .is_none_or(|value| value.is_empty()),
+ "rejected PUT must not modify the stored config"
+ );
+ }
 }

@@ -94,6 +94,7 @@ font-size:.875rem;font-weight:500;cursor:pointer;transition:background .15s}
   .secret-status.status-plaintext{background:rgba(220,53,69,.08);border-color:rgba(220,53,69,.25);color:var(--danger)}
   .secret-status.status-environment{background:rgba(13,110,253,.08);border-color:rgba(13,110,253,.2);color:var(--primary)}
   .secret-status.status-missing{background:rgba(108,117,125,.08);border-color:rgba(108,117,125,.18);color:var(--text-muted)}
+ .secret-status.status-undecryptable{background:rgba(255,193,7,.12);border-color:rgba(255,193,7,.45);color:#8a6d00}
 
   /* Drag-and-drop for model rows */
   .models-container .form-row{position:relative;transition:transform .15s ease,box-shadow .15s ease;
@@ -4677,11 +4678,17 @@ function renderProviderKeyStatus(card) {
       return;
     }
 
-    if (storedStatus === 'encrypted' && configured) {
-      statusEl.classList.add('status-encrypted');
-      statusEl.textContent = 'Encrypted key stored locally. Leave blank to keep it, or enter a new key to replace it.';
-      return;
-    }
+ if (storedStatus === 'encrypted' && configured) {
+ statusEl.classList.add('status-encrypted');
+ statusEl.textContent = 'Encrypted key stored locally. Leave blank to keep it, or enter a new key to replace it.';
+ return;
+ }
+
+ if (storedStatus === 'undecryptable') {
+ statusEl.classList.add('status-undecryptable');
+ statusEl.textContent = 'Encrypted key cannot be decrypted — master.key missing or rotated; restore the backup or re-enter the key.';
+ return;
+ }
 
     if (storedStatus === 'environment' && configured) {
       statusEl.classList.add('status-environment');

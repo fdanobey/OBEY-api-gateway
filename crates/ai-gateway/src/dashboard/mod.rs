@@ -277,9 +277,225 @@ prompt_id: Option<String>,
     /// (per-seat-coding-tool-spend-views spec, Req 5.1); `unattributed`
     /// matches NULL/blank rows.
     client_tool: Option<String>,
-    limit: Option<usize>,
+    /// Exact-match client wire protocol filter (Req 12.1).
+    client_protocol: Option<String>,
+    /// Row cap (Req 11.2): absent means 100, and negative or overflowing
+    /// values clamp to the cap — never unlimited.
+    limit: Option<i64>,
+    /// Opt-in body fetch (Req 11.3): body columns stay out of the SELECT
+    /// list unless the caller asks for them.
+    #[serde(default)]
+    include_bodies: bool,
 }
 
+/// Default and ceiling for dashboard log reads (Req 11.2): every read is
+/// bounded, even when no `limit` param arrives.
+const DEFAULT_LOG_LIMIT: usize = 100;
+const MAX_LOG_LIMIT: usize = 1000;
+/// Fixed page size of the Errors tab / WS errors feed.
+const DASHBOARD_ERRORS_LIMIT: usize = 25;
+
+/// Clamp a client-supplied `limit` (Req 11.2): absent = default, and
+/// negative or oversized values become the cap — SQLite treats a
+/// negative LIMIT as unlimited, so it must never reach the query.
+fn clamp_limit_param(limit: Option<i64>) -> usize {
+    match limit {
+        None => DEFAULT_LOG_LIMIT,
+        Some(value) if value < 0 => MAX_LOG_LIMIT,
+        Some(value) => usize::try_from(value)
+            .unwrap_or(usize::MAX)
+            .min(MAX_LOG_LIMIT),
+    }
+}
+
+/// Row bound enforced in SQL no matter how the filter was built: a
+/// filter carrying no limit still reads a bounded page.
+fn effective_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(DEFAULT_LOG_LIMIT).min(MAX_LOG_LIMIT)
+}
+
+/// Fresh READ_ONLY + NO_MUTEX connection with a bounded busy wait —
+/// the `cost_reporting::query::open_read_only` discipline (Req 11.1).
+/// Lives here until a later task moves it into the logger.
+fn read_only_connection(path: &str) -> rusqlite::Result<rusqlite::Connection> {
+    crate::logger::read_only_connection(path).map_err(|error| match error {
+        crate::logger::LoggerError::Database(rusqlite) => rusqlite,
+        other => rusqlite::Error::ToSqlConversionFailure(Box::new(other)),
+    })
+}
+
+/// SELECT list for dashboard reads (Req 11.3): body columns are only
+/// fetched when `include_bodies` is set; the flag shifts every later
+/// column index by two (see `log_entry_from_row`).
+fn log_select_columns(include_bodies: bool) -> &'static str {
+    if include_bodies {
+        "trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary"
+    } else {
+        "trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary"
+    }
+}
+
+fn log_entry_from_row(
+    row: &rusqlite::Row<'_>,
+    include_bodies: bool,
+) -> rusqlite::Result<crate::logger::LogEntry> {
+    let shift = if include_bodies { 0 } else { 2 };
+    let request_body: Option<String> = if include_bodies { row.get(9)? } else { None };
+    let response_body: Option<String> = if include_bodies { row.get(10)? } else { None };
+    let compression_json: Option<String> = row.get(13 - shift)?;
+    let context_reduction_json: Option<String> = row.get(25 - shift)?;
+    Ok(crate::logger::LogEntry {
+        trace_id: row.get(0)?,
+        timestamp: row
+            .get(1)
+            .ok()
+            .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+            .unwrap_or_default(),
+        method: row.get(2)?,
+        path: row.get(3)?,
+        model: row.get(4)?,
+        provider: row.get(5)?,
+        status_code: row.get(6)?,
+        duration_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+        cost: row.get(8)?,
+        request_body,
+        response_body,
+        requested_model: row.get(11 - shift)?,
+        responded_model: row.get(12 - shift)?,
+        compression: compression_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok()),
+        memories_injected: row.get(14 - shift)?,
+        memories_stored: row.get(15 - shift)?,
+        injection_tokens: row.get(16 - shift)?,
+        detected_project: row.get(17 - shift)?,
+        cache_read_tokens: row.get(18 - shift)?,
+        cache_creation_tokens: row.get(19 - shift)?,
+        cache_savings_cents: row.get(20 - shift)?,
+        prefix_hash: row.get(21 - shift)?,
+        reasoning_tokens: row
+            .get::<_, Option<i64>>(22 - shift)?
+            .and_then(|tokens| u32::try_from(tokens).ok()),
+        reasoning_compat_actions: row.get(23 - shift)?,
+        error_class: row.get(24 - shift)?,
+        context_reduction: context_reduction_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok()),
+        client_protocol: row.get(26 - shift)?,
+        claude_session_id: row.get(27 - shift)?,
+        input_tokens: row.get(28 - shift)?,
+        output_tokens: row.get(29 - shift)?,
+        virtual_key_id: row.get(30 - shift)?,
+        prompt_id: row.get(31 - shift)?,
+        prompt_version: row.get(32 - shift)?,
+        prompt_label: row.get(33 - shift)?,
+        output_cap_metadata: row
+            .get::<_, Option<String>>(34 - shift)?
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        client_tool: row.get(35 - shift)?,
+        guardrail_summary: row.get(36 - shift)?,
+    })
+}
+
+/// Reader-side log query on a fresh read-only connection (Req 11.1):
+/// never a FIFO writer command. Mirrors the writer's filter semantics
+/// (including the `client_protocol` filter, Req 12.1) and always ends
+/// in a bounded `LIMIT` (Req 11.2).
+fn fetch_log_entries(
+    conn: &rusqlite::Connection,
+    filter: &LogFilter,
+    include_bodies: bool,
+) -> rusqlite::Result<Vec<crate::logger::LogEntry>> {
+    let mut query = format!(
+        "SELECT {} FROM requests WHERE 1=1",
+        log_select_columns(include_bodies)
+    );
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+    if let Some(ref trace_id) = filter.trace_id {
+        query.push_str(" AND trace_id = ?");
+        params.push(Box::new(trace_id.clone()));
+    }
+    if let Some(start_time) = filter.start_time {
+        query.push_str(" AND timestamp >= ?");
+        params.push(Box::new(start_time.timestamp()));
+    }
+    if let Some(end_time) = filter.end_time {
+        query.push_str(" AND timestamp <= ?");
+        params.push(Box::new(end_time.timestamp()));
+    }
+    if let Some(ref model) = filter.model {
+        query.push_str(" AND model = ?");
+        params.push(Box::new(model.clone()));
+    }
+    if let Some(ref provider) = filter.provider {
+        query.push_str(" AND provider = ?");
+        params.push(Box::new(provider.clone()));
+    }
+    if let Some(status_code) = filter.status_code {
+        query.push_str(" AND status_code = ?");
+        params.push(Box::new(status_code));
+    }
+    if let Some(min_status_code) = filter.min_status_code {
+        query.push_str(" AND status_code >= ?");
+        params.push(Box::new(min_status_code));
+    }
+    if let Some(ref compression_level) = filter.compression_level {
+        query.push_str(" AND compression_level = ? COLLATE NOCASE");
+        params.push(Box::new(compression_level.clone()));
+    }
+    if let Some(ref client_protocol) = filter.client_protocol {
+        query.push_str(" AND client_protocol = ?");
+        params.push(Box::new(client_protocol.clone()));
+    }
+    if let Some(ref claude_session_id) = filter.claude_session_id {
+        query.push_str(" AND claude_session_id = ?");
+        params.push(Box::new(claude_session_id.clone()));
+    }
+    if let Some(ref client_tool) = filter.client_tool {
+        if client_tool == "unattributed" {
+            query.push_str(
+                " AND COALESCE(NULLIF(TRIM(CAST(client_tool AS TEXT)), ''), 'unattributed') = 'unattributed'",
+            );
+        } else {
+            query.push_str(" AND client_tool = ?");
+            params.push(Box::new(client_tool.clone()));
+        }
+    }
+    if let Some(ref prompt_id) = filter.prompt_id {
+        query.push_str(" AND prompt_id = ?");
+        params.push(Box::new(prompt_id.clone()));
+    }
+    if let Some(prompt_version) = filter.prompt_version {
+        query.push_str(" AND prompt_version = ?");
+        params.push(Box::new(prompt_version));
+    }
+
+    query.push_str(" ORDER BY timestamp DESC LIMIT ?");
+    params.push(Box::new(effective_limit(filter.limit) as i64));
+
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+    let mut stmt = conn.prepare(&query)?;
+    let entries = stmt
+        .query_map(param_refs.as_slice(), |row| {
+            log_entry_from_row(row, include_bodies)
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(entries)
+}
+
+fn log_query_error_response() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": {
+                "message": "Failed to query logs",
+                "type": "internal_error"
+            }
+        })),
+    )
+        .into_response()
+}
 
 pub fn dashboard_routes(state: AppState) -> Router<AppState> {
     let _ = state;
@@ -399,7 +615,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                     break;
                 }
 
-                let errors = recent_errors(&state, 25);
+                let errors = recent_errors(&state, DASHBOARD_ERRORS_LIMIT).await;
                 let errors_msg = serde_json::json!({"type": "errors", "data": errors});
                 if socket.send(Message::Text(errors_msg.to_string().into())).await.is_err() {
                     break;
@@ -529,7 +745,12 @@ async fn logs_handler(
         status_code: params.status_code,
         min_status_code: None,
         compression_level: params.compression_level,
-        client_protocol: None,
+        client_protocol: params
+            .client_protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
         claude_session_id: None,
         prompt_id: params.prompt_id,
         prompt_version: params.prompt_version,
@@ -539,29 +760,59 @@ async fn logs_handler(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
-        limit: params.limit,
+        limit: Some(clamp_limit_param(params.limit)),
     };
 
-    match state.logger.query(filter) {
-        Ok(entries) => Json(entries).into_response(),
-        Err(e) => {
-            tracing::error!("Log query failed: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": {
-                        "message": "Failed to query logs",
-                        "type": "internal_error"
-                    }
-                })),
-            )
-                .into_response()
+    let database_path = state.logger.database_path().to_owned();
+    let include_bodies = params.include_bodies;
+    let entries = match tokio::task::spawn_blocking(move || {
+        read_only_connection(&database_path)
+            .and_then(|conn| fetch_log_entries(&conn, &filter, include_bodies))
+    })
+    .await
+    {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(error)) => {
+            tracing::error!("Log query failed: {}", error);
+            return log_query_error_response();
+        }
+        Err(error) => {
+            tracing::error!("Log query task failed: {}", error);
+            return log_query_error_response();
+        }
+    };
+    Json(entries).into_response()
+}
+
+/// Blocking-side read for the Errors tab and the WS errors feed: fresh
+/// READ_ONLY connection, bodies never fetched (Req 11.1/11.3).
+async fn recent_errors(state: &AppState, limit: usize) -> Vec<crate::logger::LogEntry> {
+    let database_path = state.logger.database_path().to_owned();
+    let filter = LogFilter {
+        min_status_code: Some(400),
+        limit: Some(limit),
+        ..Default::default()
+    };
+    match tokio::task::spawn_blocking(move || {
+        read_only_connection(&database_path)
+            .and_then(|conn| fetch_log_entries(&conn, &filter, false))
+    })
+    .await
+    {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "Failed to load dashboard error entries");
+            Vec::new()
+        }
+        Err(error) => {
+            tracing::error!(%error, "Failed to load dashboard error entries");
+            Vec::new()
         }
     }
 }
 
 async fn errors_handler(State(state): State<AppState>) -> Response {
-    Json(recent_errors(&state, 25)).into_response()
+    Json(recent_errors(&state, DASHBOARD_ERRORS_LIMIT).await).into_response()
 }
 
 /// Number of trailing seconds covered by the rate-history endpoint; must
@@ -924,20 +1175,16 @@ let mut manual_scopes: Vec<(String, Option<String>)> = Vec::new();
  if !manual_scopes.is_empty() && !manual_paused {
  let logs_db = state.logger.database_path().to_string();
  let scopes = manual_scopes.clone();
- trailing = match tokio::time::timeout(
- FORECAST_ENRICH_TIMEOUT,
- tokio::task::spawn_blocking(move || {
- let conn = match rusqlite::Connection::open_with_flags(
- &logs_db,
- rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
- | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
- ) {
- Ok(conn) => conn,
- Err(error) => {
- tracing::warn!(%error, "dashboard: logs.db open failed for trailing forecast");
- return Vec::new();
- }
- };
+    trailing = match tokio::time::timeout(
+        FORECAST_ENRICH_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let conn = match read_only_connection(&logs_db) {
+                Ok(conn) => conn,
+                Err(error) => {
+                    tracing::warn!(%error, "dashboard: logs.db open failed for trailing forecast");
+                    return Vec::new();
+                }
+            };
  let now_epoch = chrono::Utc::now().timestamp();
  scopes
  .into_iter()
@@ -1065,23 +1312,6 @@ fn vk_policy(
             crate::config::BudgetResetPolicy::Monthly
         }
         None => crate::config::BudgetResetPolicy::Manual,
-    }
-}
-
-/// Newest `limit` error rows: final outcomes AND `#attempt` rows (failed
-/// tries, local skips, failovers) of requests that later succeeded. Filtered
-/// in SQL so later successes can never push an error out of the window.
-fn recent_errors(state: &AppState, limit: usize) -> Vec<crate::logger::LogEntry> {
-    match state.logger.query(LogFilter {
-        min_status_code: Some(400),
-        limit: Some(limit),
-        ..Default::default()
-    }) {
-        Ok(entries) => entries,
-        Err(error) => {
-            tracing::error!(%error, "Failed to load dashboard error entries");
-            Vec::new()
-        }
     }
 }
 
@@ -2294,10 +2524,205 @@ snapshot.recent_budget_alerts
  assert!(budget.observed_value.is_none());
  assert!(budget.baseline_value.is_none());
 
- // Budget rows serialize without the new keys (skip_serializing_if).
- let serialized = serde_json::to_string(budget).unwrap();
- assert!(!serialized.contains("\"signal\""));
- assert!(!serialized.contains("\"observed_value\""));
- assert!(!serialized.contains("\"baseline_value\""));
- }
+// Budget rows serialize without the new keys (skip_serializing_if).
+let serialized = serde_json::to_string(budget).unwrap();
+assert!(!serialized.contains("\"signal\""));
+assert!(!serialized.contains("\"observed_value\""));
+assert!(!serialized.contains("\"baseline_value\""));
+}
+
+/// Req 11.2: `limit` defaults to 100, is capped at 1000, and negative
+/// or overflowing values clamp to the cap — never unlimited.
+#[test]
+fn log_limit_clamps_to_default_and_cap() {
+assert_eq!(clamp_limit_param(None), DEFAULT_LOG_LIMIT);
+assert_eq!(clamp_limit_param(Some(0)), 0);
+assert_eq!(clamp_limit_param(Some(7)), 7);
+assert_eq!(clamp_limit_param(Some(1_000)), MAX_LOG_LIMIT);
+assert_eq!(clamp_limit_param(Some(5_000)), MAX_LOG_LIMIT);
+assert_eq!(clamp_limit_param(Some(-1)), MAX_LOG_LIMIT);
+assert_eq!(clamp_limit_param(Some(i64::MIN)), MAX_LOG_LIMIT);
+assert_eq!(clamp_limit_param(Some(i64::MAX)), MAX_LOG_LIMIT);
+assert_eq!(
+effective_limit(None),
+DEFAULT_LOG_LIMIT,
+"filter without a limit still reads a bounded page"
+);
+assert_eq!(effective_limit(Some(usize::MAX)), MAX_LOG_LIMIT);
+}
+
+/// Req 11.2 (SQL side): the LIMIT clause is always finite, so a huge
+/// table can never be dumped through the dashboard read path.
+#[tokio::test]
+async fn dashboard_logs_limit_is_enforced_in_sql() {
+let mut config = test_config();
+let database = tempfile::NamedTempFile::new().unwrap();
+config.logging.database_path = database.path().to_string_lossy().into_owned();
+let server = GatewayServer::new(config, None).await.unwrap();
+let now = chrono::Utc::now();
+for index in 0..5 {
+let mut row = content_free_row(&format!("trace-limit-{index}"), "/v1/chat/completions", 200, None, now);
+row.timestamp = now - chrono::Duration::seconds(index);
+server.state.logger.log(row).unwrap();
+}
+server.state.logger.flush();
+
+let app = server.build_router();
+let response = app
+.oneshot(
+Request::get("/dashboard/logs?limit=-1")
+.body(Body::empty())
+.unwrap(),
+)
+.await
+.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+let entries: Vec<LogEntry> =
+serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+.unwrap();
+assert_eq!(entries.len(), 5, "negative limit must not error or over-fetch");
+}
+
+/// Req 12.1: `client_protocol` reaches the SQL WHERE clause instead of
+/// being silently dropped.
+#[tokio::test]
+async fn dashboard_logs_client_protocol_filter_passthrough() {
+let mut config = test_config();
+let database = tempfile::NamedTempFile::new().unwrap();
+config.logging.database_path = database.path().to_string_lossy().into_owned();
+let server = GatewayServer::new(config, None).await.unwrap();
+let now = chrono::Utc::now();
+let mut anthropic = content_free_row("trace-anthropic", "/v1/messages", 200, None, now);
+anthropic.client_protocol = Some("anthropic".to_owned());
+server.state.logger.log(anthropic).unwrap();
+let mut gemini = content_free_row("trace-gemini", "/v1beta/models/g:generateContent", 200, None, now);
+gemini.client_protocol = Some("gemini".to_owned());
+server.state.logger.log(gemini).unwrap();
+server
+.state
+.logger
+.log(content_free_row(
+"trace-legacy",
+"/v1/chat/completions",
+200,
+None,
+now,
+))
+.unwrap();
+server.state.logger.flush();
+
+let app = server.build_router();
+let response = app
+.oneshot(
+Request::get("/dashboard/logs?client_protocol=anthropic")
+.body(Body::empty())
+.unwrap(),
+)
+.await
+.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+let entries: Vec<LogEntry> =
+serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+.unwrap();
+assert_eq!(entries.len(), 1, "only the anthropic row matches: {entries:?}");
+assert_eq!(entries[0].trace_id, "trace-anthropic");
+assert_eq!(entries[0].client_protocol.as_deref(), Some("anthropic"));
+}
+
+/// Req 11.3: bodies stay out of the SELECT list unless the caller opts
+/// in — and the opt-in still returns them.
+#[tokio::test]
+async fn dashboard_logs_bodies_only_fetched_when_requested() {
+let mut config = test_config();
+config.logging.request_body_logging = true;
+config.logging.response_body_logging = true;
+let database = tempfile::NamedTempFile::new().unwrap();
+config.logging.database_path = database.path().to_string_lossy().into_owned();
+let server = GatewayServer::new(config, None).await.unwrap();
+let mut row = content_free_row("trace-body", "/v1/chat/completions", 200, None, chrono::Utc::now());
+row.request_body = Some("{\"model\":\"gpt-4\"}".to_owned());
+row.response_body = Some("{\"choices\":[]}".to_owned());
+server.state.logger.log(row).unwrap();
+server.state.logger.flush();
+
+let app = server.build_router();
+let response = app
+.clone()
+.oneshot(
+Request::get("/dashboard/logs?trace_id=trace-body&include_bodies=false")
+.body(Body::empty())
+.unwrap(),
+)
+.await
+.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+let entries: Vec<LogEntry> =
+serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+.unwrap();
+assert_eq!(entries.len(), 1);
+assert!(entries[0].request_body.is_none() && entries[0].response_body.is_none());
+
+let response = app
+.oneshot(
+Request::get("/dashboard/logs?trace_id=trace-body&include_bodies=true")
+.body(Body::empty())
+.unwrap(),
+)
+.await
+.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+let entries: Vec<LogEntry> =
+serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+.unwrap();
+assert_eq!(entries.len(), 1);
+assert_eq!(entries[0].request_body.as_deref(), Some("{\"model\":\"gpt-4\"}"));
+assert_eq!(entries[0].response_body.as_deref(), Some("{\"choices\":[]}"));
+}
+
+/// Req 11.1: the Errors tab read runs off the writer thread on a fresh
+/// read-only connection and still surfaces failed attempts.
+#[tokio::test]
+async fn dashboard_errors_read_only_off_writer() {
+let mut config = test_config();
+let database = tempfile::NamedTempFile::new().unwrap();
+config.logging.database_path = database.path().to_string_lossy().into_owned();
+let server = GatewayServer::new(config, None).await.unwrap();
+let now = chrono::Utc::now();
+server
+.state
+.logger
+.log(content_free_row(
+"trace-fail",
+"/v1/chat/completions",
+500,
+Some("upstream_http_500"),
+now,
+))
+.unwrap();
+server
+.state
+.logger
+.log(content_free_row(
+"trace-ok",
+"/v1/chat/completions",
+200,
+None,
+now,
+))
+.unwrap();
+server.state.logger.flush();
+
+let response = server
+.build_router()
+.oneshot(Request::get("/dashboard/errors").body(Body::empty()).unwrap())
+.await
+.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+let entries: Vec<LogEntry> =
+serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+.unwrap();
+assert_eq!(entries.len(), 1, "only the failed row: {entries:?}");
+assert_eq!(entries[0].trace_id, "trace-fail");
+assert!(entries[0].request_body.is_none() && entries[0].response_body.is_none());
+}
 }

@@ -132,20 +132,20 @@ pub async fn fetch_reconciliation_async(
 /// this layer returns raw numbers only. Empty or missing stores yield
 /// zero totals, never errors (Requirement 3.2).
 pub fn fetch_reconciliation(
-    logs_db_path: &str,
-    budgets_db_path: &str,
-    keys_db_path: &str,
-    range: ValidatedRange,
+logs_db_path: &str,
+budgets_db_path: &str,
+keys_db_path: &str,
+range: ValidatedRange,
 ) -> Result<ReconciliationReport, QueryError> {
-    let (ledger, unpriced_requests) = ledger_totals(logs_db_path, range)?;
-    let provider_spend = provider_spend_totals(budgets_db_path, range)?;
-    let key_usage = key_usage_totals(keys_db_path, range)?;
-    Ok(ReconciliationReport::new(
-        ledger,
-        provider_spend,
-        key_usage,
-        unpriced_requests,
-    ))
+let (ledger, unpriced_requests) = ledger_totals(logs_db_path, range)?;
+let provider_spend = provider_spend_totals(budgets_db_path, range)?;
+let key_usage = key_usage_totals(keys_db_path, range)?;
+Ok(ReconciliationReport::new(
+ledger,
+provider_spend,
+key_usage,
+unpriced_requests,
+))
 }
 
 /// Ledger leg of the reconcile (Requirement 3.1): unfiltered totals over
@@ -217,15 +217,15 @@ WHERE timestamp >= ?1 AND timestamp < ?2 AND path NOT LIKE '%#attempt'",
 /// (Requirement 3.2) report zero totals; an empty store is treated as
 /// aligned (nothing to misalign).
 fn provider_spend_totals(
-    budgets_db_path: &str,
-    range: ValidatedRange,
+budgets_db_path: &str,
+range: ValidatedRange,
 ) -> Result<ProviderSpendTotals, QueryError> {
-    let Some(conn) = open_existing(budgets_db_path)? else {
-        return Ok(zero_provider_spend(range.start_secs, range.end_secs));
-    };
-    if !table_exists(&conn, "provider_budgets")? {
-        return Ok(zero_provider_spend(range.start_secs, range.end_secs));
-    }
+let Some(conn) = open_existing(budgets_db_path)? else {
+return Ok(missing_provider_spend(range.start_secs, range.end_secs));
+};
+if !table_exists(&conn, "provider_budgets")? {
+return Ok(missing_provider_spend(range.start_secs, range.end_secs));
+}
     let (spend_usd, anchor, horizon, distinct_anchors): (
         f64,
         Option<i64>,
@@ -245,14 +245,14 @@ FROM provider_budgets",
     // caveat=false ONLY when every summed row shares one window_start
     // anchor AND the requested window aligns to it with a strictly
     // covering exclusive end (finding: end == horizon is NOT aligned).
-    let single_anchor = distinct_anchors <= 1;
-    let caveat = !(single_anchor && range.start_secs == anchor && range.end_secs > horizon);
-    Ok(ProviderSpendTotals {
-        cost_micro_usd: usd_to_micro(spend_usd),
-        window_start: anchor,
-        window_end: horizon,
-        caveat,
-    })
+let single_anchor = distinct_anchors <= 1;
+let caveat = !(single_anchor && range.start_secs == anchor && range.end_secs > horizon);
+Ok(ProviderSpendTotals {
+cost_micro_usd: usd_to_micro(spend_usd),
+window_start: anchor,
+window_end: horizon,
+caveat,
+})
 }
 
 /// Key-usage leg of the reconcile (Requirement 3.1): summed accrued
@@ -261,24 +261,24 @@ FROM provider_budgets",
 /// convention the ledger uses). No rows in the window yields zero
 /// totals, never an error (Requirement 3.2).
 fn key_usage_totals(
-    keys_db_path: &str,
-    range: ValidatedRange,
+keys_db_path: &str,
+range: ValidatedRange,
 ) -> Result<KeyUsageTotals, QueryError> {
-    let Some(conn) = open_existing(keys_db_path)? else {
-        return Ok(KeyUsageTotals { cost_micro_usd: 0 });
-    };
-    if !table_exists(&conn, "virtual_key_usage")? {
-        return Ok(KeyUsageTotals { cost_micro_usd: 0 });
-    }
-    let cost_usd: f64 = conn.query_row(
-        "SELECT COALESCE(SUM(cost_usd), 0.0) FROM virtual_key_usage \
+let Some(conn) = open_existing(keys_db_path)? else {
+return Ok(KeyUsageTotals { cost_micro_usd: 0 });
+};
+if !table_exists(&conn, "virtual_key_usage")? {
+return Ok(KeyUsageTotals { cost_micro_usd: 0 });
+}
+let cost_usd: f64 = conn.query_row(
+"SELECT COALESCE(SUM(cost_usd), 0.0) FROM virtual_key_usage \
 WHERE timestamp >= ?1 AND timestamp < ?2",
-        rusqlite::params![range.start_secs, range.end_secs],
-        |row| row.get(0),
-    )?;
-    Ok(KeyUsageTotals {
-        cost_micro_usd: usd_to_micro(cost_usd),
-    })
+rusqlite::params![range.start_secs, range.end_secs],
+|row| row.get(0),
+)?;
+Ok(KeyUsageTotals {
+cost_micro_usd: usd_to_micro(cost_usd),
+})
 }
 
 /// Zero provider-spend totals for an empty store (Requirement 3.2):
@@ -286,12 +286,39 @@ WHERE timestamp >= ?1 AND timestamp < ?2",
 /// names what was asked about; an empty store has nothing to
 /// misalign, so the caveat stays false.
 fn zero_provider_spend(window_start: i64, window_end: i64) -> ProviderSpendTotals {
-    ProviderSpendTotals {
-        cost_micro_usd: 0,
-        window_start,
-        window_end,
-        caveat: false,
-    }
+ProviderSpendTotals {
+cost_micro_usd: 0,
+window_start,
+window_end,
+caveat: false,
+}
+}
+
+/// Provider-spend totals for a MISSING store (Requirement 20.1): zero
+/// spend plus the window-misalignment caveat, so a store that could
+/// not be read is never silently reported as an aligned zero. The
+/// per-store `store_present` marker is shaped by the admin layer via
+/// [`store_is_present`].
+fn missing_provider_spend(window_start: i64, window_end: i64) -> ProviderSpendTotals {
+ProviderSpendTotals {
+cost_micro_usd: 0,
+window_start,
+window_end,
+caveat: true,
+}
+}
+
+/// Does a reconcile sidecar store exist and carry its expected table?
+/// `false` covers both a missing file and a file without the table
+/// (Requirement 20.1 store-absence marker). Never creates the file:
+/// the probe is the same READ_ONLY open the readers use, and any
+/// open failure on an existing file (corrupt, locked beyond the busy
+/// wait) also reads as absent so the marker is always honest.
+pub fn store_is_present(path: &str, table: &str) -> bool {
+let Ok(Some(conn)) = open_existing(path) else {
+return false;
+};
+table_exists(&conn, table).unwrap_or(false)
 }
 
 /// f64 USD to integer micro-USD with the same rounding the ledger sum
@@ -1166,5 +1193,90 @@ let rows = tool_rows(&conn, GroupBy::ClientTool, None);
 assert_eq!(rows.len(), 1);
 assert_eq!(rows[0].dimension, "unattributed");
 assert_eq!(rows[0].requests, 3);
+}
+
+#[test]
+fn missing_store_probe_reads_absent_without_creating_the_file() {
+let dir = tempfile::tempdir().expect("temp dir");
+let missing = dir.path().join("budgets.db");
+let missing_str = missing.to_string_lossy().into_owned();
+assert!(
+!store_is_present(&missing_str, "provider_budgets"),
+"a missing file reads as absent"
+);
+assert!(
+!missing.exists(),
+"the probe must never create the store file"
+);
+
+// A present file WITHOUT the expected table also reads as absent.
+let empty = dir.path().join("empty.db");
+rusqlite::Connection::open(&empty).unwrap();
+assert!(!store_is_present(
+&empty.to_string_lossy(),
+"provider_budgets"
+));
+
+// A present file WITH the table reads as present.
+let seeded = dir.path().join("seeded.db");
+let conn = rusqlite::Connection::open(&seeded).unwrap();
+conn.execute_batch(
+"CREATE TABLE provider_budgets (
+provider TEXT PRIMARY KEY,
+limit_usd REAL,
+window TEXT,
+window_start INTEGER,
+current_spend_usd REAL NOT NULL DEFAULT 0.0,
+updated_at INTEGER
+);",
+)
+.unwrap();
+drop(conn);
+assert!(store_is_present(
+&seeded.to_string_lossy(),
+"provider_budgets"
+));
+}
+
+#[test]
+fn missing_budgets_store_sets_provider_spend_caveat() {
+let dir = tempfile::tempdir().expect("temp dir");
+let logs_db = dir.path().join("logs.db");
+let conn = rusqlite::Connection::open(&logs_db).unwrap();
+conn.execute_batch(
+"CREATE TABLE requests (
+id INTEGER PRIMARY KEY,
+trace_id TEXT NOT NULL,
+timestamp INTEGER NOT NULL,
+method TEXT NOT NULL,
+path TEXT NOT NULL,
+model TEXT NOT NULL,
+provider TEXT NOT NULL,
+status_code INTEGER NOT NULL,
+duration_ms INTEGER NOT NULL,
+cost REAL NOT NULL
+);",
+)
+.unwrap();
+drop(conn);
+let range = ValidatedRange { start_secs: 0, end_secs: 86_400 };
+
+let report = fetch_reconciliation(
+&logs_db.to_string_lossy(),
+&dir.path().join("budgets.db").to_string_lossy(),
+&dir.path().join("keys.db").to_string_lossy(),
+range,
+)
+.unwrap();
+
+// Req 20.1: the missing provider store is not an aligned zero.
+assert_eq!(report.provider_spend.cost_micro_usd, 0);
+assert!(
+report.provider_spend.caveat,
+"a missing budgets store must set the caveat"
+);
+assert_eq!(report.provider_spend.window_start, range.start_secs);
+assert_eq!(report.provider_spend.window_end, range.end_secs);
+assert_eq!(report.key_usage.cost_micro_usd, 0);
 }
 }

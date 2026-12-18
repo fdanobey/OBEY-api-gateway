@@ -1724,9 +1724,36 @@ get(gemini_get_model).post(gemini_generate_content),
         // answerable even when the body-limit / timeout middleware or a config
         // writer is degraded, which is exactly when it is most needed. Only CORS
         // and tracing apply.
-        let health_routes = Router::new()
-            .route("/health", get(handlers::health_check))
-            .route("/ping", get(handlers::ping))
+ let health_routes = Router::new()
+ .route(
+ "/health",
+ get(|axum::extract::State(state): axum::extract::State<AppState>| async move {
+ let credentials_undecryptable = state
+ .config
+ .read()
+ .await
+ .providers
+ .iter()
+ .filter(|provider| provider.has_undecryptable_api_key())
+ .count() as u64;
+ let response = handlers::health_check(axum::extract::State(state)).await;
+ let status = if response.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+ "shutting_down"
+ } else {
+ "ok"
+ };
+ (
+ response.status(),
+ [(axum::http::header::CONTENT_TYPE, "application/json")],
+ serde_json::to_vec(&serde_json::json!({
+ "status": status,
+ "credentials": { "undecryptable": credentials_undecryptable }
+ }))
+ .unwrap_or_default(),
+ )
+ }),
+ )
+ .route("/ping", get(handlers::ping))
             // Claude Code liveness probe (anthropic-messages-front-door Req
             // 4.3): liveness-class only — no auth, no policy, no logging
             // side-effects. HEAD with an empty 200 body.
@@ -1867,6 +1894,7 @@ let https_shutdown_rx = shutdown_signal_rx.clone();
 let performance_alert_shutdown_rx = shutdown_signal_rx.clone();
 let usage_anomaly_shutdown_rx = shutdown_signal_rx.clone();
 let reservation_sweeper_shutdown_rx = shutdown_signal_rx.clone();
+let log_retention_shutdown_rx = shutdown_signal_rx.clone();
 let http_shutdown_rx = shutdown_signal_rx;
 // Reservation sweeper loop (spec virtual-keys-enterprise-readiness,
 // task 6 / review finding 6): recover lease-expired reservations
@@ -1921,6 +1949,52 @@ error = %join_error,
 }
 }
 });
+}
+// Request-log retention loop (secrets-request-ledger-remediation,
+// Req 9.1/9.2): first run ~30 s after startup, then every
+// `logging.cleanup_schedule_hours` hours (minimum 1). The cadence and
+// the retention_days-disabled short-circuit are re-read from the
+// config RwLock each iteration, so hot-reloaded schedule changes apply
+// without a restart. Shutdown-aware through the same watch fan-out.
+{
+    let retention_logger = Arc::clone(&self.state.logger);
+    let retention_config = Arc::clone(&self.state.config);
+    tokio::spawn(async move {
+        let mut shutdown_rx = log_retention_shutdown_rx;
+        tokio::select! {
+            _ = shutdown_rx.changed() => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                loop {
+                    let (retention_days, cleanup_hours) = {
+                        let config = retention_config.read().await;
+                        (config.logging.retention_days, config.logging.cleanup_schedule_hours)
+                    };
+                    if retention_days != 0 {
+                        let logger = Arc::clone(&retention_logger);
+                        match tokio::task::spawn_blocking(move || logger.cleanup_old_logs()).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => tracing::warn!(
+                                %error,
+                                "request log retention cleanup failed"
+                            ),
+                            Err(join_error) => tracing::warn!(
+                                error = %join_error,
+                                "request log retention cleanup task join failed"
+                            ),
+                        }
+                    }
+                    let interval = tokio::time::sleep(
+                        std::time::Duration::from_secs(u64::from(cleanup_hours.max(1)) * 60 * 60),
+                    );
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = interval => {}
+                    }
+                }
+            }
+        }
+        tracing::debug!("request log retention loop stopped at shutdown");
+    });
 }
 // Model-deprecation scanner background loop (Req 1.1/1.1a):
 // startup scan after 15 s, then every 24 h, stopping with the
@@ -2628,8 +2702,13 @@ async fn apply_checked_runtime_config_update(
  // the old retention limit BEFORE the publish swap so a shrink can be
  // pruned after the new config goes live. Cloned out under the read
  // lock — never held across an await.
-    let previous_max_snapshots = state.config.read().await.config_history.max_snapshots;
-    let updates_enabled_before = state.config.read().await.updates.enabled;
+let previous_max_snapshots = state.config.read().await.config_history.max_snapshots;
+let updates_enabled_before = state.config.read().await.updates.enabled;
+// Live-logger snapshot of the logging section (secrets-request-ledger-
+// remediation Task 2 leftover): the request logger keeps its own copy
+// of the sanitizer config, so a logging change must be pushed to it
+// explicitly — comparing against the pre-swap value detects the change.
+let previous_logging = Some(state.config.read().await.logging.clone());
     let current_memory_snapshot = state.memory_system.read().await.clone();
     let current_memory_config = match &current_memory_snapshot {
         Some(system) => Some(system.config.read().await.clone()),
@@ -2783,18 +2862,27 @@ if new_max_snapshots > 0 && new_max_snapshots < previous_max_snapshots {
             .stream_journal
             .update_bounds(resume_bounds_from_config(cfg.streaming.as_ref()));
     }
-    // OTLP trace export (opentelemetry-trace-export spec, Req 9.1):
-    // re-apply the exporter and refresh the hot-path snapshot. Config
-    // values are cloned out so no config lock is held across the
-    // await (same discipline as the initial apply at construction).
-    {
-        let (telemetry, logging) = {
-            let cfg = state.config.read().await;
-            (cfg.opentelemetry.clone(), cfg.logging.clone())
-        };
-        state.telemetry_snapshot.apply(&telemetry, &logging);
-        state.telemetry_exporter.apply_config(&telemetry).await;
-    }
+// OTLP trace export (opentelemetry-trace-export spec, Req 9.1):
+// re-apply the exporter and refresh the hot-path snapshot. Config
+// values are cloned out so no config lock is held across the
+// await (same discipline as the initial apply at construction).
+{
+let (telemetry, logging, logging_changed) = {
+let cfg = state.config.read().await;
+(
+cfg.opentelemetry.clone(),
+cfg.logging.clone(),
+previous_logging.as_ref() != Some(&cfg.logging),
+)
+};
+state.telemetry_snapshot.apply(&telemetry, &logging);
+state.telemetry_exporter.apply_config(&telemetry).await;
+if logging_changed {
+if let Err(error) = state.logger.update_config(logging) {
+tracing::warn!(%error, "logging config change was not applied to the live request logger");
+}
+}
+}
     *state.structured_output_engine.write().await = rebuilt_structured_output_engine;
     state.loop_detector.apply_config(loop_detection).await;
     state
@@ -3595,25 +3683,108 @@ assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         );
     }
 
-    #[tokio::test]
-    async fn smart_router_reload_failure_rejects_the_whole_update() {
-        let server = GatewayServer::new(minimal_config(), None).await.unwrap();
-        let before = server.state.config.read().await.clone();
-        let mut attempted = minimal_config();
-        attempted.server.request_timeout_seconds += 7;
-        // A Jev classifier without a key fails SmartRouter construction.
-        attempted.smart_routing.enabled = true;
-        attempted.smart_routing.classifier = crate::smart_routing::config::ClassifierMode::Jev;
-        attempted.smart_routing.jev = None;
+#[tokio::test]
+async fn smart_router_reload_failure_rejects_the_whole_update() {
+let server = GatewayServer::new(minimal_config(), None).await.unwrap();
+let before = server.state.config.read().await.clone();
+let mut attempted = minimal_config();
+attempted.server.request_timeout_seconds += 7;
+// A Jev classifier without a key fails SmartRouter construction.
+attempted.smart_routing.enabled = true;
+attempted.smart_routing.classifier = crate::smart_routing::config::ClassifierMode::Jev;
+attempted.smart_routing.jev = None;
 
-        let rejection = apply_runtime_config_update(&server.state, attempted)
-            .await
-            .unwrap_err();
-        assert_eq!(rejection.kind, ConfigApplyRejectionKind::ReloadFailed);
-        assert_eq!(rejection.field.as_deref(), Some("smart_routing"));
-        assert_eq!(*server.state.config.read().await, before);
-        assert!(server.state.memory_reload_error.read().await.is_none());
-    }
+let rejection = apply_runtime_config_update(&server.state, attempted)
+.await
+.unwrap_err();
+assert_eq!(rejection.kind, ConfigApplyRejectionKind::ReloadFailed);
+assert_eq!(rejection.field.as_deref(), Some("smart_routing"));
+assert_eq!(*server.state.config.read().await, before);
+assert!(server.state.memory_reload_error.read().await.is_none());
+}
+
+#[tokio::test]
+async fn reload_pushes_logging_config_to_the_live_request_logger() {
+let mut config = minimal_config();
+let storage_dir = parity_storage_dir();
+config.logging.database_path = storage_dir.join("logs.db").to_string_lossy().into_owned();
+config.virtual_keys.database_path = storage_dir.join("keys.db").to_string_lossy().into_owned();
+let server = GatewayServer::new(config, None).await.unwrap();
+
+let mut reloaded = server.state.config.read().await.clone();
+reloaded.logging.request_body_logging = true;
+reloaded.logging.excluded_fields = vec!["authorization".to_string(), "api_key".to_string(), "session_token".to_string()];
+reloaded.logging.max_body_size_bytes = 4096;
+apply_runtime_config_update(&server.state, reloaded)
+.await
+.expect("logging-only change applies");
+
+// The sanitizer is writer-thread-private; observe it through the
+// public write path: a freshly excluded field must be redacted on the
+// next persisted entry.
+let entry = crate::logger::LogEntry {
+trace_id: "trace-logging-reload".to_string(),
+timestamp: chrono::Utc::now(),
+method: "POST".to_string(),
+path: "/v1/chat/completions".to_string(),
+model: "gpt-4".to_string(),
+provider: "test".to_string(),
+status_code: 200,
+duration_ms: 1,
+cost: 0.0,
+request_body: Some(r#"{"session_token":"secret-value","keep":"yes"}"#.to_string()),
+response_body: None,
+requested_model: None,
+responded_model: None,
+compression: None,
+memories_injected: 0,
+memories_stored: 0,
+injection_tokens: 0,
+detected_project: None,
+cache_read_tokens: None,
+cache_creation_tokens: None,
+cache_savings_cents: None,
+prefix_hash: None,
+reasoning_tokens: None,
+reasoning_compat_actions: None,
+error_class: None,
+context_reduction: None,
+client_protocol: None,
+claude_session_id: None,
+input_tokens: None,
+output_tokens: None,
+virtual_key_id: None,
+prompt_id: None,
+prompt_version: None,
+prompt_label: None,
+output_cap_metadata: None,
+client_tool: None,
+guardrail_summary: None,
+};
+server
+.state
+.logger
+.log(entry)
+.expect("log entry enqueued");
+server.state.logger.flush();
+let rows = server
+.state
+.logger
+.query(crate::logger::LogFilter {
+trace_id: Some("trace-logging-reload".to_string()),
+..Default::default()
+})
+.unwrap();
+assert_eq!(rows.len(), 1);
+let body = rows[0].request_body.as_deref().unwrap();
+assert!(
+!body.contains("secret-value"),
+"the reloaded excluded_fields must redact session_token live: {body}"
+);
+assert!(body.contains("[REDACTED]"), "redaction marker expected: {body}");
+
+let _ = std::fs::remove_dir_all(&storage_dir);
+}
 
     #[tokio::test]
     async fn gateway_qdrant_startup_failure_preserves_fts_memory() {
@@ -5344,10 +5515,14 @@ updates: Default::default(),
         assert!(text.contains("obey_api_cost_by_provider_dollars{provider=\"openai\"} 0.05"));
         assert!(text.contains("obey_memory_retrievals_total{namespace_type=\"project\"} 0"));
         assert!(text.contains("obey_memory_stores_total{extraction_method=\"explicit\"} 0"));
-        assert!(text.contains("obey_memory_injection_tokens_total 0"));
-        assert!(text.contains("obey_memory_project_detections_total{context_type=\"user\"} 0"));
-        assert!(text.contains("obey_memory_decay_evictions_total 0"));
-    }
+assert!(text.contains("obey_memory_injection_tokens_total 0"));
+assert!(text.contains("obey_memory_project_detections_total{context_type=\"user\"} 0"));
+assert!(text.contains("obey_memory_decay_evictions_total 0"));
+// secrets-request-ledger-remediation Task 2 leftover: logger counters.
+assert!(text.contains("# TYPE logger_writer_restarts_total counter"));
+assert!(text.contains("# TYPE request_log_dropped_entries_total counter"));
+assert!(text.contains("# TYPE request_log_cleanup_runs_total counter"));
+}
 
     #[tokio::test]
     async fn test_prometheus_disabled_returns_404() {

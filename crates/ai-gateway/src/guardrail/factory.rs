@@ -172,6 +172,24 @@ pub fn build_provider_by_name(
         .transpose()
 }
 
+/// Resolve the guardrail key inputs for a keyed provider: both the env-var
+/// reference and the encrypted blob are passed through; at least one must be
+/// configured or the build fails with `MissingSetting`.
+fn guardrail_key_inputs<'a>(
+    provider: &str,
+    settings: &'a crate::guardrail::config::ProviderSettings,
+) -> Result<(&'a str, Option<&'a str>), RegistryBuildError> {
+    let api_key_env = settings.api_key_env.as_deref().map(str::trim);
+    let api_key_encrypted = settings.api_key_encrypted.as_deref().map(str::trim);
+    if api_key_env.is_none() && api_key_encrypted.is_none() {
+        return Err(RegistryBuildError::MissingSetting {
+            provider: provider.to_owned(),
+            field: "api_key_env",
+        });
+    }
+    Ok((api_key_env.unwrap_or_default(), api_key_encrypted))
+}
+
 /// Instantiate a single provider from its config entry.
 fn build_provider(
     cfg: &GuardrailProviderConfig,
@@ -270,39 +288,27 @@ fn build_provider(
                 })?;
             Arc::new(CustomHttpProvider::new(guarded_client, url, timeout))
         }
-        GuardrailProviderType::OpenaiModeration => {
-            let api_key_env =
-                settings
-                    .api_key_env
-                    .as_deref()
-                    .ok_or(RegistryBuildError::MissingSetting {
-                        provider: cfg.name.clone(),
-                        field: "api_key_env",
-                    })?;
-            Arc::new(OpenAiModerationProvider::new(
-                http_client.clone(),
-                settings.endpoint.clone(),
-                None,
-                api_key_env,
-                timeout,
-            ))
-        }
-        GuardrailProviderType::Lakera => {
-            let api_key_env =
-                settings
-                    .api_key_env
-                    .as_deref()
-                    .ok_or(RegistryBuildError::MissingSetting {
-                        provider: cfg.name.clone(),
-                        field: "api_key_env",
-                    })?;
-            Arc::new(LakeraProvider::new(
-                http_client.clone(),
-                settings.endpoint.clone(),
-                api_key_env,
-                timeout,
-            ))
-        }
+            GuardrailProviderType::OpenaiModeration => {
+                let (api_key_env, api_key_encrypted) = guardrail_key_inputs(&cfg.name, settings)?;
+                Arc::new(OpenAiModerationProvider::new(
+                    http_client.clone(),
+                    settings.endpoint.clone(),
+                    None,
+                    api_key_env,
+                    api_key_encrypted,
+                    timeout,
+                ))
+            }
+            GuardrailProviderType::Lakera => {
+                let (api_key_env, api_key_encrypted) = guardrail_key_inputs(&cfg.name, settings)?;
+                Arc::new(LakeraProvider::new(
+                    http_client.clone(),
+                    settings.endpoint.clone(),
+                    api_key_env,
+                    api_key_encrypted,
+                    timeout,
+                ))
+            }
         GuardrailProviderType::Semantic => {
             let cache = semantic_cache.ok_or(RegistryBuildError::SemanticCacheUnavailable {
                 provider: cfg.name.clone(),

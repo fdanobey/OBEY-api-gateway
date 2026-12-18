@@ -608,13 +608,16 @@ fn reconcile_zero_activity_window_returns_all_zeros_and_no_error() {
 
     let report = reconcile(&fixture, DAY_ZERO + 10 * 86_400, DAY_ZERO + 11 * 86_400);
 
-    assert_eq!(report.ledger.requests, 0);
-    assert_eq!(report.ledger.cost_micro_usd, 0);
-    assert_eq!(report.unpriced_requests, 0);
-    assert_eq!(report.provider_spend.cost_micro_usd, 0, "Req 3.2: missing store is zero, not error");
-    assert!(!report.provider_spend.caveat, "nothing to misalign against");
-    assert_eq!(report.key_usage.cost_micro_usd, 0);
-    assert_eq!(report.difference_micro_usd, 0);
+assert_eq!(report.ledger.requests, 0);
+assert_eq!(report.ledger.cost_micro_usd, 0);
+assert_eq!(report.unpriced_requests, 0);
+assert_eq!(report.provider_spend.cost_micro_usd, 0, "Req 3.2: missing store is zero, not error");
+assert!(
+report.provider_spend.caveat,
+"Req 20.1: a missing budgets.db must set the window-misalignment caveat, never read as an aligned zero"
+);
+assert_eq!(report.key_usage.cost_micro_usd, 0);
+assert_eq!(report.difference_micro_usd, 0);
 }
 
 #[test]

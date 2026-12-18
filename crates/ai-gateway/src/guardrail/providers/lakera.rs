@@ -22,11 +22,24 @@ use crate::guardrail::provider::{Finding, GuardrailProvider, GuardrailProviderEr
 /// Default Lakera Guard endpoint.
 pub const DEFAULT_ENDPOINT: &str = "https://api.lakera.ai/v2/guard";
 
-/// Resolve an API key from an `api_key_env` value: try it as an
-/// environment-variable name first, falling back to the literal value when the
-/// variable is unset (repo `api_key_env` convention).
-pub fn resolve_api_key(api_key_env: &str) -> String {
-    std::env::var(api_key_env).unwrap_or_else(|_| api_key_env.to_string())
+/// Resolve an API key from an `api_key_env` value and optional encrypted
+/// blob: try the value as an environment-variable name first, then decrypt
+/// `api_key_encrypted` (`guardrail_key` purpose), and fall back to the literal
+/// value when neither resolves (repo `api_key_env` convention).
+pub fn resolve_api_key(api_key_env: &str, api_key_encrypted: Option<&str>) -> String {
+    if let Ok(value) = std::env::var(api_key_env) {
+        if !value.trim().is_empty() {
+            return value;
+        }
+    }
+    if let Some(encrypted) = api_key_encrypted {
+        if let Ok(key) = crate::secrets::decrypt_for_purpose("guardrail_key", encrypted) {
+            if !key.trim().is_empty() {
+                return key;
+            }
+        }
+    }
+    api_key_env.to_string()
 }
 
 /// A single detector breakdown entry in the Lakera Guard `/v2/guard`
@@ -184,18 +197,20 @@ pub struct LakeraProvider {
 impl LakeraProvider {
     /// Construct a provider.
     ///
-    /// `api_key_env` is resolved via [`resolve_api_key`]. `endpoint` defaults to
-    /// [`DEFAULT_ENDPOINT`] when `None`. `timeout_secs` defaults to 5 s.
+    /// `api_key_env`/`api_key_encrypted` are resolved via [`resolve_api_key`].
+    /// `endpoint` defaults to [`DEFAULT_ENDPOINT`] when `None`. `timeout_secs`
+    /// defaults to 5 s.
     pub fn new(
         http_client: Client,
         endpoint: Option<String>,
         api_key_env: &str,
+        api_key_encrypted: Option<&str>,
         timeout_secs: Option<u64>,
     ) -> Self {
         Self {
             http_client,
             endpoint: endpoint.unwrap_or_else(|| DEFAULT_ENDPOINT.to_string()),
-            api_key: resolve_api_key(api_key_env),
+            api_key: resolve_api_key(api_key_env, api_key_encrypted),
             timeout: Duration::from_secs(timeout_secs.unwrap_or(5)),
         }
     }
@@ -356,18 +371,54 @@ mod tests {
         assert!(!json.contains(r#""input""#));
     }
 
-    #[test]
-    fn resolve_api_key_falls_back_to_literal() {
-        let literal = "lakera-literal-key-OBEY-UNSET";
-        assert_eq!(resolve_api_key(literal), literal);
-    }
+#[test]
+fn resolve_api_key_falls_back_to_literal() {
+    let literal = "lakera-literal-key-OBEY-UNSET";
+    assert_eq!(resolve_api_key(literal, None), literal);
+}
 
-    #[test]
-    fn provider_type_is_lakera() {
-        let provider = LakeraProvider::new(Client::new(), None, "lakera-key", None);
-        assert_eq!(provider.provider_type(), "lakera");
-        assert_eq!(provider.endpoint, DEFAULT_ENDPOINT);
-    }
+#[test]
+fn guardrail_key_purpose_round_trips() {
+    let plaintext = "lakera-guardrail-round-trip-key-1234567890";
+    let encrypted = crate::secrets::encrypt_for_purpose("guardrail_key", plaintext).unwrap();
+    assert!(crate::secrets::is_encrypted_secret(&encrypted));
+    assert_eq!(
+        crate::secrets::decrypt_for_purpose("guardrail_key", &encrypted).unwrap(),
+        plaintext
+    );
+    assert!(
+        crate::secrets::decrypt_for_purpose("web_search_key", &encrypted).is_err(),
+        "a guardrail_key blob must not decrypt under another purpose"
+    );
+}
+
+#[test]
+fn resolve_api_key_prefers_env_over_encrypted_blob() {
+    let encrypted =
+        crate::secrets::encrypt_for_purpose("guardrail_key", "encrypted-lakera-key").unwrap();
+    std::env::set_var("LAKERA_PROVIDER_ENV_KEY", "env-lakera-key");
+    let resolved = resolve_api_key("LAKERA_PROVIDER_ENV_KEY", Some(&encrypted));
+    std::env::remove_var("LAKERA_PROVIDER_ENV_KEY");
+    assert_eq!(resolved, "env-lakera-key");
+}
+
+#[test]
+fn resolve_api_key_decrypts_encrypted_blob_when_env_unset() {
+    let encrypted =
+        crate::secrets::encrypt_for_purpose("guardrail_key", "encrypted-lakera-key").unwrap();
+    std::env::remove_var("LAKERA_PROVIDER_UNSET_KEY");
+    assert_eq!(
+        resolve_api_key("LAKERA_PROVIDER_UNSET_KEY", Some(&encrypted)),
+        "encrypted-lakera-key"
+    );
+}
+
+#[test]
+fn provider_type_is_lakera() {
+    let provider = LakeraProvider::new(Client::new(), None, "lakera-key", None, None);
+    assert_eq!(provider.provider_type(), "lakera");
+    assert_eq!(provider.endpoint, DEFAULT_ENDPOINT);
+}
 
 #[test]
 fn flagged_category_without_score_maps_with_none() {
@@ -397,7 +448,13 @@ assert_eq!(findings[0].end, 8);
 
         let mut registry = ProviderRegistry::new();
         let provider: Arc<dyn GuardrailProvider> =
-            Arc::new(LakeraProvider::new(Client::new(), None, "lakera-key", None));
+            Arc::new(LakeraProvider::new(
+            Client::new(),
+            None,
+            "lakera-key",
+            None,
+            None,
+        ));
         registry.insert("lakera", provider);
 
         let a = registry.get("lakera").expect("registered");

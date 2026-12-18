@@ -25,11 +25,25 @@ pub const DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/moderations";
 /// Default moderation model.
 pub const DEFAULT_MODEL: &str = "omni-moderation-latest";
 
-/// Resolve an API key from an `api_key_env` value, matching the repo
-/// convention: try it as an environment-variable name first, and fall back to
-/// treating the value itself as the literal key when the variable is unset.
-pub fn resolve_api_key(api_key_env: &str) -> String {
-    std::env::var(api_key_env).unwrap_or_else(|_| api_key_env.to_string())
+/// Resolve an API key from an `api_key_env` value and optional encrypted
+/// blob, matching the repo convention: try the value as an
+/// environment-variable name first, then decrypt `api_key_encrypted`
+/// (`guardrail_key` purpose), and fall back to treating the value itself as
+/// the literal key when neither resolves.
+pub fn resolve_api_key(api_key_env: &str, api_key_encrypted: Option<&str>) -> String {
+    if let Ok(value) = std::env::var(api_key_env) {
+        if !value.trim().is_empty() {
+            return value;
+        }
+    }
+    if let Some(encrypted) = api_key_encrypted {
+        if let Ok(key) = crate::secrets::decrypt_for_purpose("guardrail_key", encrypted) {
+            if !key.trim().is_empty() {
+                return key;
+            }
+        }
+    }
+    api_key_env.to_string()
 }
 
 /// A single result entry in the OpenAI Moderation response.
@@ -99,21 +113,22 @@ pub struct OpenAiModerationProvider {
 impl OpenAiModerationProvider {
     /// Construct a provider.
     ///
-    /// `api_key_env` is resolved via [`resolve_api_key`]. `endpoint`/`model`
-    /// default to [`DEFAULT_ENDPOINT`]/[`DEFAULT_MODEL`] when `None`.
-    /// `timeout_secs` defaults to 5 s.
+    /// `api_key_env`/`api_key_encrypted` are resolved via [`resolve_api_key`].
+    /// `endpoint`/`model` default to [`DEFAULT_ENDPOINT`]/[`DEFAULT_MODEL`] when
+    /// `None`. `timeout_secs` defaults to 5 s.
     pub fn new(
         http_client: Client,
         endpoint: Option<String>,
         model: Option<String>,
         api_key_env: &str,
+        api_key_encrypted: Option<&str>,
         timeout_secs: Option<u64>,
     ) -> Self {
         Self {
             http_client,
             endpoint: endpoint.unwrap_or_else(|| DEFAULT_ENDPOINT.to_string()),
             model: model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-            api_key: resolve_api_key(api_key_env),
+            api_key: resolve_api_key(api_key_env, api_key_encrypted),
             timeout: Duration::from_secs(timeout_secs.unwrap_or(5)),
         }
     }
@@ -228,21 +243,47 @@ mod tests {
         assert_eq!(findings[0].score, None);
     }
 
-    #[test]
-    fn resolve_api_key_falls_back_to_literal() {
-        // An almost-certainly-unset env var name falls back to the literal
-        // value, matching the repo's api_key_env convention.
-        let literal = "sk-literal-key-value-OBEY-UNSET";
-        assert_eq!(resolve_api_key(literal), literal);
-    }
+#[test]
+fn resolve_api_key_falls_back_to_literal() {
+    // An almost-certainly-unset env var name falls back to the literal
+    // value, matching the repo's api_key_env convention.
+    let literal = "sk-literal-key-value-OBEY-UNSET";
+    assert_eq!(resolve_api_key(literal, None), literal);
+}
 
-    #[test]
-    fn provider_type_is_openai_moderation() {
-        let provider = OpenAiModerationProvider::new(Client::new(), None, None, "sk-test", None);
-        assert_eq!(provider.provider_type(), "openai_moderation");
-        assert_eq!(provider.endpoint, DEFAULT_ENDPOINT);
-        assert_eq!(provider.model, DEFAULT_MODEL);
-    }
+#[test]
+fn guardrail_key_purpose_round_trips() {
+    let plaintext = "sk-moderation-guardrail-round-trip-key-1234567890";
+    let encrypted = crate::secrets::encrypt_for_purpose("guardrail_key", plaintext).unwrap();
+    assert!(crate::secrets::is_encrypted_secret(&encrypted));
+    assert_eq!(
+        crate::secrets::decrypt_for_purpose("guardrail_key", &encrypted).unwrap(),
+        plaintext
+    );
+    assert!(
+        crate::secrets::decrypt_for_purpose("web_search_key", &encrypted).is_err(),
+        "a guardrail_key blob must not decrypt under another purpose"
+    );
+}
+
+#[test]
+fn resolve_api_key_decrypts_encrypted_blob_when_env_unset() {
+    let encrypted =
+        crate::secrets::encrypt_for_purpose("guardrail_key", "encrypted-moderation-key").unwrap();
+    std::env::remove_var("MODERATION_PROVIDER_UNSET_KEY");
+    assert_eq!(
+        resolve_api_key("MODERATION_PROVIDER_UNSET_KEY", Some(&encrypted)),
+        "encrypted-moderation-key"
+    );
+}
+
+#[test]
+fn provider_type_is_openai_moderation() {
+    let provider = OpenAiModerationProvider::new(Client::new(), None, None, "sk-test", None, None);
+    assert_eq!(provider.provider_type(), "openai_moderation");
+    assert_eq!(provider.endpoint, DEFAULT_ENDPOINT);
+    assert_eq!(provider.model, DEFAULT_MODEL);
+}
 
     #[test]
     fn flagged_category_carries_score_through_when_present() {
@@ -265,13 +306,14 @@ mod tests {
         use std::sync::Arc;
 
         let mut registry = ProviderRegistry::new();
-        let provider: Arc<dyn GuardrailProvider> = Arc::new(OpenAiModerationProvider::new(
-            Client::new(),
-            None,
-            None,
-            "sk-test",
-            None,
-        ));
+    let provider: Arc<dyn GuardrailProvider> = Arc::new(OpenAiModerationProvider::new(
+        Client::new(),
+        None,
+        None,
+        "sk-test",
+        None,
+        None,
+    ));
         // strong_count is 1 while only the local binding holds it.
         assert_eq!(Arc::strong_count(&provider), 1);
         registry.insert("moderation", provider);

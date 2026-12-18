@@ -214,7 +214,7 @@ async fn poll_logs(
     loop {
         let response = server
             .build_router()
-            .oneshot(Request::get("/dashboard/logs").body(Body::empty()).unwrap())
+            .oneshot(Request::get("/dashboard/logs?include_bodies=true").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);

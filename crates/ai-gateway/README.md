@@ -134,11 +134,12 @@ max_rate_limit_cooldown_seconds: 86400 # upper bound for an upstream Retry-After
 default_rate_limit_cooldown_seconds: 30 # cooldown when a 429 carries no usable Retry-After (default 30)
 
 logging:
-  level: "info"
+  level: "info" # fallback RUST_LOG filter; RUST_LOG env var wins when set
   database_path: "./logs.db"
   request_body_logging: false
   response_body_logging: false
   retention_days: 30
+  cleanup_schedule_hours: 24 # retention pass cadence; 0 retention_days disables cleanup
 
 semantic_cache:
   enabled: false
@@ -175,13 +176,13 @@ reduction_strategy: "remove_oldest" # "remove_oldest" | "sliding_window" | "clea
 | `OPENAI_API_KEY` | OpenAI provider API key (name matches `api_key_env` in config) |
 | `ADMIN_USERNAME` | Admin panel username (when `admin.auth.enabled: true`) |
 | `ADMIN_PASSWORD` | Admin panel password (when `admin.auth.enabled: true`) |
-| `RUST_LOG` | Tracing filter (e.g. `info`, `debug`, `ai_gateway=trace`) |
+| `RUST_LOG` | Tracing filter (e.g. `info`, `debug`, `ai_gateway=trace`). Overrides `logging.level` when set |
 
-Provider keys can now be configured in four ways:
+Provider keys can be configured in four ways:
 
 - environment variable reference in `api_key_env` (the value is the env var name, not the key itself)
 - plaintext key entered through the admin UI or YAML as migration/setup input (encrypted on save)
-- persisted encrypted value in `api_key_encrypted` (format: enc-v1:<nonce>:<ciphertext>)
+- persisted encrypted value in `api_key_encrypted` (format: `enc-v2:<purpose>:<nonce>:<ciphertext>`, with legacy `enc-v1:<nonce>:<ciphertext>` blobs still decryptable)
 - OAuth login for OpenAI providers (browser-based PKCE flow; see root README for details)
 
 ### Bedrock authentication modes
@@ -218,13 +219,29 @@ Example encrypted provider entry:
 
 ```yaml
 providers:
-  - name: "openai"
-    type: "openai"
-    base_url: "https://api.openai.com/v1"
-    api_key_encrypted: "enc-v1:<nonce>:<ciphertext>"
+- name: "openai"
+  type: "openai"
+  base_url: "https://api.openai.com/v1"
+  api_key_encrypted: "enc-v2:provider_key:<nonce>:<ciphertext>"
 ```
 
-The admin UI shows whether a provider key is missing, environment-backed, encrypted, or plaintext pending encryption. Custom headers also support `${ENV_VAR}` substitution.
+The admin UI shows whether a provider key is missing, environment-backed, encrypted, plaintext pending encryption, or `undecryptable` — an encrypted blob that no longer decrypts because the machine's `master.key` is missing or rotated. `GET /admin/config` exposes the same states as `api_key_status` / `api_secret_status` (values: `missing`, `environment`, `encrypted`, `plaintext`, `undecryptable`), and `/health` reports a `credentials.undecryptable` count. An `undecryptable` provider is skipped for requests (auth-class failure, no empty credential sent upstream); restore the `master.key` backup or re-enter the key to recover. Custom headers also support `${ENV_VAR}` substitution. A non-empty key value that is neither an env var reference, a recognized key, nor an encrypted blob is rejected by `PUT /admin/config` with a 400 naming the provider and field — never silently dropped.
+
+Web-search and guardrail keys get the same treatment:
+
+- `web_search.api_key_env` (Tavily/Brave/Exa) and the `api_key_env` field of `openai_moderation`/`lakera` guardrail providers accept an env var reference or a plaintext key typed through the admin UI/YAML.
+- A plaintext key is encrypted on save into `api_key_encrypted` (`web_search_key` / `guardrail_key` purpose) and never persists in plaintext in `config.yaml`. Legacy plaintext literals in existing YAML still load and are encrypted on the next save.
+- Resolution order (backward compatible, env-first): env var reference → decrypted `api_key_encrypted` blob → legacy literal fallback.
+- `GET /admin/config/export` never includes web-search or guardrail key material: plaintext literals and encrypted blobs are stripped; env var references (names, not secrets) survive.
+
+Example encrypted web-search entry:
+
+```yaml
+web_search:
+  enabled: true
+  backend: "tavily"
+  api_key_encrypted: "enc-v2:web_search_key:<nonce>:<ciphertext>"
+```
 
 ## GitHub Copilot Provider
 
@@ -424,11 +441,20 @@ allowed_private_hosts: [] # exact-match hosts permitting http + private/LAN addr
 Administrative endpoints:
 
 ```bash
-curl http://localhost:8080/admin/providers/openai/budget          # limit, spent, remaining, window, next_reset, exhausted
-curl -X POST http://localhost:8080/admin/providers/openai/budget/reset  # zero spend + clear budget_skip, returns previous spend
-curl -X POST http://localhost:8080/admin/keys/{id}/reset          # virtual-key spend/token counters; usage history preserved
-curl http://localhost:8080/dashboard/rate-history                 # trailing-60s per-second request buckets (chart seeding)
+curl http://localhost:8080/admin/providers/openai/budget # limit, spent, remaining, window, next_reset, exhausted
+curl -X POST http://localhost:8080/admin/providers/openai/budget/reset # zero spend + clear budget_skip, returns previous spend
+curl -X POST http://localhost:8080/admin/keys/{id}/reset # virtual-key spend/token counters; usage history preserved
+curl http://localhost:8080/dashboard/rate-history # trailing-60s per-second request buckets (chart seeding)
 ```
+
+Request-ledger retention and erasure:
+
+```bash
+curl -X POST http://localhost:8080/admin/logs/cleanup # run one retention pass; returns {"deleted": <n>} (0 when retention is disabled)
+curl -X DELETE "http://localhost:8080/admin/logs?trace_id=<trace-id>" # erase every ledger row for one trace id; empty trace_id is rejected with 400
+```
+
+Retention also runs automatically: an initial pass ~30 s after startup, then every `logging.cleanup_schedule_hours` hours, deleting in batches of 10,000 rows per transaction with WAL checkpoints in between (`secure_delete=ON` on the writer connection). Each run increments `request_log_cleanup_runs_total`. The ledger is single-writer: a second gateway process pointed at the same `logs.db` refuses to start with an explicit lock-file error.
 
 These controls are also exposed in the embedded admin panel and the dashboard provider table.
 

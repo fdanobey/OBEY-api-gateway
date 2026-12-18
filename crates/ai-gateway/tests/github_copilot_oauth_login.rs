@@ -266,8 +266,8 @@ async fn wait_for_terminal(manager: &CopilotTokenManager, expected: CopilotSessi
 /// 1. Device code issued → poll succeeds → Copilot exchange runs
 ///    BEFORE the session reports `Authenticated` (Req 2.4: exactly one
 ///    exchange request by the time the state flips).
-/// 2. Credentials are stored encrypted (file exists, `enc-v1:` blob,
-///    not plaintext JSON, no token literals).
+/// 2. Credentials are stored encrypted (file exists, enc-v2 blob with
+///    `enc-v1` legacy fallback, not plaintext JSON, no token literals).
 /// 3. With a short server-side expiry the cached token is already
 ///    stale → `get_copilot_token` drives the inline refresh-once path
 ///    (Req 3.4) and the next call is served from the cache (no extra
@@ -304,10 +304,13 @@ async fn full_lifecycle_login_cache_refresh_logout_relogin() {
   "authenticated state implies the exchange already ran"
  );
 
- // Req 3.5: stored encrypted — file exists, enc-v1 blob, no plaintext
- // JSON, no token literals.
+ // Req 3.5: stored encrypted — file exists, enc-v2 blob (enc-v1 legacy
+ // fallback), no plaintext JSON, no token literals.
  let raw = std::fs::read_to_string(store.file_path()).expect("credential file exists");
- assert!(raw.starts_with("enc-v1:"), "store file must be an enc-v1 blob");
+ assert!(
+  raw.starts_with("enc-v2:provider_secret:") || raw.starts_with("enc-v1:"),
+  "store file must be an enc-v2 provider_secret blob (enc-v1 legacy fallback)"
+ );
  assert!(
   serde_json::from_str::<serde_json::Value>(&raw).is_err(),
   "store file must not parse as plaintext JSON"
@@ -613,6 +616,7 @@ async fn cancel_login_ends_promptly_and_restores_unauthenticated() {
 #[tokio::test]
 async fn corrupt_store_recovers_to_unauthenticated_then_fresh_login() {
  let store = unique_store();
+ // The fixture is invalid as an enc-v2 blob and under the enc-v1 legacy fallback.
  std::fs::write(store.file_path(), b"this-is-not-an-enc-v1-blob").expect("seed corrupt file");
 
  let server = MockServer::start().await;
@@ -639,7 +643,10 @@ async fn corrupt_store_recovers_to_unauthenticated_then_fresh_login() {
   "fresh login overwrote the corrupt store"
  );
  let raw = std::fs::read_to_string(store.file_path()).expect("read raw file");
- assert!(raw.starts_with("enc-v1:"), "overwritten store is a fresh enc-v1 blob");
+ assert!(
+  raw.starts_with("enc-v2:provider_secret:") || raw.starts_with("enc-v1:"),
+  "overwritten store must contain an enc-v2 provider_secret blob (enc-v1 legacy fallback)"
+ );
  server.verify().await;
 }
 
@@ -682,7 +689,7 @@ async fn no_token_literals_in_debug_output_or_store_file() {
  );
  assert!(prompt_debug.contains(USER_CODE), "prompt Debug keeps the safe user code");
 
- // Raw file: enc-v1 ciphertext, no plaintext token fragments.
+ // Raw file: enc-v2 ciphertext (enc-v1 legacy fallback), no plaintext token fragments.
  let raw = std::fs::read_to_string(store.file_path()).expect("read raw file");
  assert!(
   !raw.contains("gho-") && !raw.contains("tid="),

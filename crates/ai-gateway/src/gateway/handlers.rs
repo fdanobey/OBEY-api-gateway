@@ -20589,6 +20589,7 @@ state.metrics.write_stream_resume_prometheus(&mut out);
     if let Some(memory) = state.memory_system.read().await.clone() {
         memory.metrics.write_prometheus(&mut out);
     }
+    state.logger.write_prometheus(&mut out);
 
     (
         StatusCode::OK,

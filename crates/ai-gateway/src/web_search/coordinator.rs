@@ -21,8 +21,7 @@ use tokio::sync::RwLock;
 use tracing::warn;
 
 use crate::web_search::backends::{
-    resolve_api_key, BraveBackend, CodexSearchBackend, ExaBackend, SearchBackend,
-    SearxngBackend, TavilyBackend,
+    BraveBackend, CodexSearchBackend, ExaBackend, SearchBackend, SearxngBackend, TavilyBackend,
 };
 use crate::web_search::config::WebSearchConfig;
 
@@ -83,13 +82,9 @@ impl WebSearchCoordinator {
         config: &WebSearchConfig,
         oauth_manager: Option<&Arc<crate::oauth::OAuthManager>>,
     ) -> Arc<dyn SearchBackend> {
-        let backend = config.backend.as_deref().unwrap_or_default();
-        let timeout = config.effective_timeout_seconds();
-        let api_key = config
-            .api_key_env
-            .as_deref()
-            .map(resolve_api_key)
-            .unwrap_or_default();
+    let backend = config.backend.as_deref().unwrap_or_default();
+    let timeout = config.effective_timeout_seconds();
+    let api_key = config.resolve_api_key().unwrap_or_default();
         match backend {
             "tavily" => match TavilyBackend::new(api_key, config.base_url.clone(), timeout) {
                 Ok(b) => Arc::new(b),

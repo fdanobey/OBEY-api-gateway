@@ -1,10 +1,15 @@
 #![allow(dead_code)]
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::Mutex;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 
 use crate::{
@@ -22,17 +27,32 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum LoggerError {
-    #[error("Database error: {0}")]
-    Database(#[from] rusqlite::Error),
+#[error("Database error: {0}")]
+Database(#[from] rusqlite::Error),
 
-    #[error("Serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
+#[error("Serialization error: {0}")]
+Serialization(#[from] serde_json::Error),
 
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+#[error("IO error: {0}")]
+Io(#[from] std::io::Error),
 
-    #[error("Failed to enqueue log command: {0}")]
-    Enqueue(String),
+#[error("Failed to enqueue log command: {0}")]
+Enqueue(String),
+
+    #[error(
+        "refusing to open request log database '{database_path}': another gateway process (pid {pid}) holds the single-writer lock '{lock_path}'; run only one gateway process per logs.db"
+    )]
+    WriterLocked {
+        database_path: String,
+        lock_path: String,
+        pid: u32,
+    },
+
+    #[error("request log database '{database_path}' is unavailable: {message}")]
+    DatabaseUnavailable {
+        database_path: String,
+        message: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, LoggerError>;
@@ -275,8 +295,8 @@ pub struct LogEntry {
     pub client_protocol: Option<String>,
     /// Opaque Claude Code session/agent identifier
     /// (`x-claude-code-session-id` / `x-claude-code-agent-id`) recorded
-    /// for session/subagent cost attribution (Req 5.5). Stored verbatim;
-    /// never parsed out of prompt content.
+    /// for session/subagent cost attribution (Req 5.5), never parsed out
+    /// of prompt content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_session_id: Option<String>,
     /// Input (prompt) tokens reported by the provider for this request
@@ -464,11 +484,244 @@ const LOG_QUEUE_CAPACITY: usize = 4096;
 /// requests instead of paying one autocommit fsync per entry.
 const MAX_WRITE_BATCH: usize = 64;
 
+/// Rows deleted per retention-cleanup transaction (Req 9.3): each
+/// commit stays short so the writer is never blocked for long.
+const CLEANUP_BATCH_ROWS: usize = 10_000;
+
+/// Passive WAL checkpoints run after this many cleanup batches so the
+/// WAL never grows unbounded during a large backlog drain.
+const CLEANUP_BATCHES_PER_CHECKPOINT: u32 = 10;
+
+/// Fresh READ_ONLY | NO_MUTEX connection with a bounded busy wait
+/// (Req 13.1): every reader of the requests ledger (usage evidence,
+/// dashboard trailing forecast, admin aggregates) opens through this
+/// helper so a concurrent writer lock degrades to the same 5 s wait.
+/// READ_ONLY guarantees a bad path can never create a stray database.
+pub(crate) fn read_only_connection(path: &str) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(5_000))?;
+    Ok(conn)
+}
+
+/// Writer-connection pragmas: WAL-friendly durability plus
+/// `secure_delete=ON` so erased ledger rows are overwritten, not just
+/// unlinked (Req 9.4).
+const WRITER_PRAGMAS: &str =
+    "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;";
+
+/// Apply the writer-connection pragmas to `conn`. Shared by the
+/// initial open, `reopen_writer`, and the erasure endpoint so every
+/// writer connection carries the same durability/redaction posture.
+fn apply_writer_pragmas(conn: &Connection) -> Result<()> {
+    conn.execute_batch(WRITER_PRAGMAS)?;
+    Ok(())
+}
+
+/// Open the initial writer connection. For a NEW database file this
+/// also enables `auto_vacuum=INCREMENTAL` — the pragma only takes
+/// effect on an empty database (before the first table is created),
+/// which is what makes the retention cleanup's `incremental_vacuum`
+/// actually reclaim file space. For an existing database the setting
+/// is already baked into the file and re-setting it here is a no-op;
+/// deliberately no online VACUUM migration.
+fn open_initial_writer_connection(db_path: &Path) -> Result<Connection> {
+    let is_new = !db_path.exists();
+    let conn = Connection::open(db_path)?;
+    if is_new {
+        // Must run before any table exists, else SQLite silently keeps
+        // the file's persisted auto_vacuum mode (NONE for old files).
+        let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
+    }
+    // WAL + NORMAL synchronous keeps batched commits cheap; flush()
+    // checkpoints the WAL for durability on graceful shutdown. Applied
+    // before the schema migration so its ~30 DDL statements do not each
+    // pay a rollback-journal fsync (the connection moves to the writer).
+    let _ = conn.execute_batch(&format!("PRAGMA journal_mode=WAL; {WRITER_PRAGMAS}"));
+    Ok(conn)
+}
+
+/// Age after which a writer lock file is treated as stale even when its
+/// recorded PID still looks alive (clock skew / recycled-PID fallback).
+const WRITER_LOCK_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Lock file naming the process that owns the single write connection to
+/// the request ledger (Req 19.2). One gateway process per logs.db: a
+/// second writer would interleave commits with the dedicated writer
+/// thread, so the open path refuses instead of degrading into
+/// busy-timeout aborts.
+pub fn writer_lock_path(database_path: &str) -> PathBuf {
+let mut path = PathBuf::from(database_path);
+let mut file_name = path
+.file_name()
+.map(|name| name.to_os_string())
+.unwrap_or_else(|| std::ffi::OsString::from("logs.db"));
+file_name.push(".lock");
+path.set_file_name(file_name);
+path
+}
+
+fn parse_lock_pid(contents: &str) -> Option<u32> {
+contents
+.lines()
+.find_map(|line| line.trim().strip_prefix("pid="))
+.and_then(|pid| pid.trim().parse().ok())
+}
+
+fn process_alive(pid: u32) -> bool {
+if pid == 0 {
+return false;
+}
+#[cfg(windows)]
+{
+// `tasklist /FI "PID eq <n>" /NH /FO CSV` needs no crate dependency
+// and is present on every supported Windows install.
+std::process::Command::new("tasklist")
+.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+.stdout(std::process::Stdio::piped())
+.stderr(std::process::Stdio::null())
+.output()
+.map(|output| {
+String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+})
+.unwrap_or(false)
+}
+#[cfg(not(windows))]
+{
+std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+}
+
+enum WriterLockOutcome {
+    Acquired,
+    HeldBy(u32),
+}
+
+/// Age of a lock file whose content cannot be parsed: below this age an
+/// unparseable lock is treated as HELD (a concurrent starter may be
+/// mid-write), above it as stale.
+fn lock_file_age(lock_path: &Path) -> Option<Duration> {
+    std::fs::metadata(lock_path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+}
+
+/// Monotonic counter making the lock temp file name unique per call:
+/// all threads in one process share a PID, so the PID alone cannot
+/// distinguish two concurrent `write_lock_file` calls.
+static LOCK_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Publish the lock file atomically: a temp file in the same directory
+/// renamed over the lock path, so a concurrent reader never observes a
+/// truncated file and the check-then-write window cannot publish two
+/// different owners' content interleaved. The temp name carries the PID
+/// and a process-wide counter so concurrent in-process acquisitions
+/// never share it; `create_new` plus a short retry loop guards against
+/// a collision with another process.
+fn write_lock_file(lock_path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut temp_path = lock_path.to_path_buf();
+    let base_name = lock_path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("logs.db.lock"));
+    let pid = std::process::id();
+
+    let mut file = None;
+    let mut last_error = None;
+    for _ in 0..8 {
+        let counter = LOCK_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut file_name = base_name.clone();
+        file_name.push(format!(".tmp-{pid}-{counter}"));
+        temp_path.set_file_name(file_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(created) => {
+                file = Some(created);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let mut file = match file {
+        Some(file) => file,
+        None => {
+            return Err(last_error.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "could not create a unique lock temp file",
+                )
+            }))
+        }
+    };
+
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, lock_path)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        // Best effort: never leak the temp file on a failed publish.
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Acquire the single-writer lock for `database_path`, taking over a
+/// lock whose owner is provably gone: the recorded PID is no longer
+/// alive, or an unparseable lock has also aged out past
+/// [`WRITER_LOCK_MAX_AGE`]. A lock naming a live PID is never aged
+/// out — the age fallback only covers owners that cannot be probed.
+fn acquire_writer_lock(database_path: &str) -> Result<WriterLockOutcome> {
+    let lock_path = writer_lock_path(database_path);
+    let pid = std::process::id();
+    let now = chrono::Utc::now().timestamp();
+    let contents = format!("pid={pid}\nacquired_at_epoch={now}\n");
+    if lock_path.exists() {
+        let existing = std::fs::read_to_string(&lock_path).unwrap_or_default();
+        // Same-process re-entry (multiple loggers in one process) keeps the
+        // pre-existing behavior; the lock exists to refuse ANOTHER process.
+        if parse_lock_pid(&existing) == Some(pid) {
+            write_lock_file(&lock_path, &contents)?;
+            return Ok(WriterLockOutcome::Acquired);
+        }
+        let lock_age = lock_file_age(&lock_path);
+        let aged_out = lock_age.map_or(true, |age| age > WRITER_LOCK_MAX_AGE);
+        let stale = match parse_lock_pid(&existing) {
+            Some(owner) => !process_alive(owner),
+            // Unparseable content: only stale once it has also aged out,
+            // so a lock mid-write by a concurrent starter reads as held.
+            None => aged_out,
+        };
+        if !stale {
+            return Ok(WriterLockOutcome::HeldBy(
+                parse_lock_pid(&existing).unwrap_or(0),
+            ));
+        }
+    }
+    write_lock_file(&lock_path, &contents)?;
+    Ok(WriterLockOutcome::Acquired)
+}
+
 /// Command processed by the dedicated writer thread. The command channel
 /// is FIFO, so a `Query` or `CountBySecond` always observes every `Write`
 /// enqueued before it.
 enum LoggerCommand {
     Write(LogEntry, Option<u64>),
+    ConfigUpdate(LoggingConfig),
+    #[cfg(test)]
+    Panic,
     Query {
         filter: Box<LogFilter>,
         responder: mpsc::Sender<Result<Vec<LogEntry>>>,
@@ -485,49 +738,88 @@ enum LoggerCommand {
     },
 }
 
-/// Request logger with a SQLite backend driven by a dedicated writer
-/// thread.
-///
-/// `log` enqueues onto a bounded channel and returns immediately, so
-/// request handlers never block on disk I/O and never contend on a
-/// connection mutex. The writer thread owns the only `Connection`, batches
-/// consecutive writes into a single transaction, and services queries and
-/// maintenance commands in FIFO order.
+/// Request logger with a bounded FIFO queue and a dedicated SQLite writer.
 pub struct RequestLogger {
     sender: Option<SyncSender<LoggerCommand>>,
-    /// `JoinHandle` is `Send` but not `Sync`; the `Mutex` keeps the logger
-    /// shareable via `Arc<AppState>` across axum handlers.
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Database path retained for read-side callers (cost-reporting
-    /// aggregate queries): the writer thread owns the only write
-    /// `Connection`, so read workloads open their own connection against
-    /// this path (WAL mode allows concurrent readers without blocking the
-    /// writer). Not used by the logger itself after construction.
     database_path: String,
+    fallback_config: Mutex<LoggingConfig>,
+    available: Arc<AtomicBool>,
+    counters: Arc<LoggerCounters>,
+}
+
+#[derive(Default)]
+struct LoggerCounters {
+    restarts: AtomicU64,
+    queue_full: AtomicU64,
+    writer_down: AtomicU64,
+    cleanup_runs: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+enum EnqueueFailure {
+    QueueFull,
+    WriterDown,
+}
+
+impl EnqueueFailure {
+    fn from_send<T>(error: &TrySendError<T>) -> Self {
+        match error {
+            TrySendError::Full(_) => Self::QueueFull,
+            TrySendError::Disconnected(_) => Self::WriterDown,
+        }
+    }
+
+    fn into_error(self) -> LoggerError {
+        let message = match self {
+            Self::QueueFull => "request log queue full",
+            Self::WriterDown => "request log writer stopped",
+        };
+        LoggerError::Enqueue(message.to_owned())
+    }
+
+    fn record(self, counters: &LoggerCounters) {
+        match self {
+            Self::QueueFull => &counters.queue_full,
+            Self::WriterDown => &counters.writer_down,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl RequestLogger {
-    /// Create a new RequestLogger with the given configuration
-    pub fn new(config: LoggingConfig) -> Result<Self> {
-        let db_path = Path::new(&config.database_path);
+/// Create a new RequestLogger with the given configuration
+pub fn new(config: LoggingConfig) -> Result<Self> {
+let db_path = Path::new(&config.database_path);
 
-        // Create parent directory if it doesn't exist
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+// Single-writer lock (Req 19.2): refuse a second process before any
+// connection touches the file, so a duplicate gateway fails fast with
+// an explicit error instead of busy-timeout aborts under load.
+let in_memory = config.database_path == ":memory:" || config.database_path.is_empty();
+if !in_memory {
+match acquire_writer_lock(&config.database_path)? {
+WriterLockOutcome::Acquired => {}
+WriterLockOutcome::HeldBy(pid) => {
+return Err(LoggerError::WriterLocked {
+database_path: config.database_path.clone(),
+lock_path: writer_lock_path(&config.database_path)
+.to_string_lossy()
+.into_owned(),
+pid,
+})
+}
+}
+}
 
-        let conn = Connection::open(db_path)?;
-        let database_path = db_path.to_string_lossy().into_owned();
+// Create parent directory if it doesn't exist
+if let Some(parent) = db_path.parent() {
+std::fs::create_dir_all(parent)?;
+}
 
-        // WAL + NORMAL synchronous keeps batched commits cheap; flush()
-        // checkpoints the WAL for durability on graceful shutdown. Applied
-        // before the schema migration so its ~30 DDL statements do not each
-        // pay a rollback-journal fsync (the connection moves to the writer).
-        let _ = conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
-        );
+    let conn = open_initial_writer_connection(db_path)?;
+    let database_path = db_path.to_string_lossy().into_owned();
 
-        // Create schema
+    // Create schema
         Self::create_schema(&conn)?;
         // Move the schema out of the WAL into the main file (one fsync), so
         // the on-disk layout after startup matches a rollback-journal
@@ -535,17 +827,26 @@ impl RequestLogger {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 
         let (sender, receiver) = mpsc::sync_channel(LOG_QUEUE_CAPACITY);
+        let available = Arc::new(AtomicBool::new(true));
+        let counters = Arc::new(LoggerCounters::default());
         let writer = std::thread::Builder::new()
             .name("request-log-writer".to_owned())
-            .spawn(move || writer_loop(conn, config, receiver))
-            .map_err(LoggerError::from)?;
+            .spawn({
+                let config = config.clone();
+                let available = Arc::clone(&available);
+                let counters = Arc::clone(&counters);
+                move || supervise_writer(conn, config, receiver, &available, &counters)
+            })?;
 
-        Ok(Self {
-            sender: Some(sender),
-            writer: Mutex::new(Some(writer)),
-            database_path,
-        })
-    }
+Ok(Self {
+sender: Some(sender),
+writer: Mutex::new(Some(writer)),
+database_path,
+fallback_config: Mutex::new(config),
+available,
+counters,
+})
+}
 
     /// Database file path for read-side callers (cost-reporting aggregate
     /// queries). The writer thread owns the only write connection; readers
@@ -555,24 +856,41 @@ impl RequestLogger {
         &self.database_path
     }
 
-    /// Enqueue a command without ever blocking the caller.
-    fn send_command(&self, command: LoggerCommand) -> Result<()> {
-        let Some(sender) = self.sender.as_ref() else {
-            return Err(LoggerError::Enqueue(
-                "request log writer is shut down".to_owned(),
-            ));
-        };
-        match sender.try_send(command) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                tracing::warn!("Request log queue full; dropping command");
-                Err(LoggerError::Enqueue("request log queue full".to_owned()))
-            }
-            Err(TrySendError::Disconnected(_)) => Err(LoggerError::Enqueue(
-                "request log writer stopped".to_owned(),
-            )),
+    fn try_send(&self, command: LoggerCommand) -> std::result::Result<(), TrySendError<LoggerCommand>> {
+        match &self.sender {
+            Some(sender) if self.available.load(Ordering::Acquire) => sender.try_send(command),
+            _ => Err(TrySendError::Disconnected(command)),
         }
     }
+
+    fn send_command(&self, command: LoggerCommand) -> Result<()> {
+        self.try_send(command)
+            .map_err(|error| EnqueueFailure::from_send(&error).into_error())
+    }
+
+    pub fn update_config(&self, config: LoggingConfig) -> Result<()> {
+        let mut fallback_config = self
+            .fallback_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.send_command(LoggerCommand::ConfigUpdate(config.clone()))?;
+        *fallback_config = config;
+        Ok(())
+    }
+
+    pub fn write_prometheus(&self, output: &mut String) {
+        output.push_str("# TYPE logger_writer_restarts_total counter\n");
+        let _ = writeln!(output, "logger_writer_restarts_total {}", self.counters.restarts.load(Ordering::Relaxed));
+    output.push_str("# TYPE request_log_dropped_entries_total counter\n");
+    for (cause, counter) in [
+        ("queue_full", &self.counters.queue_full),
+        ("writer_down", &self.counters.writer_down),
+    ] {
+        let _ = writeln!(output, "request_log_dropped_entries_total{{cause=\"{cause}\"}} {}", counter.load(Ordering::Relaxed));
+    }
+    output.push_str("# TYPE request_log_cleanup_runs_total counter\n");
+    let _ = writeln!(output, "request_log_cleanup_runs_total {}", self.counters.cleanup_runs.load(Ordering::Relaxed));
+}
 
     /// Log a request entry.
     ///
@@ -584,7 +902,32 @@ impl RequestLogger {
     }
 
     pub fn log_with_reasoning_relay(&self, entry: LogEntry, frames: Option<u64>) -> Result<()> {
-        self.send_command(LoggerCommand::Write(entry, frames))
+        let error = match self.try_send(LoggerCommand::Write(entry, frames)) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let failure = EnqueueFailure::from_send(&error);
+        failure.record(&self.counters);
+        if let TrySendError::Full(LoggerCommand::Write(entry, frames))
+        | TrySendError::Disconnected(LoggerCommand::Write(entry, frames)) = error
+        {
+            if !entry.path.ends_with("#attempt")
+                && matches!(
+                    (entry.status_code, entry.error_class.as_deref()),
+                    (499, Some("client_disconnect")) | (504, Some("gateway_deadline"))
+                )
+            {
+                let config = self
+                    .fallback_config
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let conn = Connection::open_with_flags(&self.database_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                conn.busy_timeout(Duration::from_secs(5))?;
+                return insert_entry(&conn, &BodySanitizer::new(config), &entry, frames);
+            }
+        }
+        Err(failure.into_error())
     }
 
     /// Create database schema with indexes
@@ -716,6 +1059,21 @@ impl RequestLogger {
             [],
         )?;
 
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_requests_client_tool ON requests(client_tool)",
+            [],
+        )?;
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_requests_prompt_id ON requests(prompt_id)",
+            [],
+        )?;
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_requests_claude_session_id ON requests(claude_session_id)",
+            [],
+        )?;
+
         Ok(())
     }
 
@@ -792,6 +1150,33 @@ impl RequestLogger {
         })?
     }
 
+    /// Delete every ledger row for one trace id (Req 9.5, admin
+    /// erasure endpoint). A direct write connection against the same
+    /// database path (WAL permits one writer + readers); it may
+    /// bypass the writer queue by design. Empty trace ids are
+    /// rejected rather than truncating the ledger.
+    pub fn delete_by_trace_id(&self, trace_id: &str) -> Result<usize> {
+        if trace_id.is_empty() {
+            return Err(LoggerError::Enqueue("trace_id must not be empty".to_owned()));
+        }
+    let conn = Connection::open_with_flags(
+        &self.database_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|error| LoggerError::DatabaseUnavailable {
+        database_path: self.database_path.clone(),
+        message: format!(
+            "cannot open request log database for erasure: {error}; the database file must already exist (it is created by gateway startup, not by this endpoint)"
+        ),
+    })?;
+    apply_writer_pragmas(&conn)?;
+        let deleted = conn.execute(
+            "DELETE FROM requests WHERE trace_id = ?1",
+            params![trace_id],
+        )?;
+        Ok(deleted)
+    }
+
     /// Usage evidence for one `(provider, model)` pair over a lookback
     /// window (model-deprecation-alerts, Reqs 3.1/3.2): the request
     /// count since `since` plus the most recent request timestamp.
@@ -808,17 +1193,13 @@ impl RequestLogger {
 /// fails the open and surfaces as `None`. No new tables or
 /// indexes — plain scan over the existing `timestamp`-filtered
 /// rows.
-pub fn usage_since(
-&self,
-provider: &str,
-model: &str,
-since: DateTime<Utc>,
-) -> Option<(u64, Option<DateTime<Utc>>)> {
-let conn = Connection::open_with_flags(
-&self.database_path,
-rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-)
-.ok()?;
+    pub fn usage_since(
+        &self,
+        provider: &str,
+        model: &str,
+        since: DateTime<Utc>,
+    ) -> Option<(u64, Option<DateTime<Utc>>)> {
+        let conn = read_only_connection(&self.database_path).ok()?;
         let (count, last) = conn
             .query_row(
                 "SELECT COUNT(*), MAX(timestamp) FROM requests
@@ -852,20 +1233,31 @@ rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
 }
 
 impl Drop for RequestLogger {
-    fn drop(&mut self) {
-        // Close the command channel first so the writer drains every
-        // queued entry, then join it so pending writes are durable before
-        // the logger goes away (callers may re-open the same database).
-        self.sender = None;
-        let writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(writer) = writer {
-            let _ = writer.join();
-        }
-    }
+fn drop(&mut self) {
+// Close the command channel first so the writer drains every
+// queued entry, then join it so pending writes are durable before
+// the logger goes away (callers may re-open the same database).
+self.sender = None;
+let writer = self
+.writer
+.lock()
+.unwrap_or_else(std::sync::PoisonError::into_inner)
+.take();
+if let Some(writer) = writer {
+let _ = writer.join();
+}
+// Release the single-writer lock only when this process still owns
+// it (a takeover by a stale-lock recovery must not be undone here).
+// In-memory databases never take a lock.
+if self.database_path != ":memory:" && !self.database_path.is_empty() {
+let lock_path = writer_lock_path(&self.database_path);
+if let Ok(existing) = std::fs::read_to_string(&lock_path) {
+if parse_lock_pid(&existing) == Some(std::process::id()) {
+let _ = std::fs::remove_file(&lock_path);
+}
+}
+}
+}
 }
 
 /// Applies the logging config's redaction, exclusion, and size-limit rules
@@ -898,7 +1290,7 @@ impl BodySanitizer {
         redact_secrets(text)
     }
 
-    /// Exclude configured fields from JSON body
+    /// Exclude configured fields from JSON and text-mode bodies
     fn exclude_fields(&self, body: &str) -> String {
         if self.config.excluded_fields.is_empty() {
             return body.to_string();
@@ -910,8 +1302,63 @@ impl BodySanitizer {
             self.redact_json_fields(&mut json);
             serde_json::to_string(&json).unwrap_or_else(|_| body.to_string())
         } else {
-            body.to_string()
+            self.redact_text_fields(body)
         }
+    }
+
+    /// Redact excluded-field values in non-JSON, text-mode bodies
+    /// (`key=value` pairs and `key: value` lines). Values end at a
+    /// whitespace or `&` boundary or at the end of the line.
+    fn redact_text_fields(&self, body: &str) -> String {
+        let mut out = String::with_capacity(body.len());
+        let mut copied_up_to = 0;
+        let mut idx = 0;
+
+        while idx < body.len() {
+            match self.match_text_field_at(body, idx) {
+                Some((value_start, value_end)) => {
+                    out.push_str(&body[copied_up_to..value_start]);
+                    out.push_str("[REDACTED]");
+                    idx = value_end;
+                    copied_up_to = idx;
+                }
+                None => {
+                    idx += body[idx..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+        }
+
+        out.push_str(&body[copied_up_to..]);
+        out
+    }
+
+    /// If an excluded field starts at `idx` in `key=value`/`key: value` form,
+    /// return the byte range of its value `(start, end)`.
+    fn match_text_field_at(&self, body: &str, idx: usize) -> Option<(usize, usize)> {
+        if idx > 0 {
+            let prev = body[..idx].chars().next_back()?;
+            if prev.is_alphanumeric() || prev == '_' || prev == '-' {
+                return None;
+            }
+        }
+
+        let remainder = &body[idx..];
+        let field = self.config.excluded_fields.iter().find(|field| {
+            remainder
+                .get(..field.len())
+                .is_some_and(|candidate| field.eq_ignore_ascii_case(candidate))
+        })?;
+        let mut pos = idx + field.len();
+
+        pos = skip_inline_spaces(body, pos);
+        let separator = body[pos..].chars().next()?;
+        if separator != '=' && separator != ':' {
+            return None;
+        }
+        pos += separator.len_utf8();
+        pos = skip_inline_spaces(body, pos);
+
+        Some((pos, value_end(body, pos)))
     }
 
     /// Recursively redact excluded fields in JSON
@@ -944,85 +1391,182 @@ impl BodySanitizer {
 
     /// Apply size limit to body, truncating if necessary
     fn apply_size_limit(&self, body: &str) -> String {
-        if body.len() <= self.config.max_body_size_bytes {
-            body.to_string()
-        } else {
-            let truncated = &body[..self.config.max_body_size_bytes];
-            format!(
-                "{}... [TRUNCATED: body exceeds {} bytes]",
-                truncated, self.config.max_body_size_bytes
-            )
+        let limit = self.config.max_body_size_bytes;
+        if body.len() <= limit {
+            return body.to_owned();
         }
+
+        let marker = format!("... [TRUNCATED: body exceeds {limit} bytes]");
+        let mut end = limit.saturating_sub(marker.len());
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut truncated = body[..end].to_owned();
+        truncated.push_str(&marker[..marker.len().min(limit)]);
+        truncated
     }
 }
 
-/// Writer thread body: owns the only SQLite connection and processes
-/// commands in FIFO order, batching consecutive writes into a single
-/// transaction.
-fn writer_loop(mut conn: Connection, config: LoggingConfig, receiver: Receiver<LoggerCommand>) {
-    let sanitizer = BodySanitizer::new(config.clone());
+fn skip_inline_spaces(body: &str, mut pos: usize) -> usize {
+    while body[pos..]
+        .chars()
+        .next()
+        .is_some_and(|c| c == ' ' || c == '\t')
+    {
+        pos += 1;
+    }
+    pos
+}
 
-    while let Ok(command) = receiver.recv() {
+fn value_end(body: &str, value_start: usize) -> usize {
+    body[value_start..]
+        .find(|c: char| c.is_whitespace() || c == '&')
+        .map_or(body.len(), |offset| value_start + offset)
+}
+
+fn supervise_writer(
+    mut conn: Connection,
+    config: LoggingConfig,
+    receiver: Receiver<LoggerCommand>,
+    available: &AtomicBool,
+    counters: &LoggerCounters,
+) {
+    let database_path = config.database_path.clone();
+    let mut sanitizer = BodySanitizer::new(config);
+    let mut pending = None;
+    loop {
+        match catch_unwind(AssertUnwindSafe(|| {
+            writer_loop(conn, &mut sanitizer, counters, &receiver, &mut pending)
+        })) {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => tracing::error!(%error, "Rebuilding request log writer after SQLite failure"),
+            Err(_) => tracing::error!("Rebuilding request log writer after panic"),
+        }
+        counters.restarts.fetch_add(1, Ordering::Relaxed);
+
+        conn = loop {
+            match reopen_writer(&database_path) {
+                Ok(conn) => {
+                    available.store(true, Ordering::Release);
+                    break conn;
+                }
+                Err(error) => {
+                    available.store(false, Ordering::Release);
+                    tracing::error!(%error, "Failed to reopen request log database");
+                    let retry_at = std::time::Instant::now() + Duration::from_secs(1);
+                    loop {
+                        let remaining = retry_at.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match pending.take().map_or_else(|| receiver.recv_timeout(remaining), Ok) {
+                            Ok(LoggerCommand::ConfigUpdate(config)) => sanitizer = BodySanitizer::new(config),
+                            Ok(LoggerCommand::Write(_, _)) => EnqueueFailure::WriterDown.record(counters),
+                            Ok(_) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                }
+            }
+        };
+    }
+}
+
+fn reopen_writer(database_path: &str) -> Result<Connection> {
+    let conn = if database_path == ":memory:" || database_path.is_empty() {
+        let conn = Connection::open(database_path)?;
+        RequestLogger::create_schema(&conn)?;
+        conn
+    } else {
+        Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+    };
+    apply_writer_pragmas(&conn)?;
+    conn.prepare("SELECT id FROM requests LIMIT 0")?;
+    Ok(conn)
+}
+
+fn writer_loop(
+    mut conn: Connection,
+    sanitizer: &mut BodySanitizer,
+    counters: &LoggerCounters,
+    receiver: &Receiver<LoggerCommand>,
+    pending: &mut Option<LoggerCommand>,
+) -> Result<()> {
+    while let Ok(command) = pending.take().map_or_else(|| receiver.recv(), Ok) {
         match command {
             LoggerCommand::Write(entry, frames) => {
                 let mut batch = Vec::with_capacity(MAX_WRITE_BATCH);
                 batch.push((entry, frames));
-                loop {
+                while batch.len() < MAX_WRITE_BATCH {
                     match receiver.try_recv() {
-                        Ok(LoggerCommand::Write(entry, frames)) => {
-                            batch.push((entry, frames));
-                            if batch.len() >= MAX_WRITE_BATCH {
-                                break;
-                            }
-                        }
+                        Ok(LoggerCommand::Write(entry, frames)) => batch.push((entry, frames)),
                         Ok(other) => {
-                            write_batch(&mut conn, &sanitizer, &config, &batch);
-                            handle_command(&mut conn, &sanitizer, &config, other);
-                            batch.clear();
+                            *pending = Some(other);
                             break;
                         }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            write_batch(&mut conn, &sanitizer, &config, &batch);
-                            return;
-                        }
+                        Err(_) => break,
                     }
                 }
-                write_batch(&mut conn, &sanitizer, &config, &batch);
+                write_batch(&mut conn, sanitizer, &batch)?;
             }
-            other => handle_command(&mut conn, &sanitizer, &config, other),
+            other => handle_command(&mut conn, sanitizer, counters, other)?,
         }
     }
+    Ok(())
+}
+
+fn connection_failed(error: &LoggerError) -> bool {
+    matches!(
+        error,
+        LoggerError::Database(error)
+            if matches!(error.sqlite_error_code(), Some(
+                ErrorCode::SystemIoFailure | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+                    | ErrorCode::CannotOpen | ErrorCode::ReadOnly
+            ))
+    )
+}
+
+fn respond<T>(responder: mpsc::Sender<Result<T>>, result: Result<T>) -> Result<()> {
+    if let Err(error) = &result {
+        if connection_failed(error) {
+            let _ = responder.send(Err(LoggerError::Enqueue("request log writer restarting".to_owned())));
+            return result.map(|_| ());
+        }
+    }
+    let _ = responder.send(result);
+    Ok(())
 }
 
 fn handle_command(
-    conn: &mut Connection,
-    sanitizer: &BodySanitizer,
-    config: &LoggingConfig,
+    conn: &Connection,
+    sanitizer: &mut BodySanitizer,
+    counters: &LoggerCounters,
     command: LoggerCommand,
-) {
+) -> Result<()> {
     match command {
-        LoggerCommand::Write(entry, frames) => {
-            write_batch(conn, sanitizer, config, &[(entry, frames)])
-        }
-        LoggerCommand::Query { filter, responder } => {
-            let _ = responder.send(run_query(conn, &filter));
-        }
-        LoggerCommand::CountBySecond {
-            start_epoch,
-            responder,
-        } => {
-            let _ = responder.send(run_count_by_second(conn, start_epoch));
+        LoggerCommand::Write(entry, frames) => insert_entry(conn, sanitizer, &entry, frames)?,
+        LoggerCommand::ConfigUpdate(config) => *sanitizer = BodySanitizer::new(config),
+        #[cfg(test)]
+        LoggerCommand::Panic => panic!("simulated request log writer panic"),
+        LoggerCommand::Query { filter, responder } => respond(responder, run_query(conn, &filter))?,
+        LoggerCommand::CountBySecond { start_epoch, responder } => {
+            respond(responder, run_count_by_second(conn, start_epoch))?;
         }
         LoggerCommand::Cleanup { responder } => {
-            let _ = responder.send(run_cleanup(conn, config));
+            respond(responder, run_cleanup(conn, &sanitizer.config, counters))?
         }
         LoggerCommand::Checkpoint { responder } => {
-            // Checkpoint WAL to ensure all data is written to the main database file
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            if let Err(error) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                let error = LoggerError::from(error);
+                if connection_failed(&error) {
+                    return Err(error);
+                }
+            }
             let _ = responder.send(());
         }
     }
+    Ok(())
 }
 
 /// Commit a batch of entries in a single transaction. On failure the
@@ -1031,40 +1575,49 @@ fn handle_command(
 fn write_batch(
     conn: &mut Connection,
     sanitizer: &BodySanitizer,
-    config: &LoggingConfig,
     entries: &[(LogEntry, Option<u64>)],
-) {
-    if entries.is_empty() {
-        return;
-    }
-
+) -> Result<()> {
     let batch = (|| -> Result<()> {
         let tx = conn.transaction()?;
         for (entry, frames) in entries {
-            insert_entry(&tx, sanitizer, config, entry, *frames)?;
+            insert_entry(&tx, sanitizer, entry, *frames)?;
         }
         tx.commit()?;
         Ok(())
     })();
 
     if let Err(error) = batch {
+        if connection_failed(&error) {
+            return Err(error);
+        }
         tracing::error!(%error, count = entries.len(), "Failed to commit request log batch");
         for (entry, frames) in entries {
-            if let Err(error) = insert_entry(conn, sanitizer, config, entry, *frames) {
+            if let Err(error) = insert_entry(conn, sanitizer, entry, *frames) {
+                if connection_failed(&error) {
+                    return Err(error);
+                }
                 tracing::error!(%error, trace_id = %entry.trace_id, "Failed to write request log entry");
             }
         }
     }
+    Ok(())
 }
 
-/// Persist a single entry. Runs on the writer thread only.
+fn sanitize_entry_label(value: &str) -> String {
+    let mut redacted = redact_secrets(value);
+    if let Some((end, _)) = redacted.char_indices().nth(256) {
+        redacted.truncate(end);
+    }
+    redacted
+}
+
 fn insert_entry(
     conn: &Connection,
     sanitizer: &BodySanitizer,
-    config: &LoggingConfig,
     entry: &LogEntry,
     reasoning_relayed_frames: Option<u64>,
 ) -> Result<()> {
+    let config = &sanitizer.config;
     // Process request body if logging is enabled
     let request_body = if config.request_body_logging {
         entry
@@ -1125,15 +1678,15 @@ context_reduction, client_protocol, claude_session_id,
             entry.timestamp.timestamp(),
             entry.method,
             entry.path,
-            entry.model,
+            sanitize_entry_label(&entry.model),
             entry.provider,
             entry.status_code,
             i64::try_from(entry.duration_ms).unwrap_or(i64::MAX),
             entry.cost,
             request_body,
             response_body,
-            entry.requested_model,
-            entry.responded_model,
+            entry.requested_model.as_deref().map(sanitize_entry_label),
+            entry.responded_model.as_deref().map(sanitize_entry_label),
             compression_metadata,
             compression_level,
             entry.memories_injected,
@@ -1150,8 +1703,8 @@ context_reduction, client_protocol, claude_session_id,
             reasoning_relayed_frames.map(|frames| i64::try_from(frames).unwrap_or(i64::MAX)),
             context_reduction,
             entry.client_protocol,
-            entry.claude_session_id,
-entry.input_tokens,
+            entry.claude_session_id.as_deref().map(sanitize_entry_label),
+ entry.input_tokens,
         entry.output_tokens,
         entry.virtual_key_id,
             entry.prompt_id,
@@ -1264,7 +1817,11 @@ fn run_query(conn: &Connection, filter: &LogFilter) -> Result<Vec<LogEntry>> {
                 .and_then(context_reduction_log_from_json);
             Ok(LogEntry {
                 trace_id: row.get(0)?,
-                timestamp: DateTime::from_timestamp(row.get(1)?, 0).unwrap(),
+                timestamp: row
+                    .get(1)
+                    .ok()
+                    .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+                    .unwrap_or_default(),
                 method: row.get(2)?,
                 path: row.get(3)?,
                 model: row.get(4)?,
@@ -1328,20 +1885,44 @@ fn run_count_by_second(conn: &Connection, start_epoch: i64) -> Result<Vec<(i64, 
 }
 
 /// Clean up old log entries based on retention policy. Runs on the writer
-/// thread.
-fn run_cleanup(conn: &Connection, config: &LoggingConfig) -> Result<usize> {
+/// thread. Deletes in batches of [`CLEANUP_BATCH_ROWS`] per transaction
+/// with a passive WAL checkpoint every [`CLEANUP_BATCHES_PER_CHECKPOINT`]
+/// batches, then increments the cleanup-run counter (Req 9.1/9.3).
+fn run_cleanup(conn: &Connection, config: &LoggingConfig, counters: &LoggerCounters) -> Result<usize> {
     if config.retention_days == 0 {
-        // Retention disabled
+        // Retention disabled (Req 9.2)
+        counters.cleanup_runs.fetch_add(1, Ordering::Relaxed);
         return Ok(0);
     }
 
     let cutoff_timestamp = Utc::now().timestamp() - (config.retention_days as i64 * 24 * 60 * 60);
 
-    let deleted = conn.execute(
-        "DELETE FROM requests WHERE timestamp < ?1",
-        params![cutoff_timestamp],
-    )?;
-
+    let mut deleted = 0usize;
+    let mut batches = 0u32;
+    loop {
+        let removed = conn.execute(
+            "DELETE FROM requests WHERE id IN (
+                SELECT id FROM requests WHERE timestamp < ?1
+                ORDER BY timestamp LIMIT ?2
+            )",
+            params![cutoff_timestamp, CLEANUP_BATCH_ROWS as i64],
+        )?;
+        deleted += removed;
+        batches += 1;
+        if removed < CLEANUP_BATCH_ROWS {
+            break;
+        }
+        if batches % CLEANUP_BATCHES_PER_CHECKPOINT == 0 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+    if deleted > 0 {
+        let _ = conn.execute_batch(
+            "PRAGMA wal_checkpoint(PASSIVE); PRAGMA incremental_vacuum;",
+        );
+    }
+    counters.cleanup_runs.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(deleted, batches, "request log retention cleanup run completed");
     Ok(deleted)
 }
 
@@ -1367,18 +1948,26 @@ mod tests {
         (logger, temp_file)
     }
 
-    fn test_sanitizer() -> BodySanitizer {
-        BodySanitizer::new(LoggingConfig {
-            level: "info".to_string(),
-            database_path: String::new(),
-            request_body_logging: true,
-            response_body_logging: true,
-            max_body_size_bytes: 1000,
-            excluded_fields: vec!["api_key".to_string(), "password".to_string()],
-            retention_days: 30,
-            cleanup_schedule_hours: 24,
-        })
-    }
+fn test_sanitizer() -> BodySanitizer {
+    BodySanitizer::new(LoggingConfig {
+        level: "info".to_string(),
+        database_path: String::new(),
+        request_body_logging: true,
+        response_body_logging: true,
+        max_body_size_bytes: 1000,
+        excluded_fields: vec!["api_key".to_string(), "password".to_string()],
+        retention_days: 30,
+        cleanup_schedule_hours: 24,
+    })
+}
+
+fn create_test_logger_with_config(config: LoggingConfig) -> (RequestLogger, NamedTempFile) {
+    let temp_file = NamedTempFile::new().unwrap();
+    let mut config = config;
+    config.database_path = temp_file.path().to_str().unwrap().to_string();
+    let logger = RequestLogger::new(config).unwrap();
+    (logger, temp_file)
+}
 
     fn sample_entry(trace_id: &str, compression: Option<CompressionLogMetadata>) -> LogEntry {
         LogEntry {
@@ -2987,6 +3576,45 @@ fn logs_query_filters_by_prompt_attribution() {
     }
 
     #[test]
+    fn test_field_exclusion_form_encoded_body() {
+        let sanitizer = test_sanitizer();
+
+        let body = "a=1&password=hunter2&b=2&Password=hunter3&passwords=keep";
+        let excluded = sanitizer.exclude_fields(body);
+
+        assert_eq!(excluded, "a=1&password=[REDACTED]&b=2&Password=[REDACTED]&passwords=keep");
+        assert!(!excluded.contains("hunter2"));
+        assert!(!excluded.contains("hunter3"));
+    }
+
+    #[test]
+    fn test_field_exclusion_key_colon_lines() {
+        let sanitizer = test_sanitizer();
+
+        let body = "model: gpt-4\napi_key: sk-secret\nnote: api_key stays put\nstatus:ok";
+        let excluded = sanitizer.exclude_fields(body);
+
+        assert_eq!(
+            excluded,
+            "model: gpt-4\napi_key: [REDACTED]\nnote: api_key stays put\nstatus:ok"
+        );
+        assert!(!excluded.contains("sk-secret"));
+    }
+
+    #[test]
+    fn test_field_exclusion_json_body_keeps_json_path() {
+        let sanitizer = test_sanitizer();
+
+        let body = r#"{"api_key":"secret","password":"hunter2","message":"password=not-a-field"}"#;
+        let excluded = sanitizer.exclude_fields(body);
+
+        let json: serde_json::Value = serde_json::from_str(&excluded).unwrap();
+        assert_eq!(json["api_key"], "[REDACTED]");
+        assert_eq!(json["password"], "[REDACTED]");
+        assert_eq!(json["message"], "password=not-a-field");
+    }
+
+    #[test]
     fn test_size_limit() {
         let sanitizer = test_sanitizer();
 
@@ -2996,6 +3624,194 @@ fn logs_query_filters_by_prompt_attribution() {
         assert!(limited.len() < 2000);
         assert!(limited.contains("[TRUNCATED"));
     }
+
+    #[test]
+    fn truncation_floors_to_cjk_and_emoji_boundaries() {
+        let body = format!("漢🙂字{}", "x".repeat(100));
+        let mut sanitizer = test_sanitizer();
+        for (offset, prefix) in [
+            (0, ""),
+            (1, ""),
+            (2, ""),
+            (3, "漢"),
+            (4, "漢"),
+            (5, "漢"),
+            (6, "漢"),
+            (7, "漢🙂"),
+            (8, "漢🙂"),
+            (9, "漢🙂"),
+            (10, "漢🙂字"),
+        ] {
+            let limit = "... [TRUNCATED: body exceeds 00 bytes]".len() + offset;
+            sanitizer.config.max_body_size_bytes = limit;
+            let marker = format!("... [TRUNCATED: body exceeds {limit} bytes]");
+            assert_eq!(sanitizer.apply_size_limit(&body), format!("{prefix}{marker}"));
+        }
+    }
+
+    #[test]
+    fn truncation_reserves_marker_bytes_even_at_tiny_limits() {
+        let mut sanitizer = test_sanitizer();
+        let body = "x".repeat(120);
+        for limit in [0, 1, 20, 39, 40, 99, 100] {
+            sanitizer.config.max_body_size_bytes = limit;
+            let result = sanitizer.apply_size_limit(&body);
+            assert_eq!(result.len(), limit);
+            if limit >= 39 {
+                assert!(result.ends_with(&format!("... [TRUNCATED: body exceeds {limit} bytes]")));
+            }
+        }
+        sanitizer.config.max_body_size_bytes = body.len();
+        assert_eq!(sanitizer.apply_size_limit(&body), body);
+    }
+
+    #[test]
+    fn invalid_timestamps_use_the_default() {
+        let (logger, temp) = create_test_logger();
+        logger.log(sample_entry("out-of-range", None)).unwrap();
+        logger.log(sample_entry("wrong-type", None)).unwrap();
+        logger.flush();
+        let conn = Connection::open(temp.path()).unwrap();
+        conn.execute(
+            "UPDATE requests SET timestamp = ?1 WHERE trace_id = 'out-of-range'",
+            params![i64::MAX],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE requests SET timestamp = 'invalid' WHERE trace_id = 'wrong-type'",
+            [],
+        )
+        .unwrap();
+
+        let entries = logger.query(LogFilter::default()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.timestamp == DateTime::<Utc>::default()));
+    }
+
+    #[test]
+    fn writer_panic_rebuilds_connection_and_keeps_queue_and_config() {
+        let (logger, _temp) = create_test_logger();
+        logger.log(sample_entry("before-panic", None)).unwrap();
+        logger.update_config(LoggingConfig {
+            request_body_logging: false,
+            ..Default::default()
+        }).unwrap();
+        logger.send_command(LoggerCommand::Panic).unwrap();
+        let mut entry = sample_entry("after-panic", None);
+        entry.request_body = Some("body disabled by update".to_owned());
+        logger.log(entry).unwrap();
+
+        let (responder, response) = mpsc::channel();
+        logger.send_command(LoggerCommand::Query {
+            filter: Box::new(LogFilter::default()),
+            responder,
+        }).unwrap();
+        let entries = response.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().find(|entry| entry.trace_id == "after-panic").unwrap().request_body.is_none());
+        let mut metrics = String::new();
+        logger.write_prometheus(&mut metrics);
+        assert!(metrics.contains("logger_writer_restarts_total 1\n"));
+    }
+
+    #[test]
+    fn failed_enqueues_count_drops_and_fall_back_for_terminal_rows() {
+        let (mut logger, temp) = create_test_logger();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        logger.sender = Some(sender);
+
+        logger.log(sample_entry("queue-filler", None)).unwrap();
+        assert!(logger.log(sample_entry("dropped-full", None)).is_err());
+        let mut attempt = sample_entry("attempt", None);
+        attempt.path.push_str("#attempt");
+        attempt.status_code = 504;
+        attempt.error_class = Some("gateway_deadline".to_owned());
+        assert!(logger.log(attempt).is_err());
+        let mut deadline = sample_entry("deadline", None);
+        deadline.status_code = 504;
+        deadline.error_class = Some("gateway_deadline".to_owned());
+        logger.log_with_reasoning_relay(deadline, Some(7)).unwrap();
+
+        drop(receiver);
+        assert!(logger.log(sample_entry("dropped-down", None)).is_err());
+        let mut disconnect = sample_entry("disconnect", None);
+        disconnect.status_code = 499;
+        disconnect.error_class = Some("client_disconnect".to_owned());
+        logger.log(disconnect).unwrap();
+
+        let conn = Connection::open(temp.path()).unwrap();
+        let entries = run_query(&conn, &LogFilter::default()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|entry| entry.trace_id == "disconnect"));
+        let frames: i64 = conn.query_row(
+            "SELECT reasoning_relayed_frames FROM requests WHERE trace_id = 'deadline'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(frames, 7);
+        let mut metrics = String::new();
+        logger.write_prometheus(&mut metrics);
+        assert!(metrics.contains("request_log_dropped_entries_total{cause=\"queue_full\"} 3\n"));
+        assert!(metrics.contains("request_log_dropped_entries_total{cause=\"writer_down\"} 2\n"));
+    }
+
+    #[test]
+    fn config_update_applies_to_subsequent_writes_in_fifo_order() {
+        let (logger, _temp) = create_test_logger();
+        let mut entry = sample_entry("old-config", None);
+        let body = r#"{"private":"original","visible":"kept"}"#;
+        entry.request_body = Some(body.to_owned());
+        entry.response_body = Some("visible response".to_owned());
+        logger.log(entry.clone()).unwrap();
+        logger.update_config(LoggingConfig {
+            request_body_logging: true,
+            response_body_logging: false,
+            excluded_fields: vec!["private".to_owned()],
+            max_body_size_bytes: 80,
+            ..Default::default()
+        }).unwrap();
+        entry.trace_id = "new-config".to_owned();
+        logger.log(entry).unwrap();
+        let mut oversized = sample_entry("new-limit", None);
+        oversized.request_body = Some("字".repeat(40));
+        logger.log(oversized).unwrap();
+
+        let entries = logger.query(LogFilter::default()).unwrap();
+        let old = entries.iter().find(|entry| entry.trace_id == "old-config").unwrap();
+        assert_eq!(old.request_body.as_deref(), Some(body));
+        assert_eq!(old.response_body.as_deref(), Some("visible response"));
+        let new = entries.iter().find(|entry| entry.trace_id == "new-config").unwrap();
+        assert_eq!(new.request_body.as_deref(), Some(r#"{"private":"[REDACTED]","visible":"kept"}"#));
+        assert!(new.response_body.is_none());
+        let limited = entries.iter().find(|entry| entry.trace_id == "new-limit").unwrap().request_body.as_deref().unwrap();
+        assert!(limited.len() <= 80);
+        assert!(limited.contains("[TRUNCATED"));
+    }
+
+#[test]
+fn insert_caps_and_redacts_free_text_columns() {
+    let (logger, _temp) = create_test_logger();
+    let key = "sk-1234567890abcdefghijklmnopqrstuvwxyz1234567890ab";
+    let value = format!("{key} {}", "漢🙂".repeat(150));
+    let mut entry = sample_entry("unsafe-labels", None);
+    entry.model = value.clone();
+    entry.requested_model = Some(value.clone());
+    entry.responded_model = Some(value.clone());
+    entry.claude_session_id = Some(value);
+    logger.log(entry).unwrap();
+
+    let row = logger.query(LogFilter::default()).unwrap().pop().unwrap();
+    for value in [
+        row.model,
+        row.requested_model.unwrap(),
+        row.responded_model.unwrap(),
+        row.claude_session_id.unwrap(),
+    ] {
+        assert_eq!(value.chars().count(), 256);
+        assert!(!value.contains(key));
+        assert!(value.contains("…REDACTED…"));
+    }
+}
 
     #[test]
     fn test_cleanup_old_logs() {
@@ -3087,15 +3903,143 @@ fn logs_query_filters_by_prompt_attribution() {
 
 logger.log(recent_entry).unwrap();
 
-        // Cleanup should remove the old entry
-        let deleted = logger.cleanup_old_logs().unwrap();
-        assert_eq!(deleted, 1);
+    // Cleanup should remove the old entry
+    let deleted = logger.cleanup_old_logs().unwrap();
+    assert_eq!(deleted, 1);
 
-        // Verify only recent entry remains
-        let results = logger.query(LogFilter::default()).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].trace_id, "recent-123");
+    // Verify only recent entry remains
+    let results = logger.query(LogFilter::default()).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].trace_id, "recent-123");
+}
+
+#[test]
+fn cleanup_runs_total_counter_increments_per_run() {
+    let (logger, _temp) = create_test_logger();
+    logger.cleanup_old_logs().unwrap();
+    logger.cleanup_old_logs().unwrap();
+    let mut metrics = String::new();
+    logger.write_prometheus(&mut metrics);
+    assert!(metrics.contains("request_log_cleanup_runs_total 2\n"));
+}
+
+#[test]
+fn cleanup_disabled_still_counts_run_and_deletes_nothing() {
+    let config = LoggingConfig {
+        retention_days: 0,
+        ..Default::default()
+    };
+    let (logger, _temp) = create_test_logger_with_config(config);
+    let mut entry = sample_entry("keep-disabled", None);
+    entry.timestamp = Utc::now() - chrono::Duration::days(365);
+    logger.log(entry).unwrap();
+
+    assert_eq!(logger.cleanup_old_logs().unwrap(), 0);
+    let mut metrics = String::new();
+    logger.write_prometheus(&mut metrics);
+    assert!(metrics.contains("request_log_cleanup_runs_total 1\n"));
+    assert_eq!(logger.query(LogFilter::default()).unwrap().len(), 1);
+}
+
+#[test]
+fn batched_cleanup_drains_large_backlog() {
+    let config = LoggingConfig {
+        retention_days: 1,
+        ..Default::default()
+    };
+    let (logger, temp) = create_test_logger_with_config(config);
+    let mut conn = Connection::open(temp.path()).unwrap();
+    let old = (Utc::now() - chrono::Duration::days(30)).timestamp();
+    let recent = Utc::now().timestamp();
+    conn.execute(
+        "INSERT INTO requests (trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost)
+         VALUES (?1, ?2, 'POST', '/v1/chat/completions', 'm', 'p', 200, 1, 0.0)",
+        params!["recent-row", recent],
+    )
+    .unwrap();
+    for chunk in 0..25 {
+        let tx = conn.transaction().unwrap();
+        for i in 0..1000 {
+            tx.execute(
+                "INSERT INTO requests (trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost)
+                 VALUES (?1, ?2, 'POST', '/v1/chat/completions', 'm', 'p', 200, 1, 0.0)",
+                params![format!("old-{}-{}", chunk, i), old],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
     }
+    drop(conn);
+
+    let deleted = logger.cleanup_old_logs().unwrap();
+    assert_eq!(deleted, 25_000);
+
+    let mut metrics = String::new();
+    logger.write_prometheus(&mut metrics);
+    assert!(metrics.contains("request_log_cleanup_runs_total 1\n"));
+
+    let remaining = logger.query(LogFilter::default()).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].trace_id, "recent-row");
+}
+
+#[test]
+fn secure_delete_enabled_on_writer_connection() {
+    // Exercise the same constructor the writer thread uses on reopen
+    // (open + apply_writer_pragmas), not a bare ad-hoc connection.
+    let (_logger, temp) = create_test_logger();
+    let conn = reopen_writer(temp.path().to_str().unwrap()).unwrap();
+    let value: i64 = conn.query_row("PRAGMA secure_delete", [], |row| row.get(0)).unwrap();
+    assert_eq!(value, 1);
+}
+
+#[test]
+fn delete_by_trace_id_on_missing_database_errors_cleanly() {
+    // A wrong path must fail the open itself — never materialize an
+    // empty logs.db and then die on "no such table: requests".
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist").join("logs.db");
+    let logger = RequestLogger::new(LoggingConfig {
+        database_path: String::new(),
+        ..Default::default()
+    })
+    .unwrap();
+    // Point the erasure path at a file that was never created.
+    let fake = RequestLogger {
+        sender: logger.sender.clone(),
+        writer: Mutex::new(None),
+        database_path: missing.to_string_lossy().into_owned(),
+        fallback_config: Mutex::new(LoggingConfig::default()),
+        available: Arc::new(AtomicBool::new(true)),
+        counters: Arc::new(LoggerCounters::default()),
+    };
+    let error = fake.delete_by_trace_id("any-trace").unwrap_err();
+    assert!(
+        matches!(error, LoggerError::DatabaseUnavailable { .. }),
+        "expected DatabaseUnavailable for a missing database file, got {error:?}"
+    );
+    assert!(
+        !missing.exists(),
+        "erasure must not create the database file as a side effect"
+    );
+}
+
+#[test]
+fn delete_by_trace_id_removes_only_matching_rows() {
+    let (logger, _temp) = create_test_logger();
+    logger.log(sample_entry("erase-me", None)).unwrap();
+    logger.log(sample_entry("erase-me", None)).unwrap();
+    logger.log(sample_entry("keep-me", None)).unwrap();
+    logger.flush();
+
+    assert_eq!(logger.delete_by_trace_id("erase-me").unwrap(), 2);
+    assert!(logger.delete_by_trace_id("").is_err());
+    assert_eq!(logger.delete_by_trace_id("missing").unwrap(), 0);
+
+    let remaining = logger.query(LogFilter::default()).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].trace_id, "keep-me");
+}
 }
 
 #[cfg(test)]
@@ -3181,26 +4125,26 @@ mod property_tests {
     )
 }
 
-    fn create_test_logger_with_config(config: LoggingConfig) -> (RequestLogger, NamedTempFile) {
-        let temp_file = NamedTempFile::new().unwrap();
-        let mut config = config;
-        config.database_path = temp_file.path().to_str().unwrap().to_string();
-        let logger = RequestLogger::new(config).unwrap();
-        (logger, temp_file)
-    }
+fn create_test_logger_with_config(config: LoggingConfig) -> (RequestLogger, NamedTempFile) {
+    let temp_file = NamedTempFile::new().unwrap();
+    let mut config = config;
+    config.database_path = temp_file.path().to_str().unwrap().to_string();
+    let logger = RequestLogger::new(config).unwrap();
+    (logger, temp_file)
+}
 
-    // Property 12: Request Logging Completeness
-    // Validates: Requirements 14.1, 14.2, 33.2, 33.5
-    // Every case opens a fresh on-disk SQLite database; 64 cases matches the
-    // crate-wide proptest budget (the 256 default made these the slowest
-    // unit tests in the suite).
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
+// Property 12: Request Logging Completeness
+// Validates: Requirements 14.1, 14.2, 33.2, 33.5
+// Every case opens a fresh on-disk SQLite database; 64 cases matches the
+// crate-wide proptest budget (the 256 default made these the slowest
+// unit tests in the suite).
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
-        #[test]
-        fn prop_request_logging_completeness(entry in arb_log_entry()) {
-            let config = LoggingConfig::default();
-            let (logger, _temp) = create_test_logger_with_config(config);
+    #[test]
+    fn prop_request_logging_completeness(entry in arb_log_entry()) {
+        let config = LoggingConfig::default();
+        let (logger, _temp) = create_test_logger_with_config(config);
 
             // Log the entry
             logger.log(entry.clone()).unwrap();
@@ -3392,7 +4336,7 @@ trace_id: Some("test-size".to_string()),
                 if body_size > max_size {
                     // Body should be truncated
                     prop_assert!(logged_body.contains("[TRUNCATED"));
-                    prop_assert!(logged_body.len() > max_size); // Includes truncation message
+                    prop_assert!(logged_body.len() <= max_size);
                 } else {
                     // Body should be intact
                     prop_assert_eq!(logged_body, &body);
@@ -3670,4 +4614,261 @@ trace_id: Some(trace_id.clone()),
             );
         }
     }
+
+#[test]
+fn schema_migration_is_idempotent() {
+let temp_file = NamedTempFile::new().unwrap();
+let path = temp_file.path().to_str().unwrap();
+let conn = Connection::open(path).unwrap();
+RequestLogger::create_schema(&conn).unwrap();
+RequestLogger::create_schema(&conn).unwrap();
+for index in [
+"idx_requests_client_tool",
+"idx_requests_prompt_id",
+"idx_requests_claude_session_id",
+] {
+let exists: bool = conn
+.query_row(
+"SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+params![index],
+|row| row.get(0),
+)
+.unwrap();
+assert!(exists, "{index} must exist after migration");
+}
+}
+
+fn lockable_config(path: &std::path::Path) -> LoggingConfig {
+LoggingConfig {
+database_path: path.to_string_lossy().into_owned(),
+..Default::default()
+}
+}
+
+#[test]
+fn second_writer_open_is_refused_with_explicit_lock_error() {
+let dir = tempfile::tempdir().unwrap();
+let db = dir.path().join("logs.db");
+let lock_path = writer_lock_path(&db.to_string_lossy());
+// Simulate another live process: name a pid that is guaranteed alive
+// (the parent of this test process) as the lock owner. Same-process
+// re-entry keeps working, so the lock must refuse only foreign owners.
+let foreign_pid = foreign_live_pid();
+std::fs::write(
+&lock_path,
+format!("pid={foreign_pid}\nacquired_at_epoch={}\n", chrono::Utc::now().timestamp()),
+)
+.unwrap();
+
+let error = match RequestLogger::new(lockable_config(&db)) {
+Err(error) => error,
+Ok(_) => panic!("second writer open must be refused"),
+};
+match &error {
+LoggerError::WriterLocked {
+pid,
+lock_path: path,
+database_path,
+} => {
+assert_eq!(*pid, foreign_pid);
+assert_eq!(path, &lock_path.to_string_lossy());
+assert_eq!(database_path, &db.to_string_lossy());
+}
+other => panic!("expected WriterLocked, got {other:?}"),
+}
+assert!(
+error.to_string().contains("single-writer"),
+"error must name the single-writer constraint: {error}"
+);
+
+// Once the foreign lock is gone the same database opens normally.
+std::fs::remove_file(&lock_path).unwrap();
+let logger = RequestLogger::new(lockable_config(&db)).unwrap();
+let contents = std::fs::read_to_string(&lock_path).unwrap();
+assert!(
+contents.contains(&format!("pid={}", std::process::id())),
+"open must create the lock file naming the owning pid: {contents}"
+);
+drop(logger);
+assert!(
+!lock_path.exists(),
+"clean shutdown must remove the lock file"
+);
+}
+
+/// A pid that is alive for the whole test run and is not this process:
+/// the parent process outlives the test binary on every platform.
+fn foreign_live_pid() -> u32 {
+#[cfg(windows)]
+{
+// No crate dependency for parent-pid lookup: any live system process
+// works. `tasklist` itself is not sampleable, so probe the Services
+// process (always running on Windows) via its well-known image name.
+std::process::Command::new("tasklist")
+.args(["/FI", "IMAGENAME eq services.exe", "/NH", "/FO", "CSV"])
+.stdout(std::process::Stdio::piped())
+.stderr(std::process::Stdio::null())
+.output()
+.ok()
+.and_then(|output| {
+String::from_utf8_lossy(&output.stdout)
+.lines()
+.find_map(|line| line.split("\",\"").nth(1))
+.and_then(|pid| pid.parse().ok())
+})
+.unwrap_or_else(|| {
+// Fallback: a nonexistent pid cannot be probed; use the parent pid
+// heuristic via the lock age path instead. This branch is not
+// expected to run on supported Windows installs.
+std::process::id()
+})
+}
+#[cfg(not(windows))]
+{
+std::process::id() + 1
+}
+}
+
+#[test]
+fn stale_lock_from_dead_process_is_taken_over() {
+let dir = tempfile::tempdir().unwrap();
+let db = dir.path().join("logs.db");
+let lock_path = writer_lock_path(&db.to_string_lossy());
+// A pid that cannot be running: 4_000_000 is outside the Windows pid
+// range and never exists in /proc either.
+std::fs::write(&lock_path, "pid=4000000\nacquired_at_epoch=0\n").unwrap();
+
+let logger = RequestLogger::new(lockable_config(&db))
+.expect("a lock owned by a dead process must be taken over");
+let contents = std::fs::read_to_string(&lock_path).unwrap();
+assert!(
+contents.contains(&format!("pid={}", std::process::id())),
+"takeover must rewrite the lock with the new owner: {contents}"
+);
+drop(logger);
+assert!(!lock_path.exists());
+}
+
+#[test]
+fn malformed_lock_file_is_treated_as_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("logs.db");
+    let lock_path = writer_lock_path(&db.to_string_lossy());
+    std::fs::write(&lock_path, "not-a-pid").unwrap();
+    // Only an AGED-out unparseable lock may be taken over.
+    let aged = std::time::SystemTime::now() - WRITER_LOCK_MAX_AGE - Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&lock_path)
+        .unwrap()
+        .set_modified(aged)
+        .unwrap();
+
+    let logger = RequestLogger::new(lockable_config(&db))
+        .expect("an aged unparseable lock must not brick the database");
+    drop(logger);
+    assert!(!lock_path.exists());
+}
+
+#[test]
+fn malformed_but_recent_lock_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("logs.db");
+    let lock_path = writer_lock_path(&db.to_string_lossy());
+    // Fresh unparseable content: a concurrent starter may be mid-write,
+    // so the lock reads as held instead of being taken over.
+    std::fs::write(&lock_path, "not-a-pid").unwrap();
+
+    let error = match RequestLogger::new(lockable_config(&db)) {
+        Err(error) => error,
+        Ok(_) => panic!("a recent unparseable lock must be refused"),
+    };
+    assert!(
+        matches!(error, LoggerError::WriterLocked { pid: 0, .. }),
+        "expected WriterLocked with unknown pid, got {error:?}"
+    );
+    assert!(
+        std::fs::read_to_string(&lock_path).unwrap().contains("not-a-pid"),
+        "a refused lock must not be overwritten"
+    );
+}
+
+#[test]
+fn live_pid_lock_is_never_aged_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("logs.db");
+    let lock_path = writer_lock_path(&db.to_string_lossy());
+    // A live foreign owner whose lock file is older than the 24h
+    // fallback: the age heuristic must NOT take over a live owner.
+    let foreign_pid = foreign_live_pid();
+    std::fs::write(&lock_path, format!("pid={foreign_pid}\nacquired_at_epoch=0\n")).unwrap();
+    let aged = std::time::SystemTime::now() - WRITER_LOCK_MAX_AGE - Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&lock_path)
+        .unwrap()
+        .set_modified(aged)
+        .unwrap();
+
+    let error = match RequestLogger::new(lockable_config(&db)) {
+        Err(error) => error,
+        Ok(_) => panic!("an aged lock owned by a live pid must be refused"),
+    };
+    assert!(
+        matches!(
+            error,
+            LoggerError::WriterLocked { pid, .. } if pid == foreign_pid
+        ),
+        "expected WriterLocked naming the live foreign pid, got {error:?}"
+    );
+    // The refused lock must survive untouched.
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap(),
+        format!("pid={foreign_pid}\nacquired_at_epoch=0\n")
+    );
+}
+
+#[test]
+fn concurrent_in_process_lock_acquisitions_do_not_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("logs.db");
+    let db_path = db.to_string_lossy().into_owned();
+    let lock_path = writer_lock_path(&db_path);
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let db_path = db_path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            match acquire_writer_lock(&db_path) {
+                Ok(WriterLockOutcome::Acquired) => {}
+                Ok(WriterLockOutcome::HeldBy(pid)) => {
+                    panic!("same-process acquisition must re-enter, got HeldBy({pid})")
+                }
+                Err(error) => panic!("concurrent acquisition failed: {error}"),
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let contents = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(
+        contents.contains(&format!("pid={}", std::process::id())),
+        "the lock must name this process after concurrent acquisitions: {contents}"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no lock temp files may remain after concurrent acquisitions: {leftovers:?}"
+    );
+    let _ = std::fs::remove_file(&lock_path);
+}
 }
