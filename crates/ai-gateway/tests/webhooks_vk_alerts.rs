@@ -534,7 +534,8 @@ async fn admin_reset_emits_reset_and_rearms_crossing() {
 
     // Admin VK reset → budget.reset(admin) with the NEW anchor.
     let reset_req = Request::post(format!("/admin/keys/{}/reset", created.id))
-        .body(Body::empty())
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(reset_req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

@@ -148,8 +148,9 @@ async fn provider_budget_reset_returns_previous_and_clears_exhausted() {
         .restore_provider_budget_spend(PROVIDER_NAME, 40.0);
 
     let req = Request::post(format!("/admin/providers/{PROVIDER_NAME}/budget/reset"))
-        .body(Body::empty())
-        .unwrap();
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap();
     let (status, json) = send(app, req).await;
 
     assert_eq!(status, StatusCode::OK);
@@ -185,7 +186,8 @@ async fn provider_budget_reset_returns_previous_and_clears_exhausted() {
 async fn provider_budget_reset_unknown_provider_404() {
     let (app, _server) = build_app(budget_test_config()).await;
     let req = Request::post("/admin/providers/no-such-provider/budget/reset")
-        .body(Body::empty())
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
         .unwrap();
     let (status, json) = send(app, req).await;
 
@@ -290,8 +292,9 @@ async fn provider_budget_reset_store_failure_is_fail_closed() {
         .expect("acquire budgets.db write lock");
 
     let req = Request::post(format!("/admin/providers/{PROVIDER_NAME}/budget/reset"))
-        .body(Body::empty())
-        .unwrap();
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap();
     let (status, json) = send(app, req).await;
 
     assert_eq!(
@@ -393,8 +396,9 @@ async fn vk_reset_zeroes_spend_tokens_and_preserves_history() {
     }
 
     let req = Request::post(format!("/admin/keys/{key_id}/reset"))
-        .body(Body::empty())
-        .unwrap();
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap();
     let (status, json) = send(app, req).await;
 
     assert_eq!(status, StatusCode::OK);
@@ -448,8 +452,9 @@ async fn vk_manual_reset_preserves_history() {
     }
 
     let req = Request::post(format!("/admin/keys/{key_id}/reset"))
-        .body(Body::empty())
-        .unwrap();
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap();
     let (status, json) = send(app, req).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["reset"], true);
@@ -481,7 +486,8 @@ async fn vk_manual_reset_preserves_history() {
 async fn vk_reset_unknown_key_404() {
     let (app, _server) = build_app(budget_test_config()).await;
     let req = Request::post("/admin/keys/no-such-id/reset")
-        .body(Body::empty())
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
         .unwrap();
     let (status, json) = send(app, req).await;
 
@@ -577,8 +583,9 @@ async fn manual_reset_clears_budget_skip() {
 
     // Manual reset through the admin endpoint.
     let reset_req = Request::post(format!("/admin/providers/{PROVIDER_NAME}/budget/reset"))
-        .body(Body::empty())
-        .unwrap();
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap();
     let (status, json) = send(app.clone(), reset_req).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["reset"], true);
@@ -711,7 +718,8 @@ async fn vk_reset_invalidates_cached_auth_state() {
 
     // Admin reset zeroes the store and drops the cached entry.
     let reset_req = Request::post(format!("/admin/keys/{}/reset", created.id))
-        .body(Body::empty())
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
         .unwrap();
     let (status, json) = send(app.clone(), reset_req).await;
     assert_eq!(status, StatusCode::OK);

@@ -65,8 +65,9 @@ fn get_status() -> Request<Body> {
 
 fn post_scan() -> Request<Body> {
     Request::post("/admin/model-deprecations/scan")
-        .body(Body::empty())
-        .unwrap()
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap()
 }
 
 // ---------------------------------------------------------------------------

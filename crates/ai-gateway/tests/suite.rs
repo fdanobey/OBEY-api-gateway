@@ -18,9 +18,14 @@
 
 mod common;
 
+mod admin_auth_csrf;
 mod admin_budget_reset;
 mod admin_codex_test_connection;
+mod admin_config_roundtrip;
 mod admin_cooldowns;
+mod admin_endpoint_coverage;
+mod admin_import_export_audit;
+mod admin_scale_behaviors;
 mod anthropic_front_door_roundtrip;
 mod anthropic_front_door_streaming;
 mod anthropic_translation_property;

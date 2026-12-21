@@ -521,8 +521,9 @@ async fn config_reload_updates_advertised_context_window() {
     let reload = test
         .router()
         .oneshot(
-            Request::post("/admin/config/reload")
-                .body(Body::empty())
+    Request::post("/admin/config/reload")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
                 .unwrap(),
         )
         .await

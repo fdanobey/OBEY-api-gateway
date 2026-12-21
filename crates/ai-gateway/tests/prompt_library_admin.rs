@@ -36,6 +36,7 @@
 //!   unchanged after production is promoted to v2 (Req 3.5)
 
 use crate::common;
+use crate::common::EnvVarGuard;
 
 use ai_gateway::config::{AdminAuthConfig, Config};
 use ai_gateway::gateway::GatewayServer;
@@ -103,9 +104,10 @@ async fn post(app: axum::Router, uri: &str, body: Value) -> (StatusCode, Value) 
     send(
         app,
         Request::post(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_string(&body).unwrap()))
-            .unwrap(),
+        .header("content-type", "application/json")
+        .header("x-requested-with", "XMLHttpRequest")
+        .body(Body::from(serde_json::to_string(&body).unwrap()))
+        .unwrap(),
     )
     .await
 }
@@ -174,7 +176,7 @@ async fn create_get_list_delete_round_trip_with_validation_errors() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(fetched, created);
 
-    let (status, _) = send(app.clone(), Request::delete(format!("{BASE}/prompts/{id}")).body(Body::empty()).unwrap()).await;
+    let (status, _) = send(app.clone(), Request::delete(format!("{BASE}/prompts/{id}")).header("x-requested-with", "XMLHttpRequest").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, body) = get(app.clone(), &format!("{BASE}/prompts/{id}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -429,41 +431,16 @@ async fn dormant_library_lists_empty_and_reports_isolated_path() {
 // Auth: 401 without credentials (existing admin auth layer)
 // ---------------------------------------------------------------------------
 
-/// Restore a process-global env var on scope exit, including
-/// assertion-failure unwinds, so one failing test never leaks
-/// credentials into the shared test process.
-struct EnvVarGuard {
-    key: &'static str,
-    prior: Option<String>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let prior = std::env::var(key).ok();
-        std::env::set_var(key, value);
-        Self { key, prior }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match self.prior.take() {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
-
 #[tokio::test]
 async fn prompt_library_routes_require_credentials_when_auth_enabled() {
-    let user_env = "PROMPT_LIBRARY_ADMIN_TEST_USER";
-    let pass_env = "PROMPT_LIBRARY_ADMIN_TEST_PASS";
-    // Unique env-var names per test binary: env is process-global
-    // (webhooks_admin.rs / cost_reporting_admin.rs precedent). The
-    // guards remove both vars on every exit path, including a failed
-    // assertion mid-test.
-    let _user = EnvVarGuard::set(user_env, "admin-user");
-    let _pass = EnvVarGuard::set(pass_env, "admin-pass");
+let user_env = "PROMPT_LIBRARY_ADMIN_TEST_USER";
+let pass_env = "PROMPT_LIBRARY_ADMIN_TEST_PASS";
+// Unique env-var names per test binary: env is process-global
+// (webhooks_admin.rs / cost_reporting_admin.rs precedent). The
+// guards remove both vars on every exit path, including a failed
+// assertion mid-test.
+let _user = EnvVarGuard::new(user_env, "admin-user");
+let _pass = EnvVarGuard::new(pass_env, "admin-pass");
 
     let mut config = prompt_library_test_config();
     config.admin.auth = AdminAuthConfig {
@@ -522,14 +499,15 @@ assert_eq!(fetched["version_count"], 2);
 // ---------------------------------------------------------------------------
 
 async fn put(app: axum::Router, uri: &str, body: Value) -> (StatusCode, Value) {
-send(
-app,
-Request::put(uri)
-.header("content-type", "application/json")
-.body(Body::from(serde_json::to_string(&body).unwrap()))
-.unwrap(),
-)
-.await
+    send(
+        app,
+        Request::put(uri)
+        .header("content-type", "application/json")
+        .header("x-requested-with", "XMLHttpRequest")
+        .body(Body::from(serde_json::to_string(&body).unwrap()))
+        .unwrap(),
+    )
+    .await
 }
 
 /// PUT /config with a new valid temp database_path: ok response naming

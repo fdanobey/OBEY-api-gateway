@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -46,6 +46,7 @@ use serde::Deserialize;
 
 use super::models::{CreateKeyParams, ListKeysParams, UpdateKeyParams, UsageQueryParams};
 use super::{KeyError, VirtualKeyManager};
+use crate::admin::emit_admin_audit;
 
 /// Shared handler state: the virtual key manager behind an `Arc`.
 type ManagerState = State<Arc<VirtualKeyManager>>;
@@ -101,10 +102,20 @@ const LIST_MAX_LIMIT: u32 = 200;
 /// which includes the plaintext key value exactly once (Req 10.1, 10.6).
 async fn create_key(
     State(manager): ManagerState,
+    headers: HeaderMap,
     Json(params): Json<CreateKeyParams>,
 ) -> Result<Response, KeyError> {
-    let created = manager.create_key(params).await?;
+    let target = params.name.clone().unwrap_or_else(|| "unnamed".to_string());
+    match manager.create_key(params).await {
+    Ok(created) => {
+    emit_admin_audit(&headers, "virtual_key.create", &target, "success");
     Ok((StatusCode::CREATED, Json(created)).into_response())
+    }
+    Err(error) => {
+    emit_admin_audit(&headers, "virtual_key.create", &target, "failure");
+    Err(error)
+    }
+    }
 }
 
 /// `GET /` — list keys with pagination.
@@ -140,29 +151,56 @@ async fn get_key(
 /// 409 and out-of-range fields yield a structured 400 via [`KeyError`].
 async fn update_key(
     State(manager): ManagerState,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(params): Json<UpdateKeyParams>,
 ) -> Result<Response, KeyError> {
-    let info = manager.update_key(&id, params).await?;
+    match manager.update_key(&id, params).await {
+    Ok(info) => {
+    emit_admin_audit(&headers, "virtual_key.update", &id, "success");
     Ok((StatusCode::OK, Json(info)).into_response())
+    }
+    Err(error) => {
+    emit_admin_audit(&headers, "virtual_key.update", &id, "failure");
+    Err(error)
+    }
+    }
 }
 
 /// `DELETE /{id}` — delete a key and its usage history; returns HTTP 204.
 async fn delete_key(
     State(manager): ManagerState,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, KeyError> {
-    manager.delete_key(&id).await?;
+    match manager.delete_key(&id).await {
+    Ok(()) => {
+    emit_admin_audit(&headers, "virtual_key.delete", &id, "success");
     Ok(StatusCode::NO_CONTENT.into_response())
+    }
+    Err(error) => {
+    emit_admin_audit(&headers, "virtual_key.delete", &id, "failure");
+    Err(error)
+    }
+    }
 }
 
 /// `POST /{id}/revoke` — revoke a key and return its updated info (Req 10.6).
 async fn revoke_key(
     State(manager): ManagerState,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, KeyError> {
-    let info = manager.revoke_key(&id).await?;
+    match manager.revoke_key(&id).await {
+    Ok(info) => {
+    emit_admin_audit(&headers, "virtual_key.revoke", &id, "success");
     Ok((StatusCode::OK, Json(info)).into_response())
+    }
+    Err(error) => {
+    emit_admin_audit(&headers, "virtual_key.revoke", &id, "failure");
+    Err(error)
+    }
+    }
 }
 
 /// `GET /{id}/usage` — aggregate a key's usage over an inclusive time range.
@@ -204,17 +242,32 @@ async fn query_usage(
 ///
 /// _Requirements: 1.4, 3.2_
 async fn reset_key_window(
-	State(manager): ManagerState,
-	Path(id): Path<String>,
+    State(manager): ManagerState,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, KeyError> {
+    let response = reset_key_window_inner(&manager, &id).await;
+    emit_admin_audit(
+    &headers,
+    "virtual_key.reset",
+    &id,
+    if response.is_ok() { "success" } else { "failure" },
+    );
+    response
+}
+
+async fn reset_key_window_inner(
+    manager: &Arc<VirtualKeyManager>,
+    id: &str,
 ) -> Result<Response, KeyError> {
 	// Store access runs on the blocking pool (same discipline as the other
 	// store-touching operations): read the key once for the cache
 	// invalidation facts (key_hash, carryover flag), then run the
 	// transactional hard reset; the echoed previous values come from the
 	// reset outcome, never the pre-read.
-	let store = std::sync::Arc::clone(&manager.store);
-	let key_id = id.clone();
-	let (key_hash, previous) = tokio::task::spawn_blocking(move || {
+    let store = std::sync::Arc::clone(&manager.store);
+    let key_id = id.to_string();
+    let (key_hash, previous) = tokio::task::spawn_blocking(move || {
 		let stored = store
 			.get_key_by_id(&key_id)?
 			.ok_or_else(|| KeyError::NotFound(key_id.clone()))?;
@@ -249,15 +302,15 @@ async fn reset_key_window(
  if let Some(credit) = previous_credit_usd {
  previous.insert("carryover_credit_usd".into(), serde_json::json!(credit));
  }
- Ok((
- StatusCode::OK,
- Json(serde_json::json!({
- "id": id,
- "reset": true,
- "previous": serde_json::Value::Object(previous),
- })),
- )
- .into_response())
+    Ok((
+    StatusCode::OK,
+    Json(serde_json::json!({
+    "id": id,
+    "reset": true,
+    "previous": serde_json::Value::Object(previous),
+    })),
+    )
+    .into_response())
 }
 
 #[cfg(test)]

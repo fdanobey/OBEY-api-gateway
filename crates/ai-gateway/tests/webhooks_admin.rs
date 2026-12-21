@@ -32,6 +32,7 @@ use ai_gateway::config::*;
 use ai_gateway::gateway::GatewayServer;
 
 use crate::common;
+use crate::common::EnvVarGuard;
 
 const RAW_SECRET: &str = "whsec_raw_admin_secret";
 
@@ -87,6 +88,9 @@ fn get_webhooks() -> Request<Body> {
 fn put_webhooks(config: &WebhooksConfig) -> Request<Body> {
     Request::put("/admin/webhooks")
         .header("content-type", "application/json")
+        // CSRF middleware (Req 2): state-changing admin requests need the
+        // custom header or they 403 `csrf_rejection`.
+        .header("X-Requested-With", "XMLHttpRequest")
         .body(Body::from(serde_json::to_string(config).unwrap()))
         .unwrap()
 }
@@ -258,12 +262,13 @@ async fn post_test_webhook_echoes_observed_status() {
 
     // Unknown URL → 404 (sibling not-found convention).
     let req = Request::post("/admin/webhooks/test")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            serde_json::to_string(&serde_json::json!({"url": "https://no-such-endpoint.example/"}))
-                .unwrap(),
-        ))
-        .unwrap();
+    .header("content-type", "application/json")
+    .header("X-Requested-With", "XMLHttpRequest")
+    .body(Body::from(
+        serde_json::to_string(&serde_json::json!({"url": "https://no-such-endpoint.example/"}))
+        .unwrap(),
+    ))
+    .unwrap();
     let (status, json) = send(app.clone(), req).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "body: {json}");
     assert_eq!(json["error"]["type"], "endpoint_not_found");
@@ -279,11 +284,12 @@ async fn post_test_webhook_echoes_observed_status() {
         .url
         .clone();
     let req = Request::post("/admin/webhooks/test")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            serde_json::to_string(&serde_json::json!({ "url": endpoint_url })).unwrap(),
-        ))
-        .unwrap();
+    .header("content-type", "application/json")
+    .header("X-Requested-With", "XMLHttpRequest")
+    .body(Body::from(
+        serde_json::to_string(&serde_json::json!({ "url": endpoint_url })).unwrap(),
+    ))
+    .unwrap();
     let (status, json) = send(app, req).await;
     assert_eq!(status, StatusCode::OK, "test-send reports, not fails: {json}");
     assert_eq!(json["status_code"], 500);
@@ -317,11 +323,12 @@ async fn post_test_webhook_success_echoes_200() {
     let (app, _server) = build_app(config).await;
 
     let req = Request::post("/admin/webhooks/test")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            serde_json::to_string(&serde_json::json!({ "url": receiver_url })).unwrap(),
-        ))
-        .unwrap();
+    .header("content-type", "application/json")
+    .header("X-Requested-With", "XMLHttpRequest")
+    .body(Body::from(
+        serde_json::to_string(&serde_json::json!({ "url": receiver_url })).unwrap(),
+    ))
+    .unwrap();
     let (status, json) = send(app, req).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["status_code"], 200);
@@ -445,10 +452,12 @@ async fn failing_rollup_requires_all_three_recent_attempts_failed() {
 
 #[tokio::test]
 async fn webhooks_admin_routes_require_credentials_when_auth_enabled() {
-    let user_env = "WEBHOOKS_ADMIN_TEST_USER";
-    let pass_env = "WEBHOOKS_ADMIN_TEST_PASS";
-    std::env::set_var(user_env, "admin-user");
-    std::env::set_var(pass_env, "admin-pass");
+let user_env = "WEBHOOKS_ADMIN_TEST_USER";
+let pass_env = "WEBHOOKS_ADMIN_TEST_PASS";
+// The guards restore the prior value (or remove the var) on every
+// exit path, including a failed assertion mid-test.
+let _user = EnvVarGuard::new(user_env, "admin-user");
+let _pass = EnvVarGuard::new(pass_env, "admin-pass");
 
     let mut config = webhooks_admin_test_config();
     config.admin.auth = AdminAuthConfig {
@@ -459,25 +468,26 @@ async fn webhooks_admin_routes_require_credentials_when_auth_enabled() {
     };
     let (app, _server) = build_app(config).await;
 
+    // The PUT/POST probes carry the CSRF custom header so they reach the
+    // auth check (401) instead of the earlier CSRF gate (403).
     let requests = vec![
         Request::get("/admin/webhooks").body(Body::empty()).unwrap(),
         Request::put("/admin/webhooks")
-            .header("content-type", "application/json")
-            .body(Body::from("{}"))
-            .unwrap(),
+        .header("content-type", "application/json")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .body(Body::from("{}"))
+        .unwrap(),
         Request::post("/admin/webhooks/test")
-            .header("content-type", "application/json")
-            .body(Body::from("{}"))
-            .unwrap(),
+        .header("content-type", "application/json")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .body(Body::from("{}"))
+        .unwrap(),
         Request::get("/admin/webhooks/deliveries?endpoint=https%3A%2F%2Fhooks.example.com")
-            .body(Body::empty())
-            .unwrap(),
+        .body(Body::empty())
+        .unwrap(),
     ];
     for req in requests {
         let (status, _) = send(app.clone(), req).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-
-    std::env::remove_var(user_env);
-    std::env::remove_var(pass_env);
 }

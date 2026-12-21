@@ -477,12 +477,15 @@ updates: Default::default(),
         let expected = serde_json::json!(["test-provider", "other-provider"]);
         config["tool_compression"]["disabled_providers"] = expected.clone();
 
-        let put = axum::http::Request::builder()
-            .method("PUT")
-            .uri("/admin/config")
-            .header("content-type", "application/json")
-            .body(Body::from(config.to_string()))
-            .unwrap();
+    let put = axum::http::Request::builder()
+        .method("PUT")
+        .uri("/admin/config")
+        .header("content-type", "application/json")
+        // CSRF: state-changing admin requests require the custom
+        // header the SPA's adminFetch wrapper sends.
+        .header("x-requested-with", "XMLHttpRequest")
+        .body(Body::from(config.to_string()))
+        .unwrap();
         let response = server.build_router().oneshot(put).await.unwrap();
         let status = response.status();
         let body = response_json(response).await;

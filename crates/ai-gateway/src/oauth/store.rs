@@ -91,24 +91,45 @@ impl fmt::Debug for StoredTokens {
 
 /// Encrypted token store backed by a single file on disk.
 ///
-/// Holds only the destination path; all cryptographic material is sourced
-/// from [`crate::secrets`] on demand so this type is cheap to clone and
+/// Holds only the destination path (plus an optional explicit key for
+/// hermetic test seams); all cryptographic material is sourced from
+/// [`crate::secrets`] on demand so this type is cheap to clone and
 /// share across async tasks.
 #[derive(Debug, Clone)]
 pub struct OAuthTokenStore {
-    file_path: PathBuf,
+file_path: PathBuf,
+/// When set, `save`/`load` encrypt against this explicit 256-bit key
+/// instead of the process master key. Production code never sets it;
+/// it exists so integration tests can seed a token blob with
+/// [`crate::secrets::encrypt_provider_secret_with_key`] without
+/// reading or creating the operator's real master key (and without
+/// racing the process-global storage directory).
+key: Option<[u8; 32]>,
 }
 
 impl OAuthTokenStore {
-    /// Create a new store that reads and writes tokens at `file_path`.
-    ///
-    /// The file is not created or touched until the first `save` call
-    /// (added in task 2.3). Use [`OAuthTokenStore::default_path`] to derive
-    /// the conventional location alongside the master key.
-    pub fn new(file_path: impl Into<PathBuf>) -> Self {
-        Self {
-            file_path: file_path.into(),
-        }
+/// Create a new store that reads and writes tokens at `file_path`.
+///
+/// The file is not created or touched until the first `save` call
+/// (added in task 2.3). Use [`OAuthTokenStore::default_path`] to derive
+/// the conventional location alongside the master key.
+pub fn new(file_path: impl Into<PathBuf>) -> Self {
+Self {
+file_path: file_path.into(),
+key: None,
+}
+}
+
+/// Store bound to an explicit 256-bit key instead of the process
+/// master key. Test-support seam: a test seeds the on-disk blob with
+/// [`crate::secrets::encrypt_provider_secret_with_key`] under the same
+/// key, so no test reads or creates the operator's real master key and
+/// no two tests race the process-global storage directory.
+pub fn with_key(file_path: impl Into<PathBuf>, key: [u8; 32]) -> Self {
+Self {
+file_path: file_path.into(),
+key: Some(key),
+}
     }
 
     /// Default on-disk location: `{storage_dir}/oauth_tokens.enc`.
@@ -142,10 +163,13 @@ impl OAuthTokenStore {
     /// Arguments are skipped from the tracing span so neither the plaintext
     /// JSON nor the resulting ciphertext are ever captured — only the target
     /// path is recorded (Req 8.4).
-    #[tracing::instrument(skip(self, tokens), fields(path = %self.file_path.display()))]
-    pub(crate) fn save(&self, tokens: &StoredTokens) -> Result<(), OAuthError> {
-        let json = serde_json::to_string(tokens)?;
-        let ciphertext = secrets::encrypt_provider_secret(&json)?;
+#[tracing::instrument(skip(self, tokens), fields(path = %self.file_path.display()))]
+pub(crate) fn save(&self, tokens: &StoredTokens) -> Result<(), OAuthError> {
+let json = serde_json::to_string(tokens)?;
+let ciphertext = match self.key {
+Some(key) => secrets::encrypt_provider_secret_with_key(&key, &json)?,
+None => secrets::encrypt_provider_secret(&json)?,
+};
 
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
@@ -190,17 +214,21 @@ impl OAuthTokenStore {
             return Ok(None);
         }
 
-        let ciphertext = fs::read_to_string(&self.file_path)?;
-        let plaintext = match secrets::decrypt_provider_secret(&ciphertext) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "OAuth token file failed to decrypt; treating as unauthenticated"
-                );
-                return Ok(None);
-            }
-        };
+let ciphertext = fs::read_to_string(&self.file_path)?;
+let plaintext = match self.key {
+Some(key) => secrets::decrypt_provider_secret_with_key(&key, &ciphertext),
+None => secrets::decrypt_provider_secret(&ciphertext),
+};
+let plaintext = match plaintext {
+Ok(p) => p,
+Err(e) => {
+tracing::warn!(
+error = %e,
+"OAuth token file failed to decrypt; treating as unauthenticated"
+);
+return Ok(None);
+}
+};
         let tokens = match serde_json::from_str::<StoredTokens>(&plaintext) {
             Ok(t) => t,
             Err(e) => {

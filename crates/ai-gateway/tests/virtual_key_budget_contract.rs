@@ -984,9 +984,10 @@ candidate.server.port = 8080;
 candidate.virtual_keys.database_path = other_path.to_string_lossy().into_owned();
 
 // Step 1: dry-run validation of the candidate through the admin API.
-let req = Request::post("/admin/config/validate")
-.header("content-type", "application/json")
-.body(Body::from(serde_json::to_vec(&candidate).expect("serialize candidate")))
+    let req = Request::post("/admin/config/validate")
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(serde_json::to_vec(&candidate).expect("serialize candidate")))
 .unwrap();
 let resp = app.clone().oneshot(req).await.expect("POST /admin/config/validate");
 let status = resp.status();
@@ -1003,9 +1004,10 @@ StatusCode::OK,
 assert_eq!(body["valid"], serde_json::Value::Bool(true), "validate body: {body}");
 
 // Step 2: persist + apply through PUT /admin/config.
-let req = Request::put("/admin/config")
-.header("content-type", "application/json")
-.body(Body::from(serde_json::to_vec(&candidate).expect("serialize config")))
+    let req = Request::put("/admin/config")
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(serde_json::to_vec(&candidate).expect("serialize config")))
 .unwrap();
 let resp = app.clone().oneshot(req).await.expect("PUT /admin/config");
 let status = resp.status();
@@ -1042,8 +1044,9 @@ other_path,
 // Step 3: hot-reload from disk through POST /admin/config/reload. The
 // reload re-reads the persisted file (which names the pending path) and
 // must report the SAME restart requirement — never a live store switch.
-let req = Request::post("/admin/config/reload")
-.body(Body::empty())
+    let req = Request::post("/admin/config/reload")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
 .unwrap();
 let resp = app.clone().oneshot(req).await.expect("POST /admin/config/reload");
 let status = resp.status();

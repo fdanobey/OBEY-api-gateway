@@ -595,8 +595,9 @@ async fn invalid_reload_payload_keeps_old_endpoint_set() {
         allowed_private_hosts: vec![],
     };
     let req = Request::put("/admin/webhooks")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(&invalid).unwrap()))
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(serde_json::to_string(&invalid).unwrap()))
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);

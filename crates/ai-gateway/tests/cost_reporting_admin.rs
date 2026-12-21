@@ -23,7 +23,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
-use common::{sample_log_entry, LogEntryOverrides, DAY_ZERO};
+use common::{sample_log_entry, EnvVarGuard, LogEntryOverrides, DAY_ZERO};
 
 fn cost_reports_config() -> Config {
     let mut config: Config = serde_json::from_value(serde_json::json!({
@@ -105,13 +105,15 @@ async fn send(
 
 #[tokio::test]
 async fn cost_report_routes_require_credentials_when_auth_enabled() {
-    let user_env = "COST_REPORTS_ADMIN_TEST_USER";
-    let pass_env = "COST_REPORTS_ADMIN_TEST_PASS";
-    // Unique env-var names per test binary: env is process-global, so
-    // parallel tests never collide on these keys (webhooks_admin.rs /
-    // integration.rs admin-auth precedent).
-    std::env::set_var(user_env, "admin-user");
-    std::env::set_var(pass_env, "admin-pass");
+let user_env = "COST_REPORTS_ADMIN_TEST_USER";
+let pass_env = "COST_REPORTS_ADMIN_TEST_PASS";
+// Unique env-var names per test binary: env is process-global, so
+// parallel tests never collide on these keys (webhooks_admin.rs /
+// integration.rs admin-auth precedent). The guards restore the
+// prior value (or remove the var) on every exit path, including a
+// failed assertion mid-test.
+let _user = EnvVarGuard::new(user_env, "admin-user");
+let _pass = EnvVarGuard::new(pass_env, "admin-pass");
 
     let mut config = cost_reports_config();
     config.admin.auth = AdminAuthConfig {
@@ -130,9 +132,6 @@ async fn cost_report_routes_require_credentials_when_auth_enabled() {
         let (status, _, _) = send(app.clone(), Request::get(uri).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-
-    std::env::remove_var(user_env);
-    std::env::remove_var(pass_env);
 }
 
 // ---------------------------------------------------------------------------

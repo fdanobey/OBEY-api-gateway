@@ -469,12 +469,13 @@ async fn manual_admin_scan_emits_without_explicit_orchestration() {
     let response = server
         .build_router()
         .oneshot(
-            Request::post("/admin/model-deprecations/scan")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    Request::post("/admin/model-deprecations/scan")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
@@ -506,12 +507,13 @@ async fn manual_admin_scan_emits_without_explicit_orchestration() {
     let response = server
         .build_router()
         .oneshot(
-            Request::post("/admin/model-deprecations/scan")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    Request::post("/admin/model-deprecations/scan")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     assert_eq!(

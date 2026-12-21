@@ -72,6 +72,7 @@ use ai_gateway::memory::{
 use ai_gateway::virtual_keys::models::{CreateKeyParams, CreateKeyResponse};
 
 use crate::common;
+use crate::common::EnvVarGuard;
 
 const PATTERN: &str = "PROJECT-[0-9]{4}";
 const PROMPT: &str = "You are a helpful assistant.";
@@ -200,17 +201,22 @@ async fn patch_memory(fixture: &Fixture, base_revision: &str, changes: Value) ->
     send(
         &fixture.app,
         Request::patch("/admin/config/memory")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({"base_revision": base_revision, "changes": changes}).to_string(),
-            ))
-            .unwrap(),
+        .header("content-type", "application/json")
+        // CSRF middleware (Req 2): state-changing admin requests need the
+        // custom header or they 403 `csrf_rejection`.
+        .header("X-Requested-With", "XMLHttpRequest")
+        .body(Body::from(
+            json!({"base_revision": base_revision, "changes": changes}).to_string(),
+        ))
+        .unwrap(),
     )
     .await
 }
 
 fn put_config(config: &Config, revision: Option<&str>) -> Request<Body> {
-    let mut builder = Request::put("/admin/config").header("content-type", "application/json");
+    let mut builder = Request::put("/admin/config")
+        .header("content-type", "application/json")
+        .header("X-Requested-With", "XMLHttpRequest");
     if let Some(revision) = revision {
         builder = builder.header("X-Obey-Memory-Revision", revision);
     }
@@ -221,6 +227,7 @@ fn put_config(config: &Config, revision: Option<&str>) -> Request<Body> {
 
 fn post_reload() -> Request<Body> {
     Request::post("/admin/config/reload")
+        .header("X-Requested-With", "XMLHttpRequest")
         .body(Body::empty())
         .unwrap()
 }
@@ -348,9 +355,10 @@ async fn patch_rejects_unknown_keys_and_malformed_bodies() {
     let (status, body) = send(
         &fixture.app,
         Request::patch("/admin/config/memory")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({"changes": {}}).to_string()))
-            .unwrap(),
+        .header("content-type", "application/json")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .body(Body::from(json!({"changes": {}}).to_string()))
+        .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -498,10 +506,11 @@ async fn admin_create_entries(fixture: &Fixture, namespace: &str, count: usize) 
         let (status, body) = send(
             &fixture.app,
             Request::post("/admin/memory/entries")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "namespace": namespace,
+            .header("content-type", "application/json")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .body(Body::from(
+                json!({
+                "namespace": namespace,
                         "content": format!("Remediation capacity fact number {index}"),
                         "memory_type": "fact"
                     })
@@ -580,10 +589,14 @@ async fn repeated_enable_disable_reloads_publish_each_eviction_once() {
 
 #[tokio::test]
 async fn patch_memory_config_requires_admin_auth() {
-    let user_env = "MEMORY_REMEDIATION_ADMIN_TEST_USER";
-    let pass_env = "MEMORY_REMEDIATION_ADMIN_TEST_PASS";
-    std::env::set_var(user_env, "admin-user");
-    std::env::set_var(pass_env, "admin-pass");
+let user_env = "MEMORY_REMEDIATION_ADMIN_TEST_USER";
+let pass_env = "MEMORY_REMEDIATION_ADMIN_TEST_PASS";
+// Unique env-var names per test binary: env is process-global, so
+// parallel tests never collide on these keys. The guards restore the
+// prior value (or remove the var) on every exit path, including a
+// failed assertion mid-test.
+let _user = EnvVarGuard::new(user_env, "admin-user");
+let _pass = EnvVarGuard::new(pass_env, "admin-pass");
     let fixture = gateway_with(disabled_memory_fixture_config, |config| {
         config.admin.auth = AdminAuthConfig {
             enabled: true,
@@ -597,8 +610,6 @@ async fn patch_memory_config_requires_admin_auth() {
     let (status, _) = patch_memory(&fixture, "any", json!({"max_injection_tokens": 1})).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(fixture.yaml_bytes(), before);
-    std::env::remove_var(user_env);
-    std::env::remove_var(pass_env);
 }
 
 // ---------------------------------------------------------------------------
@@ -708,8 +719,9 @@ async fn admin_create(fixture: &Fixture, content: &str) -> (StatusCode, Value) {
     send(
         &fixture.app,
         Request::post("/admin/memory/entries")
-            .header("content-type", "application/json")
-            .body(Body::from(
+        .header("content-type", "application/json")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .body(Body::from(
                 json!({"namespace": "user::pii", "content": content, "memory_type": "fact"})
                     .to_string(),
             ))

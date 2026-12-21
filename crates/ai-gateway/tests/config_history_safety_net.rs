@@ -96,22 +96,25 @@ async fn send(app: axum::Router, req: Request<Body>) -> (StatusCode, serde_json:
 }
 
 fn put_admin_config(config: &Config) -> Request<Body> {
- Request::put("/admin/config")
- .header("content-type", "application/json")
- .body(Body::from(serde_json::to_string(config).unwrap()))
- .unwrap()
+    Request::put("/admin/config")
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(serde_json::to_string(config).unwrap()))
+    .unwrap()
 }
 
 fn post_reload() -> Request<Body> {
     Request::post("/admin/config/reload")
-        .body(Body::empty())
-        .unwrap()
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap()
 }
 
 fn post_restore(id: i64) -> Request<Body> {
     Request::post(format!("/admin/config/history/{id}/restore"))
-        .body(Body::empty())
-        .unwrap()
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -185,31 +188,33 @@ async fn subpanel_saves_capture() {
  let (app, server) = build_server(base_config()).await;
  let mut smart = base_config();
  smart.smart_routing.enabled = true;
- let request = Request::put("/admin/smart-routing/config")
- .header("content-type", "application/json")
- .body(Body::from(serde_json::to_string(&smart.smart_routing).unwrap()))
- .unwrap();
- let (status, body) = send(app, request).await;
- assert_eq!(status, StatusCode::OK, "smart-routing PUT applies: {body}");
- let (snapshots, _) = history_store(&server).list(0, 100).unwrap();
- assert!(
- snapshots.iter().any(|s| s.source == SnapshotSource::ApiSave),
- "smart-routing save captures an api-save snapshot"
- );
+    let request = Request::put("/admin/smart-routing/config")
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(serde_json::to_string(&smart.smart_routing).unwrap()))
+    .unwrap();
+    let (status, body) = send(app, request).await;
+    assert_eq!(status, StatusCode::OK, "smart-routing PUT applies: {body}");
+    let (snapshots, _) = history_store(&server).list(0, 100).unwrap();
+    assert!(
+        snapshots.iter().any(|s| s.source == SnapshotSource::ApiSave),
+        "smart-routing save captures an api-save snapshot"
+    );
 
- // Webhooks sub-panel: PUT /admin/webhooks persists through save_config.
- let (app, server) = build_server(base_config()).await;
- let webhooks = ai_gateway::config::WebhooksConfig {
- endpoints: vec![ai_gateway::config::WebhookEndpoint {
- url: "https://hooks.example.com/new".to_string(),
- secret: None,
- events: None,
- }],
- allowed_private_hosts: vec![],
- };
- let request = Request::put("/admin/webhooks")
- .header("content-type", "application/json")
- .body(Body::from(serde_json::to_string(&webhooks).unwrap()))
+    // Webhooks sub-panel: PUT /admin/webhooks persists through save_config.
+    let (app, server) = build_server(base_config()).await;
+    let webhooks = ai_gateway::config::WebhooksConfig {
+        endpoints: vec![ai_gateway::config::WebhookEndpoint {
+            url: "https://hooks.example.com/new".to_string(),
+            secret: None,
+            events: None,
+        }],
+        allowed_private_hosts: vec![],
+    };
+    let request = Request::put("/admin/webhooks")
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(serde_json::to_string(&webhooks).unwrap()))
  .unwrap();
  let (status, body) = send(app, request).await;
  assert_eq!(status, StatusCode::OK, "webhooks PUT applies: {body}");
@@ -1109,9 +1114,10 @@ async fn write_path_inventory_guard() {
     let mut smart = base_config();
     smart.smart_routing.enabled = true;
     let request = Request::put("/admin/smart-routing/config")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(&smart.smart_routing).unwrap()))
-        .unwrap();
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(serde_json::to_string(&smart.smart_routing).unwrap()))
+    .unwrap();
     let (status, body) = send(app.clone(), request).await;
     assert_eq!(status, StatusCode::OK, "smart-routing PUT applies: {body}");
     let after_smart = total_after(&server).await;
@@ -1131,9 +1137,10 @@ async fn write_path_inventory_guard() {
         allowed_private_hosts: vec![],
     };
     let request = Request::put("/admin/webhooks")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(&webhooks).unwrap()))
-        .unwrap();
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(serde_json::to_string(&webhooks).unwrap()))
+    .unwrap();
     let (status, body) = send(app.clone(), request).await;
     assert_eq!(status, StatusCode::OK, "webhooks PUT applies: {body}");
     let after_webhooks = total_after(&server).await;
@@ -1348,10 +1355,11 @@ async fn write_path_inventory_prompt_library_guard() {
     let new_dir = tempfile::tempdir().expect("new prompts dir").keep();
     let new_prompts_db = new_dir.join("prompts.db").to_string_lossy().into_owned();
     let request = Request::put("/admin/prompt-library/config")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            serde_json::json!({ "database_path": new_prompts_db }).to_string(),
-        ))
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(
+        serde_json::json!({ "database_path": new_prompts_db }).to_string(),
+    ))
         .unwrap();
     let (status, body) = send(app, request).await;
     assert_eq!(

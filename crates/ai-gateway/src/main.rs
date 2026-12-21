@@ -16,6 +16,14 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 // `cargo test` run the library's unit tests a second time in the bin harness.
 #[cfg(feature = "tray")]
 use ai_gateway::tray;
+// Headless single instance (Req 25.10; F-54): the library's `tray`
+// module (which owns `single_instance`) only exists under the `tray`
+// feature, so the no-tray binary includes the SAME source file
+// directly. The file is dependency-free (self-contained Win32 FFI), so
+// both builds compile it without feature drift.
+#[cfg(not(feature = "tray"))]
+#[path = "tray/single_instance.rs"]
+mod single_instance;
 use ai_gateway::{compression, config, gateway, models};
 
 #[derive(Parser, Debug)]
@@ -77,40 +85,50 @@ const DEFAULT_LOG_LEVEL: &str = "info";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
- // In tray mode the working directory may not be the exe's directory
- // (e.g. when launched from a Start Menu shortcut). Normalise it so
- // that relative paths in config.yaml (logs.db, certs, etc.) resolve
- // correctly.
- #[cfg(all(target_os = "windows", feature = "tray"))]
- {
- if let Ok(exe) = std::env::current_exe() {
- if let Some(dir) = exe.parent() {
- let _ = std::env::set_current_dir(dir);
- }
- }
- }
+// The tray build changes the working directory to the exe's directory
+// below, so a relative `--config`/`CONFIG_PATH` must be pinned against
+// the ORIGINAL cwd first (admin-panel-parity-remediation Req 25.9;
+// F-53) — afterwards it would silently resolve next to the exe.
+let cli = Cli::parse();
+let config_path = resolve_config_path_absolute(cli.config.clone());
 
- // Parse CLI arguments
- let cli = Cli::parse();
+// tracing must be initialized before the full config load so load-time
+// warnings are captured, so only `logging.level` is pre-parsed here.
+let rust_log = std::env::var("RUST_LOG").ok();
+let config_level = preparse_log_level(&config_path);
+let filter = resolve_log_filter(rust_log.as_deref(), config_level.as_deref());
 
- // Resolve config path
- let config_path = config::resolve_config_path(cli.config);
+// Initialize tracing
+tracing_subscriber::registry()
+.with(tracing_subscriber::EnvFilter::try_new(&filter).unwrap_or_else(|_| {
+tracing_subscriber::EnvFilter::new(DEFAULT_LOG_LEVEL)
+}))
+.with(tracing_subscriber::fmt::layer().with_target(false))
+.init();
 
- // tracing must be initialized before the full config load so load-time
- // warnings are captured, so only `logging.level` is pre-parsed here.
- let rust_log = std::env::var("RUST_LOG").ok();
- let config_level = preparse_log_level(&config_path);
- let filter = resolve_log_filter(rust_log.as_deref(), config_level.as_deref());
+// In tray mode the working directory may not be the exe's directory
+// (e.g. when launched from a Start Menu shortcut). Normalise it so
+// that relative paths in config.yaml (logs.db, certs, etc.) resolve
+// correctly. A failure is loud but non-fatal: startup continues with
+// the launcher's cwd instead of silently keeping it (Req 25.9; F-53).
+// Runs AFTER the config path was pinned to an absolute path above.
+#[cfg(all(target_os = "windows", feature = "tray"))]
+{
+if let Ok(exe) = std::env::current_exe() {
+if let Some(dir) = exe.parent() {
+if let Err(error) = std::env::set_current_dir(dir) {
+tracing::warn!(
+exe_dir = %dir.display(),
+%error,
+"failed to change the working directory to the executable's directory; \
+continuing with the launcher's working directory"
+);
+}
+}
+}
+}
 
- // Initialize tracing
- tracing_subscriber::registry()
- .with(tracing_subscriber::EnvFilter::try_new(&filter).unwrap_or_else(|_| {
- tracing_subscriber::EnvFilter::new(DEFAULT_LOG_LEVEL)
- }))
- .with(tracing_subscriber::fmt::layer().with_target(false))
- .init();
-
- tracing::info!("Loading configuration from: {}", config_path.display());
+tracing::info!("Loading configuration from: {}", config_path.display());
 
     if config::bootstrap_config_if_missing(&config_path).map_err(|error| anyhow::anyhow!(error))? {
         tracing::info!("Created default configuration at {}", config_path.display());
@@ -147,14 +165,26 @@ async fn main() -> anyhow::Result<()> {
         run_tray_mode(config, config_path).await
     }
 
-    #[cfg(not(feature = "tray"))]
-    {
-        // Create and start the gateway server
-        tracing::info!(
-            "Server will listen on {}:{}",
-            config.server.host,
-            config.server.port
-        );
+#[cfg(not(feature = "tray"))]
+{
+    // Headless single instance (Req 25.10; F-54): the headless build
+    // takes the SAME named mutex as tray mode, so "single instance"
+    // holds across modes. A second launch logs and exits 0 — benign,
+    // not an error.
+    let instance_guard = single_instance::acquire_headless("obey-api-gateway")
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if instance_guard.is_already_running() {
+        tracing::info!("An instance is already running; exiting this launch");
+        instance_guard.bring_to_front();
+        return Ok(());
+    }
+
+    // Create and start the gateway server
+    tracing::info!(
+        "Server will listen on {}:{}",
+        config.server.host,
+        config.server.port
+    );
         let server = gateway::GatewayServer::new(config, Some(config_path))
             .await
             .map_err(|e| {
@@ -193,8 +223,26 @@ fn resolve_log_filter(rust_log: Option<&str>, config_level: Option<&str>) -> Str
  .map(str::trim)
  .filter(|value| !value.is_empty())
  .or_else(|| config_level.map(str::trim).filter(|value| !value.is_empty()))
- .unwrap_or(DEFAULT_LOG_LEVEL)
- .to_string()
+.unwrap_or(DEFAULT_LOG_LEVEL)
+.to_string()
+}
+
+/// Resolve the config path and pin it to an absolute path BEFORE the
+/// tray build changes the working directory (Req 25.9; F-53): a
+/// relative `--config`/`CONFIG_PATH` would otherwise silently resolve
+/// next to the executable instead of the launcher's cwd. An absolute
+/// input is returned unchanged; a relative one is joined to the
+/// current cwd (never canonicalized, so a not-yet-existing file the
+/// bootstrap step will create stays valid).
+fn resolve_config_path_absolute(cli_path: Option<PathBuf>) -> PathBuf {
+let resolved = config::resolve_config_path(cli_path);
+if resolved.is_absolute() {
+return resolved;
+}
+match std::env::current_dir() {
+Ok(cwd) => cwd.join(resolved),
+Err(_) => resolved,
+}
 }
 
 /// Startup update hygiene (update-system spec, task 11, req 4.6):
@@ -623,13 +671,20 @@ mod tests {
 async fn run_tray_mode(config: config::Config, config_path: PathBuf) -> anyhow::Result<()> {
     let instance_guard = tray::SingleInstanceGuard::acquire("obey-api-gateway")?;
     if instance_guard.is_already_running() {
-        tray::NotificationManager::notify_already_running()?;
+        // Benign second launch (Req 25.12; F-56): raise the first
+        // instance and exit 0. A toast failure is logged, never an
+        // error exit.
+        if let Err(error) = tray::NotificationManager::notify_already_running() {
+            tracing::warn!(%error, "Failed to post the already-running notification");
+        }
         instance_guard.bring_to_front();
         return Ok(());
     }
 
-    let config = tray::prepare_startup_config(config, &config_path)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+// The probe listener stays HELD until just before the server bind
+// (Req 25.11; F-55) — released inside the server task below.
+let (config, mut port_probe) = tray::prepare_startup_config(config, &config_path)
+.map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
     // Spec tray-frictionless-auth, Component 2: warn 401-locked-out tray
     // users exactly once per process start. Any notification failure is
@@ -646,7 +701,30 @@ async fn run_tray_mode(config: config::Config, config_path: PathBuf) -> anyhow::
         config.server.port
     );
 
-    let mut tray_manager = tray::TrayManager::new(config.clone()).await?;
+    let mut tray_manager = match tray::TrayManager::new(config.clone()).await {
+        Ok(manager) => manager,
+        Err(error) => {
+            // Tray-init failure fallback (Req 25.3; F-47): a headless/
+            // RDP-disconnected session or a shell restart can make the
+            // tray impossible to initialize. Log the cause (file log
+            // via tracing + Windows Event Log best-effort) and fall
+            // back to a headless start instead of exiting silently
+            // with no console.
+            tracing::error!(
+                %error,
+                "Tray initialization failed; falling back to a headless start"
+            );
+ // The Event Log source "OBEY API Gateway" is not registered by
+ // any installer, so Event Viewer shows a missing-description
+ // banner; the entries themselves still record. Registering the
+ // source (registry writes) is out of scope here.
+ log_tray_init_failure_to_event_log(&error);
+ // The fallback server binds the probed port itself: release
+ // the held probe right before (Req 25.11; F-55).
+            port_probe.release_for_bind();
+            return run_tray_fallback_headless(config, config_path).await;
+        }
+    };
     tray_manager.attach_instance_guard(instance_guard);
 
     let initial_status = tray_manager.server_status().await;
@@ -688,12 +766,16 @@ async fn run_tray_mode(config: config::Config, config_path: PathBuf) -> anyhow::
  // is an Arc/Handle, so cloning is cheap).
  let server_state = server.state.clone();
 
- let server_task = tokio::spawn(async move {
-        let result = server
-            .start_with_shutdown(async move {
-                shutdown_for_server.notified().await;
-            })
-            .await;
+let server_task = tokio::spawn(async move {
+// Release the held port probe (Req 25.11; F-55) immediately before
+// the server bind below, so the probe→bind TOCTOU window stays
+// closed. The bind happens inside `start_with_shutdown`.
+port_probe.release_for_bind();
+let result = server
+.start_with_shutdown(async move {
+shutdown_for_server.notified().await;
+})
+.await;
 
         match &result {
             Ok(()) => tracing::info!("Tray-mode gateway server task exited cleanly"),
@@ -719,23 +801,16 @@ async fn run_tray_mode(config: config::Config, config_path: PathBuf) -> anyhow::
             }
         }
 
- let mut persisted = config.clone();
- persisted.first_launch_completed = true;
- // Config-history safety net (config-change-safety-net, Task 4):
- // capture the pre-overwrite bytes (source Startup — the persist is
- // part of the tray boot flow, not an admin save) before the write,
- // then record the applied hash afterwards. Best-effort: capture
- // failures never fail the first-launch persist.
- ai_gateway::config_history::capture_before_overwrite(
- &server_state,
- ai_gateway::config_history::SnapshotSource::Startup,
- &persisted,
- )
- .await;
- config::save_config(&config_path, &persisted).map_err(|error| anyhow::anyhow!(error))?;
- ai_gateway::config_history::record_applied_hash_for_current(&server_state).await;
- tray_manager.mark_first_launch_complete().await;
-    }
+// Serialize against admin saves (Req 25.1; F-45): the HTTP server is
+// already listening, so `PUT /admin/config` can run concurrently with
+// this persist. The helper takes the same config write lock and
+// persists the LIVE config (a concurrent save that landed first is
+// preserved), capturing config history around the write.
+tray::persist_first_launch_config(&server_state, &config_path)
+.await
+.map_err(|error| anyhow::anyhow!(error.to_string()))?;
+tray_manager.mark_first_launch_complete().await;
+}
 
     tokio::select! {
         result = tray_manager.run() => {
@@ -758,4 +833,109 @@ async fn run_tray_mode(config: config::Config, config_path: PathBuf) -> anyhow::
     }
 
     Ok(())
+}
+
+/// Headless fallback after a tray-initialization failure (Req 25.3;
+/// F-47). Runs the gateway exactly like the no-tray build: single
+/// server, Ctrl+C shutdown, no tray, no splash. The single-instance
+/// mutex is already held by the caller (`run_tray_mode`), so this
+/// start still respects "single instance".
+#[cfg(feature = "tray")]
+async fn run_tray_fallback_headless(
+    config: config::Config,
+    config_path: PathBuf,
+) -> anyhow::Result<()> {
+    tracing::warn!(
+        "Starting headless fallback server (tray unavailable); the gateway runs without a tray icon"
+    );
+
+    let server = gateway::GatewayServer::new(config, Some(config_path))
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to initialize headless-fallback gateway: {}", e);
+            anyhow::anyhow!("{}", e)
+        })?;
+
+    tracing::info!("Gateway initialized, starting HTTP server...");
+    server.start().await.map_err(|e| {
+        tracing::error!("Gateway server error: {}", e);
+        anyhow::anyhow!("{}", e)
+    })?;
+
+    Ok(())
+}
+
+/// Windows Event Log entry for a tray-init failure (Req 25.3; F-47),
+/// best-effort: the tray build runs with `windows_subsystem = "windows"`
+/// (no console), so the error is recorded where an operator can find it
+/// even when the tracing file appender is unavailable. Declared as
+/// local FFI against advapi32 (the crate's winapi feature set does not
+/// include `winreg`); failure to report is ignored — the tracing error
+/// line above already captured the cause.
+#[cfg(all(feature = "tray", target_os = "windows"))]
+fn log_tray_init_failure_to_event_log(error: &tray::TrayError) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegisterEventSourceW(lp_server_name: *const u16, lp_source_name: *const u16) -> *mut core::ffi::c_void;
+        fn ReportEventW(
+            h_event_log: *mut core::ffi::c_void,
+            w_type: u16,
+            w_category: u16,
+            dw_event_id: u32,
+            lp_user_sid: *mut core::ffi::c_void,
+            w_num_strings: u16,
+            dw_data_size: u32,
+            lp_strings: *const *const u16,
+            lp_raw_data: *mut core::ffi::c_void,
+        ) -> i32;
+        fn DeregisterEventSource(h_event_log: *mut core::ffi::c_void) -> i32;
+    }
+
+    const EVENTLOG_ERROR_TYPE: u16 = 1;
+
+    let message = format!(
+        "OBEY API Gateway tray initialization failed: {error}. Falling back to a headless start."
+    );
+
+    let source: Vec<u16> = OsStr::new("OBEY API Gateway")
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut message_wide: Vec<u16> = OsStr::new(&message).encode_wide().chain([0]).collect();
+
+    let handle = unsafe { RegisterEventSourceW(std::ptr::null(), source.as_ptr()) };
+    if handle.is_null() {
+        tracing::warn!("Failed to register a Windows Event Log source for the tray-init failure");
+        return;
+    }
+
+    let strings: [*const u16; 1] = [message_wide.as_mut_ptr()];
+    let reported = unsafe {
+        ReportEventW(
+            handle,
+            EVENTLOG_ERROR_TYPE,
+            0,
+            1,
+            std::ptr::null_mut(),
+            1,
+            0,
+            strings.as_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { DeregisterEventSource(handle) };
+
+    if reported == 0 {
+        tracing::warn!("Failed to write the tray-init failure to the Windows Event Log");
+    }
+}
+
+/// Windows Event Log entry for a tray-init failure (Req 25.3; F-47) on
+/// non-Windows tray builds: file logging already captured the cause.
+#[cfg(all(feature = "tray", not(target_os = "windows")))]
+fn log_tray_init_failure_to_event_log(error: &tray::TrayError) {
+    let _ = error;
 }

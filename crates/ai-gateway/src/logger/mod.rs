@@ -1150,15 +1150,23 @@ counters,
         })?
     }
 
-    /// Delete every ledger row for one trace id (Req 9.5, admin
-    /// erasure endpoint). A direct write connection against the same
-    /// database path (WAL permits one writer + readers); it may
-    /// bypass the writer queue by design. Empty trace ids are
-    /// rejected rather than truncating the ledger.
-    pub fn delete_by_trace_id(&self, trace_id: &str) -> Result<usize> {
-        if trace_id.is_empty() {
-            return Err(LoggerError::Enqueue("trace_id must not be empty".to_owned()));
-        }
+/// Delete every ledger row for one trace id (Req 9.5, admin
+/// erasure endpoint). A direct write connection against the same
+/// database path (WAL permits one writer + readers); it may
+/// bypass the writer queue by design. Empty trace ids are
+/// rejected rather than truncating the ledger.
+///
+/// Batched at [`CLEANUP_BATCH_ROWS`] rows per statement (Req 19.1),
+/// matching `run_cleanup`'s loop, so a high-fan-out trace never holds
+/// the SQLite write lock in one long statement; the loop runs until a
+/// batch comes back short, so every matching row is removed. A passive
+/// WAL checkpoint runs every [`CLEANUP_BATCHES_PER_CHECKPOINT`]
+/// batches (same cadence as `run_cleanup`) so a large erasure cannot
+/// grow the WAL unbounded.
+pub fn delete_by_trace_id(&self, trace_id: &str) -> Result<usize> {
+    if trace_id.is_empty() {
+        return Err(LoggerError::Enqueue("trace_id must not be empty".to_owned()));
+    }
     let conn = Connection::open_with_flags(
         &self.database_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -1170,12 +1178,27 @@ counters,
         ),
     })?;
     apply_writer_pragmas(&conn)?;
-        let deleted = conn.execute(
-            "DELETE FROM requests WHERE trace_id = ?1",
-            params![trace_id],
+    let mut deleted = 0usize;
+    let mut batches = 0u32;
+    loop {
+        let removed = conn.execute(
+            "DELETE FROM requests WHERE id IN (
+                SELECT id FROM requests WHERE trace_id = ?1
+                ORDER BY id LIMIT ?2
+            )",
+            params![trace_id, CLEANUP_BATCH_ROWS as i64],
         )?;
-        Ok(deleted)
+        deleted += removed;
+        batches += 1;
+        if removed < CLEANUP_BATCH_ROWS {
+            break;
+        }
+        if batches % CLEANUP_BATCHES_PER_CHECKPOINT == 0 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
     }
+    Ok(deleted)
+}
 
     /// Usage evidence for one `(provider, model)` pair over a lookback
     /// window (model-deprecation-alerts, Reqs 3.1/3.2): the request
@@ -4026,19 +4049,71 @@ fn delete_by_trace_id_on_missing_database_errors_cleanly() {
 
 #[test]
 fn delete_by_trace_id_removes_only_matching_rows() {
-    let (logger, _temp) = create_test_logger();
-    logger.log(sample_entry("erase-me", None)).unwrap();
-    logger.log(sample_entry("erase-me", None)).unwrap();
-    logger.log(sample_entry("keep-me", None)).unwrap();
-    logger.flush();
+	let (logger, _temp) = create_test_logger();
+	logger.log(sample_entry("erase-me", None)).unwrap();
+	logger.log(sample_entry("erase-me", None)).unwrap();
+	logger.log(sample_entry("keep-me", None)).unwrap();
+	logger.flush();
 
-    assert_eq!(logger.delete_by_trace_id("erase-me").unwrap(), 2);
-    assert!(logger.delete_by_trace_id("").is_err());
-    assert_eq!(logger.delete_by_trace_id("missing").unwrap(), 0);
+	assert_eq!(logger.delete_by_trace_id("erase-me").unwrap(), 2);
+	assert!(logger.delete_by_trace_id("").is_err());
+	assert_eq!(logger.delete_by_trace_id("missing").unwrap(), 0);
 
-    let remaining = logger.query(LogFilter::default()).unwrap();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].trace_id, "keep-me");
+	let remaining = logger.query(LogFilter::default()).unwrap();
+	assert_eq!(remaining.len(), 1);
+	assert_eq!(remaining[0].trace_id, "keep-me");
+}
+
+/// Req 19.1: a trace spanning more than one cleanup batch
+/// ([`CLEANUP_BATCH_ROWS`] rows per statement) must still be erased
+/// completely — the delete loop keeps going until a batch comes back
+/// short. Seeded via a direct connection (bypassing the writer queue)
+/// because the row count far exceeds the in-flight queue capacity.
+#[test]
+fn delete_by_trace_id_batches_large_trace_and_removes_all_rows() {
+	let (logger, _temp) = create_test_logger();
+	logger.flush();
+
+	let target = "large-trace";
+	let keeper = "small-trace";
+	let rows = CLEANUP_BATCH_ROWS + 25_000;
+	{
+		let conn = reopen_writer(&logger.database_path).unwrap();
+		let mut insert = conn.prepare(
+			"INSERT INTO requests (
+				trace_id, timestamp, method, path, model, provider, status_code,
+				duration_ms, cost
+			) VALUES (?1, ?2, 'POST', '/v1/chat/completions', 'gpt-4', 'openai', 200, 10, 0.0)",
+		)
+		.unwrap();
+		let timestamp = Utc::now().timestamp();
+		conn.execute_batch("BEGIN").unwrap();
+		for index in 0..rows {
+			insert.execute(params![target, timestamp + (index as i64)]).unwrap();
+		}
+		insert.execute(params![keeper, timestamp]).unwrap();
+		conn.execute_batch("COMMIT").unwrap();
+	}
+
+	assert_eq!(logger.delete_by_trace_id(target).unwrap(), rows);
+
+	let conn = read_only_connection(&logger.database_path).unwrap();
+	let remaining_target: i64 = conn
+		.query_row(
+			"SELECT COUNT(*) FROM requests WHERE trace_id = ?1",
+			params![target],
+			|row| row.get(0),
+		)
+		.unwrap();
+	assert_eq!(remaining_target, 0, "every row of the large trace must be deleted");
+	let remaining_keeper: i64 = conn
+		.query_row(
+			"SELECT COUNT(*) FROM requests WHERE trace_id = ?1",
+			params![keeper],
+			|row| row.get(0),
+		)
+		.unwrap();
+	assert_eq!(remaining_keeper, 1, "other traces must be untouched");
 }
 }
 

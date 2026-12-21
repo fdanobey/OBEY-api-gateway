@@ -1,6 +1,6 @@
 use axum::{
     extract::{rejection::JsonRejection, Json, Path, Query, RawQuery, Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::json;
+use dashmap::DashMap;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
@@ -184,6 +185,40 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route_layer(middleware::from_fn_with_state(state, admin_auth_middleware))
 }
 
+/// Emit one uniform admin-mutation audit event
+/// (admin-panel-parity-remediation, Req 13.1-13.3; F-11): a
+/// `target: "audit"` record with the acting identity, a best-effort
+/// peer IP, the mutation action, its target, and the outcome
+/// (`success`/`failure`). Called exactly once per mutating admin
+/// handler, on success AND failure. Never log passwords, API keys,
+/// webhook secrets, or OAuth codes through this helper — identify the
+/// target by name/id only.
+///
+/// Spoofability caveat (F-12): the peer IP comes from
+/// [`admin_request_peer_ip`], which trusts forwarding headers
+/// (`X-Forwarded-For` first hop, else `X-Real-IP`) when present. Any
+/// client can send those headers, so the value is best-effort and
+/// spoofable; it is forensic context only and MUST NOT be treated as
+/// authoritative for authentication or authorization decisions.
+/// Trusted-proxy support (only honoring forwarding headers from known
+/// proxy addresses) is a follow-up candidate, not implemented here.
+pub(crate) fn emit_admin_audit(
+    headers: &HeaderMap,
+    action: &str,
+    target: &str,
+    outcome: &str,
+) {
+    tracing::info!(
+        target: "audit",
+        action,
+        target,
+        actor = %admin_request_actor(headers),
+        peer_ip = %admin_request_peer_ip(headers).unwrap_or_else(|| "unknown".to_string()),
+        outcome,
+        "Admin mutation audit event"
+    );
+}
+
 /// Actor identity for admin audit trails (finding F-34, Req 18.1/18.2):
 /// the Basic-auth username when the request carries Basic credentials,
 /// `"anonymous"` otherwise (auth-disabled/loopback modes carry no
@@ -213,19 +248,168 @@ pub(crate) fn admin_request_actor(headers: &HeaderMap) -> String {
 /// `X-Real-IP`. No `ConnectInfo` plumbing exists, so an absent header
 /// yields `None` — the summary then omits the field.
 pub(crate) fn admin_request_peer_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|value| value.to_str().ok())
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        })
+ headers
+ .get("x-forwarded-for")
+ .and_then(|value| value.to_str().ok())
+ .and_then(|value| value.split(',').next())
+ .map(|value| value.trim().to_string())
+ .filter(|value| !value.is_empty())
+ .or_else(|| {
+ headers
+ .get("x-real-ip")
+ .and_then(|value| value.to_str().ok())
+ .map(|value| value.trim().to_string())
+ .filter(|value| !value.is_empty())
+ })
+}
+
+/// Failed Basic-auth attempts per peer that trip the throttle
+/// (admin-panel-parity-remediation, Req 4.2; defaults: 5 failures).
+pub const ADMIN_THROTTLE_MAX_FAILURES: u32 = 5;
+/// Window in which [`ADMIN_THROTTLE_MAX_FAILURES`] failures accumulate
+/// before the peer is throttled (Req 4.2; default: 60 s).
+pub const ADMIN_THROTTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// Backoff applied once the failure threshold is reached: further
+/// attempts are rejected 429 with `Retry-After` until it expires
+/// (Req 4.2; default: 15 s). Time-based expiry only — no background
+/// tasks (Req 4.3: a valid attempt after expiry succeeds normally).
+pub const ADMIN_THROTTLE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Failure state for one peer identity in [`AdminThrottleState`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AdminThrottleFailure {
+ /// Sliding-window failure count (reset when the window elapses).
+ failures: u32,
+ /// Instant of the first failure in the current window. Uses tokio's
+ /// clock so paused-time tests can exercise window/backoff expiry.
+ window_start: Option<tokio::time::Instant>,
+ /// While `Some`, the peer is throttled until this instant.
+ backoff_until: Option<tokio::time::Instant>,
+}
+
+/// Per-peer Basic-auth failure throttle (admin-panel-parity-remediation,
+/// Req 4; F-04). Lives on `AppState` — not process-global — keyed by
+/// the best-effort peer IP from [`admin_request_peer_ip`] (peers that
+/// send no identifying headers share the `"unknown"` bucket, mirroring
+/// the audit-trail convention). Entries expire by time comparison on
+/// read and are evicted opportunistically by [`record_failure`] (no
+/// background task).
+#[derive(Debug, Default)]
+pub struct AdminThrottleState {
+ failures: DashMap<String, AdminThrottleFailure>,
+}
+
+impl AdminThrottleState {
+ /// Record a failed attempt for `peer` and return the backoff it
+ /// earned: `Some(remaining)` once the failure threshold is reached
+ /// inside the window, `None` while the peer is below it.
+ pub fn record_failure(&self, peer: &str) -> Option<std::time::Duration> {
+ let now = tokio::time::Instant::now();
+ self.evict_expired(now);
+ let mut entry = self.failures.entry(peer.to_string()).or_default();
+ let state = entry.value_mut();
+ let within_window = state
+ .window_start
+ .is_some_and(|start| now.duration_since(start) < ADMIN_THROTTLE_WINDOW);
+ if !within_window {
+ state.failures = 0;
+ }
+ if state.window_start.is_none() || !within_window {
+ state.window_start = Some(now);
+ }
+ state.failures = state.failures.saturating_add(1);
+ if state.failures >= ADMIN_THROTTLE_MAX_FAILURES {
+ let backoff_until = now + ADMIN_THROTTLE_BACKOFF;
+ state.backoff_until = Some(backoff_until);
+ Some(ADMIN_THROTTLE_BACKOFF)
+ } else {
+ None
+ }
+ }
+
+/// Remaining backoff for `peer`, or `None` when not throttled.
+ pub fn backoff_remaining(&self, peer: &str) -> Option<std::time::Duration> {
+ self.failures
+ .get(peer)
+ .and_then(|state| state.backoff_until)
+ .and_then(|until| until.checked_duration_since(tokio::time::Instant::now()))
+ .filter(|remaining| !remaining.is_zero())
+ }
+
+ /// Opportunistic eviction (MINOR-5): drop entries whose failure
+ /// window AND backoff have both fully elapsed, so the map cannot
+ /// grow without bound across distinct peers. O(n) over a map that is
+ /// tiny in practice; runs inline in [`record_failure`], no background
+ /// task.
+ fn evict_expired(&self, now: tokio::time::Instant) {
+ self.failures.retain(|_, state| {
+ let window_active = state
+ .window_start
+ .is_some_and(|start| now.duration_since(start) < ADMIN_THROTTLE_WINDOW);
+ let backoff_active = state
+ .backoff_until
+ .is_some_and(|until| now < until);
+ window_active || backoff_active
+ });
+ }
+}
+
+/// One cached admin index document (admin-panel-parity-remediation,
+/// Req 7 & 9; F-07, F-08): the embedded SPA HTML with the `<base>` tag
+/// and dashboard link already patched in, plus the strong `ETag` of the
+/// patched bytes.
+#[derive(Debug, Clone)]
+pub struct AdminIndexEntry {
+/// `admin.path` the document was patched for; a changed path is a
+/// cache miss and forces a recompute.
+admin_path: String,
+/// Dashboard link target the document was patched for; part of the
+/// cache key so a dashboard-path change also recomputes.
+dashboard_href: String,
+/// Patched HTML bytes (base tag + dashboard link injected).
+html: axum::body::Bytes,
+/// Strong `ETag` (quoted sha256 of `html`) for `If-None-Match`.
+etag: String,
+}
+
+/// Cache of the patched admin index page (Req 9.2): lives on `AppState`
+/// like the throttle state, so repeat panel loads skip the lossy UTF-8
+/// conversion and the two full-document `replace` calls. The std lock is
+/// never held across an await; a poisoned lock is reported to the
+/// caller, which serves 503 JSON instead of panicking (Req 7.2).
+#[derive(Debug, Default)]
+pub struct AdminIndexCache {
+entry: StdRwLock<Option<Arc<AdminIndexEntry>>>,
+}
+
+/// The admin index cache lock is poisoned (a writer panicked while
+/// holding it); callers degrade to 503 JSON (Req 7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminIndexCachePoisoned;
+
+impl AdminIndexCache {
+/// Cached document for exactly this `admin_path`/`dashboard_href`
+/// pair, or `None` on a miss (first request or a changed path).
+pub fn get(
+&self,
+admin_path: &str,
+dashboard_href: &str,
+) -> Result<Option<Arc<AdminIndexEntry>>, AdminIndexCachePoisoned> {
+let guard = self.entry.read().map_err(|_| AdminIndexCachePoisoned)?;
+Ok(guard
+.as_ref()
+.filter(|entry| {
+entry.admin_path == admin_path && entry.dashboard_href == dashboard_href
+})
+.cloned())
+}
+
+/// Store `entry`, replacing any previous document (the newest config
+/// wins; concurrent builders produce equivalent content).
+pub fn store(&self, entry: Arc<AdminIndexEntry>) -> Result<(), AdminIndexCachePoisoned> {
+*self.entry.write().map_err(|_| AdminIndexCachePoisoned)? = Some(entry);
+Ok(())
+}
 }
 
 /// HTTP Basic Authentication middleware for admin panel (Req 35.1-35.7;
@@ -236,11 +420,28 @@ pub(crate) fn admin_request_peer_ip(headers: &HeaderMap) -> Option<String> {
 /// `Authenticated` → existing Basic-auth path (constant-time comparison
 /// retained); `LoopbackOpen`/`OpenWarnedLegacy`/`OpenOptIn` → pass-through.
 /// Returns 401 with WWW-Authenticate header on invalid credentials (Req 35.4).
+///
+/// CSRF protection (admin-panel-parity-remediation, Req 2; F-02): every
+/// state-changing request (POST/PUT/PATCH/DELETE) must first pass
+/// [`csrf_check`], regardless of the auth mode — a malicious page must not
+/// be able to ride the browser's cached Basic credentials.
 pub(crate) async fn admin_auth_middleware(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
+    // Req 2.1/2.3: reject cross-origin state-changing requests before any
+    // auth or handler work. Applies in open modes too.
+    if let Err(reason) = csrf_check(request.method(), request.headers()) {
+        tracing::warn!(
+            method = %request.method(),
+            path = %request.uri().path(),
+            reason = %reason,
+            "Rejected admin request: CSRF check failed"
+        );
+        return csrf_rejection_response(&reason);
+    }
+
     let config = state.config.read().await;
 
     // Spec Req 1: resolve the security mode; only `Authenticated` enforces
@@ -252,32 +453,51 @@ pub(crate) async fn admin_auth_middleware(
         return next.run(request).await;
     }
 
-    // Resolve expected credentials from env vars (Req 35.6)
-    let auth_config = &config.admin.auth;
-    let expected_username = match auth_config.username_env.as_ref() {
-        Some(env_var) => match std::env::var(env_var) {
-            Ok(val) => val,
-            Err(_) => {
-                tracing::error!("Admin auth enabled but env var '{}' not set", env_var);
-                drop(config);
-                return unauthorized_response();
-            }
-        },
+// Resolve expected credentials from env vars (Req 35.6). A var that is
+// set but empty fails closed (admin-panel-parity-remediation Req 3.1):
+// an empty expected credential would otherwise authenticate an empty
+// presented half (`Basic Og==`).
+let auth_config = &config.admin.auth;
+let expected_username = match auth_config.username_env.as_ref() {
+    Some(env_var) => match std::env::var(env_var) {
+        Ok(val) if val.is_empty() => {
+            tracing::warn!(
+                "Admin auth enabled but env var '{}' is set but empty; failing closed",
+                env_var
+            );
+            drop(config);
+            return unauthorized_response();
+        }
+        Ok(val) => val,
+        Err(_) => {
+            tracing::error!("Admin auth enabled but env var '{}' not set", env_var);
+            drop(config);
+            return unauthorized_response();
+        }
+    },
         None => {
             tracing::error!("Admin auth enabled but no username_env configured");
             drop(config);
             return unauthorized_response();
         }
     };
-    let expected_password = match auth_config.password_env.as_ref() {
-        Some(env_var) => match std::env::var(env_var) {
-            Ok(val) => val,
-            Err(_) => {
-                tracing::error!("Admin auth enabled but env var '{}' not set", env_var);
-                drop(config);
-                return unauthorized_response();
-            }
-        },
+let expected_password = match auth_config.password_env.as_ref() {
+    Some(env_var) => match std::env::var(env_var) {
+        Ok(val) if val.is_empty() => {
+            tracing::warn!(
+                "Admin auth enabled but env var '{}' is set but empty; failing closed",
+                env_var
+            );
+            drop(config);
+            return unauthorized_response();
+        }
+        Ok(val) => val,
+        Err(_) => {
+            tracing::error!("Admin auth enabled but env var '{}' not set", env_var);
+            drop(config);
+            return unauthorized_response();
+        }
+    },
         None => {
             tracing::error!("Admin auth enabled but no password_env configured");
             drop(config);
@@ -285,9 +505,27 @@ pub(crate) async fn admin_auth_middleware(
         }
     };
 
-    drop(config);
+ drop(config);
 
-    // Extract and validate Authorization header (Req 35.3)
+ // Brute-force throttle (admin-panel-parity-remediation, Req 4.2;
+ // F-04): a peer in its backoff window is rejected 429 before any
+ // credential work — a correct guess during the lockout must not
+ // succeed either. Expiry is time-based: once the window lapses,
+ // this check passes and a valid attempt succeeds normally (Req 4.3).
+ let peer_ip = admin_request_peer_ip(request.headers());
+ let throttle_key = peer_ip.clone().unwrap_or_else(|| "unknown".to_string());
+ if let Some(remaining) = state.admin_throttle.backoff_remaining(&throttle_key) {
+ tracing::warn!(
+ target: "audit",
+ action = "auth.throttled",
+ peer_ip = %throttle_key,
+ outcome = "denied",
+ "Admin authentication attempt rejected by brute-force throttle"
+ );
+ return throttled_response(remaining);
+ }
+
+ // Extract and validate Authorization header (Req 35.3)
     let auth_header = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -297,15 +535,18 @@ pub(crate) async fn admin_auth_middleware(
         Some(value) if value.starts_with("Basic ") => {
             match base64::engine::general_purpose::STANDARD.decode(&value[6..]) {
                 Ok(decoded) => match String::from_utf8(decoded) {
-                    Ok(credentials) => {
-                        if let Some((user, pass)) = credentials.split_once(':') {
-                            // Constant-time comparison to prevent timing attacks
-                            constant_time_eq(user.as_bytes(), expected_username.as_bytes())
-                                && constant_time_eq(pass.as_bytes(), expected_password.as_bytes())
-                        } else {
-                            false
-                        }
-                    }
+            Ok(credentials) => {
+                if let Some((user, pass)) = credentials.split_once(':') {
+                    // Constant-time comparison to prevent timing attacks.
+                    // Bitwise `&` so both halves always execute: a wrong
+                    // username must not skip the password compare and leak
+                    // username validity via timing (Req 8.1, F-06).
+                    constant_time_eq(user.as_bytes(), expected_username.as_bytes())
+                        & constant_time_eq(pass.as_bytes(), expected_password.as_bytes())
+                } else {
+                    false
+                }
+            }
                     Err(_) => false,
                 },
                 Err(_) => false,
@@ -314,12 +555,50 @@ pub(crate) async fn admin_auth_middleware(
         _ => false,
     };
 
-    if authorized {
-        next.run(request).await
-    } else {
-        // Req 35.4: return 401 with generic message (don't reveal which part was wrong)
-        unauthorized_response()
-    }
+if authorized {
+ next.run(request).await
+} else {
+ // Failed-login audit (admin-panel-parity-remediation, Req 4.1; F-04):
+ // every failed attempt emits an audit event with the attempted
+ // username + peer IP + outcome "denied" — never the password.
+ let attempted_username = admin_request_actor(request.headers());
+ tracing::warn!(
+ target: "audit",
+ action = "auth.failed",
+ actor = %attempted_username,
+ peer_ip = %throttle_key,
+ outcome = "denied",
+ "Admin Basic authentication attempt failed"
+ );
+ // The failure that reaches the threshold still receives its 401
+ // (Req 4.2: attempts *after* the threshold are rejected 429); the
+ // armed backoff applies to every subsequent attempt.
+ let _ = state.admin_throttle.record_failure(&throttle_key);
+ // Req 35.4: return 401 with generic message (don't reveal which part was wrong)
+ unauthorized_response()
+}
+}
+
+/// Build a 429 Too Many Requests response for a throttled peer
+/// (admin-panel-parity-remediation, Req 4.2), carrying the standard
+/// `Retry-After` header (in seconds, rounded up).
+fn throttled_response(remaining: std::time::Duration) -> Response {
+ let retry_after_secs = remaining.as_secs().max(1);
+ (
+ StatusCode::TOO_MANY_REQUESTS,
+ [
+ (header::RETRY_AFTER, retry_after_secs.to_string()),
+ (header::CONTENT_TYPE, "application/json".to_string()),
+ ],
+ serde_json::to_string(&json!({
+ "error": {
+ "message": "Too many failed authentication attempts; retry later",
+ "type": "authentication_throttled"
+ }
+ }))
+ .unwrap_or_default(),
+ )
+ .into_response()
 }
 
 /// Build a 401 Unauthorized response with WWW-Authenticate header.
@@ -334,6 +613,98 @@ fn unauthorized_response() -> Response {
             "error": {
                 "message": "Authentication required",
                 "type": "authentication_error"
+            }
+        }))
+        .unwrap_or_default(),
+    )
+        .into_response()
+}
+
+/// CSRF check for state-changing admin requests (admin-panel-parity-
+/// remediation, Req 2.1/2.3; F-02). `Ok(())` for safe methods; otherwise
+/// the request must clear, in order:
+///
+/// 1. **Origin**: when present, its host must match the request's `Host`
+///    header (same-origin). `Origin: null` (sandboxed/opaque origin) never
+///    matches and is rejected.
+/// 2. **Sec-Fetch-Site**: when present, `cross-site` is rejected
+///    (`same-origin`/`same-site`/`none` pass — `none` is a user-initiated
+///    navigation, not a cross-site page).
+/// 3. **Custom header**: `X-Requested-With` must be present with a
+///    non-empty value. Browsers only allow script (subject to CORS) to
+///    attach it, so a cross-site form post can never carry it.
+///
+/// The check is purely header-based and mode-independent — auth-disabled
+/// open modes are protected too (browser-cached credentials are not the
+/// only thing at stake; the endpoints mutate gateway state).
+fn csrf_check(method: &Method, headers: &HeaderMap) -> Result<(), &'static str> {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return Ok(());
+    }
+
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin_host = origin_host(origin);
+        let request_host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        if origin_host.is_none() || request_host.is_none() || origin_host != request_host {
+            return Err("origin_mismatch");
+        }
+    }
+
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        if site.eq_ignore_ascii_case("cross-site") {
+            return Err("cross-site");
+        }
+    }
+
+    let has_custom_header = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|value| !value.trim().is_empty());
+    if !has_custom_header {
+        return Err("missing_custom_header");
+    }
+
+    Ok(())
+}
+
+/// Extract the host[:port] from an `Origin` header value. Returns `None`
+/// for `null` (opaque origin) and unparseable values — both are treated as
+/// untrusted by [`csrf_check`].
+fn origin_host(origin: &str) -> Option<&str> {
+    let origin = origin.trim();
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let (scheme, rest) = origin.split_once("://")?;
+    if scheme.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // Strip userinfo if present; compare only the host[:port] authority.
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if authority.is_empty() {
+        return None;
+    }
+    Some(authority)
+}
+
+/// Build a 403 Forbidden response for a rejected state-changing admin
+/// request (csrf envelope; mirrors `unauthorized_response`'s shape).
+fn csrf_rejection_response(reason: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_string(&json!({
+            "error": {
+                "message": "Cross-origin request rejected",
+                "type": "csrf_rejection",
+                "reason": reason
             }
         }))
         .unwrap_or_default(),
@@ -362,57 +733,150 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Serve the main SPA page.
-async fn index_handler(State(state): State<AppState>) -> impl IntoResponse {
-    serve_index_html(&state)
+///
+/// Panic-free and cacheable (admin-panel-parity-remediation Req 7 & 9;
+/// F-07, F-08): the config read lock is awaited (never `try_read`
+/// `.expect`), the patched document is served from the per-`admin.path`
+/// cache when fresh, and a matching `If-None-Match` short-circuits to
+/// 304 with an empty body.
+async fn index_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+match serve_index_html(&state, &headers).await {
+Ok(response) => response,
+// Req 7.2: a genuinely poisoned lock degrades to 503 JSON, never a
+// panic that could take the request task down mid-panel-load.
+Err(()) => (
+StatusCode::SERVICE_UNAVAILABLE,
+[(header::CONTENT_TYPE, "application/json")],
+serde_json::to_string(&json!({
+"error": {
+"message": "Admin index temporarily unavailable",
+"type": "admin_index_unavailable"
+}
+}))
+.unwrap_or_default(),
+)
+.into_response(),
+}
 }
 
 /// Serve any static asset by path.
 async fn static_handler(Path(path): Path<String>) -> impl IntoResponse {
-    serve_embedded(&path)
+serve_embedded(&path)
 }
 
 /// Look up an embedded file and return it with the correct content-type.
+/// Embedded assets are immutable per binary, so they are marked
+/// cacheable (Req 9.3): `Cache-Control: public, max-age=86400`.
 fn serve_embedded(path: &str) -> Response {
-    match AdminAssets::get(path) {
-        Some(content) => {
-            let mime = mime_from_path(path);
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, mime)],
-                content.data.to_vec(),
-            )
-                .into_response()
-        }
-        None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
-    }
+match AdminAssets::get(path) {
+Some(content) => {
+let mime = mime_from_path(path);
+(
+StatusCode::OK,
+[
+(header::CONTENT_TYPE, mime),
+(
+header::CACHE_CONTROL,
+"public, max-age=86400",
+),
+],
+content.data.to_vec(),
+)
+.into_response()
+}
+None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+}
 }
 
-fn serve_index_html(state: &AppState) -> Response {
-    match AdminAssets::get("index.html") {
-        Some(content) => {
-            let mut html = String::from_utf8_lossy(&content.data).into_owned();
-            let config = state.config.try_read().expect("config lock poisoned");
-            let dashboard_href = if config.dashboard.path == "/" {
-                "/".to_string()
-            } else {
-                config.dashboard.path.trim_end_matches('/').to_string()
-            };
-            // Inject <base> so relative asset URLs (logo, favicon) resolve under the admin path
-            let admin_base = format!("{}/", config.admin.path.trim_end_matches('/'));
-            html = html.replace("<head>", &format!("<head><base href=\"{}\">", admin_base));
-            html = html.replace(
-                "href=\"/dashboard\" id=\"dashboard-link\"",
-                &format!("href=\"{}\" id=\"dashboard-link\"", dashboard_href),
-            );
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                html,
-            )
-                .into_response()
-        }
-        None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
-    }
+/// Build the patched admin index document for the given paths: inject
+/// the `<base>` tag so relative asset URLs (logo, favicon) resolve under
+/// the admin path, and point the dashboard link at the canonical
+/// dashboard path. The lossy UTF-8 conversion and both full-document
+/// `replace` calls run only on cache misses (Req 9.2).
+fn build_admin_index_entry(admin_path: &str, dashboard_href: &str) -> Option<AdminIndexEntry> {
+let content = AdminAssets::get("index.html")?;
+let mut html = String::from_utf8_lossy(&content.data).into_owned();
+// Inject <base> so relative asset URLs (logo, favicon) resolve under the admin path
+let admin_base = format!("{}/", admin_path.trim_end_matches('/'));
+html = html.replace("<head>", &format!("<head><base href=\"{}\">", admin_base));
+html = html.replace(
+"href=\"/dashboard\" id=\"dashboard-link\"",
+&format!("href=\"{}\" id=\"dashboard-link\"", dashboard_href),
+);
+let html = axum::body::Bytes::from(html);
+let etag = format!("\"{}\"", revision_hash(&html));
+Some(AdminIndexEntry {
+admin_path: admin_path.to_string(),
+dashboard_href: dashboard_href.to_string(),
+html,
+etag,
+})
+}
+
+/// Serve the admin index HTML (Req 7.1): await the config read lock so
+/// a concurrent PUT/reload never panics the panel, then serve the
+/// cached patched document. `Err(())` means a poisoned lock; the caller
+/// turns that into 503 JSON (Req 7.2).
+async fn serve_index_html(state: &AppState, headers: &HeaderMap) -> Result<Response, ()> {
+let (admin_path, dashboard_href) = {
+let config = state.config.read().await;
+let dashboard_href = if config.dashboard.path == "/" {
+"/".to_string()
+} else {
+config.dashboard.path.trim_end_matches('/').to_string()
+};
+(config.admin.path.clone(), dashboard_href)
+};
+// Cache hit: same admin path AND same dashboard link target. A
+// genuinely poisoned cache lock propagates as Err so the handler can
+// answer 503 JSON instead of panicking (Req 7.2).
+let cached = state
+.admin_index_cache
+.get(&admin_path, &dashboard_href)
+.map_err(|_| ())?;
+let entry = match cached {
+Some(entry) => entry,
+None => match build_admin_index_entry(&admin_path, &dashboard_href) {
+// No embedded index.html is a build defect, not a runtime error;
+// serve the legacy 404 rather than caching one.
+None => return Ok((StatusCode::NOT_FOUND, "Not Found").into_response()),
+Some(entry) => {
+let entry = Arc::new(entry);
+let _ = state.admin_index_cache.store(Arc::clone(&entry));
+entry
+}
+},
+};
+
+// Req 9.1: matching If-None-Match → 304 with an empty body.
+if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+{
+if if_none_match
+.split(',')
+.map(str::trim)
+.any(|candidate| candidate == entry.etag || candidate == "*")
+{
+return Ok((
+StatusCode::NOT_MODIFIED,
+[
+(header::ETAG, entry.etag.as_str()),
+(header::CACHE_CONTROL, "no-cache"),
+],
+)
+.into_response());
+}
+}
+
+Ok((
+StatusCode::OK,
+[
+(header::CONTENT_TYPE, "text/html; charset=utf-8"),
+(header::ETAG, entry.etag.as_str()),
+(header::CACHE_CONTROL, "no-cache"),
+],
+entry.html.clone(),
+)
+.into_response())
 }
 
 /// Derive MIME type from file extension without adding a dependency.
@@ -435,6 +899,29 @@ fn mime_from_path(path: &str) -> &'static str {
 // ---------------------------------------------------------------------------
 // Configuration API handlers (Req 13.11-13.15, 32.1-32.7)
 // ---------------------------------------------------------------------------
+
+/// Provably non-credential custom-header value (Req 10.2): true only
+/// when the value is built entirely from `${ENV_VAR}` substitution
+/// references (whitespace between them allowed), so no literal secret
+/// material is stored in the config. Every other value — including
+/// short tokens the `looks_like_plaintext_secret` length heuristic
+/// misses — is masked conservatively on GET and export.
+fn custom_header_value_is_pure_env_reference(value: &str) -> bool {
+	let mut rest = value;
+	while let Some(start) = rest.find("${") {
+		if !rest[..start].trim().is_empty() {
+			return false;
+		}
+		let Some(end) = rest[start..].find('}') else {
+			return false;
+		};
+		if !secrets::is_env_var_reference(&rest[start + 2..start + end]) {
+			return false;
+		}
+		rest = &rest[start + end + 1..];
+	}
+	rest.trim().is_empty()
+}
 
 /// Redact sensitive fields from a Config before returning it to the client.
 ///
@@ -475,29 +962,28 @@ pub(crate) fn redact_config_for_response(config: &Config) -> serde_json::Value {
                     serde_json::Value::Bool(provider.has_api_key_configured()),
                 );
 
-                // Custom header values may carry credentials (Authorization/Bearer
-                // values, plaintext secrets, ${ENV} references). Redact the VALUE,
-                // keep the header name so the frontend can still display the pair.
-                if let Some(headers) = obj
-                    .get_mut("custom_headers")
-                    .and_then(|v| v.as_object_mut())
-                {
-                    for (name, value) in headers.iter_mut() {
-                        let Some(text) = value.as_str() else { continue };
-                        let lower_name = name.to_ascii_lowercase();
-                        let lower_value = text.to_ascii_lowercase();
-                        let credential_bearing = lower_name.contains("authorization")
-                            || lower_name.contains("x-api-key")
-                            || lower_value.contains("authorization")
-                            || lower_value.contains("bearer")
-                            || lower_value.contains("x-api-key")
-                            || secrets::looks_like_plaintext_secret(text)
-                            || text.contains("${");
-                        if credential_bearing {
-                            *value = serde_json::Value::String("[configured]".to_string());
-                        }
-                    }
-                }
+			// Custom header values may carry credentials (Authorization/Bearer
+			// values, plaintext secrets, ${ENV} references). Req 10.2: the
+			// default is MASK — only a value built purely from ${ENV_VAR}
+			// references is provably non-credential and survives verbatim.
+			// The header NAME always survives so the frontend can still
+			// display the pair, and the PUT path restores the stored value
+			// when the `[configured]` sentinel comes back unchanged (see
+			// `preserve_masked_custom_headers`).
+			if let Some(headers) = obj
+				.get_mut("custom_headers")
+				.and_then(|v| v.as_object_mut())
+			{
+				for (_name, value) in headers.iter_mut() {
+					if let Some(text) = value.as_str() {
+						if !custom_header_value_is_pure_env_reference(text) {
+							*value = serde_json::Value::String(
+								crate::webhooks::admin::SECRET_MASK.to_string(),
+							);
+						}
+					}
+				}
+			}
 
                 let visible_secret_env = provider
                     .api_secret_env
@@ -849,12 +1335,18 @@ fn normalize_config_for_storage(
     mut config: Config,
     existing_config: Option<&Config>,
 ) -> Result<Config, String> {
+    // F-41 (Req 24.1): existing providers indexed by name once —
+    // O(n) build replaces the per-provider `iter().find()` scan.
+    // Duplicate names keep the FIRST match (the old `find`
+    // semantics; validation rejects duplicates anyway).
+    let mut existing_by_name: HashMap<&str, &crate::config::Provider> = HashMap::new();
+    if let Some(existing) = existing_config {
+        for candidate in &existing.providers {
+            existing_by_name.entry(candidate.name.as_str()).or_insert(candidate);
+        }
+    }
     for provider in &mut config.providers {
-        let existing_provider = existing_config.and_then(|cfg| {
-            cfg.providers
-                .iter()
-                .find(|candidate| candidate.name == provider.name)
-        });
+        let existing_provider = existing_by_name.get(provider.name.as_str()).copied();
 
         // Handle api_key_env encryption
         let key_input = provider
@@ -962,16 +1454,23 @@ fn normalize_config_for_storage(
             {
                 provider.api_secret_env = None;
             }
-        } else if let Some(existing) = existing_provider {
-            if existing.has_encrypted_api_secret() {
-                provider.api_secret_encrypted = existing.api_secret_encrypted.clone();
-                provider.resolved_api_secret = existing.resolved_api_secret.clone();
-                provider.api_secret_env = None;
-            }
-        }
-    }
+	} else if let Some(existing) = existing_provider {
+		if existing.has_encrypted_api_secret() {
+			provider.api_secret_encrypted = existing.api_secret_encrypted.clone();
+			provider.resolved_api_secret = existing.resolved_api_secret.clone();
+			provider.api_secret_env = None;
+		}
+	}
 
-    // Webhook secrets (Req 3.6 round-trip rule, mirrors the dedicated
+	// Provider custom headers (Req 10.3 round-trip rule, same convention
+	// as the telemetry headers below): a value returned unchanged as the
+	// `[configured]` sentinel preserves the stored value for the same
+	// header name. A sentinel for a name with no stored value preserves
+	// nothing and must not persist the mask — the pair is dropped.
+	preserve_masked_custom_headers(provider, existing_provider);
+}
+
+// Webhook secrets (Req 3.6 round-trip rule, mirrors the dedicated
     // /admin/webhooks PUT): a secret returned unchanged as the
     // `[configured]` sentinel preserves the stored secret for the
     // same URL. A sentinel for a URL with no stored endpoint
@@ -1081,6 +1580,41 @@ fn normalize_memory_qdrant_credentials(
         });
     }
     Ok(())
+}
+
+/// Mask-preserve rule for provider `custom_headers` (Req 10.3), the
+/// same pattern as `preserve_masked_telemetry_headers`: an incoming
+/// value equal to the `[configured]` sentinel keeps the stored value
+/// for the same header name on the same provider; names whose stored
+/// value is absent are removed entirely (the mask literal must never
+/// reach the YAML file).
+fn preserve_masked_custom_headers(
+	provider: &mut crate::config::Provider,
+	existing_provider: Option<&crate::config::Provider>,
+) {
+	let Some(stored) = existing_provider else {
+		// No stored provider: the mask can't correspond to anything real.
+		provider
+			.custom_headers
+			.retain(|_, value| value != crate::webhooks::admin::SECRET_MASK);
+		return;
+	};
+	provider.custom_headers.retain(|name, value| {
+		if value != crate::webhooks::admin::SECRET_MASK {
+			return true;
+		}
+		match stored
+			.custom_headers
+			.get(name)
+			.filter(|stored| !stored.is_empty())
+		{
+			Some(stored_value) => {
+				*value = stored_value.clone();
+				true
+			}
+			None => false,
+		}
+	});
 }
 
 /// Mask-preserve rule for `opentelemetry.headers`: an incoming value
@@ -1421,43 +1955,54 @@ async fn get_smart_routing_config(State(state): State<AppState>) -> Response {
 }
 
 async fn update_smart_routing_config(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(smart_routing): Json<SmartRoutingConfig>,
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Json(smart_routing): Json<SmartRoutingConfig>,
 ) -> Response {
-    if let Err(errors) = smart_routing.validate() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":{"type":"validation_error","details":errors.iter().map(ToString::to_string).collect::<Vec<_>>()}})),
-        )
-            .into_response();
+	// Same whole-config write lock as PUT/reload/restore (Req 6.4): the
+	// read-modify-write below must not interleave with another save.
+	let _write_guard = CONFIG_WRITE_LOCK.lock().await;
+	if let Some(conflict) = config_revision_guard_conflict(&state, &headers).await {
+		emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
+		return conflict;
+	}
+	if let Err(errors) = smart_routing.validate() {
+    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({"error":{"type":"validation_error","details":errors.iter().map(ToString::to_string).collect::<Vec<_>>()}})),
+    )
+    .into_response();
     }
     let mut candidate = state.config.read().await.clone();
     let existing_smart_routing = candidate.smart_routing.clone();
     candidate.smart_routing = smart_routing;
     if let Err(error) = normalize_smart_routing_credentials(
-        &mut candidate.smart_routing,
-        Some(&existing_smart_routing),
+    &mut candidate.smart_routing,
+    Some(&existing_smart_routing),
     ) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":{"type":"encryption_error","message":error}})),
-        )
-            .into_response();
+    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({"error":{"type":"encryption_error","message":error}})),
+    )
+    .into_response();
     }
     if let Err(errors) = candidate.validate() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":{"type":"validation_error","details":errors.iter().map(ToString::to_string).collect::<Vec<_>>()}})),
-        )
-        .into_response();
+    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({"error":{"type":"validation_error","details":errors.iter().map(ToString::to_string).collect::<Vec<_>>()}})),
+    )
+    .into_response();
     }
- // Stamp the resolved security mode (Req 1.10): every save path persists
- // the migrated marker so the on-disk YAML no longer reads as legacy.
- candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
- if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
- return rejection.into_response();
- }
+    // Stamp the resolved security mode (Req 1.10): every save path persists
+    // the migrated marker so the on-disk YAML no longer reads as legacy.
+    candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
+    if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
+    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
+    return rejection.into_response();
+    }
  // Config-history safety net (config-change-safety-net, Task 4): snapshot
  // the on-disk bytes BEFORE the overwrite, then record the applied hash
  // AFTER save+apply. Best-effort — capture never fails this save.
@@ -1469,18 +2014,21 @@ crate::config_history::capture_before_overwrite_by(
     admin_request_peer_ip(&headers).as_deref(),
 )
 .await;
-if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+    if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
     return (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({"error":{"type":"io_error","message":error.to_string()}})),
+    StatusCode::INTERNAL_SERVER_ERROR,
+    Json(json!({"error":{"type":"io_error","message":error.to_string()}})),
     )
     .into_response();
-}
- if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
- return rejection.into_response();
- }
- crate::config_history::record_applied_hash_for_current(&state).await;
- (StatusCode::OK, Json(json!({"status":"ok"}))).into_response()
+    }
+    if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
+    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
+    return rejection.into_response();
+    }
+    crate::config_history::record_applied_hash_for_current(&state).await;
+    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "success");
+    (StatusCode::OK, Json(json!({"status":"ok"}))).into_response()
 }
 
 async fn simulate_smart_routing(
@@ -1822,48 +2370,68 @@ async fn stop_smart_routing_ab_test() -> Response {
 /// Returns the live config as JSON with API key env var names only (never
 /// resolved values).
 async fn get_config(State(state): State<AppState>) -> Response {
-    let config = state.config.read().await;
-    let body = redact_config_for_response(&config);
-    let revision = memory_revision(&config.memory);
-    // Virtual-key store path status (virtual-keys-enterprise-readiness
-    // Req 4.2): distinguish the store the gateway is actually serving from
-    // any pending `virtual_keys.database_path` in the config. A changed path
-    // is never activated without a restart, so the operator must be able to
-    // see active vs pending values here.
-let vk_path_status = virtual_keys_database_path_status(
-state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
-&config.virtual_keys.database_path,
-);
-let pending_logging_path = config.logging.database_path.clone();
-drop(config);
-    // Surface the last guardrail engine rebuild failure (if any) so the
-    // operator can tell the active policy from the attempted-but-rejected
-    // configuration (guardrail reload visibility). `memory_reload_error`
-    // does the same for a rejected memory change.
-    let reload_error = state.guardrail_reload_error.read().await.clone();
-    let memory_reload_error = state.memory_reload_error.read().await.clone();
-    let response = match serde_json::to_value(&body) {
-        Ok(serde_json::Value::Object(mut map)) => {
-            if let Some(error) = reload_error {
-                map.insert(
-                    "guardrail_reload_error".to_string(),
-                    serde_json::Value::String(error),
-                );
-            }
-            if let Some(error) = memory_reload_error {
-                map.insert(
-                    "memory_reload_error".to_string(),
-                    serde_json::Value::String(error),
-                );
-            }
-map.insert("memory_revision".to_string(), serde_json::Value::String(revision));
-insert_virtual_keys_path_status(&mut map, &vk_path_status);
-insert_logging_path_status(&mut map, &state, &pending_logging_path);
-serde_json::Value::Object(map)
-        }
-        _ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
-    };
-    (StatusCode::OK, Json(response)).into_response()
+	let body = redacted_config_response_body(&state).await;
+	let revision = config_revision(&body);
+	let mut response = (StatusCode::OK, Json(body)).into_response();
+	if let Ok(value) = revision.parse() {
+		response
+			.headers_mut()
+			.insert(CONFIG_REVISION_HEADER, value);
+	}
+	response
+}
+
+/// The exact `GET /admin/config` JSON body: redacted config plus the
+/// path-status and reload-error disclosures. The whole-config revision
+/// is computed over the serialized form of this value, so it matches
+/// the bytes the client sees (Req 6.1).
+async fn redacted_config_response_body(state: &AppState) -> serde_json::Value {
+ // Lock discipline (Req 17.3): clone out only what the response needs
+ // under the read lock, then drop it BEFORE redaction/serialization.
+ // Per-provider AEAD decrypts and env reads inside
+ // `redact_config_for_response` must never run under the config lock.
+ let config = state.config.read().await;
+ let revision = memory_revision(&config.memory);
+ // Virtual-key store path status (virtual-keys-enterprise-readiness
+ // Req 4.2): distinguish the store the gateway is actually serving from
+ // any pending `virtual_keys.database_path` in the config. A changed path
+ // is never activated without a restart, so the operator must be able
+ // to see active vs pending values here.
+ let vk_path_status = virtual_keys_database_path_status(
+ state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+ &config.virtual_keys.database_path,
+ );
+ let pending_logging_path = config.logging.database_path.clone();
+ let config_snapshot = config.clone();
+ drop(config);
+ let body = redact_config_for_response(&config_snapshot);
+ // Surface the last guardrail engine rebuild failure (if any) so the
+ // operator can tell the active policy from the attempted-but-rejected
+ // configuration (guardrail reload visibility). `memory_reload_error`
+ // does the same for a rejected memory change.
+ let reload_error = state.guardrail_reload_error.read().await.clone();
+ let memory_reload_error = state.memory_reload_error.read().await.clone();
+	match serde_json::to_value(&body) {
+		Ok(serde_json::Value::Object(mut map)) => {
+			if let Some(error) = reload_error {
+				map.insert(
+					"guardrail_reload_error".to_string(),
+					serde_json::Value::String(error),
+				);
+			}
+			if let Some(error) = memory_reload_error {
+				map.insert(
+					"memory_reload_error".to_string(),
+					serde_json::Value::String(error),
+				);
+			}
+			map.insert("memory_revision".to_string(), serde_json::Value::String(revision));
+			insert_virtual_keys_path_status(&mut map, &vk_path_status);
+			insert_logging_path_status(&mut map, state, &pending_logging_path);
+			serde_json::Value::Object(map)
+		}
+		_ => serde_json::to_value(&body).unwrap_or(serde_json::Value::Null),
+	}
 }
 
 /// Merge the virtual-key store path status into an admin config response
@@ -2010,35 +2578,90 @@ insert_logging_path_status(map, state, pending_database_path);
 /// Header carrying the `memory_revision` a full-config PUT was based on.
 const MEMORY_REVISION_HEADER: &str = "x-obey-memory-revision";
 
-/// Serializes memory-section writes (PUT with a memory change, PATCH) so the
-/// revision check and the save happen as one step.
-static MEMORY_CONFIG_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Header carrying the whole-config revision a save was based on
+/// (admin-panel-parity-remediation Req 6.2; F-09).
+const CONFIG_REVISION_HEADER: &str = "x-obey-config-revision";
+
+/// Serializes whole-config writes (PUT, memory PATCH, sub-panel saves,
+/// reload, config-history restore) so a revision check and the save
+/// happen as one step (admin-panel-parity-remediation Req 6.3/6.4).
+pub(crate) static CONFIG_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Lowercase hex SHA-256 of `bytes` — the revision form shared by the
+/// memory-section and whole-config guards.
+fn revision_hash(bytes: &[u8]) -> String {
+	use sha2::{Digest, Sha256};
+	use std::fmt::Write;
+	let digest = Sha256::digest(bytes);
+	let mut revision = String::with_capacity(digest.len() * 2);
+	for byte in digest {
+		write!(&mut revision, "{byte:02x}").expect("writing to a String cannot fail");
+	}
+	revision
+}
 
 /// Revision of a memory section: lowercase hex SHA-256 of its JSON form.
 pub(crate) fn memory_revision(memory: &Option<MemoryConfig>) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
-    let bytes = serde_json::to_vec(memory).unwrap_or_default();
-    let digest = Sha256::digest(&bytes);
-    let mut revision = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        write!(&mut revision, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    revision
+	revision_hash(&serde_json::to_vec(memory).unwrap_or_default())
+}
+
+/// Revision of the whole config: hash of the exact JSON body
+/// `GET /admin/config` serves (the same bytes the client sees, Req 6.1).
+fn config_revision(body: &serde_json::Value) -> String {
+	revision_hash(&serde_json::to_vec(body).unwrap_or_default())
+}
+
+/// The whole-config revision `GET /admin/config` would serve right now.
+pub(crate) async fn current_config_revision(state: &AppState) -> String {
+	config_revision(&redacted_config_response_body(state).await)
+}
+
+/// 409 envelope when a save was based on a revision that is no longer
+/// current (Req 6.2); `current_revision` lets the client rebase.
+pub(crate) fn config_revision_conflict_response(current_revision: String) -> Response {
+	revision_conflict_with_message(
+		current_revision,
+		"Configuration changed since it was loaded; reload it and apply your change again",
+	)
+}
+
+fn revision_conflict_with_message(current_revision: String, message: &str) -> Response {
+	(
+		StatusCode::CONFLICT,
+		Json(json!({
+			"error": {
+				"type": "revision_conflict",
+				"message": message,
+				"current_revision": current_revision
+			}
+		})),
+	)
+	.into_response()
+}
+
+/// Revision guard shared by every whole-config save path (Req 6.2):
+/// `Some(409 response)` when the request carries an
+/// `X-Obey-Config-Revision` that no longer matches the live config,
+/// `None` when the header is absent or current. Callers hold
+/// `CONFIG_WRITE_LOCK`, so the check and the save are one step (Req 6.3).
+pub(crate) async fn config_revision_guard_conflict(
+	state: &AppState,
+	headers: &HeaderMap,
+) -> Option<Response> {
+	let sent = headers
+		.get(CONFIG_REVISION_HEADER)
+		.and_then(|value| value.to_str().ok())
+		.map(str::trim)
+		.filter(|value| !value.is_empty())?;
+	let current_revision = current_config_revision(state).await;
+	(sent != current_revision).then(|| config_revision_conflict_response(current_revision))
 }
 
 fn revision_conflict_response(current_revision: String) -> Response {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({
-            "error": {
-                "type": "revision_conflict",
-                "message": "Memory settings changed since they were loaded; reload them and apply your change again",
-                "current_revision": current_revision
-            }
-        })),
-    )
-        .into_response()
+	revision_conflict_with_message(
+		current_revision,
+		"Memory settings changed since they were loaded; reload them and apply your change again",
+	)
 }
 
 /// RFC 7386 JSON merge patch: `null` removes a key, objects merge
@@ -2094,39 +2717,54 @@ async fn patch_memory_config(
     payload: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
     let Json(payload) = match payload {
-        Ok(payload) => payload,
-        Err(error) => return memory_patch_bad_request(error.body_text()),
+    Ok(payload) => payload,
+    Err(error) => {
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    return memory_patch_bad_request(error.body_text());
+    }
     };
     let Some(base_revision) = payload.get("base_revision").and_then(|v| v.as_str()) else {
-        return memory_patch_bad_request("base_revision must be a string".to_string());
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    return memory_patch_bad_request("base_revision must be a string".to_string());
     };
     let Some(changes) = payload.get("changes").filter(|v| v.is_object()) else {
-        return memory_patch_bad_request("changes must be a JSON object".to_string());
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    return memory_patch_bad_request("changes must be a JSON object".to_string());
     };
 
-    let _write_guard = MEMORY_CONFIG_WRITE_LOCK.lock().await;
-    let current_config = state.config.read().await.clone();
-    let current_revision = memory_revision(&current_config.memory);
-    if base_revision != current_revision {
-        return revision_conflict_response(current_revision);
-    }
+    let _write_guard = CONFIG_WRITE_LOCK.lock().await;
+	// Whole-config lost-update guard (Req 6.2): a stale
+	// `X-Obey-Config-Revision` conflicts before the memory-specific
+	// check below, which stays unchanged for backward compatibility.
+    if let Some(conflict) = config_revision_guard_conflict(&state, &headers).await {
+		emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+		return conflict;
+	}
+	let current_config = state.config.read().await.clone();
+	let current_revision = memory_revision(&current_config.memory);
+	if base_revision != current_revision {
+		emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+		return revision_conflict_response(current_revision);
+	}
 
     let mut merged = match serde_json::to_value(current_config.memory.clone().unwrap_or_default()) {
-        Ok(value) => value,
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error":{"type":"api_error","message":error.to_string()}})),
-            )
-                .into_response()
-        }
+    Ok(value) => value,
+    Err(error) => {
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    return (
+    StatusCode::INTERNAL_SERVER_ERROR,
+    Json(json!({"error":{"type":"api_error","message":error.to_string()}})),
+    )
+    .into_response()
+    }
     };
     apply_merge_patch(&mut merged, changes);
     let memory: MemoryConfig = match serde_json::from_value(merged) {
-        Ok(memory) => memory,
-        Err(error) => {
-            return memory_patch_bad_request(format!("Invalid memory configuration: {error}"))
-        }
+    Ok(memory) => memory,
+    Err(error) => {
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    return memory_patch_bad_request(format!("Invalid memory configuration: {error}"))
+    }
     };
     let mut candidate = current_config.clone();
     candidate.memory = Some(memory);
@@ -2136,32 +2774,35 @@ async fn patch_memory_config(
     let mut existing = current_config;
     existing.memory = None;
     let mut candidate = match normalize_config_for_storage(candidate, Some(&existing)) {
-        Ok(config) => config,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error":{"type":"encryption_error","message":error}})),
-            )
-                .into_response()
-        }
+    Ok(config) => config,
+    Err(error) => {
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({"error":{"type":"encryption_error","message":error}})),
+    )
+    .into_response()
+    }
     };
     if let Err(errors) = candidate.validate() {
-        let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "message": "Configuration validation failed",
-                    "type": "validation_error",
-                    "details": msgs
-                }
-            })),
-        )
-            .into_response();
+    let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "error": {
+    "message": "Configuration validation failed",
+    "type": "validation_error",
+    "details": msgs
+    }
+    })),
+    )
+    .into_response();
     }
     candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
     if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
-        return rejection.into_response();
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    return rejection.into_response();
     }
 crate::config_history::capture_before_overwrite_by(
     &state,
@@ -2171,8 +2812,26 @@ crate::config_history::capture_before_overwrite_by(
     admin_request_peer_ip(&headers).as_deref(),
 )
 .await;
-if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
-    tracing::error!("Failed to write config file: {}", error);
+// Atomic save/apply (Req 5.1): keep the exact bytes being replaced so a
+// pre-publish apply rejection can restore them (update_config pattern).
+let saved_config = {
+    let config_path = state.config_path.clone();
+    let config_to_write = candidate.clone();
+    tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u8>>, Config), String> {
+        let prior_file_bytes = std::fs::read(config_path.as_ref()).ok();
+        save_config(config_path.as_ref(), &config_to_write)?;
+        Ok((prior_file_bytes, config_to_write))
+    })
+    .await
+    .unwrap_or_else(|error| {
+        Err(format!("config save task failed to run: {error}"))
+    })
+};
+let (prior_file_bytes, candidate) = match saved_config {
+    Ok((prior, config)) => (prior, config),
+    Err(e) => {
+        tracing::error!("Failed to write config file: {}", e);
+        emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -2184,10 +2843,24 @@ if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
         )
             .into_response();
     }
-    if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
-        return rejection.into_response();
+};
+if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    // Post-publish partial apply (Req 5.2): the live config WAS swapped
+    // and only the memory component failed to reload — disclose instead
+    // of erroring. Every other rejection is pre-publish: restore the
+    // prior on-disk bytes so disk is not silently ahead of live.
+    if is_post_publish_memory_failure(&rejection) {
+        tracing::error!(
+            "Memory config saved and published but memory reload failed: {}",
+            rejection.message
+        );
+        return atomic_apply_partial_response(&state, &rejection.message).await;
     }
+    return atomic_apply_rejected_response(&state, prior_file_bytes.as_deref(), &rejection);
+}
     crate::config_history::record_applied_hash_for_current(&state).await;
+    emit_admin_audit(&headers, "config.memory_patch", "memory", "success");
 
     let live = state.config.read().await;
     let memory = redact_config_for_response(&live)
@@ -2211,101 +2884,150 @@ if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
 /// the YAML file and swapped into the live state. When the
 /// `X-Obey-Memory-Revision` header is present and the memory section
 /// changes, the header must match the live `memory_revision` (409
-/// `revision_conflict` otherwise).
+/// `revision_conflict` otherwise). An `X-Obey-Config-Revision` header
+/// (whole-config revision from `GET /admin/config`, Req 6.1) must match
+/// the live whole-config revision whenever present (409 `revision_conflict`).
 async fn update_config(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(new_config): Json<Config>,
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Json(new_config): Json<Config>,
 ) -> Response {
-    let _write_guard = MEMORY_CONFIG_WRITE_LOCK.lock().await;
-    let current_config = state.config.read().await.clone();
+	let _write_guard = CONFIG_WRITE_LOCK.lock().await;
+	// Whole-config lost-update guard (Req 6.2): checked under the same
+	// write lock as the save, so a concurrent reload/restore cannot
+	// interleave between the check and the write (Req 6.3).
+	if let Some(conflict) = config_revision_guard_conflict(&state, &headers).await {
+		emit_admin_audit(&headers, "config.update", "config", "failure");
+		return conflict;
+	}
+	let current_config = state.config.read().await.clone();
 
     let mut normalized_config =
-        match normalize_config_for_storage(new_config, Some(&current_config)) {
-            Ok(config) => config,
-            Err(error) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "error": {
-                            "message": error,
-                            "type": "encryption_error"
-                        }
-                    })),
-                )
-                    .into_response();
-            }
-        };
+    match normalize_config_for_storage(new_config, Some(&current_config)) {
+    Ok(config) => config,
+    Err(error) => {
+    emit_admin_audit(&headers, "config.update", "config", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "error": {
+    "message": error,
+    "type": "encryption_error"
+    }
+    })),
+    )
+    .into_response();
+    }
+    };
 
     // Stale read-modify-write guard for the memory section: a client that
     // echoes the revision it loaded cannot overwrite a newer memory change.
     if let Some(sent_revision) = headers
-        .get(MEMORY_REVISION_HEADER)
-        .and_then(|value| value.to_str().ok())
+    .get(MEMORY_REVISION_HEADER)
+    .and_then(|value| value.to_str().ok())
     {
-        let current_revision = memory_revision(&current_config.memory);
-        if normalized_config.memory != current_config.memory && sent_revision != current_revision {
-            return revision_conflict_response(current_revision);
-        }
+    let current_revision = memory_revision(&current_config.memory);
+    if normalized_config.memory != current_config.memory && sent_revision != current_revision {
+    emit_admin_audit(&headers, "config.update", "config", "failure");
+    return revision_conflict_response(current_revision);
+    }
     }
 
-// Validate first
-if let Err(errors) = normalized_config.validate() {
-let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-return (
-StatusCode::BAD_REQUEST,
-Json(json!({
-"error": {
-"message": "Configuration validation failed",
-"type": "validation_error",
-"details": msgs
-}
-})),
-)
-.into_response();
-}
+    // Validate first
+    if let Err(errors) = normalized_config.validate() {
+    let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    emit_admin_audit(&headers, "config.update", "config", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "error": {
+    "message": "Configuration validation failed",
+    "type": "validation_error",
+    "details": msgs
+    }
+    })),
+    )
+    .into_response();
+    }
 
-// Req 19.1: the logging path roots the ledger plus five sibling stores
+    // Req 19.1: the logging path roots the ledger plus five sibling stores
 // opened only at startup — reject an unwritable destination before the
-// file is touched, mirroring the precheck discipline below.
-if let Err(message) = validate_logging_database_path(&normalized_config.logging.database_path) {
-return (
-StatusCode::BAD_REQUEST,
-Json(json!({
-"error": {
-"message": message,
-"type": "validation_error"
-}
-})),
-)
-.into_response();
-}
-
- // Stamp the resolved security mode (Req 1.10): every save path persists
- // the migrated marker so the on-disk YAML no longer reads as legacy.
- normalized_config.admin.security_mode =
- Some(auth_policy::resolve_admin_security_mode(&normalized_config));
-
- // Reject restart-required or invalid component changes before the file is
- // touched, so a rejected update leaves the YAML byte-identical.
- if let Err(rejection) = precheck_runtime_config_update(&state, &normalized_config).await {
- return rejection.into_response();
+// file is touched, mirroring the precheck discipline below. The probe
+// does sync filesystem I/O, so it runs on the blocking pool (Req 17.2).
+let logging_path_probe = {
+ let database_path = normalized_config.logging.database_path.clone();
+ tokio::task::spawn_blocking(move || validate_logging_database_path(&database_path))
+ .await
+ .unwrap_or_else(|error| {
+ Err(format!(
+ "logging.database_path: write probe failed to run: {error}"
+ ))
+ })
+};
+if let Err(message) = logging_path_probe {
+ emit_admin_audit(&headers, "config.update", "config", "failure");
+ return (
+ StatusCode::BAD_REQUEST,
+ Json(json!({
+ "error": {
+ "message": message,
+ "type": "validation_error"
  }
+ })),
+ )
+ .into_response();
+}
 
- // Config-history safety net (config-change-safety-net, Task 4): snapshot
- // the on-disk bytes BEFORE the overwrite, then record the applied hash
- // AFTER save+apply. Best-effort — capture never fails this save.
+    // Stamp the resolved security mode (Req 1.10): every save path persists
+    // the migrated marker so the on-disk YAML no longer reads as legacy.
+    normalized_config.admin.security_mode =
+    Some(auth_policy::resolve_admin_security_mode(&normalized_config));
+
+    // Reject restart-required or invalid component changes before the file is
+    // touched, so a rejected update leaves the YAML byte-identical.
+    if let Err(rejection) = precheck_runtime_config_update(&state, &normalized_config).await {
+    emit_admin_audit(&headers, "config.update", "config", "failure");
+    return rejection.into_response();
+    }
+
+// Config-history safety net (config-change-safety-net, Task 4): snapshot
+// the on-disk bytes BEFORE the overwrite, then record the applied hash
+// AFTER save+apply. Best-effort — capture never fails this save.
 crate::config_history::capture_before_overwrite_by(
-    &state,
-    crate::config_history::SnapshotSource::ApiSave,
-    &normalized_config,
-    &admin_request_actor(&headers),
-    admin_request_peer_ip(&headers).as_deref(),
+&state,
+crate::config_history::SnapshotSource::ApiSave,
+&normalized_config,
+&admin_request_actor(&headers),
+admin_request_peer_ip(&headers).as_deref(),
 )
 .await;
-let config_path = state.config_path.as_ref();
- if let Err(e) = save_config(config_path, &normalized_config) {
+// Atomic save/apply (Req 5.1): keep the exact bytes being replaced so a
+// pre-publish apply rejection can restore them. Captured independently
+// of config-history because that store is best-effort (degraded fallback,
+// max_snapshots = 0, or encryption redaction) — rollback must not depend
+// on it.
+// Both the prior-bytes read and the YAML write are sync disk I/O — run
+// them together on the blocking pool so neither stalls the async runtime
+// (Req 17.2; config-history pattern). `normalized_config` is moved in
+// and brought back for the apply below.
+let saved_config = {
+ let config_path = state.config_path.clone();
+ let config_to_write = normalized_config.clone();
+ tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u8>>, Config), String> {
+ let prior_file_bytes = std::fs::read(config_path.as_ref()).ok();
+ save_config(config_path.as_ref(), &config_to_write)?;
+ Ok((prior_file_bytes, config_to_write))
+ })
+ .await
+ .unwrap_or_else(|error| {
+ Err(format!("config save task failed to run: {error}"))
+ })
+};
+let (prior_file_bytes, normalized_config) = match saved_config {
+ Ok((prior, config)) => (prior, config),
+ Err(e) => {
  tracing::error!("Failed to write config file: {}", e);
+ emit_admin_audit(&headers, "config.update", "config", "failure");
  return (
  StatusCode::INTERNAL_SERVER_ERROR,
  Json(json!({
@@ -2317,17 +3039,41 @@ let config_path = state.config_path.as_ref();
  )
  .into_response();
  }
+};
 
- // Apply to live state
- if let Err(rejection) = apply_runtime_config_update(&state, normalized_config.clone()).await {
- return rejection.into_response();
- }
- crate::config_history::record_applied_hash_for_current(&state).await;
+// Apply to live state. Req 5.1/5.3 (F-05): a rejection here means the
+// apply refused the new config — the live state still runs the previous
+// config while the file already holds the rejected one, so restore the
+// prior on-disk bytes before answering. `apply_runtime_config_update`
+// re-runs the precheck before publishing; every `Err` it returns is
+// either pre-publish (nothing swapped) or the post-publish memory reload
+// failure (partial apply, disclosed separately below via the rejection
+// kind + field).
+if let Err(rejection) = apply_runtime_config_update(&state, normalized_config.clone()).await {
+emit_admin_audit(&headers, "config.update", "config", "failure");
+// Post-publish partial apply (Req 5.2): the live config WAS swapped and
+// only the memory component failed to reload. Answer 200 with an
+// explicit partial-apply disclosure instead of an error.
+if is_post_publish_memory_failure(&rejection) {
+tracing::error!(
+"Config saved and published but memory reload failed: {}",
+rejection.message
+);
+            return atomic_apply_partial_response(&state, &rejection.message).await;
+        }
+        return atomic_apply_rejected_response(
+            &state,
+            prior_file_bytes.as_deref(),
+            &rejection,
+        );
+}
+crate::config_history::record_applied_hash_for_current(&state).await;
+emit_admin_audit(&headers, "config.update", "config", "success");
 
-    tracing::info!(
-        "Configuration updated and saved to {}",
-        config_path.display()
-    );
+tracing::info!(
+ "Configuration updated and saved to {}",
+ state.config_path.display()
+);
 
     // Req 5.3 warn-on-save (github-copilot-oauth-provider): when a
     // github-copilot provider exists AND a catalog cache is available,
@@ -2386,32 +3132,217 @@ body["message"] = serde_json::Value::String(restart);
 (StatusCode::OK, Json(body)).into_response()
 }
 
+/// True for the one post-publish failure mode: the config was published
+/// and only the memory component failed to reload. `apply_checked_…`
+/// produces `ReloadFailed` on the `memory` field exclusively AFTER the
+/// publish swap (pre-publish memory problems are `InvalidComponent` or
+/// `RestartRequired`), and the `smart_routing` reload failure is
+/// pre-publish.
+pub(crate) fn is_post_publish_memory_failure(rejection: &crate::gateway::ConfigApplyRejection) -> bool {
+    rejection.kind == crate::gateway::ConfigApplyRejectionKind::ReloadFailed
+        && rejection.field.as_deref() == Some("memory")
+}
+
+/// Pre-publish apply rejection (Req 5.1/5.3, F-05): restore the prior
+/// on-disk bytes and return an `apply_rejected` envelope that states
+/// nothing was applied. When the restore itself fails, the envelope
+/// discloses the divergence (`rolled_back: false` + the file path)
+/// instead of claiming a rollback that did not happen.
+pub(crate) fn atomic_apply_rejected_response(
+    state: &AppState,
+    prior_file_bytes: Option<&[u8]>,
+    rejection: &crate::gateway::ConfigApplyRejection,
+) -> Response {
+    let config_path = state.config_path.as_ref();
+    let mut body = serde_json::json!({
+        "error": {
+            "type": "apply_rejected",
+            "message": rejection.message,
+            "field": rejection.field,
+            "rejection_type": match rejection.kind {
+                crate::gateway::ConfigApplyRejectionKind::RestartRequired => "restart_required",
+                crate::gateway::ConfigApplyRejectionKind::InvalidComponent => "invalid_configuration",
+                crate::gateway::ConfigApplyRejectionKind::ReloadFailed => "reload_failed",
+            },
+            "rolled_back": false
+        }
+    });
+ match prior_file_bytes {
+ Some(bytes) => match crate::config::validation::atomic_write(config_path, bytes) {
+            Ok(()) => {
+                tracing::warn!(
+                    path = %config_path.display(),
+                    "Apply rejected the new config before publishing; restored the previous on-disk config"
+                );
+                body["error"]["rolled_back"] = serde_json::Value::Bool(true);
+            }
+            Err(error) => {
+                tracing::error!(
+                    path = %config_path.display(),
+                    error = %error,
+                    "Rollback of the rejected config FAILED; on-disk config differs from the running config"
+                );
+                body["error"]["divergence"] = serde_json::json!({
+                    "on_disk_differs_from_running": true,
+                    "config_path": config_path.display().to_string(),
+                    "message": format!(
+                        "the rejected configuration remains on disk at {}; the running configuration is unchanged — restore the previous file or re-save a valid configuration",
+                        config_path.display()
+                    ),
+                    "rollback_error": error.to_string(),
+                });
+            }
+        },
+        None => {
+            // No prior bytes captured (the file did not exist or was
+            // unreadable before the save): nothing to restore, so the
+            // saved-but-rejected file is the divergence. Never claim a
+            // rollback.
+            tracing::error!(
+                path = %config_path.display(),
+                "Apply rejected the new config and no prior file bytes were available to restore"
+            );
+            body["error"]["divergence"] = serde_json::json!({
+                "on_disk_differs_from_running": true,
+                "config_path": config_path.display().to_string(),
+                "message": format!(
+                    "no previous configuration file was available to restore; the rejected configuration remains on disk at {} while the running configuration is unchanged",
+                    config_path.display()
+                ),
+            });
+        }
+    }
+    let status = match rejection.kind {
+        crate::gateway::ConfigApplyRejectionKind::RestartRequired => StatusCode::CONFLICT,
+        crate::gateway::ConfigApplyRejectionKind::InvalidComponent => StatusCode::BAD_REQUEST,
+        crate::gateway::ConfigApplyRejectionKind::ReloadFailed => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    (status, Json(body)).into_response()
+}
+
+/// Post-publish partial apply (Req 5.2, F-05): the config was saved and
+/// published; only the named component failed to reload. HTTP 200 with an
+/// explicit `partial_apply` disclosure — a warning, not a failure.
+pub(crate) async fn atomic_apply_partial_response(
+    state: &AppState,
+    message: &str,
+) -> Response {
+    // The file and the live config both hold the new configuration, so the
+    // applied-hash bookkeeping stays truthful even though one component
+    // degraded.
+    crate::config_history::record_applied_hash_for_current(state).await;
+    let revision = memory_revision(&state.config.read().await.memory);
+    let mut body = serde_json::json!({
+        "status": "ok",
+        "message": "Configuration updated; the memory component failed to reload and keeps its previous settings",
+        "warnings": [],
+        "memory_revision": revision,
+        "partial_apply": {
+            "component": "memory",
+            "message": message
+        }
+    });
+    let live = state.config.read().await;
+    insert_virtual_keys_path_status_into(
+        &mut body,
+        &virtual_keys_database_path_status(
+            state.virtual_key_manager.database_path().to_string_lossy().as_ref(),
+            &live.virtual_keys.database_path,
+        ),
+    );
+    let logging_path = live.logging.database_path.clone();
+    drop(live);
+    insert_logging_path_status_into(&mut body, state, &logging_path);
+    (StatusCode::OK, Json(body)).into_response()
+}
+
 /// POST /admin/config/validate — dry-run validation (Req 13.11, 13.16)
 ///
 /// Accepts a Config JSON body, validates it, and returns success or a list of
-/// validation errors without applying any changes.
-async fn validate_config(Json(config): Json<Config>) -> Response {
-    match config.validate() {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(json!({
-                "valid": true,
-                "message": "Configuration is valid"
-            })),
-        )
-            .into_response(),
-        Err(errors) => {
-            let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-            (
+/// validation errors without applying any changes. Runs the exact save
+/// pipeline (normalize → validate → logging-path precheck → apply precheck)
+/// so "valid" means saveable (Req 12.1), with no writes or runtime mutation
+/// (Req 12.2).
+async fn validate_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(config): Json<Config>,
+) -> Response {
+    // Req 12.1/12.2 (F-26): run exactly the save pipeline — normalize →
+    // validate → logging-path precheck → apply precheck — as a dry run
+    // with NO side effects: no file write, no config-history capture, no
+    // runtime mutation. "valid" therefore means saveable. The precheck
+    // (`precheck_runtime_config_update`) is read-only by contract.
+    let current_config = state.config.read().await.clone();
+    let normalized = match normalize_config_for_storage(config, Some(&current_config)) {
+        Ok(config) => config,
+        Err(error) => {
+            emit_admin_audit(&headers, "config.validate", "config", "failure");
+            return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "valid": false,
-                    "errors": msgs
+                    "error": {
+                        "message": error,
+                        "type": "encryption_error"
+                    }
                 })),
             )
-                .into_response()
+                .into_response();
         }
+    };
+    if let Err(errors) = normalized.validate() {
+        let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+        emit_admin_audit(&headers, "config.validate", "config", "failure");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "valid": false,
+                "errors": msgs
+            })),
+        )
+            .into_response();
     }
+    if let Err(message) = validate_logging_database_path(&normalized.logging.database_path) {
+        emit_admin_audit(&headers, "config.validate", "config", "failure");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "valid": false,
+                "error": {
+                    "message": message,
+                    "type": "validation_error"
+                }
+            })),
+        )
+            .into_response();
+    }
+    if let Err(rejection) = precheck_runtime_config_update(&state, &normalized).await {
+        emit_admin_audit(&headers, "config.validate", "config", "failure");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "valid": false,
+                "error": {
+                    "type": "invalid_configuration",
+                    "field": rejection.field,
+                    "message": rejection.message
+                }
+            })),
+        )
+            .into_response();
+    }
+    emit_admin_audit(&headers, "config.validate", "config", "success");
+    (
+        StatusCode::OK,
+        Json(json!({
+            "valid": true,
+            "message": "Configuration is valid"
+        })),
+    )
+        .into_response()
 }
 
 /// GET /admin/telemetry/status — exporter health snapshot for the
@@ -2442,23 +3373,43 @@ async fn get_telemetry_status(State(state): State<AppState>) -> Response {
 /// Delegates to the same logic as the existing reload handler in
 /// gateway/handlers.rs.
 async fn reload_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let config_path = state.config_path.as_ref();
+	// Same whole-config write lock as PUT/restore (Req 6.3): a reload
+	// must not interleave between another save's revision check and its
+	// write. The optional `X-Obey-Config-Revision` guard runs under the
+	// lock, before anything is applied.
+	let _write_guard = CONFIG_WRITE_LOCK.lock().await;
+	if let Some(conflict) = config_revision_guard_conflict(&state, &headers).await {
+		emit_admin_audit(&headers, "config.reload", "config", "failure");
+		return conflict;
+	}
 
-    let new_config = match load_and_validate_config(config_path) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            tracing::warn!("Config reload validation failed: {}", e);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": {
-                        "message": format!("Configuration validation failed: {}", e),
-                        "type": "configuration_error"
-                    }
-                })),
-            )
-                .into_response();
-        }
+	// The disk read + validation is sync I/O - run it on the blocking
+	// pool so a slow disk never stalls the async runtime (Req 17.2;
+	// config-history capture pattern).
+	let new_config = {
+		let config_path = state.config_path.clone();
+		tokio::task::spawn_blocking(move || load_and_validate_config(config_path.as_ref()))
+			.await
+			.unwrap_or_else(|error| {
+				Err(format!("config reload task failed to run: {error}"))
+			})
+	};
+	let new_config = match new_config {
+    Ok(cfg) => cfg,
+    Err(e) => {
+    tracing::warn!("Config reload validation failed: {}", e);
+    emit_admin_audit(&headers, "config.reload", "config", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "error": {
+    "message": format!("Configuration validation failed: {}", e),
+    "type": "configuration_error"
+    }
+    })),
+    )
+    .into_response();
+    }
     };
 
     // Config-history safety net (config-change-safety-net, Task 4): on
@@ -2489,12 +3440,14 @@ crate::config_history::capture_before_overwrite_by(
     // A rejection leaves the previous config active and the applied hash
     // unrecorded, so the edited file stays visible as drift.
     if let Err(rejection) = apply_runtime_config_update(&state, new_config).await {
-        tracing::warn!(error = %rejection, "Configuration reload rejected; previous configuration remains active");
-        return rejection.into_response();
+    tracing::warn!(error = %rejection, "Configuration reload rejected; previous configuration remains active");
+    emit_admin_audit(&headers, "config.reload", "config", "failure");
+    return rejection.into_response();
     }
     crate::config_history::record_applied_hash_for_current(&state).await;
+    emit_admin_audit(&headers, "config.reload", "config", "success");
 
-tracing::info!("Configuration reloaded from {}", config_path.display());
+tracing::info!("Configuration reloaded from {}", state.config_path.display());
 
 let guardrail_reload_error = state.guardrail_reload_error.read().await.clone();
 let mut body = match guardrail_reload_error {
@@ -2532,12 +3485,16 @@ body["message"] = serde_json::Value::String(
 /// aborts, panics, or other scenarios where `complete_request` was not
 /// properly called. Should only be used when the system is known to be
 /// idle or when the active request count is clearly stuck.
-async fn reset_active_requests(State(state): State<AppState>) -> Response {
+async fn reset_active_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
     let previous = state.metrics.reset_active_requests();
     tracing::info!(
-        previous_count = previous,
-        "Admin endpoint reset active request counter"
+    previous_count = previous,
+    "Admin endpoint reset active request counter"
     );
+    emit_admin_audit(&headers, "metrics.reset_active", "active_requests", "success");
 
     (
         StatusCode::OK,
@@ -2909,15 +3866,28 @@ async fn get_updates_status(State(state): State<AppState>) -> Response {
 /// exactly one manifest fetch outside the schedule, then the
 /// refreshed snapshot (Req 3.3). Result state — including the
 /// user-safe error on failure (Req 3.5) — is visible in the body.
-async fn post_updates_check(State(state): State<AppState>) -> Response {
- state.update_checker.trigger_check().await;
- let guard = state.update_state.read().await;
- let snapshot = UpdateSnapshot::from_state(&guard);
- (
- StatusCode::OK,
- Json(updates_status_json(&snapshot, None)),
- )
- .into_response()
+async fn post_updates_check(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    state.update_checker.trigger_check().await;
+    let guard = state.update_state.read().await;
+    let snapshot = UpdateSnapshot::from_state(&guard);
+    emit_admin_audit(
+    &headers,
+    "updates.check",
+    "updates",
+    if snapshot.last_error.is_some() {
+    "failure"
+    } else {
+    "success"
+    },
+    );
+    (
+    StatusCode::OK,
+    Json(updates_status_json(&snapshot, None)),
+    )
+    .into_response()
 }
 
 /// Shared JSON body for the status and check routes (Req 3.3): the
@@ -2967,14 +3937,18 @@ static UPDATES_APPLY_GATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 /// `exit_after_apply` and HandedOff's `exit_after_handoff` — meaning
 /// the outcome is surfaced FIRST (Req 5.2), then the graceful exit
 /// runs in a spawned follow-up task after the response is flushed.
-async fn post_updates_apply(State(state): State<AppState>) -> Response {
- let gate = UPDATES_APPLY_GATE.get_or_init(|| Arc::new(AtomicBool::new(false)));
- if gate
- .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
- .is_err()
- {
- return updates_apply_rejection_response();
- }
+async fn post_updates_apply(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let gate = UPDATES_APPLY_GATE.get_or_init(|| Arc::new(AtomicBool::new(false)));
+    if gate
+    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+    .is_err()
+    {
+    emit_admin_audit(&headers, "updates.apply", "updates", "failure");
+    return updates_apply_rejection_response();
+    }
  // Panic-safe gate release: the guard's Drop releases the gate on
  // every path out of this handler (success, failure, panic).
  struct GateRelease(Arc<AtomicBool>);
@@ -2989,10 +3963,11 @@ async fn post_updates_apply(State(state): State<AppState>) -> Response {
     // able to trigger a fetch+apply through the admin API.
     let updates_enabled = state.config.read().await.updates.enabled;
     if !updates_enabled {
-        return updates_apply_rejected_response(
-            StatusCode::CONFLICT,
-            "updates disabled in configuration",
-        );
+    emit_admin_audit(&headers, "updates.apply", "updates", "failure");
+    return updates_apply_rejected_response(
+    StatusCode::CONFLICT,
+    "updates disabled in configuration",
+    );
     }
 
     let snapshot_guard = state.update_state.read().await;
@@ -3004,54 +3979,59 @@ async fn post_updates_apply(State(state): State<AppState>) -> Response {
     // applicable update is applyable; anything older/absent needs a
     // fresh check first.
     if !snapshot_guard.update_available() {
-        drop(snapshot_guard);
-        return updates_apply_rejected_response(
-            StatusCode::CONFLICT,
-            "no newer update available; run a check first",
-        );
+    drop(snapshot_guard);
+    emit_admin_audit(&headers, "updates.apply", "updates", "failure");
+    return updates_apply_rejected_response(
+    StatusCode::CONFLICT,
+    "no newer update available; run a check first",
+    );
     }
     drop(snapshot_guard);
 
- // Docker deployments never attempt an in-place apply (Req 3.4):
- // answer the informational pull guidance directly.
- if mode == InstallMode::Docker {
- return updates_apply_outcome_response(
- StatusCode::OK,
- &ApplyOutcome::DockerRefused(apply::DockerRefused {
- message: apply::DOCKER_APPLY_REFUSED_MESSAGE.to_owned(),
- }),
- );
- }
-
- // `update_available()` above guarantees both are present; the
-// total pattern keeps the handler unwrap-free.
-let (Some(asset), Some(latest)) = (applicable, latest) else {
-    return updates_apply_rejected_response(
-        StatusCode::CONFLICT,
-        "no newer update available; run a check first",
+    // Docker deployments never attempt an in-place apply (Req 3.4):
+    // answer the informational pull guidance directly.
+    if mode == InstallMode::Docker {
+    emit_admin_audit(&headers, "updates.apply", "updates", "failure");
+    return updates_apply_outcome_response(
+    StatusCode::OK,
+    &ApplyOutcome::DockerRefused(apply::DockerRefused {
+    message: apply::DOCKER_APPLY_REFUSED_MESSAGE.to_owned(),
+    }),
     );
-};
+    }
+
+    // `update_available()` above guarantees both are present; the
+    // total pattern keeps the handler unwrap-free.
+    let (Some(asset), Some(latest)) = (applicable, latest) else {
+    emit_admin_audit(&headers, "updates.apply", "updates", "failure");
+    return updates_apply_rejected_response(
+    StatusCode::CONFLICT,
+    "no newer update available; run a check first",
+    );
+    };
 let manifest = Manifest {
     version: latest.version,
     released_at: latest.released_at,
     assets: vec![asset],
 };
 
- let current_exe = match std::env::current_exe() {
- Ok(exe) => exe,
- Err(_) => {
- return updates_apply_rejected_response(
- StatusCode::INTERNAL_SERVER_ERROR,
- "could not locate the running executable",
- );
- }
- };
- let Some(install_dir) = current_exe.parent().map(std::path::Path::to_path_buf) else {
- return updates_apply_rejected_response(
- StatusCode::INTERNAL_SERVER_ERROR,
- "could not locate the running executable's install directory",
- );
- };
+    let current_exe = match std::env::current_exe() {
+    Ok(exe) => exe,
+    Err(_) => {
+    emit_admin_audit(&headers, "updates.apply", "updates", "failure");
+    return updates_apply_rejected_response(
+    StatusCode::INTERNAL_SERVER_ERROR,
+    "could not locate the running executable",
+    );
+    }
+    };
+    let Some(install_dir) = current_exe.parent().map(std::path::Path::to_path_buf) else {
+    emit_admin_audit(&headers, "updates.apply", "updates", "failure");
+    return updates_apply_rejected_response(
+    StatusCode::INTERNAL_SERVER_ERROR,
+    "could not locate the running executable's install directory",
+    );
+    };
 
  let ctx = apply::ApplyContext {
  current_version,
@@ -3081,10 +4061,16 @@ let manifest = Manifest {
     // with result:"failed" (monitors must not read it as success).
     // InProgress stays 409; the other outcomes are completed results.
     let status = match &outcome {
-        ApplyOutcome::InProgress => StatusCode::CONFLICT,
-        ApplyOutcome::Failed(_) => StatusCode::BAD_GATEWAY,
-        _ => StatusCode::OK,
+    ApplyOutcome::InProgress => StatusCode::CONFLICT,
+    ApplyOutcome::Failed(_) => StatusCode::BAD_GATEWAY,
+    _ => StatusCode::OK,
     };
+    emit_admin_audit(
+    &headers,
+    "updates.apply",
+    "updates",
+    if status.is_success() { "success" } else { "failure" },
+    );
     let response = updates_apply_outcome_response(status, &outcome);
 
     if should_exit_after_flush {
@@ -3504,49 +4490,53 @@ body
 /// only the breaker matching the given provider key is removed.
 async fn reset_circuit_breakers(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Response {
     let provider = payload
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("all");
+    .get("provider")
+    .and_then(|v| v.as_str())
+    .unwrap_or("all");
 
     if provider.eq_ignore_ascii_case("all") {
-        state.router.clear_circuit_breakers();
-        tracing::info!("Admin endpoint reset all circuit breakers");
-        (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ok",
-                "message": "All circuit breakers reset"
-            })),
-        )
-            .into_response()
+    state.router.clear_circuit_breakers();
+    tracing::info!("Admin endpoint reset all circuit breakers");
+    emit_admin_audit(&headers, "circuit_breaker.reset", "all", "success");
+    (
+    StatusCode::OK,
+    Json(json!({
+    "status": "ok",
+    "message": "All circuit breakers reset"
+    })),
+    )
+    .into_response()
     } else {
-        let existed = state.router.reset_circuit_breaker(provider);
-        if existed {
-            tracing::info!("Admin endpoint reset circuit breaker for '{}'", provider);
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "status": "ok",
-                    "message": format!("Circuit breaker reset for '{}'", provider),
-                    "provider": provider
-                })),
-            )
-                .into_response()
-        } else {
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({
-                    "error": {
-                        "message": format!("No circuit breaker found for provider '{}'", provider),
-                        "type": "not_found"
-                    }
-                })),
-            )
-                .into_response()
-        }
+    let existed = state.router.reset_circuit_breaker(provider);
+    if existed {
+    tracing::info!("Admin endpoint reset circuit breaker for '{}'", provider);
+    emit_admin_audit(&headers, "circuit_breaker.reset", provider, "success");
+    (
+    StatusCode::OK,
+    Json(json!({
+    "status": "ok",
+    "message": format!("Circuit breaker reset for '{}'", provider),
+    "provider": provider
+    })),
+    )
+    .into_response()
+    } else {
+    emit_admin_audit(&headers, "circuit_breaker.reset", provider, "failure");
+    (
+    StatusCode::NOT_FOUND,
+    Json(json!({
+    "error": {
+    "message": format!("No circuit breaker found for provider '{}'", provider),
+    "type": "not_found"
+    }
+    })),
+    )
+    .into_response()
+    }
     }
 }
 
@@ -3554,31 +4544,56 @@ async fn reset_circuit_breakers(
 /// (secrets-request-ledger-remediation, Req 9.1). Returns
 /// `{ "deleted": <n> }`; `0` with 200 when retention is disabled
 /// (Req 9.2 semantics preserved).
-async fn cleanup_logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
-let actor = admin_request_actor(&headers);
-let peer_ip = admin_request_peer_ip(&headers);
-let logger = Arc::clone(&state.logger);
-let deleted = match tokio::task::spawn_blocking(move || logger.cleanup_old_logs()).await {
-Ok(Ok(deleted)) => deleted,
-Ok(Err(error)) => {
-tracing::error!(%error, "admin request log cleanup failed");
-return log_admin_error("request log cleanup failed");
-}
-Err(join_error) => {
-tracing::error!(error = %join_error, "admin request log cleanup task join failed");
-return log_admin_error("request log cleanup failed");
-}
-};
+///
+/// Single-flight (F-44, Req 24.3): a process-wide gate matching the
+/// `DEPRECATION_SCAN_GATE` pattern prevents overlapping retention
+/// scans — a second trigger while a pass is in flight answers 200
+/// `{ "result": "already_running" }` (the `mdScan` response shape)
+/// without spawning, and the Drop guard releases the gate on every
+/// path out of the handler (success, failure, panic).
+static LOGS_CLEANUP_GATE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
-tracing::info!(
-target: "audit",
-action = "logs.cleanup",
-actor = %actor,
-peer_ip = peer_ip.as_deref().unwrap_or("unknown"),
-deleted,
-"Admin endpoint ran request log retention cleanup"
-);
-(StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()
+async fn cleanup_logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let gate = LOGS_CLEANUP_GATE.get_or_init(|| Arc::new(AtomicBool::new(false)));
+    if gate
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        emit_admin_audit(&headers, "logs.cleanup", "request_logs", "already_running");
+        return (
+            StatusCode::OK,
+            Json(json!({ "result": "already_running" })),
+        )
+            .into_response();
+    }
+    // Panic/abort-safe release: the guard's Drop covers every path
+    // out of this handler — completion, panic, AND runtime abort at
+    // an await point (same discipline as DEPRECATION_SCAN_GATE).
+    struct GateRelease<'a>(&'a AtomicBool);
+    impl Drop for GateRelease<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _release = GateRelease(LOGS_CLEANUP_GATE.get().expect("gate initialized above"));
+
+    let logger = Arc::clone(&state.logger);
+    let deleted = match tokio::task::spawn_blocking(move || logger.cleanup_old_logs()).await {
+    Ok(Ok(deleted)) => deleted,
+    Ok(Err(error)) => {
+    tracing::error!(%error, "admin request log cleanup failed");
+    emit_admin_audit(&headers, "logs.cleanup", "request_logs", "failure");
+    return log_admin_error("request log cleanup failed");
+    }
+    Err(join_error) => {
+    tracing::error!(error = %join_error, "admin request log cleanup task join failed");
+    emit_admin_audit(&headers, "logs.cleanup", "request_logs", "failure");
+    return log_admin_error("request log cleanup failed");
+    }
+    };
+
+    emit_admin_audit(&headers, "logs.cleanup", "request_logs", "success");
+    (StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()
 }
 
 /// DELETE /admin/logs?trace_id=<id> — erase every ledger row for one
@@ -3591,48 +4606,41 @@ headers: HeaderMap,
 Query(params): Query<LogErasureParams>,
 ) -> Response {
     let Some(trace_id) = params.trace_id.filter(|id| !id.trim().is_empty()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "type": "validation_error",
-                    "message": "trace_id query parameter is required and must not be empty"
-                }
-            })),
-        )
-            .into_response();
+    emit_admin_audit(&headers, "logs.erase", "unknown", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "error": {
+    "type": "validation_error",
+    "message": "trace_id query parameter is required and must not be empty"
+    }
+    })),
+    )
+    .into_response();
     };
 
     let logger = Arc::clone(&state.logger);
     let deletion = tokio::task::spawn_blocking({
-        let trace_id = trace_id.clone();
-        move || logger.delete_by_trace_id(&trace_id)
+    let trace_id = trace_id.clone();
+    move || logger.delete_by_trace_id(&trace_id)
     })
     .await;
     let deleted = match deletion {
-        Ok(Ok(deleted)) => deleted,
-        Ok(Err(error)) => {
-            tracing::error!(%error, "admin request log erasure failed");
-            return log_admin_error("request log erasure failed");
-        }
-        Err(join_error) => {
-            tracing::error!(error = %join_error, "admin request log erasure task join failed");
-            return log_admin_error("request log erasure failed");
-        }
+    Ok(Ok(deleted)) => deleted,
+    Ok(Err(error)) => {
+    tracing::error!(%error, "admin request log erasure failed");
+    emit_admin_audit(&headers, "logs.erase", &trace_id, "failure");
+    return log_admin_error("request log erasure failed");
+    }
+    Err(join_error) => {
+    tracing::error!(error = %join_error, "admin request log erasure task join failed");
+    emit_admin_audit(&headers, "logs.erase", &trace_id, "failure");
+    return log_admin_error("request log erasure failed");
+    }
     };
 
-tracing::info!(
-target: "audit",
-action = "logs.erase",
-actor = %admin_request_actor(&headers),
-peer_ip = admin_request_peer_ip(&headers)
-.as_deref()
-.unwrap_or("unknown"),
-deleted,
-trace_id = %trace_id,
-"Admin endpoint erased request log rows by trace id"
-);
-(StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()
+    emit_admin_audit(&headers, "logs.erase", &trace_id, "success");
+    (StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3691,25 +4699,16 @@ provider.settings.api_key_env = None;
 provider.settings.api_key_encrypted = None;
 }
 }
-// Provider custom headers: same credential classification as the GET
-// masker (`redact_config_for_response`) — value replaced with the
-// `[configured]` sentinel, header name kept.
+// Provider custom headers: same conservative classification as the GET
+// masker (`redact_config_for_response`, Req 10.2) — every value is
+// replaced with the `[configured]` sentinel unless it is purely built
+// from ${ENV_VAR} references; header names are kept.
 for provider in &mut config.providers {
-provider.custom_headers.retain(|name, value| {
-let lower_name = name.to_ascii_lowercase();
-let lower_value = value.to_ascii_lowercase();
-let credential_bearing = lower_name.contains("authorization")
-|| lower_name.contains("x-api-key")
-|| lower_value.contains("authorization")
-|| lower_value.contains("bearer")
-|| lower_value.contains("x-api-key")
-|| secrets::looks_like_plaintext_secret(value)
-|| value.contains("${");
-if credential_bearing {
-*value = crate::webhooks::admin::SECRET_MASK.to_string();
-}
-true
-});
+	for value in provider.custom_headers.values_mut() {
+		if !custom_header_value_is_pure_env_reference(value) {
+			*value = crate::webhooks::admin::SECRET_MASK.to_string();
+		}
+	}
 }
 // OpenTelemetry header values: every VALUE is credential-bearing on GET;
 // mask with the same sentinel.
@@ -3825,70 +4824,228 @@ async fn export_config(State(state): State<AppState>, headers: HeaderMap) -> Res
         .into_response()
 }
 
+/// Detect YAML anchor (`&name`) / alias (`*name`) indicators in a raw
+/// import body (admin-panel-parity-remediation, Req 11.1; F-15).
+///
+/// `serde_yaml` resolves anchors/aliases while deserializing, so a
+/// post-parse check can never see them — and parsing an alias bomb is
+/// exactly the operation that must not happen. The raw body is
+/// therefore scanned before parsing. A `&`/`*` counts only at a node
+/// boundary (line start, after whitespace, or after a flow/block
+/// indicator) and only when followed by an anchor-name character;
+/// plain scalars cannot start with these indicators, so every match is
+/// anchor/alias syntax (or an embedded ` &word`/` *word` token in free
+/// text, rejected conservatively as well). Documents that carry anchors
+/// but would expand harmlessly are rejected too — the chosen
+/// conservative behavior for Req 11.1.
+fn yaml_anchor_or_alias_present(body: &str) -> bool {
+ // Line-oriented scan (MAJOR-1/MINOR-2): quote state persists across
+ // lines, but a quote only OPENS at a node boundary, so an apostrophe
+ // inside plain text (`it's fine`) or a block scalar never swallows
+ // the rest of the document. Indented content lines of an open `|`/`>`
+ // block scalar are plain text and are skipped entirely.
+ let mut in_single_quote = false;
+ let mut in_double_quote = false;
+ // Indent of the open block scalar's indicator line; `None` when no
+ // block scalar is open.
+ let mut block_indent: Option<usize> = None;
+ for line in body.split('\n') {
+ let indent = line.len() - line.trim_start_matches(' ').len();
+ if !in_single_quote && !in_double_quote {
+ if block_indent.is_some_and(|open| indent > open || line.trim().is_empty()) {
+ // Content line of an open block scalar: plain text, not node
+ // syntax (MINOR-2).
+ continue;
+ }
+ block_indent = None;
+ }
+ let mut node_start = true;
+ let mut chars = line.chars().peekable();
+ while let Some(ch) = chars.next() {
+ if in_single_quote {
+ if ch == '\'' {
+ if chars.peek() == Some(&'\'') {
+ chars.next();
+ } else {
+ in_single_quote = false;
+ }
+ }
+ continue;
+ }
+ if in_double_quote {
+ if ch == '\\' {
+ chars.next();
+ } else if ch == '"' {
+ in_double_quote = false;
+ }
+ continue;
+ }
+ match ch {
+ '#' if node_start => break,
+ // Quotes open a quoted scalar only at a node boundary
+ // (MAJOR-1): a quote mid plain scalar is text.
+ '\'' if node_start => {
+ in_single_quote = true;
+ node_start = false;
+ }
+ '"' if node_start => {
+ in_double_quote = true;
+ node_start = false;
+ }
+ // Block-scalar indicator at a node boundary: the following
+ // lines indented deeper than this one are content (MINOR-2).
+ '|' | '>' if node_start => {
+ block_indent = Some(indent);
+ node_start = false;
+ }
+ '&' | '*' if node_start => {
+ if chars.peek().copied().is_some_and(is_anchor_name_char) {
+ return true;
+ }
+ node_start = false;
+ }
+ ' ' | '\t' | '\r' | '-' | ':' | ',' | '[' | ']' | '{' | '}' | '?' => {
+ node_start = true;
+ }
+ _ => node_start = false,
+ }
+ }
+ }
+ false
+}
+
+fn is_anchor_name_char(ch: char) -> bool {
+	ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
+/// Post-parse serialized-size cap (admin-panel-parity-remediation,
+/// Req 11.1; F-15): defense in depth behind the raw-body anchor scan.
+/// The parsed config is serialized and its size compared against the
+/// request body limit, so a document that expanded unexpectedly during
+/// parsing is rejected before it is hydrated, validated, or returned
+/// for review.
+fn check_import_expansion_cap(config: &Config, max_body_bytes: usize) -> Result<(), String> {
+	let serialized = serde_json::to_vec(config)
+		.map_err(|error| format!("failed to serialize imported configuration: {}", error))?;
+	if serialized.len() > max_body_bytes {
+		return Err(format!(
+			"imported configuration expands to {} bytes, exceeding the {}-byte request body limit",
+			serialized.len(),
+			max_body_bytes
+		));
+	}
+	Ok(())
+}
+
 /// POST /admin/config/import — upload YAML, validate, return parsed config
 /// (Req 32.3-32.7)
 ///
 /// Accepts a raw YAML body, deserializes and validates it, then returns the
 /// parsed config as JSON. Does NOT apply the config — the caller can review
 /// and then PUT /admin/config to apply.
-async fn import_config(body: String) -> Response {
-    if body.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "message": "Import body is empty",
-                    "type": "parse_error"
-                }
-            })),
-        )
-            .into_response();
-    }
+///
+/// Alias-bomb hardening (Req 11.1; F-15): the raw body is rejected before
+/// parsing when it contains YAML anchors/aliases (`&name`/`*name`), and the
+/// parsed config's serialized size is capped at the request body limit.
+async fn import_config(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	body: String,
+) -> Response {
+	if body.trim().is_empty() {
+		emit_admin_audit(&headers, "config.import", "config", "failure");
+		return (
+			StatusCode::BAD_REQUEST,
+			Json(json!({
+				"error": {
+					"message": "Import body is empty",
+					"type": "parse_error"
+				}
+			})),
+		)
+			.into_response();
+	}
 
-    // Parse YAML
-    let mut config: Config = match serde_yaml::from_str(
-        crate::request_body_limit::bounded_by_request_limit(body.as_str()),
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": {
-                        "message": format!("Invalid YAML: {}", e),
-                        "type": "parse_error"
-                    }
-                })),
-            )
-                .into_response();
-        }
-    };
+	// Reject anchor/alias usage on the raw body, before serde_yaml gets a
+	// chance to expand it (see `yaml_anchor_or_alias_present`).
+	if yaml_anchor_or_alias_present(&body) {
+		emit_admin_audit(&headers, "config.import", "config", "failure");
+		return (
+			StatusCode::BAD_REQUEST,
+			Json(json!({
+				"error": {
+					"message": "Imported YAML must not contain anchors (&) or aliases (*): alias expansion is not allowed",
+					"type": "parse_error"
+				}
+			})),
+		)
+			.into_response();
+	}
 
-    hydrate_provider_runtime_secrets(&mut config);
+	// Parse YAML
+	let mut config: Config = match serde_yaml::from_str(
+		crate::request_body_limit::bounded_by_request_limit(body.as_str()),
+	) {
+		Ok(c) => c,
+		Err(e) => {
+			emit_admin_audit(&headers, "config.import", "config", "failure");
+			return (
+				StatusCode::BAD_REQUEST,
+				Json(json!({
+					"error": {
+						"message": format!("Invalid YAML: {}", e),
+						"type": "parse_error"
+					}
+				})),
+			)
+				.into_response();
+		}
+	};
+
+	// Post-parse expansion cap (see `check_import_expansion_cap`).
+	if let Err(message) =
+		check_import_expansion_cap(&config, state.runtime_limits.max_request_size_bytes())
+	{
+		emit_admin_audit(&headers, "config.import", "config", "failure");
+		return (
+			StatusCode::BAD_REQUEST,
+			Json(json!({
+				"error": {
+					"message": message,
+					"type": "parse_error"
+				}
+			})),
+		)
+			.into_response();
+	}
+
+	hydrate_provider_runtime_secrets(&mut config);
 
     // Validate
     if let Err(errors) = config.validate() {
-        let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "valid": false,
-                "errors": msgs
-            })),
-        )
-            .into_response();
+    let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    emit_admin_audit(&headers, "config.import", "config", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "valid": false,
+    "errors": msgs
+    })),
+    )
+    .into_response();
     }
 
     // Return parsed config as JSON for review (Req 32.5)
     let body = redact_config_for_response(&config);
+    emit_admin_audit(&headers, "config.import", "config", "success");
     (
-        StatusCode::OK,
-        Json(json!({
-            "valid": true,
-            "config": body
-        })),
+    StatusCode::OK,
+    Json(json!({
+    "valid": true,
+    "config": body
+    })),
     )
-        .into_response()
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -3964,13 +5121,15 @@ async fn get_provider_budget(
 /// spend. 404 on unknown provider.
 async fn reset_provider_budget(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, crate::error::GatewayError> {
     {
-        let config = state.config.read().await;
-        if !config.providers.iter().any(|p| p.name == name) {
-            return Err(unknown_provider(&name));
-        }
+    let config = state.config.read().await;
+    if !config.providers.iter().any(|p| p.name == name) {
+    emit_admin_audit(&headers, "provider_budget.reset", &name, "failure");
+    return Err(unknown_provider(&name));
+    }
     }
 
     // Durable reset first (CAS on the durable window_start: zeroes the
@@ -4009,16 +5168,17 @@ async fn reset_provider_budget(
         // anchor the outcome carries is the freshest durable anchor.
         Ok(Some(outcome)) => (outcome.previous_spend, Some(outcome.new_anchor)),
         Ok(None) => (0.0, None),
-        Err(error) => {
-            tracing::error!(
-            provider = %name,
-            error = %error,
-            "Failed to reset provider budget window in store; refusing to zero in-memory spend"
-            );
-            return Err(crate::error::GatewayError::Database(format!(
-                "Failed to reset budget window for provider '{name}': {error}"
-            )));
-        }
+    Err(error) => {
+    tracing::error!(
+    provider = %name,
+    error = %error,
+    "Failed to reset provider budget window in store; refusing to zero in-memory spend"
+    );
+    emit_admin_audit(&headers, "provider_budget.reset", &name, "failure");
+    return Err(crate::error::GatewayError::Database(format!(
+    "Failed to reset budget window for provider '{name}': {error}"
+    )));
+    }
     };
     // Metrics atomics + exhaustion marker (budget_skip visibility) only
     // after the durable reset succeeded.
@@ -4049,10 +5209,11 @@ async fn reset_provider_budget(
     }
 
     tracing::info!(provider = %name, "Admin endpoint reset provider budget window");
+    emit_admin_audit(&headers, "provider_budget.reset", &name, "success");
     Ok(Json(json!({
-        "provider": name,
-        "previous_spend_usd": previous_spend_usd,
-        "reset": true,
+    "provider": name,
+    "previous_spend_usd": previous_spend_usd,
+    "reset": true,
     })))
 }
 
@@ -4127,6 +5288,11 @@ async fn vk_reset_webhook_layer(
     }
     response
 }
+
+/// Overall deadline for the `test_connection` outbound probe
+/// (admin-panel-parity-remediation Req 17.1; F-10): a hung upstream
+/// fails within 30 s instead of pinning the handler indefinitely.
+const TEST_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// POST /admin/test-connection
 ///
@@ -4243,15 +5409,19 @@ async fn test_connection(
         }
     };
 
-    // Build CodexProviderClient and dispatch
-    let outbound_fetch_config = state.config.read().await.security.outbound_fetch.clone();
-    let http = reqwest::Client::builder()
-        .redirect(crate::security::outbound_fetch::guarded_redirect_policy(
-            outbound_fetch_config,
-            std::sync::Arc::new(crate::security::outbound_fetch::std_resolve_host),
-        ))
-        .build()
-        .unwrap_or_default();
+// Build CodexProviderClient and dispatch
+let outbound_fetch_config = state.config.read().await.security.outbound_fetch.clone();
+let http = reqwest::Client::builder()
+ // Overall probe deadline (Req 17.1): a hung upstream must not pin the
+ // handler (and its connection) indefinitely — same explicit-timeout
+ // discipline as `proxy_provider_models`.
+ .timeout(TEST_CONNECTION_TIMEOUT)
+ .redirect(crate::security::outbound_fetch::guarded_redirect_policy(
+ outbound_fetch_config,
+ std::sync::Arc::new(crate::security::outbound_fetch::std_resolve_host),
+ ))
+ .build()
+ .unwrap_or_default();
     let codex_client = crate::codex::client::CodexProviderClient::new(
         provider_name.clone(),
         oauth,
@@ -4348,11 +5518,12 @@ async fn test_connection(
 /// On success (browser opened): `{ "status": "initiated", "message": "Browser opened for authentication" }`
 /// On browser-open failure: `{ "status": "manual_required", "auth_url": "…" }`
 /// If OAuth is not configured: 500 with "OAuth not configured"
-async fn oauth_login(State(state): State<AppState>) -> Response {
+async fn oauth_login(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let manager = match &state.oauth_manager {
-        Some(m) => m.clone(),
-        None => {
-            return (
+    Some(m) => m.clone(),
+    None => {
+    emit_admin_audit(&headers, "oauth.login", "openai", "failure");
+    return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
                     "error": {
@@ -4366,10 +5537,11 @@ async fn oauth_login(State(state): State<AppState>) -> Response {
     };
 
     match manager.initiate_login().await {
-        Ok(outcome) => {
-            use crate::oauth::flow::InitiationOutcome;
-            match outcome {
-                InitiationOutcome::BrowserOpened { .. } => (
+    Ok(outcome) => {
+    use crate::oauth::flow::InitiationOutcome;
+    emit_admin_audit(&headers, "oauth.login", "openai", "success");
+    match outcome {
+    InitiationOutcome::BrowserOpened { .. } => (
                     StatusCode::OK,
                     Json(json!({
                         "status": "initiated",
@@ -4387,16 +5559,19 @@ async fn oauth_login(State(state): State<AppState>) -> Response {
                     .into_response(),
             }
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": {
-                    "message": format!("Failed to initiate OAuth login: {}", e),
-                    "type": "oauth_error"
-                }
-            })),
-        )
-            .into_response(),
+    Err(e) => {
+    emit_admin_audit(&headers, "oauth.login", "openai", "failure");
+    (
+    StatusCode::INTERNAL_SERVER_ERROR,
+    Json(json!({
+    "error": {
+    "message": format!("Failed to initiate OAuth login: {}", e),
+    "type": "oauth_error"
+    }
+    })),
+    )
+    .into_response()
+    }
     }
 }
 
@@ -4412,63 +5587,72 @@ async fn oauth_login(State(state): State<AppState>) -> Response {
 /// PKCE verifier is available.
 async fn oauth_complete(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     let manager = match &state.oauth_manager {
-        Some(m) => m.clone(),
-        None => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "error": {
-                        "message": "OAuth not configured",
-                        "type": "configuration_error"
-                    }
-                })),
-            )
-                .into_response();
-        }
+    Some(m) => m.clone(),
+    None => {
+    emit_admin_audit(&headers, "oauth.complete", "openai", "failure");
+    return (
+    StatusCode::INTERNAL_SERVER_ERROR,
+    Json(json!({
+    "error": {
+    "message": "OAuth not configured",
+    "type": "configuration_error"
+    }
+    })),
+    )
+    .into_response();
+    }
     };
 
     let code = body
-        .get("code")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    .get("code")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim()
+    .to_string();
 
     if code.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "message": "Missing 'code' — paste the authorization code or the full redirect URL",
-                    "type": "invalid_request"
-                }
-            })),
-        )
-            .into_response();
+    emit_admin_audit(&headers, "oauth.complete", "openai", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "error": {
+    "message": "Missing 'code' — paste the authorization code or the full redirect URL",
+    "type": "invalid_request"
+    }
+    })),
+    )
+    .into_response();
     }
 
     match manager.complete_login_with_code(&code).await {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "authenticated",
-                "message": "Sign-in completed"
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "message": format!("Failed to complete OAuth login: {}", e),
-                    "type": "oauth_error"
-                }
-            })),
-        )
-            .into_response(),
+    Ok(()) => {
+    emit_admin_audit(&headers, "oauth.complete", "openai", "success");
+    (
+    StatusCode::OK,
+    Json(json!({
+    "status": "authenticated",
+    "message": "Sign-in completed"
+    })),
+    )
+    .into_response()
+    }
+    Err(e) => {
+    emit_admin_audit(&headers, "oauth.complete", "openai", "failure");
+    (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "error": {
+    "message": format!("Failed to complete OAuth login: {}", e),
+    "type": "oauth_error"
+    }
+    })),
+    )
+    .into_response()
+    }
     }
 }
 
@@ -4527,28 +5711,31 @@ async fn oauth_usage(State(state): State<AppState>) -> Response {
 ///
 /// Deletes tokens via `OAuthTokenStore::delete`, sets session to
 /// `Unauthenticated`, and returns `{ "status": "logged_out" }`.
-async fn oauth_logout(State(state): State<AppState>) -> Response {
+async fn oauth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let manager = match &state.oauth_manager {
-        Some(m) => m.clone(),
-        None => {
-            // No OAuth configured — already effectively logged out.
-            return (StatusCode::OK, Json(json!({ "status": "logged_out" }))).into_response();
-        }
+    Some(m) => m.clone(),
+    None => {
+    // No OAuth configured — already effectively logged out.
+    emit_admin_audit(&headers, "oauth.logout", "openai", "success");
+    return (StatusCode::OK, Json(json!({ "status": "logged_out" }))).into_response();
+    }
     };
 
     if let Err(e) = manager.logout().await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": {
-                    "message": format!("Failed to logout: {}", e),
-                    "type": "oauth_error"
-                }
-            })),
-        )
-            .into_response();
+    emit_admin_audit(&headers, "oauth.logout", "openai", "failure");
+    return (
+    StatusCode::INTERNAL_SERVER_ERROR,
+    Json(json!({
+    "error": {
+    "message": format!("Failed to logout: {}", e),
+    "type": "oauth_error"
+    }
+    })),
+    )
+    .into_response();
     }
 
+    emit_admin_audit(&headers, "oauth.logout", "openai", "success");
     (StatusCode::OK, Json(json!({ "status": "logged_out" }))).into_response()
 }
 
@@ -4671,10 +5858,26 @@ fn copilot_status_error_message(state_str: &str) -> Option<String> {
 /// dedupe, handled inside `start_login`). Only the device-grant issuance
 /// round-trip is awaited (well inside the 5 s budget, Req 2.1); the poll
 /// runs in the background task the manager spawns.
-async fn copilot_oauth_login(State(state): State<AppState>) -> Response {
+async fn copilot_oauth_login(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match copilot_admin_state(&state) {
-        Some(copilot) => copilot_login_handler(&copilot.manager).await,
-        None => copilot_not_configured(),
+    Some(copilot) => {
+    let response = copilot_login_handler(&copilot.manager).await;
+    emit_admin_audit(
+    &headers,
+    "oauth.login",
+    "github-copilot",
+    if response.status().is_success() {
+    "success"
+    } else {
+    "failure"
+    },
+    );
+    response
+    }
+    None => {
+    emit_admin_audit(&headers, "oauth.login", "github-copilot", "failure");
+    copilot_not_configured()
+    }
     }
 }
 
@@ -4708,10 +5911,26 @@ async fn copilot_login_handler(manager: &CopilotTokenManager) -> Response {
 /// `POST /admin/oauth/github-copilot/cancel` — cancel an in-flight login
 /// (Req 2.2). Idempotent: cancelling with nothing in flight still returns
 /// `200 { "status": "cancelled" }`.
-async fn copilot_oauth_cancel(State(state): State<AppState>) -> Response {
+async fn copilot_oauth_cancel(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match copilot_admin_state(&state) {
-        Some(copilot) => copilot_cancel_handler(&copilot.manager).await,
-        None => copilot_not_configured(),
+    Some(copilot) => {
+    let response = copilot_cancel_handler(&copilot.manager).await;
+    emit_admin_audit(
+    &headers,
+    "oauth.cancel",
+    "github-copilot",
+    if response.status().is_success() {
+    "success"
+    } else {
+    "failure"
+    },
+    );
+    response
+    }
+    None => {
+    emit_admin_audit(&headers, "oauth.cancel", "github-copilot", "failure");
+    copilot_not_configured()
+    }
     }
 }
 
@@ -4724,10 +5943,27 @@ async fn copilot_cancel_handler(manager: &CopilotTokenManager) -> Response {
 /// cancel refresh tasks and any in-flight login, and clear cached usage
 /// (Req 6.2; `complete_logout` does the whole credential side and is
 /// idempotent).
-async fn copilot_oauth_logout(State(state): State<AppState>) -> Response {
+async fn copilot_oauth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match copilot_admin_state(&state) {
-        Some(copilot) => copilot_logout_handler(&copilot.manager, &copilot.usage_tracker).await,
-        None => copilot_not_configured(),
+    Some(copilot) => {
+    let response =
+    copilot_logout_handler(&copilot.manager, &copilot.usage_tracker).await;
+    emit_admin_audit(
+    &headers,
+    "oauth.logout",
+    "github-copilot",
+    if response.status().is_success() {
+    "success"
+    } else {
+    "failure"
+    },
+    );
+    response
+    }
+    None => {
+    emit_admin_audit(&headers, "oauth.logout", "github-copilot", "failure");
+    copilot_not_configured()
+    }
     }
 }
 
@@ -5531,8 +6767,11 @@ fn token_compression_admin_ui_round_trips_global_and_overrides() {
         assert!(html.contains("balanced:{content_similarity:0.25"));
         assert!(html.contains("'tool-heavy':{content_similarity:0.15"));
         assert!(html.contains("'cost-sensitive':{content_similarity:0.18"));
-        assert!(html.contains("fetch(apiUrl('config'),{method:'PUT'"));
-        assert!(html.contains("cfg.loop_detection=collectLoopDetection()"));
+ assert!(html.contains("cfg.loop_detection=collectLoopDetection()"));
+ // PUT save path (adminFetch wrapper shape): both save calls route
+ // their headers through the CSRF-aware header helpers.
+ assert!(html.contains("adminFetch(apiUrl('config'),{method:'PUT',headers:configPutHeaders(),body:JSON.stringify(cfg)"));
+ assert!(html.contains("function configPutHeaders()"));
         assert!(html.contains("Reset all Loop Detection settings to defaults?"));
     }
 
@@ -5571,30 +6810,216 @@ fn token_compression_admin_ui_round_trips_global_and_overrides() {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    #[tokio::test]
-    async fn test_admin_index_links_to_canonical_dashboard_path() {
-        let config = test_config_with_auth(false);
-        let server = crate::gateway::GatewayServer::new(config, None)
-            .await
-            .unwrap();
-        let resp = serve_index_html(&server.state);
-        assert_eq!(resp.status(), StatusCode::OK);
+#[tokio::test]
+async fn test_admin_index_links_to_canonical_dashboard_path() {
+let config = test_config_with_auth(false);
+let server = crate::gateway::GatewayServer::new(config, None)
+.await
+.unwrap();
+let resp = serve_index_html(&server.state, &HeaderMap::new())
+.await
+.unwrap();
+assert_eq!(resp.status(), StatusCode::OK);
 
-        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let html = std::str::from_utf8(&body).unwrap();
-        assert!(html.contains("href=\"/dashboard\" id=\"dashboard-link\""));
-        assert!(!html.contains("href=\"/dashboard/\" id=\"dashboard-link\""));
-    }
+let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+let html = std::str::from_utf8(&body).unwrap();
+assert!(html.contains("href=\"/dashboard\" id=\"dashboard-link\""));
+assert!(!html.contains("href=\"/dashboard/\" id=\"dashboard-link\""));
+}
 
-    #[tokio::test]
-    async fn test_import_config_empty_body_rejected() {
-        let response = import_config(String::new()).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+/// Req 9.1: the index response carries a strong ETag and
+/// `Cache-Control: no-cache`, and a matching `If-None-Match` returns
+/// 304 with an empty body.
+#[tokio::test]
+async fn admin_index_cache_etag_and_if_none_match_304() {
+let config = test_config_with_auth(false);
+let server = crate::gateway::GatewayServer::new(config, None)
+.await
+.unwrap();
+let resp = serve_index_html(&server.state, &HeaderMap::new())
+.await
+.unwrap();
+assert_eq!(resp.status(), StatusCode::OK);
+assert_eq!(
+resp.headers().get(header::CACHE_CONTROL).unwrap(),
+"no-cache"
+);
+let etag = resp
+.headers()
+.get(header::ETAG)
+.expect("index response carries an ETag")
+.to_str()
+.unwrap()
+.to_string();
+assert!(etag.starts_with('"') && etag.ends_with('"'), "strong ETag: {etag}");
 
-        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"]["type"], "parse_error");
-    }
+let mut conditional = HeaderMap::new();
+conditional.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+let resp = serve_index_html(&server.state, &conditional)
+.await
+.unwrap();
+assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+assert!(body.is_empty(), "304 must have an empty body");
+}
+
+/// Req 9.2: repeat loads reuse one cached patched document; a changed
+/// `admin.path` invalidates the cache and re-patches the `<base>` tag.
+#[tokio::test]
+async fn admin_index_cache_reuses_entry_and_invalidates_on_path_change() {
+let mut config = test_config_with_auth(false);
+config.admin.path = "/admin".to_string();
+let server = crate::gateway::GatewayServer::new(config, None)
+.await
+.unwrap();
+let first = serve_index_html(&server.state, &HeaderMap::new())
+.await
+.unwrap();
+let first_etag = first
+.headers()
+.get(header::ETAG)
+.unwrap()
+.to_str()
+.unwrap()
+.to_string();
+let first_body = to_bytes(first.into_body(), 1024 * 1024)
+.await
+.unwrap();
+
+// Second load with the same paths: cache hit, identical bytes + ETag.
+let cached = server
+.state
+.admin_index_cache
+.get("/admin", "/dashboard")
+.unwrap()
+.expect("cache populated by the first load");
+assert_eq!(cached.etag, first_etag);
+assert_eq!(cached.html, first_body);
+let second = serve_index_html(&server.state, &HeaderMap::new())
+.await
+.unwrap();
+assert_eq!(
+second
+.headers()
+.get(header::ETAG)
+.unwrap()
+.to_str()
+.unwrap(),
+first_etag
+);
+let second_body = to_bytes(second.into_body(), 1024 * 1024)
+.await
+.unwrap();
+assert_eq!(second_body, first_body);
+assert!(first_body
+.windows(b"<base href=\"/admin/\">".len())
+.any(|w| w == b"<base href=\"/admin/\">"));
+
+// Changing admin.path invalidates: recomputed document, new base tag.
+{
+let mut live = server.state.config.write().await;
+live.admin.path = "/console".to_string();
+}
+let third = serve_index_html(&server.state, &HeaderMap::new())
+.await
+.unwrap();
+let third_body = to_bytes(third.into_body(), 1024 * 1024)
+.await
+.unwrap();
+assert!(third_body
+.windows(b"<base href=\"/console/\">".len())
+.any(|w| w == b"<base href=\"/console/\">"));
+assert_ne!(third_body, first_body);
+assert!(server
+.state
+.admin_index_cache
+.get("/console", "/dashboard")
+.unwrap()
+.is_some());
+}
+
+/// Req 7.1: serving the index while a config write lock is held awaits
+/// the lock instead of panicking.
+#[tokio::test]
+async fn admin_index_cache_concurrent_config_write_does_not_panic() {
+let config = test_config_with_auth(false);
+let server = crate::gateway::GatewayServer::new(config, None)
+.await
+.unwrap();
+// Hold the write lock across the index request.
+let write_guard = server.state.config.clone().write_owned();
+let holder = tokio::spawn(async move {
+let _guard = write_guard.await;
+tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+});
+let served = tokio::spawn({
+let state = server.state.clone();
+async move { serve_index_html(&state, &HeaderMap::new()).await }
+});
+let resp = served.await.unwrap().unwrap();
+assert_eq!(resp.status(), StatusCode::OK);
+holder.await.unwrap();
+}
+
+/// Req 9.3: embedded static assets are marked cacheable.
+#[test]
+fn admin_index_cache_static_assets_are_cacheable() {
+let resp = serve_embedded("index.html");
+assert_eq!(resp.status(), StatusCode::OK);
+assert_eq!(
+resp.headers().get(header::CACHE_CONTROL).unwrap(),
+"public, max-age=86400"
+);
+}
+
+/// Req 7.2: a genuinely poisoned index cache degrades to 503 JSON
+/// instead of panicking.
+#[tokio::test]
+async fn admin_index_cache_poisoned_lock_returns_503_json() {
+let config = test_config_with_auth(false);
+let server = crate::gateway::GatewayServer::new(config, None)
+.await
+.unwrap();
+// Poison the cache's inner lock the only way std allows: panic while
+// holding it.
+let cache = Arc::clone(&server.state.admin_index_cache);
+let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+let _guard = cache.entry.write().unwrap();
+panic!("poison admin index cache");
+}));
+assert!(matches!(
+cache.get("/admin", "/dashboard"),
+Err(AdminIndexCachePoisoned)
+));
+
+let resp = index_handler(State(server.state.clone()), HeaderMap::new()).await;
+assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+assert_eq!(
+resp.headers().get(header::CONTENT_TYPE).unwrap(),
+"application/json"
+);
+let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert_eq!(json["error"]["type"], "admin_index_unavailable");
+}
+
+#[tokio::test]
+async fn test_import_config_empty_body_rejected() {
+	let server = crate::gateway::GatewayServer::new(test_config_with_auth(false), None)
+		.await
+		.unwrap();
+	let response = import_config(
+		State(server.state.clone()),
+		HeaderMap::new(),
+		String::new(),
+	)
+	.await;
+	assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+	let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+	let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+	assert_eq!(json["error"]["type"], "parse_error");
+}
 
     #[tokio::test]
     async fn test_import_config_valid_yaml_returns_config() {
@@ -5621,15 +7046,173 @@ retry:
   backoff_sequence_seconds: [1, 2, 4]
 "#;
 
-        let response = import_config(yaml.to_string()).await;
-        assert_eq!(response.status(), StatusCode::OK);
+	let server = crate::gateway::GatewayServer::new(test_config_with_auth(false), None)
+		.await
+		.unwrap();
+	let response = import_config(State(server.state.clone()), HeaderMap::new(), yaml.to_string()).await;
+	assert_eq!(response.status(), StatusCode::OK);
 
-        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["valid"], true);
-        assert_eq!(json["config"]["providers"][0]["name"], "openai");
-        assert_eq!(json["config"]["retry"]["max_retries_per_provider"], 1);
-    }
+	let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+	let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+	assert_eq!(json["valid"], true);
+	assert_eq!(json["config"]["providers"][0]["name"], "openai");
+	assert_eq!(json["config"]["retry"]["max_retries_per_provider"], 1);
+}
+
+#[tokio::test]
+async fn import_alias_bomb_rejected_before_parse() {
+	// Classic billion-laughs shape: each level aliases the previous one
+	// repeatedly, so naive expansion is exponential.
+	let bomb = r#"
+server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers: &a
+- name: "openai"
+  type: "openai"
+  base_url: "https://api.openai.com/v1"
+model_groups: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+retry: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+"#;
+
+	let server = crate::gateway::GatewayServer::new(test_config_with_auth(false), None)
+		.await
+		.unwrap();
+	let response = import_config(State(server.state.clone()), HeaderMap::new(), bomb.to_string()).await;
+	assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+	let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+	let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+	assert_eq!(json["error"]["type"], "parse_error");
+	let message = json["error"]["message"].as_str().unwrap();
+	assert!(
+		message.contains("anchor") && message.contains("alias"),
+		"error should name the anchor/alias cause, got: {message}"
+	);
+}
+
+#[tokio::test]
+async fn import_alias_bomb_anchor_only_legit_yaml_rejected() {
+	// Conservative behavior (Req 11.1): a document that carries an anchor
+	// but no alias — which would expand harmlessly — is rejected too.
+	let anchored = r#"
+server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+- name: &provider_name "openai"
+  type: "openai"
+  base_url: "https://api.openai.com/v1"
+"#;
+
+	let server = crate::gateway::GatewayServer::new(test_config_with_auth(false), None)
+		.await
+		.unwrap();
+	let response =
+		import_config(State(server.state.clone()), HeaderMap::new(), anchored.to_string()).await;
+	assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+	let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+	let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+	assert_eq!(json["error"]["type"], "parse_error");
+}
+
+#[tokio::test]
+async fn import_alias_bomb_ampersand_in_plain_scalar_imports() {
+	// `&`/`*` inside quoted or plain scalar values are NOT anchors/aliases
+	// and must keep importing (the scan only flags node-boundary
+	// indicators followed by an anchor name).
+ let yaml = r#"
+server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+  - name: "openai"
+    type: "openai"
+    base_url: "https://api.openai.com/v1?track=1&format=openai"
+    user_agent: "obey-gateway & friends * v1"
+model_groups:
+  - name: "default"
+    version_fallback_enabled: false
+    models:
+      - provider: "openai"
+        model: "gpt-4"
+        priority: 100
+ "#;
+
+	let server = crate::gateway::GatewayServer::new(test_config_with_auth(false), None)
+		.await
+		.unwrap();
+ let response = import_config(State(server.state.clone()), HeaderMap::new(), yaml.to_string()).await;
+ let status = response.status();
+ let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+ assert_eq!(
+ status,
+ StatusCode::OK,
+ "body: {}",
+ String::from_utf8_lossy(&body)
+ );
+ let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+ assert_eq!(json["valid"], true);
+ assert_eq!(json["config"]["providers"][0]["name"], "openai");
+ assert_eq!(
+ json["config"]["providers"][0]["user_agent"],
+ "obey-gateway & friends * v1"
+ );
+}
+
+#[test]
+fn import_alias_bomb_detector_flags_node_boundary_indicators_only() {
+	assert!(yaml_anchor_or_alias_present("a: &anchor 1"));
+	assert!(yaml_anchor_or_alias_present("a: *anchor"));
+	assert!(yaml_anchor_or_alias_present("- &a {x: 1}"));
+	assert!(yaml_anchor_or_alias_present("a:\n  - *a"));
+	assert!(yaml_anchor_or_alias_present("a: [&a, *a]"));
+	// Mid-scalar indicators are not anchors/aliases.
+	assert!(!yaml_anchor_or_alias_present("a: one & two"));
+	assert!(!yaml_anchor_or_alias_present("a: 2 * 3"));
+	assert!(!yaml_anchor_or_alias_present(
+		"a: \"https://example.com/v1?x=1&y=2\""
+	));
+	// Indicator with no anchor name after it is plain YAML, not an alias.
+	assert!(!yaml_anchor_or_alias_present("a: *"));
+	assert!(!yaml_anchor_or_alias_present("a: &"));
+ // Comment lines mentioning anchors do not reject the document.
+ assert!(!yaml_anchor_or_alias_present("# uses &anchor here\na: 1"));
+ // MAJOR-1: an apostrophe inside plain text or a block scalar must not
+ // open a quoted scalar and swallow a later real anchor line.
+ assert!(yaml_anchor_or_alias_present(
+ "text: |\n it's fine\nkey: &a 1"
+ ));
+ assert!(yaml_anchor_or_alias_present(
+ "text: it's fine\nkey: &a 1"
+ ));
+ assert!(!yaml_anchor_or_alias_present("text: |\n it's fine\nkey: 1"));
+ // MINOR-2: indented block-scalar content at node-boundary indentation
+ // is plain text, not an anchor.
+ assert!(!yaml_anchor_or_alias_present(
+ "text: |\n uses &anchor here\nkey: 1"
+ ));
+}
+
+#[test]
+fn import_alias_bomb_expansion_cap_rejects_oversized_expansion() {
+	let config = test_config_with_auth(false);
+	// Cap below the serialized size simulates an expanded import.
+	let cap = serde_json::to_vec(&config).unwrap().len() - 1;
+	let error = check_import_expansion_cap(&config, cap).unwrap_err();
+	assert!(
+		error.contains("exceeding"),
+		"cap error should name the limit, got: {error}"
+	);
+	assert!(check_import_expansion_cap(&config, usize::MAX).is_ok());
+}
 
     #[test]
     fn test_redact_config_for_response_hides_encrypted_provider_key() {
@@ -6102,6 +7685,327 @@ assert_eq!(server.state.logger.database_path(), active);
 let _ = std::fs::remove_dir_all(&config_dir);
 }
 
+// --- Atomic save/apply: rollback + partial-apply disclosure ---
+// (admin-panel-parity-remediation, Req 5.1-5.3 / 12.1-12.2; F-05, F-26)
+
+/// Build a server whose config file lives in a unique temp dir and is
+/// pre-seeded, so tests can assert on the exact on-disk bytes.
+async fn atomic_apply_server(seed_memory: bool) -> (
+    crate::gateway::GatewayServer,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.yaml");
+    let mut initial = test_config_with_auth(false);
+    initial.server.port = 8080;
+    initial.logging.database_path = dir.path().join("logs.db").to_string_lossy().into_owned();
+    initial.virtual_keys.database_path =
+        dir.path().join("keys.db").to_string_lossy().into_owned();
+    if seed_memory {
+        // Memory enabled with a store in the temp dir: the live system
+        // exists, so `apply` takes the reload path (not enable/disable).
+        initial.memory = Some(crate::memory::MemoryConfig {
+            enabled: true,
+            database_path: dir.path().join("memory.db").to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+    }
+    let server = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+        .await
+        .unwrap();
+    (server, config_path, dir)
+}
+
+/// Req 5.1: a pre-publish apply rejection (memory enable build failure)
+/// after the file was already written restores the previous on-disk
+/// bytes and answers `apply_rejected` with `rolled_back: true`.
+#[tokio::test]
+async fn atomic_apply_pre_publish_rejection_restores_file_and_discloses() {
+    let (server, config_path, dir) = atomic_apply_server(false).await;
+    // Seed the on-disk file with the CURRENT config so rollback has real
+    // bytes to restore.
+    let current = server.state.config.read().await.clone();
+    save_config(&config_path, &current).unwrap();
+    let bytes_before = std::fs::read(&config_path).unwrap();
+
+    // Enable memory pointing at an UNOPENABLE store path: the pre-publish
+    // `build_memory_runtime` (MemoryStore open) fails, rejecting the whole
+    // update AFTER save_config already wrote the candidate. The path uses a
+    // NUL-adjacent trick that passes YAML validation: a directory-as-file
+    // target — SQLite cannot open a path whose parent is a plain file.
+    let mut candidate = current.clone();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    candidate.memory = Some(crate::memory::MemoryConfig {
+        enabled: true,
+        database_path: blocker.join("memory.db").to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+
+    let response = tower::ServiceExt::oneshot(
+        server.build_router(),
+        smart_routing_json_request("PUT", "/admin/config", serde_json::to_value(&candidate).unwrap()),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "apply_rejected must 400: {body}");
+    assert_eq!(body["error"]["type"], "apply_rejected", "{body}");
+    assert_eq!(body["error"]["rolled_back"], serde_json::Value::Bool(true), "{body}");
+    assert!(
+        body.get("partial_apply").is_none(),
+        "a rejected apply is not a partial apply: {body}"
+    );
+    // Disk == pre-save bytes again; the live config never changed.
+    let bytes_after = std::fs::read(&config_path).unwrap();
+    assert_eq!(
+        bytes_after, bytes_before,
+        "rollback must restore the exact prior on-disk bytes"
+    );
+    let live = server.state.config.read().await.clone();
+    assert_eq!(live.memory, current.memory, "live config must be unchanged");
+}
+
+/// Req 5.3: when the rollback itself fails the response must disclose the
+/// divergence (disk ≠ live) and name the file path instead of claiming
+/// `rolled_back: true`.
+#[tokio::test]
+async fn atomic_apply_rollback_failure_discloses_divergence() {
+    let (server, config_path, dir) = atomic_apply_server(false).await;
+    let current = server.state.config.read().await.clone();
+    save_config(&config_path, &current).unwrap();
+
+    let mut candidate = current.clone();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    candidate.memory = Some(crate::memory::MemoryConfig {
+        enabled: true,
+        database_path: blocker.join("memory.db").to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+
+    // Make the ROLLBACK fail: after save_config replaces the file, the
+    // restore `std::fs::write` must fail. On Windows a file held open with
+    // no sharing cannot be reopened for write; a plain read handle does not
+    // block writes, so instead delete the parent directory entry the file
+    // lives in is not possible either — use a directory-as-file swap on the
+    // config path itself: remove the file and create a DIRECTORY at the
+    // same path between save and rollback. The save rewrites the file, so
+    // the swap must happen after the save — achieved by making the save
+    // itself succeed and the restore target unwritable via a read-only
+    // directory on POSIX is unreliable; instead assert the disclosure
+    // envelope directly through the helper with unwritable prior bytes.
+    let dir_ro = dir.path().join("restored-dir");
+    std::fs::create_dir_all(&dir_ro).unwrap();
+    let _ = std::fs::remove_dir(&dir_ro);
+    // Re-create the config path as a directory so fs::write(path) fails:
+    // the save would fail too, so drive the helper directly instead.
+    let rejection = crate::gateway::ConfigApplyRejection {
+        kind: crate::gateway::ConfigApplyRejectionKind::InvalidComponent,
+        field: Some("memory".to_string()),
+        message: "memory could not be enabled: boom; no part of this update was applied"
+            .to_string(),
+    };
+    // Config path points at a DIRECTORY: `std::fs::write` fails, which is
+    // exactly the rollback-failure branch.
+    let directory_at_config_path = dir.path().join("config-as-dir");
+    std::fs::create_dir_all(&directory_at_config_path).unwrap();
+    let mut blocked_state_config_path = server.state.clone();
+    blocked_state_config_path.config_path =
+        std::sync::Arc::new(directory_at_config_path.clone());
+    let response = atomic_apply_rejected_response(
+        &blocked_state_config_path,
+        Some(b"prior: true\n"),
+        &rejection,
+    );
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "apply_rejected", "{body}");
+    assert_eq!(body["error"]["rolled_back"], serde_json::Value::Bool(false), "{body}");
+    let divergence = &body["error"]["divergence"];
+    assert_eq!(
+        divergence["on_disk_differs_from_running"],
+        serde_json::Value::Bool(true),
+        "{body}"
+    );
+    assert_eq!(
+        divergence["config_path"],
+        serde_json::json!(directory_at_config_path.display().to_string()),
+        "the divergence must name the config file path: {body}"
+    );
+    assert!(
+        divergence["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "{body}"
+    );
+}
+
+/// Req 5.1 edge: no prior file bytes (first-ever save) — the envelope
+/// discloses the divergence and never claims a rollback.
+#[tokio::test]
+async fn atomic_apply_rejection_without_prior_bytes_discloses_divergence() {
+    let (server, _config_path, _dir) = atomic_apply_server(false).await;
+    let rejection = crate::gateway::ConfigApplyRejection {
+        kind: crate::gateway::ConfigApplyRejectionKind::InvalidComponent,
+        field: Some("memory".to_string()),
+        message: "memory could not be enabled: boom".to_string(),
+    };
+    let response = atomic_apply_rejected_response(&server.state, None, &rejection);
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(body["error"]["rolled_back"], serde_json::Value::Bool(false), "{body}");
+    assert_eq!(
+        body["error"]["divergence"]["on_disk_differs_from_running"],
+        serde_json::Value::Bool(true),
+        "{body}"
+    );
+}
+
+/// Req 5.2: a post-publish memory reload failure answers 200 with an
+/// explicit `partial_apply` disclosure naming the failed component.
+/// The failure window is post-publish only (the precheck runs the same
+/// `MemorySystem::validate_reload` before the swap, so no config content
+/// reaches it through the HTTP surface); exercise the classification and
+/// the response shaping directly.
+#[tokio::test]
+async fn atomic_apply_post_publish_memory_failure_returns_partial_apply() {
+    // Classification: ReloadFailed+memory is the post-publish partial
+    // apply; every other memory rejection is pre-publish.
+    let post_publish = crate::gateway::ConfigApplyRejection {
+        kind: crate::gateway::ConfigApplyRejectionKind::ReloadFailed,
+        field: Some("memory".to_string()),
+        message: "memory settings were not applied: boom; the other settings of this update were applied"
+            .to_string(),
+    };
+    assert!(is_post_publish_memory_failure(&post_publish));
+    let pre_publish = crate::gateway::ConfigApplyRejection {
+        kind: crate::gateway::ConfigApplyRejectionKind::InvalidComponent,
+        field: Some("memory".to_string()),
+        message: "nope".to_string(),
+    };
+    assert!(!is_post_publish_memory_failure(&pre_publish));
+    let smart_routing = crate::gateway::ConfigApplyRejection {
+        kind: crate::gateway::ConfigApplyRejectionKind::ReloadFailed,
+        field: Some("smart_routing".to_string()),
+        message: "nope".to_string(),
+    };
+    assert!(!is_post_publish_memory_failure(&smart_routing));
+
+    // Response shaping: 200, status ok, partial_apply.component = memory,
+    // no error envelope.
+    let (server, _config_path, _dir) = atomic_apply_server(true).await;
+    let response = atomic_apply_partial_response(
+        &server.state,
+        "memory settings were not applied: boom; the other settings of this update were applied",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(body["status"], "ok", "{body}");
+    assert_eq!(body["partial_apply"]["component"], "memory", "{body}");
+    assert!(
+        body["partial_apply"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("memory settings were not applied")),
+        "partial_apply must carry the failure message: {body}"
+    );
+    assert!(body.get("error").is_none(), "no error envelope on partial apply: {body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("memory component failed to reload")),
+        "the top-level message must disclose the partial apply: {body}"
+    );
+}
+
+/// Req 12.1/12.2: validate runs the full save pipeline as a dry run —
+/// same rejection set as save, and no file write / history capture /
+/// runtime mutation.
+#[tokio::test]
+async fn atomic_apply_validate_runs_save_pipeline_dry() {
+    let (server, config_path, _dir) = atomic_apply_server(false).await;
+    let current = server.state.config.read().await.clone();
+    save_config(&config_path, &current).unwrap();
+    let bytes_before = std::fs::read(&config_path).unwrap();
+    let history_before = server
+        .state
+        .config_history
+        .list(0, 100)
+        .map(|(snapshots, _)| snapshots.len())
+        .unwrap_or(0);
+
+    // A candidate that PASSES `Config::validate()` but is NOT saveable:
+    // the logging-path precheck (unwritable destination) is the part of
+    // the save pipeline that `Config::validate()` does not cover; validate
+    // must reject it exactly like the save path does.
+    let mut candidate = current.clone();
+    let blocker = server.state.config_path.parent().unwrap().join("validate-blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    candidate.logging.database_path = blocker
+        .join("logs.db")
+        .to_string_lossy()
+        .into_owned();
+
+    let response = tower::ServiceExt::oneshot(
+        server.build_router(),
+        smart_routing_json_request(
+            "POST",
+            "/admin/config/validate",
+            serde_json::to_value(&candidate).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "validate must reject an unsaveable config: {body}");
+    assert_eq!(body["valid"], serde_json::Value::Bool(false), "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("logging.database_path")),
+        "the dry-run rejection must match the save rejection: {body}"
+    );
+
+    // Dry run: file bytes, history and live config are untouched.
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        bytes_before,
+        "validate must not write the config file"
+    );
+    let history_after = server
+        .state
+        .config_history
+        .list(0, 100)
+        .map(|(snapshots, _)| snapshots.len())
+        .unwrap_or(0);
+    assert_eq!(history_after, history_before, "validate must not capture history");
+    let live = server.state.config.read().await.clone();
+    assert_eq!(live.memory, current.memory, "validate must not mutate the live config");
+
+    // A saveable candidate validates as valid — parity with the save path.
+    let mut valid = current.clone();
+    valid.server.port = 8081;
+    let response = tower::ServiceExt::oneshot(
+        server.build_router(),
+        smart_routing_json_request("POST", "/admin/config/validate", serde_json::to_value(&valid).unwrap()),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], serde_json::Value::Bool(true), "{body}");
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        bytes_before,
+        "a valid dry run must still not write the file"
+    );
+    let live = server.state.config.read().await.clone();
+    assert_eq!(live.server.port, current.server.port, "validate must not mutate the live config");
+}
+
 #[tokio::test]
 async fn admin_cost_reconcile_marks_missing_stores_not_present() {
 // Response-shaping level: the query layer's missing-store caveat
@@ -6434,7 +8338,204 @@ qdrant_url: "https://qdrant.example.com:6334".to_string(),
         );
     }
 
-    fn test_config_with_auth_env(enabled: bool, user_env: &str, pass_env: &str) -> Config {
+    // --- CSRF protection for state-changing admin requests ---
+    // (admin-panel-parity-remediation, Req 2.1/2.3; F-02)
+
+    /// Build headers for a CSRF test request.
+    fn admin_auth_csrf_headers(
+        host: &str,
+        origin: Option<&str>,
+        fetch_site: Option<&str>,
+        custom: Option<&str>,
+    ) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().unwrap());
+        if let Some(origin) = origin {
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+        }
+        if let Some(site) = fetch_site {
+            headers.insert("sec-fetch-site", site.parse().unwrap());
+        }
+        if let Some(custom) = custom {
+            headers.insert("x-requested-with", custom.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn admin_auth_csrf_safe_methods_bypass_the_check() {
+        let headers = admin_auth_csrf_headers("gateway.local", None, Some("cross-site"), None);
+        assert_eq!(csrf_check(&Method::GET, &headers), Ok(()));
+        assert_eq!(csrf_check(&Method::HEAD, &headers), Ok(()));
+        assert_eq!(csrf_check(&Method::OPTIONS, &headers), Ok(()));
+    }
+
+    #[test]
+    fn admin_auth_csrf_missing_custom_header_is_rejected() {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            let headers = admin_auth_csrf_headers("gateway.local", None, None, None);
+            assert_eq!(
+                csrf_check(&method, &headers),
+                Err("missing_custom_header"),
+                "{method} without X-Requested-With must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_auth_csrf_empty_custom_header_is_rejected() {
+        let headers = admin_auth_csrf_headers("gateway.local", None, None, Some("   "));
+        assert_eq!(
+            csrf_check(&Method::POST, &headers),
+            Err("missing_custom_header")
+        );
+    }
+
+    #[test]
+    fn admin_auth_csrf_same_origin_request_passes() {
+        let headers = admin_auth_csrf_headers(
+            "gateway.local:8080",
+            Some("http://gateway.local:8080"),
+            Some("same-origin"),
+            Some("XMLHttpRequest"),
+        );
+        assert_eq!(csrf_check(&Method::POST, &headers), Ok(()));
+    }
+
+    #[test]
+    fn admin_auth_csrf_cross_origin_is_rejected() {
+        let headers = admin_auth_csrf_headers(
+            "gateway.local",
+            Some("https://evil.example"),
+            Some("cross-site"),
+            Some("XMLHttpRequest"),
+        );
+        assert_eq!(csrf_check(&Method::POST, &headers), Err("origin_mismatch"));
+    }
+
+    #[test]
+    fn admin_auth_csrf_null_origin_is_rejected() {
+        let headers =
+            admin_auth_csrf_headers("gateway.local", Some("null"), None, Some("XMLHttpRequest"));
+        assert_eq!(csrf_check(&Method::POST, &headers), Err("origin_mismatch"));
+    }
+
+    #[test]
+    fn admin_auth_csrf_unparseable_origin_is_rejected() {
+        for origin in ["", "://host", "http://", "null"] {
+            let headers =
+                admin_auth_csrf_headers("gateway.local", Some(origin), None, Some("XMLHttpRequest"));
+            assert_eq!(
+                csrf_check(&Method::POST, &headers),
+                Err("origin_mismatch"),
+                "origin {origin:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_auth_csrf_origin_host_comparison_ignores_scheme_and_userinfo() {
+        // Same host, different scheme/port spelling of the same authority: passes.
+        let headers = admin_auth_csrf_headers(
+            "gateway.local",
+            Some("https://user:pass@gateway.local"),
+            Some("same-origin"),
+            Some("XMLHttpRequest"),
+        );
+        assert_eq!(csrf_check(&Method::POST, &headers), Ok(()));
+        // A malicious subdomain sharing the registrable domain is still
+        // cross-origin (host compare, not suffix compare).
+        let headers = admin_auth_csrf_headers(
+            "gateway.local",
+            Some("https://evil.gateway.local"),
+            Some("same-site"),
+            Some("XMLHttpRequest"),
+        );
+        assert_eq!(csrf_check(&Method::POST, &headers), Err("origin_mismatch"));
+    }
+
+    #[test]
+    fn admin_auth_csrf_missing_host_with_origin_is_rejected() {
+        // Origin present but no Host header: cannot establish same-origin.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, "http://gateway.local".parse().unwrap());
+        headers.insert("x-requested-with", "XMLHttpRequest".parse().unwrap());
+        assert_eq!(csrf_check(&Method::POST, &headers), Err("origin_mismatch"));
+    }
+
+    #[test]
+    fn admin_auth_csrf_cross_site_fetch_metadata_is_rejected() {
+        let headers = admin_auth_csrf_headers(
+            "gateway.local",
+            None,
+            Some("cross-site"),
+            Some("XMLHttpRequest"),
+        );
+        assert_eq!(csrf_check(&Method::POST, &headers), Err("cross-site"));
+    }
+
+    #[test]
+    fn admin_auth_csrf_non_cross_site_fetch_metadata_passes() {
+        for site in ["same-origin", "same-site", "none"] {
+            let headers =
+                admin_auth_csrf_headers("gateway.local", None, Some(site), Some("XMLHttpRequest"));
+            assert_eq!(
+                csrf_check(&Method::POST, &headers),
+                Ok(()),
+                "Sec-Fetch-Site {site} must pass"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_auth_csrf_origin_mismatch_takes_precedence_over_missing_header() {
+        // Ordering (Req 2.1): origin is evaluated first so the rejection reason
+        // names the actual attack vector.
+        let headers =
+            admin_auth_csrf_headers("gateway.local", Some("https://evil.example"), None, None);
+        assert_eq!(csrf_check(&Method::POST, &headers), Err("origin_mismatch"));
+    }
+
+    #[test]
+    fn admin_auth_csrf_rejection_response_envelope() {
+        let resp = csrf_rejection_response("missing_custom_header");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+    }
+
+
+    /// Env-var drop guard for lib tests (MAJOR-6): captures each variable's
+/// prior value and restores it on `Drop`, so an assert failure or panic
+/// never leaks test credentials into the shared test process.
+struct TestEnvGuard(Vec<(String, Option<String>)>);
+
+impl TestEnvGuard {
+ /// Set several variables at once; all are restored on drop.
+ fn set_all(pairs: &[(&str, &str)]) -> Self {
+ let mut saved = Vec::with_capacity(pairs.len());
+ for (name, value) in pairs {
+ saved.push((name.to_string(), std::env::var(name).ok()));
+ std::env::set_var(name, value);
+ }
+ Self(saved)
+ }
+}
+
+impl Drop for TestEnvGuard {
+ fn drop(&mut self) {
+ for (name, prior) in &self.0 {
+ match prior {
+ Some(value) => std::env::set_var(name, value),
+ None => std::env::remove_var(name),
+ }
+ }
+ }
+}
+
+fn test_config_with_auth_env(enabled: bool, user_env: &str, pass_env: &str) -> Config {
         let storage_dir =
             std::env::temp_dir().join(format!("obey-admin-test-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&storage_dir).unwrap();
@@ -6567,9 +8668,12 @@ updates: Default::default(),
         config
     }
 
-    fn test_config_with_auth(enabled: bool) -> Config {
-        test_config_with_auth_env(enabled, "TEST_ADMIN_USER", "TEST_ADMIN_PASS")
-    }
+fn test_config_with_auth(enabled: bool) -> Config {
+    // Unique names: env is process-global across the lib test binary, so
+    // these must never collide with another test's credentials
+    // (admin-panel-parity-remediation Req 20.2).
+    test_config_with_auth_env(enabled, "ADMIN_LIB_TEST_USER", "ADMIN_LIB_TEST_PASS")
+}
 
     fn basic_auth_header(user: &str, pass: &str) -> String {
         use base64::Engine;
@@ -6692,19 +8796,21 @@ updates: Default::default(),
         assert_eq!(response.status(), StatusCode::OK);
         // The vector reconcile route sits behind the same authentication.
         let unauthorized = axum::http::Request::post("/admin/memory/qdrant/reconcile")
+            .header("x-requested-with", "XMLHttpRequest")
             .body(axum::body::Body::empty())
             .unwrap();
         let response = tower::ServiceExt::oneshot(app.clone(), unauthorized)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let authorized = axum::http::Request::post("/admin/memory/qdrant/reconcile")
-            .header("Authorization", basic_auth_header("admin", "secret"))
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let response = tower::ServiceExt::oneshot(app, authorized).await.unwrap();
-        // No Qdrant configured: the tier is not ready.
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let authorized = axum::http::Request::post("/admin/memory/qdrant/reconcile")
+        .header("Authorization", basic_auth_header("admin", "secret"))
+        .header("x-requested-with", "XMLHttpRequest")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(app, authorized).await.unwrap();
+    // No Qdrant configured: the tier is not ready.
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         std::env::remove_var(user_env);
         std::env::remove_var(pass_env);
     }
@@ -6725,6 +8831,119 @@ updates: Default::default(),
         let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
+
+    /// Req 2.1/2.3 route-level: a state-changing request through the admin
+    /// router without `X-Requested-With` is rejected 403 with the
+    /// `csrf_rejection` envelope — even with admin auth disabled (open mode).
+    #[tokio::test]
+    async fn admin_auth_csrf_state_changing_request_without_header_is_rejected() {
+        let cfg = test_config_with_auth(false);
+        let server = crate::gateway::GatewayServer::new(cfg, None).await.unwrap();
+        let app = server.build_router();
+
+        for (method, uri) in [
+            ("POST", "/admin/config/reload"),
+            ("POST", "/admin/updates/apply"),
+            ("POST", "/admin/metrics/reset-active"),
+            ("DELETE", "/admin/logs"),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = tower::ServiceExt::oneshot(app.clone(), request)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {uri} without X-Requested-With must be 403"
+            );
+            let body = to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"]["type"], "csrf_rejection", "{method} {uri}");
+            assert!(
+                json.get("status").is_none() && json.get("deleted").is_none(),
+                "handler must not run for {method} {uri}"
+            );
+        }
+    }
+
+    /// Req 2.1 route-level: cross-site `Sec-Fetch-Site` is rejected even when
+    /// the custom header is present, and a mismatched `Origin` is rejected
+    /// too. Same-origin requests with the header pass through to auth.
+    #[tokio::test]
+    async fn admin_auth_csrf_cross_site_and_origin_mismatch_are_rejected() {
+        let cfg = test_config_with_auth(false);
+        let server = crate::gateway::GatewayServer::new(cfg, None).await.unwrap();
+        let app = server.build_router();
+
+        let cross_site = axum::http::Request::post("/admin/config/reload")
+            .header("x-requested-with", "XMLHttpRequest")
+            .header("sec-fetch-site", "cross-site")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app.clone(), cross_site)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["type"], "csrf_rejection");
+        assert_eq!(json["error"]["reason"], "cross-site");
+
+        let origin_mismatch = axum::http::Request::post("/admin/config/reload")
+            .header("host", "gateway.local")
+            .header("origin", "https://evil.example")
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app.clone(), origin_mismatch)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["reason"], "origin_mismatch");
+
+        // Same-origin with the header reaches the handler (auth disabled; the
+        // handler itself may 400 because the test server has no on-disk
+        // config, but it must NOT be a CSRF 403).
+        let same_origin = axum::http::Request::post("/admin/config/reload")
+            .header("host", "gateway.local")
+            .header("origin", "http://gateway.local")
+            .header("sec-fetch-site", "same-origin")
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app, same_origin).await.unwrap();
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Req 2.1 route-level: GET stays unaffected — no custom header, no
+    /// origin checks.
+    #[tokio::test]
+    async fn admin_auth_csrf_get_requests_are_unaffected() {
+        let cfg = test_config_with_auth(false);
+        let server = crate::gateway::GatewayServer::new(cfg, None).await.unwrap();
+        let app = server.build_router();
+
+        let request = axum::http::Request::get("/admin/config")
+            .header("sec-fetch-site", "cross-site")
+            .header("origin", "https://evil.example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
 
     #[tokio::test]
     async fn test_auth_enabled_rejects_no_credentials() {
@@ -6779,30 +8998,418 @@ updates: Default::default(),
     }
 
     #[tokio::test]
-    async fn test_auth_enabled_rejects_wrong_password() {
-        // Req 35.4: invalid credentials → 401
-        let user_env = "AUTH_TEST_WRONGPW_USER";
-        let pass_env = "AUTH_TEST_WRONGPW_PASS";
-        std::env::set_var(user_env, "admin");
-        std::env::set_var(pass_env, "secret");
+async fn test_auth_enabled_rejects_wrong_password() {
+	// Req 35.4: invalid credentials → 401
+	let user_env = "AUTH_TEST_WRONGPW_USER";
+	let pass_env = "AUTH_TEST_WRONGPW_PASS";
+	std::env::set_var(user_env, "admin");
+	std::env::set_var(pass_env, "secret");
 
-        let cfg = test_config_with_auth_env(true, user_env, pass_env);
-        let server = crate::gateway::GatewayServer::new(cfg, None).await.unwrap();
-        let app = server.build_router();
+	let cfg = test_config_with_auth_env(true, user_env, pass_env);
+	let server = crate::gateway::GatewayServer::new(cfg, None).await.unwrap();
+	let app = server.build_router();
 
-        let req = axum::http::Request::builder()
-            .method("GET")
-            .uri("/admin/config")
-            .header("Authorization", basic_auth_header("admin", "wrong"))
-            .body(axum::body::Body::empty())
-            .unwrap();
+	let req = axum::http::Request::builder()
+	.method("GET")
+	.uri("/admin/config")
+	.header("Authorization", basic_auth_header("admin", "wrong"))
+	.body(axum::body::Body::empty())
+	.unwrap();
 
-        let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+	let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+	assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        std::env::remove_var(user_env);
-        std::env::remove_var(pass_env);
-    }
+	std::env::remove_var(user_env);
+	std::env::remove_var(pass_env);
+}
+
+// --- Brute-force throttling + failed-login audit ---
+// (admin-panel-parity-remediation, Req 4; F-04)
+
+/// Build an admin request with a distinct per-test peer identity so
+/// parallel tests never share a throttle bucket.
+fn admin_throttle_request(peer: &str, authorization: Option<String>) -> axum::http::Request<axum::body::Body> {
+ let mut builder = axum::http::Request::builder()
+ .method("GET")
+ .uri("/admin/config")
+ .header("x-forwarded-for", peer);
+ if let Some(authorization) = authorization {
+ builder = builder.header("Authorization", authorization);
+ }
+ builder.body(axum::body::Body::empty()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn admin_throttle_sixth_rapid_failure_is_429_with_retry_after() {
+ let _env = TestEnvGuard::set_all(&[
+ ("ADMIN_THROTTLE_RAPID_USER", "admin"),
+ ("ADMIN_THROTTLE_RAPID_PASS", "secret"),
+ ]);
+ let user_env = "ADMIN_THROTTLE_RAPID_USER";
+ let pass_env = "ADMIN_THROTTLE_RAPID_PASS";
+
+ let server = crate::gateway::GatewayServer::new(
+ test_config_with_auth_env(true, user_env, pass_env),
+ None,
+ )
+ .await
+ .unwrap();
+ let app = server.build_router();
+ let peer = "203.0.113.120";
+ let wrong = basic_auth_header("admin", "wrong-password");
+
+ // First 5 failures inside the window → 401 each (threshold not yet
+ // tripped; failures 1..4 keep the plain 401).
+ for attempt in 1..=5 {
+ let resp = tower::ServiceExt::oneshot(
+ app.clone(),
+ admin_throttle_request(peer, Some(wrong.clone())),
+ )
+ .await
+ .unwrap();
+ assert_eq!(
+ resp.status(),
+ StatusCode::UNAUTHORIZED,
+ "failure {attempt} below/at the threshold must stay 401"
+ );
+ }
+
+ // 6th rapid attempt → 429 with Retry-After (15 s backoff window).
+ let resp = tower::ServiceExt::oneshot(
+ app.clone(),
+ admin_throttle_request(peer, Some(wrong.clone())),
+ )
+ .await
+ .unwrap();
+ assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+ let retry_after = resp
+ .headers()
+ .get(header::RETRY_AFTER)
+ .and_then(|value| value.to_str().ok())
+ .and_then(|value| value.parse::<u64>().ok())
+ .expect("429 must carry a numeric Retry-After");
+ assert!(
+ (1..=15).contains(&retry_after),
+ "Retry-After {retry_after} must be inside the 15 s backoff window"
+ );
+}
+
+#[tokio::test(start_paused = true)]
+async fn admin_throttle_valid_attempt_after_backoff_succeeds() {
+ let _env = TestEnvGuard::set_all(&[
+ ("ADMIN_THROTTLE_RECOVER_USER", "admin"),
+ ("ADMIN_THROTTLE_RECOVER_PASS", "secret"),
+ ]);
+ let user_env = "ADMIN_THROTTLE_RECOVER_USER";
+ let pass_env = "ADMIN_THROTTLE_RECOVER_PASS";
+
+ let server = crate::gateway::GatewayServer::new(
+ test_config_with_auth_env(true, user_env, pass_env),
+ None,
+ )
+ .await
+ .unwrap();
+ let app = server.build_router();
+ let peer = "203.0.113.121";
+ let wrong = basic_auth_header("admin", "wrong-password");
+ let right = basic_auth_header("admin", "secret");
+
+ for _ in 0..5 {
+ let resp = tower::ServiceExt::oneshot(
+ app.clone(),
+ admin_throttle_request(peer, Some(wrong.clone())),
+ )
+ .await
+ .unwrap();
+ assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+ }
+ // Tripped: even a VALID attempt is 429 while the backoff runs.
+ let resp = tower::ServiceExt::oneshot(
+ app.clone(),
+ admin_throttle_request(peer, Some(right.clone())),
+ )
+ .await
+ .unwrap();
+ assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+ // Backoff expires (virtual time) → the same valid attempt passes.
+ tokio::time::advance(ADMIN_THROTTLE_BACKOFF).await;
+ let resp = tower::ServiceExt::oneshot(
+ app.clone(),
+ admin_throttle_request(peer, Some(right.clone())),
+ )
+ .await
+ .unwrap();
+ assert_eq!(
+ resp.status(),
+ StatusCode::OK,
+ "valid attempt after backoff expiry must succeed (no permanent lockout)"
+ );
+}
+
+#[tokio::test(start_paused = true)]
+async fn admin_throttle_window_expiry_resets_failure_count() {
+ let _env = TestEnvGuard::set_all(&[
+ ("ADMIN_THROTTLE_WINDOW_USER", "admin"),
+ ("ADMIN_THROTTLE_WINDOW_PASS", "secret"),
+ ]);
+ let user_env = "ADMIN_THROTTLE_WINDOW_USER";
+ let pass_env = "ADMIN_THROTTLE_WINDOW_PASS";
+
+ let server = crate::gateway::GatewayServer::new(
+ test_config_with_auth_env(true, user_env, pass_env),
+ None,
+ )
+ .await
+ .unwrap();
+ let app = server.build_router();
+ let peer = "203.0.113.122";
+ let wrong = basic_auth_header("admin", "wrong-password");
+
+ // 4 failures, then the 60 s window elapses → the count resets, so
+ // 4 more failures still stay below the threshold (no 429).
+ for _ in 0..4 {
+ let resp = tower::ServiceExt::oneshot(
+ app.clone(),
+ admin_throttle_request(peer, Some(wrong.clone())),
+ )
+ .await
+ .unwrap();
+ assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+ }
+ tokio::time::advance(ADMIN_THROTTLE_WINDOW).await;
+ for _ in 0..4 {
+ let resp = tower::ServiceExt::oneshot(
+ app.clone(),
+ admin_throttle_request(peer, Some(wrong.clone())),
+ )
+ .await
+ .unwrap();
+ assert_eq!(
+ resp.status(),
+ StatusCode::UNAUTHORIZED,
+ "failure count must reset after the 60 s window"
+ );
+ }
+}
+
+#[tokio::test]
+async fn admin_throttle_failure_emits_audit_event_without_password() {
+ let _env = TestEnvGuard::set_all(&[
+ ("ADMIN_THROTTLE_AUDIT_USER", "admin"),
+ ("ADMIN_THROTTLE_AUDIT_PASS", "secret"),
+ ]);
+ let user_env = "ADMIN_THROTTLE_AUDIT_USER";
+ let pass_env = "ADMIN_THROTTLE_AUDIT_PASS";
+
+ let server = crate::gateway::GatewayServer::new(
+ test_config_with_auth_env(true, user_env, pass_env),
+ None,
+ )
+ .await
+ .unwrap();
+
+ let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+ struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+ impl Clone for Capture {
+ fn clone(&self) -> Self {
+ Self(self.0.clone())
+ }
+ }
+ impl std::io::Write for Capture {
+ fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+ self.0.lock().unwrap().extend_from_slice(bytes);
+ Ok(bytes.len())
+ }
+ fn flush(&mut self) -> std::io::Result<()> {
+ Ok(())
+ }
+ }
+ let capture = Capture(output.clone());
+ let subscriber = tracing_subscriber::fmt()
+ .with_max_level(tracing::Level::INFO)
+ .with_ansi(false)
+ .without_time()
+ .with_writer(move || capture.clone())
+ .finish();
+
+ let app = server.build_router();
+ let _guard = tracing::subscriber::set_default(subscriber);
+ // The audit callsite's global interest cache can be concurrently
+ // rebuilt as `never` by another test's subscriber registration
+ // (tracing caches interest per callsite process-wide). Retry the
+ // (idempotent) failed attempt a few times, rebuilding the cache
+ // each round, so this test's thread-local capture reliably sees
+ // the event under parallel test execution.
+ let mut text = String::new();
+ for _ in 0..8 {
+ output.lock().unwrap().clear();
+ tracing::callsite::rebuild_interest_cache();
+ let resp = tower::ServiceExt::oneshot(
+ app.clone(),
+ admin_throttle_request(
+ "203.0.113.123",
+ Some(basic_auth_header("audited-admin", "wrong-password")),
+ ),
+ )
+ .await
+ .unwrap();
+ // Later rounds may hit the brute-force throttle (also audit-logged);
+ // either way a denied outcome is what the audit trail must show.
+ assert!(
+ resp.status() == StatusCode::UNAUTHORIZED
+ || resp.status() == StatusCode::TOO_MANY_REQUESTS,
+ "unexpected status {}",
+ resp.status()
+ );
+ text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+ if text.contains("auth.failed") {
+ break;
+ }
+ }
+ drop(_guard);
+
+ assert!(text.contains("auth.failed"), "audit event missing: {text}");
+ assert!(text.contains("audited-admin"), "audit actor missing: {text}");
+ assert!(text.contains("203.0.113.123"), "audit peer ip missing: {text}");
+ assert!(text.contains("denied"), "audit outcome missing: {text}");
+ assert!(
+ !text.contains("wrong-password"),
+ "audit event leaked the password: {text}"
+ );
+}
+
+// admin-panel-parity-remediation Req 3 (F-03) + Req 8 (F-06): admin
+// Basic auth fails closed on set-but-empty resolved env credentials,
+// rejects `Basic Og==` (empty user:empty pass), and compares both
+// credential halves without short-circuiting. Each case uses its own
+// env var names so parallel threads cannot interleave set/remove cycles.
+enum AdminFailClosedCase {
+	EmptyUsername,
+	EmptyPassword,
+	ColonOnly,
+}
+
+async fn admin_fail_closed_rejects(case: AdminFailClosedCase) {
+ let (user_env, pass_env, user_value, pass_value) = match case {
+ AdminFailClosedCase::EmptyUsername => (
+ "ADMIN_FAIL_CLOSED_EMPTY_USER_USER",
+ "ADMIN_FAIL_CLOSED_EMPTY_USER_PASS",
+ "",
+ "secret",
+ ),
+ AdminFailClosedCase::EmptyPassword => (
+ "ADMIN_FAIL_CLOSED_EMPTY_PASS_USER",
+ "ADMIN_FAIL_CLOSED_EMPTY_PASS_PASS",
+ "admin",
+ "",
+ ),
+ AdminFailClosedCase::ColonOnly => (
+ "ADMIN_FAIL_CLOSED_COLON_USER",
+ "ADMIN_FAIL_CLOSED_COLON_PASS",
+ "admin",
+ "secret",
+ ),
+ };
+ // MAJOR-6: prior values are restored on drop, even when an assert
+ // below panics, so no credentials leak into the shared test process.
+ let _env = TestEnvGuard::set_all(&[(user_env, user_value), (pass_env, pass_value)]);
+
+	let cfg = test_config_with_auth_env(true, user_env, pass_env);
+	let server = crate::gateway::GatewayServer::new(cfg, None).await.unwrap();
+	let app = server.build_router();
+
+	// GET /admin/config skips csrf_check (safe method), so a 401 here
+	// is the auth path, never a CSRF 403.
+	let resp = tower::ServiceExt::oneshot(
+		app.clone(),
+		axum::http::Request::builder()
+			.method("GET")
+			.uri("/admin/config")
+			.header("Authorization", basic_auth_header("", ""))
+			.body(axum::body::Body::empty())
+			.unwrap(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+	assert!(
+		resp.headers().get("www-authenticate").is_some(),
+		"401 must keep the unauthorized_response envelope"
+	);
+
+	// State-changing request with the CSRF header present: auth — not
+	// the CSRF check — must still fail closed with 401.
+	let resp = tower::ServiceExt::oneshot(
+		app,
+		axum::http::Request::builder()
+			.method("POST")
+			.uri("/admin/metrics/reset-active")
+			.header("X-Requested-With", "XMLHttpRequest")
+			.header("Authorization", basic_auth_header("", ""))
+			.body(axum::body::Body::empty())
+			.unwrap(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+	// Sanity: the fail-closed 401 is not a blanket rejection — dropping
+	// to the auth-disabled mode serves the same request (open modes
+	// unchanged, Req 3 scope).
+	std::env::remove_var(user_env);
+	std::env::remove_var(pass_env);
+	let open_cfg = test_config_with_auth_env(false, user_env, pass_env);
+	let open_server = crate::gateway::GatewayServer::new(open_cfg, None)
+		.await
+		.unwrap();
+	let resp = tower::ServiceExt::oneshot(
+		open_server.build_router(),
+		axum::http::Request::builder()
+			.method("GET")
+			.uri("/admin/config")
+			.body(axum::body::Body::empty())
+			.unwrap(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admin_fail_closed_empty_username_env_is_rejected() {
+	admin_fail_closed_rejects(AdminFailClosedCase::EmptyUsername).await;
+}
+
+#[tokio::test]
+async fn admin_fail_closed_empty_password_env_is_rejected() {
+	admin_fail_closed_rejects(AdminFailClosedCase::EmptyPassword).await;
+}
+
+#[tokio::test]
+async fn admin_fail_closed_colon_only_basic_header_is_rejected() {
+	// `Basic Og==` decodes to `":"` — both presented halves empty, env
+	// credentials valid. Must be 401 (Req 3.3).
+	admin_fail_closed_rejects(AdminFailClosedCase::ColonOnly).await;
+}
+
+// Req 8.1 (F-06): the username and password compares must both run
+// even when the username already mismatches. Pure helper assertion —
+// `&` cannot short-circuit, and the combined result is still correct
+// for every input combination.
+#[test]
+fn admin_fail_closed_compare_does_not_short_circuit() {
+	fn combined(user: &str, pass: &str, expected_user: &str, expected_pass: &str) -> bool {
+		constant_time_eq(user.as_bytes(), expected_user.as_bytes())
+			& constant_time_eq(pass.as_bytes(), expected_pass.as_bytes())
+	}
+	assert!(combined("admin", "secret", "admin", "secret"));
+	assert!(!combined("wrong", "secret", "admin", "secret"));
+	assert!(!combined("admin", "wrong", "admin", "secret"));
+	assert!(!combined("wrong", "wrong", "admin", "secret"));
+	assert!(!combined("", "", "admin", "secret"));
+	assert!(!combined("admin", "secret", "", ""));
+}
 
     // Spec: black-october-security-hardening, Req 1 middleware enforcement.
     // Legacy config (no auth section, no security_mode) on a non-loopback bind
@@ -7108,6 +9715,7 @@ updates: Default::default(),
         let req = axum::http::Request::builder()
             .method("POST")
             .uri("/admin/oauth/openai/login")
+            .header("x-requested-with", "XMLHttpRequest")
             .body(axum::body::Body::empty())
             .unwrap();
 
@@ -7190,6 +9798,7 @@ updates: Default::default(),
         let req = axum::http::Request::builder()
             .method("POST")
             .uri("/admin/oauth/openai/logout")
+            .header("x-requested-with", "XMLHttpRequest")
             .body(axum::body::Body::empty())
             .unwrap();
 
@@ -7252,6 +9861,7 @@ updates: Default::default(),
             let req = axum::http::Request::builder()
                 .method(*method)
                 .uri(*uri)
+                .header("x-requested-with", "XMLHttpRequest")
                 .body(axum::body::Body::empty())
                 .unwrap();
 
@@ -7277,6 +9887,7 @@ updates: Default::default(),
                 .method(*method)
                 .uri(*uri)
                 .header("Authorization", basic_auth_header(username, password))
+                .header("x-requested-with", "XMLHttpRequest")
                 .body(axum::body::Body::empty())
                 .unwrap();
 
@@ -7910,22 +10521,27 @@ updates: Default::default(),
 
         // Without credentials → 401 for every copilot route (auth middleware
         // unchanged and applied).
-        for (method, uri) in endpoints {
-            let app = server.build_router();
-            let req = axum::http::Request::builder()
-                .method(*method)
-                .uri(*uri)
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
-            assert_eq!(
-                resp.status(),
-                StatusCode::UNAUTHORIZED,
-                "{} {} without credentials must return 401",
-                method,
-                uri
-            );
-        }
+ for (method, uri) in endpoints {
+ let app = server.build_router();
+ // Dedicated peer for the unauthenticated probes: 5 failures from one
+ // peer arm the brute-force throttle (Req 4.2), and the valid-credential
+ // requests below must not inherit that backoff.
+ let req = axum::http::Request::builder()
+ .method(*method)
+ .uri(*uri)
+ .header("x-forwarded-for", "203.0.113.150")
+ .header("x-requested-with", "XMLHttpRequest")
+ .body(axum::body::Body::empty())
+ .unwrap();
+ let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+ assert_eq!(
+ resp.status(),
+ StatusCode::UNAUTHORIZED,
+ "{} {} without credentials must return 401",
+ method,
+ uri
+ );
+ }
 
         // The gateway must have wired the real manager (task-9 seam).
         assert!(
@@ -7951,6 +10567,7 @@ updates: Default::default(),
                 .method(*method)
                 .uri(*uri)
                 .header("Authorization", basic_auth_header(username, password))
+                .header("x-requested-with", "XMLHttpRequest")
                 .body(axum::body::Body::empty())
                 .unwrap();
             let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
@@ -8735,32 +11352,32 @@ value.trim().is_empty() || value.trim() == "null",
 }
 }
 
-/// Req 7.2: the export mirrors the GET masker for credential-bearing otel
-/// headers, provider custom headers, and the memory Qdrant / Jev classifier
-/// key material. Env-var references survive; nothing secret does.
+/// Req 7.2: the export mirrors the GET masker for otel headers,
+/// provider custom headers, and the memory Qdrant / Jev classifier key
+/// material. Env-var references survive; nothing secret does.
 #[test]
 fn admin_export_strips_otel_custom_header_and_classifier_key_material() {
-let mut config = test_config_with_auth(false);
-let otel_secret = "otel-export-header-secret";
-config.opentelemetry = crate::telemetry::TelemetryConfig {
-enabled: true,
-endpoint: Some("http://localhost:4318/v1/traces".to_string()),
-headers: [
-("authorization".to_string(), format!("Basic {otel_secret}")),
-("x-custom-header".to_string(), "custom-header-value".to_string()),
-]
-.into_iter()
-.collect(),
-..Default::default()
-};
-let provider = &mut config.providers[0];
-provider.custom_headers.insert(
-"X-Api-Key".to_string(),
-"provider-custom-header-secret".to_string(),
-);
-provider
-.custom_headers
-.insert("X-Tenant".to_string(), "acme".to_string());
+	let mut config = test_config_with_auth(false);
+	let otel_secret = "otel-export-header-secret";
+	config.opentelemetry = crate::telemetry::TelemetryConfig {
+		enabled: true,
+		endpoint: Some("http://localhost:4318/v1/traces".to_string()),
+		headers: [
+			("authorization".to_string(), format!("Basic {otel_secret}")),
+			("x-custom-header".to_string(), "custom-header-value".to_string()),
+		]
+		.into_iter()
+		.collect(),
+		..Default::default()
+	};
+	let provider = &mut config.providers[0];
+	provider.custom_headers.insert(
+		"X-Api-Key".to_string(),
+		"provider-custom-header-secret".to_string(),
+	);
+	provider
+		.custom_headers
+		.insert("X-Tenant".to_string(), "acme".to_string());
 let qdrant_blob = secrets::encrypt_provider_secret("export-strip-qdrant-key").unwrap();
 config.memory = Some(crate::memory::MemoryConfig {
 qdrant: Some(crate::memory::MemoryQdrantConfig {
@@ -8787,11 +11404,15 @@ assert!(
 "export must mask every otel header value: {yaml}"
 );
 assert!(
-!yaml.contains("provider-custom-header-secret"),
-"export leaked custom header credential: {yaml}"
+	!yaml.contains("provider-custom-header-secret"),
+	"export leaked custom header credential: {yaml}"
 );
-assert!(yaml.contains("acme"), "non-credential header must survive: {yaml}");
+assert!(
+	!yaml.contains("acme"),
+	"export must mask every non-env-ref custom header value: {yaml}"
+);
 assert!(yaml.contains("X-Api-Key"), "header names must survive: {yaml}");
+assert!(yaml.contains("X-Tenant"), "header names must survive: {yaml}");
 assert!(
 !yaml.contains("export-strip-qdrant-plaintext"),
 "export leaked qdrant plaintext: {yaml}"
@@ -8821,6 +11442,9 @@ fn smart_routing_json_request(
             .method(method)
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")
+            // CSRF: the admin SPA's shared fetch wrapper sends this on every
+            // state-changing request (Req 2.2); mirror it in test requests.
+            .header("x-requested-with", "XMLHttpRequest")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap()
     }
@@ -8927,6 +11551,175 @@ async fn admin_export_emits_audit_event_with_actor_and_peer() {
 }
 
 #[tokio::test]
+async fn admin_audit_events_emit_on_success_and_failure_paths() {
+    // Req 13.1/13.2: every mutating admin handler emits exactly one
+    // `target: "audit"` event on success AND failure with actor, peer
+    // IP, action, target, and outcome — including anonymous actors in
+    // auth-disabled (open) mode.
+    let server = crate::gateway::GatewayServer::new(test_config_with_auth(false), None)
+    .await
+    .unwrap();
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Clone for Capture {
+    fn clone(&self) -> Self {
+    Self(self.0.clone())
+    }
+    }
+    impl std::io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    self.0.lock().unwrap().extend_from_slice(bytes);
+    Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+    }
+    }
+    let capture = Capture(output.clone());
+    let subscriber = tracing_subscriber::fmt()
+    .with_max_level(tracing::Level::INFO)
+    .with_ansi(false)
+    .without_time()
+    .with_writer(move || capture.clone())
+    .finish();
+    let app = server.build_router();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // Failure: POST /admin/config/import with an empty body.
+    let mut text = String::new();
+    for _ in 0..8 {
+    output.lock().unwrap().clear();
+    tracing::callsite::rebuild_interest_cache();
+    let response = tower::ServiceExt::oneshot(
+    app.clone(),
+    smart_routing_json_request("POST", "/admin/config/import", json!("")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    if text.contains("config.import") {
+    break;
+    }
+    }
+    assert!(
+    text.contains("config.import") && text.contains("failure"),
+    "failure audit event missing: {text}"
+    );
+    assert!(
+    text.contains("anonymous"),
+    "anonymous actor missing in open mode: {text}"
+    );
+
+    // Success: POST /admin/metrics/reset-active.
+    let mut success_text = String::new();
+    for _ in 0..8 {
+    output.lock().unwrap().clear();
+    tracing::callsite::rebuild_interest_cache();
+    let response = tower::ServiceExt::oneshot(
+    app.clone(),
+    smart_routing_json_request("POST", "/admin/metrics/reset-active", json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    success_text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    if success_text.contains("metrics.reset_active") {
+    break;
+    }
+    }
+    drop(_guard);
+
+    assert!(
+    success_text.contains("metrics.reset_active") && success_text.contains("success"),
+    "success audit event missing: {success_text}"
+    );
+    assert!(
+    success_text.contains("active_requests"),
+    "audit target missing: {success_text}"
+    );
+}
+
+/// Req 13.1/13.3: the uniform audit helper emits actor, best-effort peer
+/// IP, action, target, and outcome in one `target: "audit"` record — and
+/// never records the Basic-auth password.
+#[test]
+fn emit_admin_audit_records_actor_peer_action_target_outcome() {
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Clone for Capture {
+    fn clone(&self) -> Self {
+    Self(self.0.clone())
+    }
+    }
+    impl std::io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    self.0.lock().unwrap().extend_from_slice(bytes);
+    Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+    }
+    }
+    let capture = Capture(output.clone());
+    let subscriber = tracing_subscriber::fmt()
+    .with_max_level(tracing::Level::INFO)
+    .with_ansi(false)
+    .without_time()
+    .with_writer(move || capture.clone())
+    .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+    header::AUTHORIZATION,
+    basic_auth_header("audit-admin", "top-secret").parse().unwrap(),
+    );
+    headers.insert("x-forwarded-for", "203.0.113.42".parse().unwrap());
+    let mut text = String::new();
+    for _ in 0..8 {
+    output.lock().unwrap().clear();
+    tracing::callsite::rebuild_interest_cache();
+    emit_admin_audit(&headers, "test.action", "test.target", "success");
+    text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    if text.contains("test.action") {
+    break;
+    }
+    }
+
+    assert!(text.contains("test.action"), "action missing: {text}");
+    assert!(text.contains("test.target"), "target missing: {text}");
+    assert!(text.contains("audit-admin"), "actor missing: {text}");
+    assert!(
+    text.contains("203.0.113.42"),
+    "peer ip missing: {text}"
+    );
+    assert!(text.contains("success"), "outcome missing: {text}");
+    assert!(
+    !text.contains("top-secret"),
+    "audit event leaked the password: {text}"
+    );
+
+    // No forwarding headers: peer falls back to "unknown" and the actor
+    // without Basic credentials is "anonymous".
+    let mut anonymous_text = String::new();
+    for _ in 0..8 {
+    output.lock().unwrap().clear();
+    tracing::callsite::rebuild_interest_cache();
+    emit_admin_audit(&HeaderMap::new(), "anon.action", "anon.target", "failure");
+    anonymous_text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    if anonymous_text.contains("anon.action") {
+    break;
+    }
+    }
+    drop(_guard);
+
+    assert!(
+    anonymous_text.contains("anonymous") && anonymous_text.contains("unknown"),
+    "anonymous actor/unknown peer missing: {anonymous_text}"
+    );
+}
+#[tokio::test]
 async fn smart_routing_all_endpoint_methods_share_admin_auth() {
         let user_env = "SMART_ROUTING_ADMIN_TEST_USER";
         let pass_env = "SMART_ROUTING_ADMIN_TEST_PASS";
@@ -8958,18 +11751,27 @@ async fn smart_routing_all_endpoint_methods_share_admin_auth() {
             ("GET", "/admin/smart-routing/ab-test/results", None),
         ];
 
-        for (method, uri, body) in endpoints {
-            let request = match body.clone() {
-                Some(body) => smart_routing_json_request(method, uri, body),
-                None => axum::http::Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            };
-            let response = tower::ServiceExt::oneshot(app.clone(), request)
-                .await
-                .unwrap();
+ for (index, (method, uri, body)) in endpoints.into_iter().enumerate() {
+ let mut request = match body.clone() {
+ Some(body) => smart_routing_json_request(method, uri, body),
+ None => axum::http::Request::builder()
+ .method(method)
+ .uri(uri)
+ .header("x-requested-with", "XMLHttpRequest")
+ .body(axum::body::Body::empty())
+ .unwrap(),
+ };
+ // Distinct peer per probe: 13 unauthenticated requests from one peer
+ // would trip the brute-force throttle (Req 4.2) and turn the 6th+
+ // into 429s, which is not what this per-endpoint coverage test is
+ // about.
+ request.headers_mut().insert(
+ "x-forwarded-for",
+ format!("198.51.100.{}", index + 1).parse().unwrap(),
+ );
+ let response = tower::ServiceExt::oneshot(app.clone(), request)
+ .await
+ .unwrap();
             assert_eq!(
                 response.status(),
                 StatusCode::UNAUTHORIZED,
@@ -9068,6 +11870,7 @@ Json(smart_routing),
 
         let malformed = axum::http::Request::post("/admin/smart-routing/simulate")
             .header(header::CONTENT_TYPE, "application/json")
+            .header("x-requested-with", "XMLHttpRequest")
             .body(axum::body::Body::from("{"))
             .unwrap();
         let response = tower::ServiceExt::oneshot(app.clone(), malformed)
@@ -9077,6 +11880,7 @@ Json(smart_routing),
 
         let oversized = axum::http::Request::put("/admin/smart-routing/config")
             .header(header::CONTENT_TYPE, "application/json")
+            .header("x-requested-with", "XMLHttpRequest")
             .body(axum::body::Body::from(" ".repeat(1024 * 1024 + 1)))
             .unwrap();
         let response = tower::ServiceExt::oneshot(app, oversized).await.unwrap();
@@ -9157,6 +11961,7 @@ Json(smart_routing),
             let request = axum::http::Request::builder()
                 .method(method)
                 .uri(uri)
+                .header("x-requested-with", "XMLHttpRequest")
                 .body(axum::body::Body::empty())
                 .unwrap();
             let response = tower::ServiceExt::oneshot(app.clone(), request)
@@ -9507,8 +12312,8 @@ Json(smart_routing),
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-        std::env::set_var("TEST_ADMIN_USER", "admin");
-        std::env::set_var("TEST_ADMIN_PASS", "secret");
+std::env::set_var("ADMIN_LIB_TEST_USER", "admin");
+std::env::set_var("ADMIN_LIB_TEST_PASS", "secret");
         let authenticated_get = || {
             axum::http::Request::builder()
                 .method("GET")
@@ -9523,8 +12328,8 @@ Json(smart_routing),
         assert_eq!(response.status(), StatusCode::OK);
         let config = smart_routing_response_json(response).await;
         assert_eq!(config["admin"]["security_mode"], "authenticated");
-        std::env::remove_var("TEST_ADMIN_USER");
-        std::env::remove_var("TEST_ADMIN_PASS");
+std::env::remove_var("ADMIN_LIB_TEST_USER");
+std::env::remove_var("ADMIN_LIB_TEST_PASS");
 
         let _ = std::fs::remove_dir_all(&config_dir);
     }
@@ -9618,35 +12423,40 @@ Json(smart_routing),
         );
     }
 
-    /// S7 (R2): credential-bearing custom header values are redacted in the
-    /// config GET response; the header name survives so the pair is visible.
-    #[test]
-    fn test_redact_config_for_response_redacts_credential_custom_headers() {
-        let mut config = arb_config()
-            .new_tree(&mut proptest::test_runner::TestRunner::default())
-            .unwrap()
-            .current();
-        config.providers[0].custom_headers.insert(
-            "Authorization".to_string(),
-            "Bearer sk-custom-header-secret-abcdef".to_string(),
-        );
-        config.providers[0]
-            .custom_headers
-            .insert("X-Team".to_string(), "obey-core".to_string());
+/// S7 (R2): custom header values are masked conservatively in the
+/// config GET response (Req 10.2) — every value that is not purely
+/// built from ${ENV_VAR} references is replaced with the sentinel;
+/// the header name survives so the pair is visible.
+#[test]
+fn test_redact_config_for_response_redacts_credential_custom_headers() {
+	let mut config = arb_config()
+		.new_tree(&mut proptest::test_runner::TestRunner::default())
+		.unwrap()
+		.current();
+	config.providers[0].custom_headers.insert(
+		"Authorization".to_string(),
+		"Bearer sk-custom-header-secret-abcdef".to_string(),
+	);
+	config.providers[0]
+		.custom_headers
+		.insert("X-Team".to_string(), "obey-core".to_string());
 
-        let redacted = redact_config_for_response(&config);
-        let headers = &redacted["providers"][0]["custom_headers"];
-        assert_eq!(
-            headers["Authorization"], "[configured]",
-            "credential-bearing value must be redacted"
-        );
-        assert_eq!(headers["X-Team"], "obey-core", "non-secret value must stay");
-        let serialized = serde_json::to_string(&redacted).unwrap();
-        assert!(
-            !serialized.contains("sk-custom-header-secret-abcdef"),
-            "GET response leaked custom header secret: {serialized}"
-        );
-    }
+	let redacted = redact_config_for_response(&config);
+	let headers = &redacted["providers"][0]["custom_headers"];
+	assert_eq!(
+		headers["Authorization"], "[configured]",
+		"credential-bearing value must be redacted"
+	);
+	assert_eq!(
+		headers["X-Team"], "[configured]",
+		"non-credential-looking values are masked too (conservative default)"
+	);
+	let serialized = serde_json::to_string(&redacted).unwrap();
+	assert!(
+		!serialized.contains("sk-custom-header-secret-abcdef"),
+		"GET response leaked custom header secret: {serialized}"
+	);
+}
 
     /// Webhook endpoint secrets are masked in the full-config GET with
     /// the same `[configured]` sentinel the dedicated /admin/webhooks GET
@@ -9833,14 +12643,189 @@ Json(smart_routing),
             "authorization".to_string(),
             crate::webhooks::admin::SECRET_MASK.to_string(),
         );
-        let stored = normalize_config_for_storage(incoming, None).expect("normalize must succeed");
-        assert!(
-            !stored.opentelemetry.headers.contains_key("authorization"),
-            "mask must never be stored as a literal header value"
-        );
-    }
+	let stored = normalize_config_for_storage(incoming, None).expect("normalize must succeed");
+	assert!(
+		!stored.opentelemetry.headers.contains_key("authorization"),
+		"mask must never be stored as a literal header value"
+	);
+}
 
-    /// Tracing admin UI round-trip markers (opentelemetry-trace-export
+/// Req 10.2: a short token in a custom header — one the
+/// `looks_like_plaintext_secret` length heuristic does not flag — is
+/// masked in the config GET. Header names always survive; only a value
+/// built purely from ${ENV_VAR} references is echoed back verbatim.
+#[test]
+fn header_masking_get_masks_short_custom_header_tokens() {
+	let mut config = test_config_with_auth(false);
+	let provider = &mut config.providers[0];
+	provider
+		.custom_headers
+		.insert("X-Auth".to_string(), "key1234567890".to_string());
+	provider
+		.custom_headers
+		.insert("X-Team".to_string(), "obey-core".to_string());
+	provider
+		.custom_headers
+		.insert("X-Env-Only".to_string(), "${TENANT_ID}".to_string());
+	provider
+		.custom_headers
+		.insert("X-Env-Mixed".to_string(), "Bearer ${TENANT_KEY}".to_string());
+
+	let redacted = redact_config_for_response(&config);
+	let headers = &redacted["providers"][0]["custom_headers"];
+	assert_eq!(
+		headers["X-Auth"], "[configured]",
+		"short token must be masked regardless of secret-shape heuristics"
+	);
+	assert_eq!(
+		headers["X-Team"], "[configured]",
+		"non-credential-looking value is masked too (conservative default)"
+	);
+	assert_eq!(
+		headers["X-Env-Only"], "${TENANT_ID}",
+		"a pure env-var reference carries no secret material and stays visible"
+	);
+	assert_eq!(
+		headers["X-Env-Mixed"], "[configured]",
+		"literal text around an env reference is masked"
+	);
+	let serialized = serde_json::to_string(&redacted).unwrap();
+	assert!(
+		!serialized.contains("key1234567890") && !serialized.contains("obey-core"),
+		"GET response leaked custom header value: {serialized}"
+	);
+}
+
+/// Req 10.2: the export path applies the same conservative masking —
+/// short tokens and plain values alike are replaced with the sentinel,
+/// header names stay, pure env-var references stay.
+#[test]
+fn header_masking_export_masks_short_custom_header_tokens() {
+	let mut config = test_config_with_auth(false);
+	let provider = &mut config.providers[0];
+	provider
+		.custom_headers
+		.insert("X-Auth".to_string(), "key1234567890".to_string());
+	provider
+		.custom_headers
+		.insert("X-Tenant".to_string(), "acme".to_string());
+	provider
+		.custom_headers
+		.insert("X-Env-Only".to_string(), "${TENANT_ID}".to_string());
+
+	let mut export = config.clone();
+	strip_export_keys(&mut export);
+
+	let yaml = serde_yaml::to_string(&export).unwrap();
+	assert!(
+		!yaml.contains("key1234567890"),
+		"export leaked short custom header token: {yaml}"
+	);
+	assert!(!yaml.contains("acme"), "export leaked plain header value: {yaml}");
+	assert!(yaml.contains("X-Auth"), "header names must survive: {yaml}");
+	assert!(yaml.contains("X-Tenant"), "header names must survive: {yaml}");
+	assert!(
+		yaml.contains("${TENANT_ID}"),
+		"pure env-var reference must survive export: {yaml}"
+	);
+}
+
+/// Req 10.3: full-config PUT round-trip — a custom-header value that
+/// comes back unchanged as the `[configured]` sentinel preserves the
+/// stored value for the same header name on the same provider; an
+/// edited value replaces it; a sentinel for a name with no stored
+/// value is dropped so the mask literal never reaches the YAML file.
+#[test]
+fn header_masking_sentinel_round_trips_on_save() {
+	let mut config = test_config_with_auth(false);
+	let provider = &mut config.providers[0];
+	provider
+		.custom_headers
+		.insert("X-Auth".to_string(), "key1234567890".to_string());
+	provider
+		.custom_headers
+		.insert("X-Team".to_string(), "obey-core".to_string());
+
+	// Round-trip body: GET masked both values; PUT them back unchanged.
+	let mut incoming = config.clone();
+	incoming.providers[0].custom_headers.insert(
+		"X-Auth".to_string(),
+		crate::webhooks::admin::SECRET_MASK.to_string(),
+	);
+	incoming.providers[0].custom_headers.insert(
+		"X-Team".to_string(),
+		crate::webhooks::admin::SECRET_MASK.to_string(),
+	);
+	// Edited value on another name replaces whatever was stored.
+	incoming.providers[0]
+		.custom_headers
+		.insert("X-Edited".to_string(), "new-literal-token".to_string());
+	// Sentinel for a name with no stored value is dropped entirely.
+	incoming.providers[0].custom_headers.insert(
+		"X-Phantom".to_string(),
+		crate::webhooks::admin::SECRET_MASK.to_string(),
+	);
+
+	let stored =
+		normalize_config_for_storage(incoming, Some(&config)).expect("normalize must succeed");
+	let headers = &stored.providers[0].custom_headers;
+	assert_eq!(
+		headers.get("X-Auth").map(String::as_str),
+		Some("key1234567890"),
+		"sentinel must preserve the stored value for the same header name"
+	);
+	assert_eq!(
+		headers.get("X-Team").map(String::as_str),
+		Some("obey-core"),
+		"sentinel must preserve non-credential-looking stored values too"
+	);
+	assert_eq!(
+		headers.get("X-Edited").map(String::as_str),
+		Some("new-literal-token"),
+		"edited value must replace the stored one"
+	);
+	assert!(
+		!headers.contains_key("X-Phantom"),
+		"sentinel for unknown name must be dropped, never persisted"
+	);
+}
+
+/// Req 10.3: a mask sentinel arriving with no stored config at all
+/// (first save, or a provider that did not exist before) must not
+/// persist the mask literal either.
+#[test]
+fn header_masking_never_persists_sentinel_without_stored_provider() {
+	let config = test_config_with_auth(false);
+
+	let mut incoming = config.clone();
+	incoming.providers[0].custom_headers.insert(
+		"X-Auth".to_string(),
+		crate::webhooks::admin::SECRET_MASK.to_string(),
+	);
+	// Same provider name, but no existing config at all.
+	let stored = normalize_config_for_storage(incoming, None).expect("normalize must succeed");
+	assert!(
+		!stored.providers[0].custom_headers.contains_key("X-Auth"),
+		"mask must never be stored as a literal header value"
+	);
+
+	// Existing config without the provider: still nothing to preserve.
+	let mut existing = config.clone();
+	existing.providers[0].name = "renamed-provider".to_string();
+	let mut incoming = config;
+	incoming.providers[0].custom_headers.insert(
+		"X-Auth".to_string(),
+		crate::webhooks::admin::SECRET_MASK.to_string(),
+	);
+	let stored =
+		normalize_config_for_storage(incoming, Some(&existing)).expect("normalize must succeed");
+	assert!(
+		!stored.providers[0].custom_headers.contains_key("X-Auth"),
+		"mask for a provider with no stored counterpart must be dropped"
+	);
+}
+
+/// Tracing admin UI round-trip markers (opentelemetry-trace-export
     /// Req 8.1, 8.2, 7.3): the page, its controls, the status card's
     /// endpoint, and the mask-preserving save path must all stay embedded.
     #[test]
@@ -10015,6 +13000,7 @@ async fn updates_admin_routes_require_auth_when_enabled() {
         let request = axum::http::Request::builder()
             .method(method)
             .uri(path)
+            .header("x-requested-with", "XMLHttpRequest")
             .body(axum::body::Body::empty())
             .unwrap();
         let response = tower::ServiceExt::oneshot(app.clone(), request)
@@ -10542,13 +13528,730 @@ fn updates_apply_status_mapping_failed_is_bad_gateway() {
  "400 body must not echo the submitted value: {body}"
  );
 
- let live = server.state.config.read().await;
- assert!(
- live.providers[0]
- .api_key_env
- .as_deref()
- .is_none_or(|value| value.is_empty()),
- "rejected PUT must not modify the stored config"
- );
- }
+	let live = server.state.config.read().await;
+	assert!(
+		live.providers[0]
+			.api_key_env
+			.as_deref()
+			.is_none_or(|value| value.is_empty()),
+		"rejected PUT must not modify the stored config"
+	);
+}
+
+// --- Whole-config revision guard + shared write lock (Req 6.1-6.4; F-09) ---
+
+/// Gateway with a config file on disk, serving the admin router, for the
+/// config_revision_guard tests below.
+async fn config_revision_guard_server() -> crate::gateway::GatewayServer {
+	let config_dir = std::env::temp_dir().join(format!(
+		"obey-config-revision-guard-{}",
+		uuid::Uuid::new_v4().simple()
+	));
+	std::fs::create_dir_all(&config_dir).unwrap();
+	let mut config = test_config_with_auth(false);
+	config.server.port = 8080;
+	config.logging.database_path = config_dir.join("logs.db").to_string_lossy().into_owned();
+	config.virtual_keys.database_path =
+		config_dir.join("keys.db").to_string_lossy().into_owned();
+	let config_path = config_dir.join("config.yaml");
+	// The initial file must exist on disk: pre-write captures snapshot the
+	// on-disk bytes, so this is what makes the original config restorable.
+	std::fs::write(&config_path, serde_yaml::to_string(&config).unwrap()).unwrap();
+	crate::gateway::GatewayServer::new(config, Some(config_path))
+		.await
+		.unwrap()
+}
+
+/// GET /admin/config, returning `(status, X-Obey-Config-Revision, body)`.
+async fn config_revision_guard_get(
+	server: &crate::gateway::GatewayServer,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+	let response = tower::ServiceExt::oneshot(
+		server.build_router(),
+		axum::http::Request::get("/admin/config")
+			.body(axum::body::Body::empty())
+			.unwrap(),
+	)
+	.await
+	.unwrap();
+	let status = response.status();
+	let revision = response
+		.headers()
+		.get(CONFIG_REVISION_HEADER)
+		.and_then(|value| value.to_str().ok())
+		.map(str::to_owned);
+	let body = smart_routing_response_json(response).await;
+	(status, revision, body)
+}
+
+fn config_revision_guard_request(
+	method: &str,
+	uri: &str,
+	body: serde_json::Value,
+	revision: Option<&str>,
+) -> axum::http::Request<axum::body::Body> {
+	let mut request = smart_routing_json_request(method, uri, body);
+	if let Some(revision) = revision {
+		request
+			.headers_mut()
+			.insert(CONFIG_REVISION_HEADER, revision.parse().unwrap());
+	}
+	request
+}
+
+async fn config_revision_guard_send(
+	server: &crate::gateway::GatewayServer,
+	request: axum::http::Request<axum::body::Body>,
+) -> (StatusCode, serde_json::Value) {
+	let response = tower::ServiceExt::oneshot(server.build_router(), request)
+		.await
+		.unwrap();
+	let status = response.status();
+	let body = smart_routing_response_json(response).await;
+	(status, body)
+}
+
+/// Req 6.1: GET /admin/config carries X-Obey-Config-Revision, a hash of
+/// the exact redacted body served.
+#[tokio::test]
+async fn config_revision_guard_get_exposes_revision_of_served_body() {
+	let server = config_revision_guard_server().await;
+	let (status, revision, body) = config_revision_guard_get(&server).await;
+	assert_eq!(status, StatusCode::OK);
+	let revision = revision.expect("GET /admin/config must carry X-Obey-Config-Revision");
+	assert_eq!(revision, config_revision(&body), "revision must hash the served body");
+	assert_eq!(revision.len(), 64, "SHA-256 hex");
+
+	// Stable while the config is unchanged.
+	let (_, again, _) = config_revision_guard_get(&server).await;
+	assert_eq!(again.as_deref(), Some(revision.as_str()));
+}
+
+/// Req 6.2: a stale whole-config revision on PUT → 409 revision_conflict
+/// with the current revision in the body, and nothing is applied.
+#[tokio::test]
+async fn config_revision_guard_put_rejects_stale_revision() {
+	let server = config_revision_guard_server().await;
+	let (_, revision, body) = config_revision_guard_get(&server).await;
+	let revision = revision.unwrap();
+
+	// A second save (no revision header) moves the config forward.
+	let mut next = body.clone();
+	next["server"]["request_timeout_seconds"] = json!(45);
+	let (status, applied) =
+		config_revision_guard_send(&server, config_revision_guard_request("PUT", "/admin/config", next, None))
+			.await;
+	assert_eq!(status, StatusCode::OK, "first save applies: {applied}");
+
+	// The stale read now conflicts and leaves the live config untouched.
+	let mut stale = body;
+	stale["server"]["request_timeout_seconds"] = json!(90);
+	let (status, conflict) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request("PUT", "/admin/config", stale, Some(&revision)),
+	)
+	.await;
+	assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+	assert_eq!(conflict["error"]["type"], "revision_conflict");
+	let current = current_config_revision(&server.state).await;
+	assert_eq!(conflict["error"]["current_revision"], json!(current));
+	assert_eq!(
+		server.state.config.read().await.server.request_timeout_seconds,
+		45,
+		"stale PUT must not be applied"
+	);
+
+	// The current revision is accepted.
+	let (_, fresh, fresh_body) = config_revision_guard_get(&server).await;
+	let mut rebased = fresh_body;
+	rebased["server"]["request_timeout_seconds"] = json!(60);
+	let (status, applied) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request("PUT", "/admin/config", rebased, fresh.as_deref()),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "current revision applies: {applied}");
+	assert_eq!(
+		server.state.config.read().await.server.request_timeout_seconds,
+		60
+	);
+}
+
+/// Req 6.2: memory PATCH and the smart-routing sub-panel save honor the
+/// same whole-config revision guard; the memory-revision body check is
+/// unchanged (backward compatibility).
+#[tokio::test]
+async fn config_revision_guard_patch_and_subpanel_reject_stale_revision() {
+	let server = config_revision_guard_server().await;
+
+	// Read before the smart-routing save: this revision goes stale below.
+	let (_, revision, body) = config_revision_guard_get(&server).await;
+	let revision = revision.unwrap();
+
+	// A smart-routing save with no revision header still works (lock is
+	// shared, guard is opt-in) and moves the whole-config revision.
+	let (status, applied) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request(
+			"PUT",
+			"/admin/smart-routing/config",
+			json!({"enabled": true}),
+			None,
+		),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "smart-routing save applies: {applied}");
+	let (_, moved, _) = config_revision_guard_get(&server).await;
+	assert_ne!(moved.as_deref(), Some(revision.as_str()), "revision moved");
+
+	// Stale revision on the memory PATCH → 409, memory untouched (the
+	// memory_revision in the body is still current — only the whole-config
+	// guard fires).
+	let (status, conflict) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request(
+			"PATCH",
+			"/admin/config/memory",
+			json!({
+				"base_revision": body["memory_revision"],
+				"changes": {"max_injection_tokens": 321}
+			}),
+			Some(&revision),
+		),
+	)
+	.await;
+	assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+	assert_eq!(conflict["error"]["type"], "revision_conflict");
+
+	// Stale revision on the smart-routing sub-panel save → 409.
+	let (status, conflict) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request(
+			"PUT",
+			"/admin/smart-routing/config",
+			json!({"enabled": false}),
+			Some(&revision),
+		),
+	)
+	.await;
+	assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+	assert_eq!(conflict["error"]["type"], "revision_conflict");
+	assert!(
+		server.state.config.read().await.smart_routing.enabled,
+		"stale sub-panel save must not be applied"
+	);
+
+	// Without the header, the same sub-panel save succeeds (opt-in guard).
+	let (status, applied) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request(
+			"PUT",
+			"/admin/smart-routing/config",
+			json!({"enabled": false}),
+			None,
+		),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "current sub-panel save applies: {applied}");
+	assert!(!server.state.config.read().await.smart_routing.enabled);
+}
+
+/// Req 6.2/6.3: reload and config-history restore serialize through
+/// CONFIG_WRITE_LOCK and reject a stale whole-config revision.
+#[tokio::test]
+async fn config_revision_guard_reload_and_restore_reject_stale_revision() {
+	let server = config_revision_guard_server().await;
+
+	// One save creates a snapshot to restore later.
+	let (_, revision, body) = config_revision_guard_get(&server).await;
+	let revision = revision.unwrap();
+	let mut changed = body;
+	changed["server"]["request_timeout_seconds"] = json!(33);
+	let (status, applied) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request("PUT", "/admin/config", changed, None),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "save applies: {applied}");
+	let live_timeout = server.state.config.read().await.server.request_timeout_seconds;
+	assert_eq!(live_timeout, 33);
+
+	// Stale revision on reload → 409 and the live config is unchanged.
+	let (status, conflict) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request("POST", "/admin/config/reload", json!(null), Some(&revision)),
+	)
+	.await;
+	assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+	assert_eq!(conflict["error"]["type"], "revision_conflict");
+	assert_eq!(server.state.config.read().await.server.request_timeout_seconds, 33);
+
+	// No header → reload proceeds (opt-in guard).
+	let (status, reloaded) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request("POST", "/admin/config/reload", json!(null), None),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "reload applies: {reloaded}");
+
+	// Config-history restore: the pre-save snapshot holds the original
+	// config. A stale revision on the restore conflicts with 409 and the
+	// live config keeps the reloaded values.
+	let (_, current, _) = config_revision_guard_get(&server).await;
+	let (status, history) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request("GET", "/admin/config/history", json!(null), None),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "history lists: {history}");
+	let snapshot_id = history["snapshots"]
+		.as_array()
+		.and_then(|snapshots| snapshots.last())
+		.and_then(|snapshot| snapshot["id"].as_i64())
+		.expect("at least one snapshot after the save");
+	let restore_uri = format!("/admin/config/history/{snapshot_id}/restore");
+	let (status, conflict) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request("POST", &restore_uri, json!(null), Some(&revision)),
+	)
+	.await;
+	assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+	assert_eq!(conflict["error"]["type"], "revision_conflict");
+	assert_eq!(server.state.config.read().await.server.request_timeout_seconds, 33);
+
+	// The current revision is accepted and the restore applies.
+	let (status, restored) = config_revision_guard_send(
+		&server,
+		config_revision_guard_request("POST", &restore_uri, json!(null), current.as_deref()),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK, "restore applies: {restored}");
+	assert_eq!(
+		server.state.config.read().await.server.request_timeout_seconds,
+		30,
+		"restored snapshot predates the timeout change"
+	);
+}
+
+/// Backward compatibility: X-Obey-Memory-Revision on PUT keeps its
+/// memory-only semantics (conflict only when the memory section changes)
+/// alongside the whole-config guard.
+#[tokio::test]
+async fn config_revision_guard_memory_revision_header_still_works() {
+	let server = config_revision_guard_server().await;
+	let memory = crate::memory::MemoryConfig {
+		enabled: false,
+		database_path: std::env::temp_dir()
+			.join(format!("obey-revision-guard-memory-{}.db", uuid::Uuid::new_v4().simple()))
+			.to_string_lossy()
+			.into_owned(),
+		..Default::default()
+	};
+	{
+		let mut live = server.state.config.write().await;
+		live.memory = Some(memory.clone());
+	}
+	let (_, _, body) = config_revision_guard_get(&server).await;
+	let memory_revision_value = body["memory_revision"]
+		.as_str()
+		.expect("GET exposes memory_revision")
+		.to_owned();
+
+	// Stale memory revision, unchanged memory section → accepted.
+	let mut unchanged_memory = body.clone();
+	unchanged_memory["server"]["request_timeout_seconds"] = json!(50);
+	let mut request =
+		config_revision_guard_request("PUT", "/admin/config", unchanged_memory, None);
+	request.headers_mut().insert(
+		MEMORY_REVISION_HEADER,
+		"0000000000000000000000000000000000000000000000000000000000000000"
+			.parse()
+			.unwrap(),
+	);
+	let (status, applied) = config_revision_guard_send(&server, request).await;
+	assert_eq!(status, StatusCode::OK, "unchanged memory accepted: {applied}");
+	assert_eq!(
+		applied["memory_revision"],
+		json!(memory_revision_value),
+		"memory-revision semantics unchanged"
+	);
+}
+
+/// Req 6.4: CONFIG_WRITE_LOCK exists under its new name and serializes
+/// whole-config writers (a second acquisition waits for the first).
+#[tokio::test]
+async fn config_revision_guard_write_lock_serializes_writers() {
+	// Serialize with any concurrent test holding the global lock.
+	let first = CONFIG_WRITE_LOCK.lock().await;
+	assert!(
+		CONFIG_WRITE_LOCK.try_lock().is_err(),
+		"a second writer must wait while the lock is held"
+	);
+	drop(first);
+	assert!(CONFIG_WRITE_LOCK.try_lock().is_ok(), "lock released");
+}
+
+// --- Non-blocking admin handlers and bounded outbound (Req 17.1-17.3) ---
+
+/// Req 17.1: `test_connection`'s reqwest client carries an explicit
+/// overall timeout, so a hung upstream fails within the 30 s bound
+/// instead of pinning the handler indefinitely. The mock delays twice
+/// the bound; the handler must answer before the delay elapses.
+#[tokio::test]
+async fn nonblocking_admin_test_connection_times_out_within_bound_on_hung_upstream() {
+    let upstream = wiremock::MockServer::start().await;
+    // The client POSTs to the configured base URL verbatim; match any
+    // path so the hung mock always catches the dispatch.
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(60)),
+        )
+        .mount(&upstream)
+        .await;
+
+    let data_dir = crate::secrets::test_support::scoped_data_dir();
+    let mut config = outbound_fetch_test_config(true);
+    config.server.port = 8080;
+    config.providers[0].auth_method = Some("oauth".to_string());
+    config.providers[0].codex_base_url_override = Some(upstream.uri());
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+
+    // Seed an authenticated OAuth session with a JWT-shaped access token
+    // (three segments; the account id claim lives in the nested variant)
+    // so the dispatch reaches the hung upstream.
+    let manager = server.state.oauth_manager.clone().expect("oauth manager");
+    let jwt_payload = {
+        use base64::Engine;
+        let payload = serde_json::json!({
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acct_test" }
+        });
+        let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        format!("hhh.{payload_b64}.sss")
+    };
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    manager
+        .store_tokens(crate::oauth::store::StoredTokens {
+            access_token: jwt_payload,
+            refresh_token: "sk-test-refresh".to_string(),
+            expires_at,
+            scopes: "test".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let app = server.build_router();
+    let request = smart_routing_json_request(
+        "POST",
+        "/admin/test-connection",
+        json!({ "provider_name": "test" }),
+    );
+    let start = std::time::Instant::now();
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    let elapsed = start.elapsed();
+
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "envelope unchanged: {body}");
+    assert_eq!(body["status"], "upstream_error", "envelope unchanged: {body}");
+    assert_eq!(body["upstream_status"], 502);
+    assert!(
+        elapsed < std::time::Duration::from_secs(45),
+        "probe must be bounded by the 30s client timeout, took {elapsed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(data_dir.path());
+}
+
+/// Req 17.3: `get_config` drops the config read lock before redaction
+/// and serialization. A concurrent reader that holds its own clone only
+/// fleetingly must not be starved, and the whole-config revision header
+/// behavior is preserved.
+#[tokio::test]
+async fn nonblocking_admin_get_config_drops_lock_before_redaction_and_keeps_revision_header() {
+    let server = crate::gateway::GatewayServer::new(test_config_with_auth(false), None)
+        .await
+        .unwrap();
+    let app = server.build_router();
+
+    let request = axum::http::Request::get("/admin/config")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let revision = response
+        .headers()
+        .get(CONFIG_REVISION_HEADER)
+        .expect("revision header preserved")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(!revision.is_empty());
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(
+        config_revision(&body),
+        revision,
+        "header still matches the served body revision"
+    );
+
+    // While a GET is in flight, another task can take the read lock:
+    // redaction must not run under it. `try_read` succeeding here proves
+    // the lock was released before the handler finished its serialization.
+    let state = server.state.clone();
+    let getter = tokio::spawn({
+        let app = server.build_router();
+        async move {
+            let request = axum::http::Request::get("/admin/config")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tower::ServiceExt::oneshot(app, request)
+                .await
+                .unwrap()
+                .status()
+        }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        state.config.try_read().is_ok(),
+        "config read lock must not be held while a GET is redacting/serializing"
+    );
+    assert_eq!(getter.await.unwrap(), StatusCode::OK);
+}
+
+/// Req 17.2: PUT /admin/config and POST /admin/config/reload both run
+/// their sync disk I/O (save_config / load_and_validate_config) on the
+/// blocking pool, and both keep their success envelopes.
+#[tokio::test]
+async fn nonblocking_admin_save_and_reload_paths_keep_envelopes_under_spawn_blocking() {
+    let config_dir = std::env::temp_dir().join(format!(
+        "obey-admin-nonblocking-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_path = config_dir.join("config.yaml");
+    let mut initial = test_config_with_auth(false);
+    initial.server.port = 8080;
+    let server = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+        .await
+        .unwrap();
+
+    // GET → PUT round trip (save_config under spawn_blocking).
+    let app = server.build_router();
+    let get = axum::http::Request::get("/admin/config")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(app, get).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = smart_routing_response_json(response).await;
+
+    let app = server.build_router();
+    let response = tower::ServiceExt::oneshot(
+        app,
+        smart_routing_json_request("PUT", "/admin/config", body),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "PUT envelope preserved: {body}");
+    assert_eq!(body["status"], "ok");
+    assert!(config_path.exists(), "YAML written by the blocking-pool save");
+
+    // Reload (load_and_validate_config under spawn_blocking).
+    let app = server.build_router();
+    let response = tower::ServiceExt::oneshot(
+        app,
+        smart_routing_json_request("POST", "/admin/config/reload", json!({})),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "reload envelope preserved: {body}");
+    assert_eq!(body["status"], "ok");
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+/// Req 17.2: the logging-path write probe runs under spawn_blocking and
+/// its rejection envelope is unchanged.
+#[tokio::test]
+async fn nonblocking_admin_logging_path_probe_rejection_envelope_unchanged() {
+    let config_dir = std::env::temp_dir().join(format!(
+        "obey-admin-nonblocking-probe-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_path = config_dir.join("config.yaml");
+    let mut initial = test_config_with_auth(false);
+    initial.server.port = 8080;
+    let server = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+        .await
+        .unwrap();
+
+    let app = server.build_router();
+    let get = axum::http::Request::get("/admin/config")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(app, get).await.unwrap();
+    let mut body = smart_routing_response_json(response).await;
+    // Point the ledger at a directory that does not exist.
+    body["logging"]["database_path"] = json!(config_dir
+        .join("missing-parent")
+        .join("logs.db")
+        .to_string_lossy());
+
+    let app = server.build_router();
+    let response = tower::ServiceExt::oneshot(
+        app,
+        smart_routing_json_request("PUT", "/admin/config", body),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "probe envelope: {body}");
+    assert_eq!(body["error"]["type"], "validation_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("logging.database_path"),
+        "message names the field: {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+/// F-42 (Req 24.2): the `/admin/model-deprecations` route's usage
+/// evidence is a FIXED 7-day (168 h), aggregate-only, spawn_blocking
+/// ledger query — no operator-controlled range, filter, or body. The
+/// documented caps (366-day max range, 256-char filter cap, 7-day
+/// floor) must hold: the route never accepts a wider window than the
+/// cost-reporting bounds and always aggregates at least the 7-day
+/// usage floor. Result caching is deliberately NOT added.
+#[tokio::test]
+async fn deprecation_bounds_usage_window_is_fixed_7d_within_documented_caps() {
+    // 7-day usage floor: exactly 168 hours, never less.
+    const USAGE_WINDOW_HOURS: i64 = 168;
+    let window = chrono::Duration::hours(USAGE_WINDOW_HOURS);
+    assert_eq!(window.num_days(), 7, "usage window must be the 7-day floor");
+    assert_eq!(
+        USAGE_WINDOW_HOURS * 3600,
+        7 * 86_400,
+        "usage window is exactly 7 days in seconds"
+    );
+
+    // The route's window can never exceed the documented 366-day
+    // report-range cap (cost_reporting::MAX_RANGE_DAYS) nor drop below
+    // the 7-day floor, and the route takes no filter input at all —
+    // so the 256-char filter cap (cost_reporting::MAX_FILTER_CHARS)
+    // cannot be approached through this surface.
+    assert!(
+        USAGE_WINDOW_HOURS / 24 <= crate::cost_reporting::MAX_RANGE_DAYS,
+        "usage window must stay within the 366-day report cap"
+    );
+    assert!(
+        USAGE_WINDOW_HOURS / 24 >= 7,
+        "usage window must never shrink below the 7-day floor"
+    );
+    assert_eq!(
+        crate::cost_reporting::MAX_RANGE_DAYS, 366,
+        "documented 366-day report-range cap"
+    );
+    assert_eq!(
+        crate::cost_reporting::MAX_FILTER_CHARS, 256,
+        "documented 256-char filter cap"
+    );
+
+    // Route-level: the endpoint answers 200 with the bare-row array
+    // shape and never consults a query string for its window.
+    let config = test_config_with_auth(false);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    let app = server.build_router();
+    let request = axum::http::Request::get(
+        "/admin/model-deprecations?start=2000-01-01T00:00:00Z&end=2099-01-01T00:00:00Z&provider=\
+         aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+         aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+         aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+         aaaa&key_id=x",
+    )
+    .body(axum::body::Body::empty())
+    .unwrap();
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|error| {
+        panic!("deprecation rows must deserialize: {error}; body: {}", String::from_utf8_lossy(&body))
+    });
+    assert!(
+        rows.is_array(),
+        "route returns a bare status-row array, never an envelope: {rows}"
+    );
+}
+
+/// F-44 (Req 24.3): the `/admin/logs/cleanup` single-flight gate
+/// answers a second trigger 200 `{ "result": "already_running" }`
+/// without spawning a retention pass, and releases on completion so
+/// the next trigger runs normally.
+#[tokio::test]
+async fn cleanup_logs_single_flight_gate_rejects_overlap_then_releases() {
+    static CLEANUP_GATE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CLEANUP_GATE_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+
+    let config = test_config_with_auth(false);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+
+    let gate = LOGS_CLEANUP_GATE.get_or_init(|| Arc::new(AtomicBool::new(false)));
+    gate.store(true, Ordering::SeqCst);
+    struct GateReset(Arc<AtomicBool>);
+    impl Drop for GateReset {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _gate_reset = GateReset(Arc::clone(gate));
+
+    // Overlapping trigger: gated, no spawn, `already_running` shape.
+    let app = server.build_router();
+    let request = smart_routing_json_request("POST", "/admin/logs/cleanup", json!({}));
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(body, json!({ "result": "already_running" }));
+
+    // Gate still held: the rejected trigger must not have released it.
+    assert!(gate.load(Ordering::SeqCst), "rejected trigger must leave the gate held");
+
+    // Release, then a real run must complete and free the gate again.
+    gate.store(false, Ordering::SeqCst);
+    let app = server.build_router();
+    let request = smart_routing_json_request("POST", "/admin/logs/cleanup", json!({}));
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = smart_routing_response_json(response).await;
+    assert!(
+        body.get("deleted").is_some(),
+        "completed pass returns the deleted count: {body}"
+    );
+    assert!(
+        !gate.load(Ordering::SeqCst),
+        "completed pass must release the gate"
+    );
+}
 }

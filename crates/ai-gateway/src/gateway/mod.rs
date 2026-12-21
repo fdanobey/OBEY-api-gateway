@@ -259,6 +259,18 @@ pub config_history: Arc<crate::config_history::HistoryStore>,
 /// restart) and the history admin endpoints report `enabled: false`
 /// instead of phantom in-memory rows.
 pub config_history_degraded: bool,
+/// Per-peer Basic-auth failure throttle state
+/// (admin-panel-parity-remediation, Req 4; F-04): peer IP → failure
+/// counters + optional backoff deadline. Keyed exactly like the
+/// circuit breakers/rate limiters (on `AppState`, never process-global).
+/// Expiry is purely time-based — no background eviction task.
+pub admin_throttle: Arc<crate::admin::AdminThrottleState>,
+/// Patched admin index page cache (admin-panel-parity-remediation
+/// Req 7 & 9; F-07, F-08): the SPA HTML with base tag and dashboard
+/// link injected, keyed by `admin.path`. On `AppState` like the
+/// throttle state; invalidated by key comparison whenever the admin or
+/// dashboard path changes.
+pub admin_index_cache: Arc<crate::admin::AdminIndexCache>,
 }
 
 /// Core HTTP server wrapping Axum with middleware and integrated components.
@@ -1277,8 +1289,10 @@ anchor,
         stream_journal: Arc::new(StreamJournal::new(resume_bounds_from_config(
             config.streaming.as_ref(),
         ))),
- config_history: config_history.clone(),
-config_history_degraded,
+        config_history: config_history.clone(),
+        config_history_degraded,
+        admin_throttle: Arc::new(crate::admin::AdminThrottleState::default()),
+        admin_index_cache: Arc::new(crate::admin::AdminIndexCache::default()),
 };
 // streaming-resume Task 11 (Req 9): attach the metrics hook so journal
 // open/record/replay/evict/reap advance the stream_resume_* counters
@@ -5080,18 +5094,19 @@ updates: Default::default(),
                 };
                 std::fs::write(&config_path, &invalid_yaml).unwrap();
 
-                // 3. Hit POST /admin/config/reload
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/admin/config/reload")
-                    .body(Body::empty())
-                    .unwrap();
+// 3. Hit POST /admin/config/reload
+    let req = Request::builder()
+        .method("POST")
+        .uri("/admin/config/reload")
+        .header("x-requested-with", "XMLHttpRequest")
+        .body(Body::empty())
+        .unwrap();
 
-                let resp = app.oneshot(req).await.unwrap();
-                let status = resp.status();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
 
-                // 4. Verify the response is an error
-                prop_assert!(
+    // 4. Verify the response is an error
+    prop_assert!(
                     status == StatusCode::BAD_REQUEST || status == StatusCode::INTERNAL_SERVER_ERROR,
                     "Expected error status for invalid config reload, got {}",
                     status
@@ -5351,16 +5366,17 @@ updates: Default::default(),
                        let new_yaml = serde_yaml::to_string(&new_cfg).unwrap();
                        std::fs::write(&config_path, &new_yaml).unwrap();
 
-                       // 4. Hit POST /admin/config/reload
-                       let req = Request::builder()
-                           .method("POST")
-                           .uri("/admin/config/reload")
-                           .body(Body::empty())
-                           .unwrap();
+// 4. Hit POST /admin/config/reload
+    let req = Request::builder()
+        .method("POST")
+        .uri("/admin/config/reload")
+        .header("x-requested-with", "XMLHttpRequest")
+        .body(Body::empty())
+        .unwrap();
 
-                       let resp = app.oneshot(req).await.unwrap();
+    let resp = app.oneshot(req).await.unwrap();
 
-                       // 5. Verify 200 success
+    // 5. Verify 200 success
                        let status = resp.status();
                        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
                            .await

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{rejection::{JsonRejection, QueryRejection}, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -254,6 +254,7 @@ async fn get_config(State(state): State<PromptLibraryAdminState>) -> Response {
 
 async fn update_config(
     State(state): State<PromptLibraryAdminState>,
+    headers: HeaderMap,
     payload: Result<Json<UpdateConfig>, JsonRejection>,
 ) -> Response {
     let Json(payload) = match payload {
@@ -270,6 +271,12 @@ async fn update_config(
     let PromptLibraryAdminState::Gateway(state) = state else {
         return unavailable();
     };
+    // Same whole-config write lock + revision guard as PUT /admin/config
+    // (Req 6.2/6.3): a sub-panel save is a whole-config save.
+    let _write_guard = crate::admin::CONFIG_WRITE_LOCK.lock().await;
+    if let Some(conflict) = crate::admin::config_revision_guard_conflict(&state, &headers).await {
+        return conflict;
+    }
     let mut candidate = state.config.read().await.clone();
     candidate.prompt_library = config;
     if let Err(errors) = candidate.validate() {
@@ -284,18 +291,45 @@ async fn update_config(
  // snapshot the on-disk bytes BEFORE the overwrite, then record the
  // applied hash AFTER save+apply. Best-effort — capture never fails
  // this save.
- crate::config_history::capture_before_overwrite(
- &state,
- crate::config_history::SnapshotSource::ApiSave,
- &candidate,
- )
- .await;
- if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
- return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error, "io_error");
- }
- if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
- return rejection.into_response();
- }
+crate::config_history::capture_before_overwrite(
+    &state,
+    crate::config_history::SnapshotSource::ApiSave,
+    &candidate,
+)
+.await;
+// Atomic save/apply (Req 5.1): keep the exact bytes being replaced so a
+// pre-publish apply rejection can restore them (update_config pattern).
+let saved = {
+    let config_path = state.config_path.clone();
+    let config_to_write = candidate.clone();
+    tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u8>>, crate::config::Config), String> {
+        let prior_file_bytes = std::fs::read(config_path.as_ref()).ok();
+        save_config(config_path.as_ref(), &config_to_write)?;
+        Ok((prior_file_bytes, config_to_write))
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("config save task failed to run: {error}")))
+};
+let (prior_file_bytes, candidate) = match saved {
+    Ok((prior, config)) => (prior, config),
+    Err(error) => {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error, "io_error");
+    }
+};
+if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
+    // Post-publish partial apply (Req 5.2): the live config WAS swapped
+    // and only the memory component failed to reload — disclose instead
+    // of erroring. Every other rejection is pre-publish: restore the
+    // prior on-disk bytes so disk is not silently ahead of live.
+    if crate::admin::is_post_publish_memory_failure(&rejection) {
+        tracing::error!(
+            "Prompt library config saved and published but memory reload failed: {}",
+            rejection.message
+        );
+        return crate::admin::atomic_apply_partial_response(&state, &rejection.message).await;
+    }
+    return crate::admin::atomic_apply_rejected_response(&state, prior_file_bytes.as_deref(), &rejection);
+}
  crate::config_history::record_applied_hash_for_current(&state).await;
     // The apply step only warns when the new store fails to open, so the
     // response must verify the switch actually happened: read the live

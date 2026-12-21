@@ -119,8 +119,9 @@ async fn get_config(app: axum::Router) -> Value {
 async fn put_config(app: axum::Router, body: &Value) -> (StatusCode, Value) {
     send(
         app,
-        Request::put("/admin/config")
-            .header("content-type", "application/json")
+    Request::put("/admin/config")
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
             .body(Body::from(body.to_string()))
             .unwrap(),
     )

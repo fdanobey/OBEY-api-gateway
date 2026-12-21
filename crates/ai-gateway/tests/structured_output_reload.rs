@@ -183,8 +183,9 @@ async fn reload_swaps_structured_output_snapshots_and_rejects_invalid_candidate(
     .expect("write config B");
     let reload_response = app
         .oneshot(
-            Request::post("/admin/config/reload")
-                .body(Body::empty())
+    Request::post("/admin/config/reload")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
                 .unwrap(),
         )
         .await

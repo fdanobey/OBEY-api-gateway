@@ -13,6 +13,10 @@ const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../../config.example.yaml");
 
 const DEFAULT_TEMPLATE_HOST_LINE: &str = "  host: \"0.0.0.0\"";
 
+/// Upper bound for `tray.splash_duration_ms` (admin-panel-parity-remediation
+/// Req 25.6; F-50): a huge value would stall first-launch boot.
+pub const MAX_SPLASH_DURATION_MS: u64 = 30_000;
+
 /// Route identifiers the gateway actually emits in `BindingSelector`s, i.e.
 /// the exact strings `bindings.routes` entries must use to match. Verified
 /// against the handlers' selector constructions (chat, messages, gemini,
@@ -1050,6 +1054,16 @@ errors.push(ValidationError::InvalidValue {
                 field: "tray.splash_duration_ms".to_string(),
                 value: self.tray.splash_duration_ms.to_string(),
                 expected: "a positive integer in milliseconds".to_string(),
+            });
+        }
+
+        // Upper bound (Req 25.6; F-50): a huge splash duration would stall
+        // first-launch boot behind the splash screen.
+        if self.tray.splash_duration_ms > MAX_SPLASH_DURATION_MS {
+            errors.push(ValidationError::InvalidValue {
+                field: "tray.splash_duration_ms".to_string(),
+                value: self.tray.splash_duration_ms.to_string(),
+                expected: format!("at most {MAX_SPLASH_DURATION_MS} milliseconds"),
             });
         }
 
@@ -2124,6 +2138,82 @@ pub fn bootstrap_config_if_missing(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Staging path for [`atomic_write`]: same directory as the target
+/// (same filesystem, so the final rename is atomic), unique per process
+/// and call so concurrent saves never share a staging file.
+fn atomic_write_temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    PathBuf::from(temp)
+}
+
+/// Atomic file replace (Req 18.1): write `contents` to `temp_path`
+/// (same directory as the target, so the final rename is atomic),
+/// fsync it, then rename it over `path`. A crash before the rename
+/// leaves the previous file byte-identical; a failed write or rename
+/// removes the staging file instead of leaving debris.
+///
+/// The rename retries up to [`ATOMIC_RENAME_ATTEMPTS`] times with a
+/// short sleep between attempts: on Windows, `rename` over a
+/// destination that is briefly open elsewhere (AV scanners, indexers,
+/// a concurrent reader) fails with `PermissionDenied` even though the
+/// caller holds no lock — the condition is transient, so the last
+/// error is returned only after the bounded retries are exhausted.
+fn atomic_write_via(path: &Path, temp_path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = match std::fs::File::create(temp_path) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_file(temp_path);
+            return Err(error);
+        }
+    };
+    let result = std::io::Write::write_all(&mut file, contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(temp_path);
+        return Err(error);
+    }
+    let mut attempt = 1;
+    loop {
+        match std::fs::rename(temp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < ATOMIC_RENAME_ATTEMPTS => {
+                // Transient Windows destination-open window: brief
+                // backoff, then try the rename again.
+                attempt += 1;
+                std::thread::sleep(ATOMIC_RENAME_RETRY_DELAY);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(temp_path);
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Rename attempts in [`atomic_write_via`] before the last error is
+/// surfaced (bounded retry for transient Windows `PermissionDenied`).
+const ATOMIC_RENAME_ATTEMPTS: u32 = 3;
+
+/// Delay between [`atomic_write_via`] rename attempts.
+const ATOMIC_RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Atomic file replace with an auto-generated staging path in the
+/// target's directory.
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    atomic_write_via(path, &atomic_write_temp_path(path), contents)
+}
+
+/// Persist `config` as YAML at `path` via an atomic temp-file+rename
+/// (Req 18.1), so an interrupted save never truncates the previous
+/// config file. Callers capture config-history bytes BEFORE calling
+/// this (see admin `capture_before_overwrite_by`).
 pub fn save_config(path: &Path, config: &Config) -> Result<(), String> {
     let yaml = serde_yaml::to_string(config)
         .map_err(|e| format!("Failed to serialize configuration: {}", e))?;
@@ -2135,7 +2225,8 @@ pub fn save_config(path: &Path, config: &Config) -> Result<(), String> {
         }
     }
 
-    std::fs::write(path, yaml).map_err(|e| format!("Failed to write configuration file: {}", e))
+    atomic_write(path, yaml.as_bytes())
+        .map_err(|e| format!("Failed to write configuration file: {}", e))
 }
 
 #[cfg(test)]
@@ -3315,22 +3406,115 @@ model_groups:
 
 #[test]
 fn test_save_config_persists_tray_fields() {
- let tempdir = tempfile::tempdir().unwrap();
- let path = tempdir.path().join("nested").join("config.yaml");
+    let tempdir = tempfile::tempdir().unwrap();
+    let path = tempdir.path().join("nested").join("config.yaml");
 
- let mut config = minimal_valid_config();
- config.first_launch_completed = true;
- config.tray = TrayConfig {
- show_notifications: false,
- auto_open_browser: false,
- splash_duration_ms: 1500,
- };
+    let mut config = minimal_valid_config();
+    config.first_launch_completed = true;
+    config.tray = TrayConfig {
+        show_notifications: false,
+        auto_open_browser: false,
+        splash_duration_ms: 1500,
+    };
 
- save_config(&path, &config).unwrap();
+    save_config(&path, &config).unwrap();
 
- let reloaded = load_and_validate_config(&path).unwrap();
- assert!(reloaded.first_launch_completed);
- assert_eq!(reloaded.tray, config.tray);
+    let reloaded = load_and_validate_config(&path).unwrap();
+    assert!(reloaded.first_launch_completed);
+    assert_eq!(reloaded.tray, config.tray);
+}
+
+/// Req 25.6 (F-50): `tray.splash_duration_ms` has an upper bound so a
+/// huge value cannot stall first-launch boot.
+#[test]
+fn tray_startup_integrity_splash_duration_above_bound_is_rejected() {
+    let mut config = minimal_valid_config();
+    config.tray.splash_duration_ms = MAX_SPLASH_DURATION_MS + 1;
+
+    let errors = config.validate().unwrap_err();
+    assert!(
+        errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. } if field == "tray.splash_duration_ms"
+        )),
+        "expected a tray.splash_duration_ms bound error, got: {errors:?}"
+    );
+}
+
+/// Req 25.6 (F-50): the exact bound stays valid (<= 30,000 ms).
+#[test]
+fn tray_startup_integrity_splash_duration_at_bound_is_accepted() {
+    let mut config = minimal_valid_config();
+    config.tray.splash_duration_ms = MAX_SPLASH_DURATION_MS;
+
+    assert!(config.validate().is_ok());
+}
+
+/// Req 18.1: `save_config` writes via a same-directory temp file plus
+/// rename, so a successful save leaves no staging debris behind and
+/// the final file holds the full serialized config.
+#[test]
+fn test_save_config_writes_atomically_and_leaves_no_temp_file() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let path = tempdir.path().join("config.yaml");
+
+    let config = minimal_valid_config();
+    save_config(&path, &config).unwrap();
+
+    let entries: Vec<_> = std::fs::read_dir(tempdir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["config.yaml".to_string()],
+        "atomic save must rename the temp file into place, not leave debris"
+    );
+
+    let reloaded = load_and_validate_config(&path).unwrap();
+    assert_eq!(reloaded.providers[0].name, "test-provider");
+}
+
+/// Req 18.1: an interrupted save (temp write fails) must leave the
+/// previous config file byte-identical — the target is only ever
+/// replaced by a successful rename, never by a partial write.
+#[test]
+fn test_save_config_interrupted_save_leaves_prior_config_intact() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let path = tempdir.path().join("config.yaml");
+
+    let original = minimal_valid_config();
+    save_config(&path, &original).unwrap();
+    let original_bytes = std::fs::read(&path).unwrap();
+
+    // Simulate an interrupted save at the staging-file level: hand the
+    // helper a staging path that cannot be created (its parent is a
+    // file), so the failure happens before the target is touched.
+    let blocked_temp = path.with_file_name("blocked.tmp");
+    std::fs::write(&blocked_temp, b"not-a-directory").unwrap();
+    let blocked = blocked_temp.join("staging.yaml");
+    let staged = atomic_write_via(&path, &blocked, b"partial write that must never land").unwrap_err();
+    assert!(
+        staged.raw_os_error().is_some(),
+        "expected the staging write to fail, got {staged:?}"
+    );
+    std::fs::remove_file(&blocked_temp).unwrap();
+
+    // A failed rename also cleans up its staging file: the target path
+    // is occupied by a non-empty directory, which `rename` cannot
+    // replace, so the write succeeds but the publish step fails.
+    let dir_target = tempdir.path().join("config-dir");
+    std::fs::create_dir(&dir_target).unwrap();
+    std::fs::write(dir_target.join("marker"), b"keep").unwrap();
+    let staged_for_dir = dir_target.join("staging.yaml");
+    assert!(atomic_write_via(&dir_target, &staged_for_dir, b"replacement").is_err());
+    assert!(!staged_for_dir.exists(), "failed publish must remove the staging file");
+    assert_eq!(std::fs::read(dir_target.join("marker")).unwrap(), b"keep");
+
+    // The prior config survives byte-for-byte and still parses.
+    assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+    let reloaded = load_and_validate_config(&path).unwrap();
+    assert_eq!(reloaded.providers[0].name, "test-provider");
 }
 
 /// Req 3.3: a fresh master key created while encrypted payloads exist in

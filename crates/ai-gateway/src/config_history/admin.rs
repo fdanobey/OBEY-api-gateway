@@ -20,7 +20,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -28,6 +28,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::admin::emit_admin_audit;
 use crate::config_history::diff::{diff_configs, redact_form};
 use crate::config_history::{SnapshotSource, SnapshotSummary};
 use crate::gateway::AppState;
@@ -343,39 +344,58 @@ const SNAPSHOT_UNPARSEABLE: &str = "__snapshot_unparseable__";
 ///    `apply_runtime_config_update` → `record_applied_hash_for_current`.
 ///    No second write path; validation happened before ANY write, so
 ///    partial application is impossible.
-async fn restore_snapshot(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-let max_snapshots = state.config.read().await.config_history.max_snapshots;
-if state.config_history_degraded {
-// Degraded store (remediation): restore would technically work
-// against the in-memory fallback, but its pre-restore capture
-// would vanish on restart (the rollback point is a lie) and the
-// restored snapshot itself disappears after a restart. 409 like
-// the disabled path — restore needs a durable store.
-tracing::warn!(
-"config history: restore {id} refused while store is degraded (in-memory fallback)"
-);
-return (
-StatusCode::CONFLICT,
-Json(json!({
-"error": {
-"message": "Config history is unavailable: the snapshot store could not be opened on disk (degraded). Fix the store's database path/permissions and restart to enable restore.",
-"type": "disabled"
-}
-})),
-)
-.into_response();
-}
-if max_snapshots == 0 {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": {
-                    "message": "Config history is disabled: set config_history.max_snapshots > 0 to enable restore",
-                    "type": "disabled"
-                }
-            })),
-        )
-            .into_response();
+async fn restore_snapshot(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Path(id): Path<i64>,
+) -> Response {
+	let target = id.to_string();
+	// Same whole-config write lock as PUT/PATCH/reload
+	// (admin-panel-parity-remediation Req 6.3; F-09): the revision check
+	// and the restore below run as one step, so a concurrent save cannot
+	// interleave. An optional stale `X-Obey-Config-Revision` conflicts
+	// before anything is captured or written (Req 6.2).
+	let _write_guard = crate::admin::CONFIG_WRITE_LOCK.lock().await;
+	if let Some(conflict) =
+		crate::admin::config_revision_guard_conflict(&state, &headers).await
+	{
+		emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+		return conflict;
+	}
+	let max_snapshots = state.config.read().await.config_history.max_snapshots;
+    if state.config_history_degraded {
+    // Degraded store (remediation): restore would technically work
+    // against the in-memory fallback, but its pre-restore capture
+    // would vanish on restart (the rollback point is a lie) and the
+    // restored snapshot itself disappears after a restart. 409 like
+    // the disabled path — restore needs a durable store.
+    tracing::warn!(
+    "config history: restore {id} refused while store is degraded (in-memory fallback)"
+    );
+    emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+    return (
+    StatusCode::CONFLICT,
+    Json(json!({
+    "error": {
+    "message": "Config history is unavailable: the snapshot store could not be opened on disk (degraded). Fix the store's database path/permissions and restart to enable restore.",
+    "type": "disabled"
+    }
+    })),
+    )
+    .into_response();
+    }
+    if max_snapshots == 0 {
+    emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+    return (
+    StatusCode::CONFLICT,
+    Json(json!({
+    "error": {
+    "message": "Config history is disabled: set config_history.max_snapshots > 0 to enable restore",
+    "type": "disabled"
+    }
+    })),
+    )
+    .into_response();
     }
 
     // Fetch + decrypt + parse the snapshot BEFORE any change. A missing
@@ -393,13 +413,23 @@ if max_snapshots == 0 {
     )
     .await;
     let snapshot_config = match fetched {
-        Ok(Ok(config)) => config,
-        Ok(Err(message)) if message == NOT_FOUND => return not_found_response(id),
-        Ok(Err(message)) if message == SNAPSHOT_UNPARSEABLE => {
-            return bad_request_response("Snapshot payload is not a parseable config".to_string())
-        }
-        Ok(Err(message)) => return bad_request_response(message),
-        Err(error) => return join_error_response(&error.to_string(), "history restore fetch"),
+    Ok(Ok(config)) => config,
+    Ok(Err(message)) if message == NOT_FOUND => {
+    emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+    return not_found_response(id);
+    }
+    Ok(Err(message)) if message == SNAPSHOT_UNPARSEABLE => {
+    emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+    return bad_request_response("Snapshot payload is not a parseable config".to_string());
+    }
+    Ok(Err(message)) => {
+    emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+    return bad_request_response(message);
+    }
+    Err(error) => {
+    emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+    return join_error_response(&error.to_string(), "history restore fetch");
+    }
     };
 
     // PRE-RESTORE CAPTURE FIRST — before ANY change. Read the current
@@ -446,36 +476,56 @@ if max_snapshots == 0 {
     // Validate BEFORE any write (same rule as update_config): a failed
     // validation leaves the disk file, live state, and store untouched.
     if let Err(errors) = snapshot_config.validate() {
-        let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "message": "Snapshot configuration validation failed",
-                    "type": "validation_error",
-                    "details": msgs
-                }
-            })),
-        )
-            .into_response();
+    let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "error": {
+    "message": "Snapshot configuration validation failed",
+    "type": "validation_error",
+    "details": msgs
+    }
+    })),
+    )
+    .into_response();
     }
 
     // Restart-required or invalid component changes are rejected before
     // the write, so the disk file and live state stay untouched.
     if let Err(rejection) =
-        crate::gateway::precheck_runtime_config_update(&state, &snapshot_config).await
+    crate::gateway::precheck_runtime_config_update(&state, &snapshot_config).await
     {
-        return rejection.into_response();
+    emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+    return rejection.into_response();
     }
 
-    // Reuse the exact update_config pipeline pieces (no second write
-    // path): save_config → apply_runtime_config_update → record applied
-    // hash. The security-mode stamp from update_config is not repeated
-    // here: the snapshot preserves the mode the config had when it was
-    // live, and re-resolving it is a pure function of the same config.
-    let config_path = state.config_path.as_ref().clone();
-    if let Err(e) = crate::config::validation::save_config(&config_path, &snapshot_config) {
+// Reuse the exact update_config pipeline pieces (no second write
+// path): save_config → apply_runtime_config_update → record applied
+// hash. The security-mode stamp from update_config is not repeated
+// here: the snapshot preserves the mode the config had when it was
+// live, and re-resolving it is a pure function of the same config.
+// Atomic save/apply (Req 5.1): keep the exact bytes being replaced so
+// a pre-publish apply rejection can restore them. The pre-restore
+// capture above is NOT reused for this — it is best-effort (a failed
+// capture only warns), so rollback must not depend on it.
+let config_path = state.config_path.as_ref().clone();
+let saved = {
+    let config_path = config_path.clone();
+    let config_to_write = snapshot_config.clone();
+    tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u8>>, crate::config::Config), String> {
+        let prior_file_bytes = std::fs::read(&config_path).ok();
+        crate::config::validation::save_config(&config_path, &config_to_write)?;
+        Ok((prior_file_bytes, config_to_write))
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("config save task failed to run: {error}")))
+};
+let (prior_file_bytes, snapshot_config) = match saved {
+    Ok((prior, config)) => (prior, config),
+    Err(e) => {
         tracing::error!("Failed to write restored config file: {}", e);
+        emit_admin_audit(&headers, "config_history.restore", &target, "failure");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -487,13 +537,27 @@ if max_snapshots == 0 {
         )
             .into_response();
     }
+};
 
-    if let Err(rejection) =
-        crate::gateway::apply_runtime_config_update(&state, snapshot_config.clone()).await
-    {
-        return rejection.into_response();
+if let Err(rejection) =
+    crate::gateway::apply_runtime_config_update(&state, snapshot_config.clone()).await
+{
+    emit_admin_audit(&headers, "config_history.restore", &target, "failure");
+    // Post-publish partial apply (Req 5.2): the live config WAS swapped
+    // and only the memory component failed to reload — disclose instead
+    // of erroring. Every other rejection is pre-publish: restore the
+    // prior on-disk bytes so disk is not silently ahead of live.
+    if crate::admin::is_post_publish_memory_failure(&rejection) {
+        tracing::error!(
+            "Restored config saved and published but memory reload failed: {}",
+            rejection.message
+        );
+        return crate::admin::atomic_apply_partial_response(&state, &rejection.message).await;
     }
+    return crate::admin::atomic_apply_rejected_response(&state, prior_file_bytes.as_deref(), &rejection);
+}
     crate::config_history::record_applied_hash_for_current(&state).await;
+    emit_admin_audit(&headers, "config_history.restore", &target, "success");
 
     tracing::info!("Configuration restored from snapshot {id} to {}", config_path.display());
 

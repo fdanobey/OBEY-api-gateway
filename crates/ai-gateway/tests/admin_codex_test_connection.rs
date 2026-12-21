@@ -153,8 +153,9 @@ async fn send(app: axum::Router, req: Request<Body>) -> (StatusCode, Vec<u8>) {
 async fn test_connection_missing_provider_name() {
     let app = build_app(codex_test_config()).await;
     let req = Request::post("/admin/test-connection")
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{}"#))
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(r#"{}"#))
         .unwrap();
     let (status, body) = send(app, req).await;
 
@@ -172,8 +173,9 @@ async fn test_connection_missing_provider_name() {
 async fn test_connection_unknown_provider() {
     let app = build_app(codex_test_config()).await;
     let req = Request::post("/admin/test-connection")
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{"provider_name":"nonexistent"}"#))
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(r#"{"provider_name":"nonexistent"}"#))
         .unwrap();
     let (status, body) = send(app, req).await;
 
@@ -194,9 +196,10 @@ async fn test_connection_non_codex_provider() {
 
     let app = build_app(cfg).await;
     let req = Request::post("/admin/test-connection")
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{"provider_name":"codex-provider"}"#))
-        .unwrap();
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(r#"{"provider_name":"codex-provider"}"#))
+    .unwrap();
     let (status, body) = send(app, req).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -217,9 +220,10 @@ async fn test_connection_non_codex_provider() {
 async fn test_connection_unauthenticated_when_no_oauth_session() {
     let app = build_app(codex_test_config()).await;
     let req = Request::post("/admin/test-connection")
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{"provider_name":"codex-provider"}"#))
-        .unwrap();
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(r#"{"provider_name":"codex-provider"}"#))
+    .unwrap();
     let (status, body) = send(app, req).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);

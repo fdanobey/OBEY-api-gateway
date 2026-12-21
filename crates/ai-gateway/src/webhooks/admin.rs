@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Json, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
@@ -40,6 +40,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::admin::emit_admin_audit;
 use crate::config::{save_config, WebhookEndpoint, WebhooksConfig};
 use crate::gateway::AppState;
 use crate::webhooks::ledger::DeliveryRow;
@@ -124,68 +125,111 @@ async fn get_webhooks(State(state): State<AppState>) -> Response {
 /// sentinel keeps the stored secret for that URL.
 async fn update_webhooks(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(mut incoming): Json<WebhooksConfig>,
 ) -> Response {
+    // Same whole-config write lock + revision guard as PUT /admin/config
+    // (Req 6.2/6.3): a sub-panel save is a whole-config save.
+    let _write_guard = crate::admin::CONFIG_WRITE_LOCK.lock().await;
+    if let Some(conflict) = crate::admin::config_revision_guard_conflict(&state, &headers).await {
+        emit_admin_audit(&headers, "webhooks.update", "webhooks", "failure");
+        return conflict;
+    }
     let mut candidate = state.config.read().await.clone();
     preserve_masked_secrets(&mut incoming, &candidate.webhooks);
     candidate.webhooks = incoming;
 
     // Validate first (same ordering as the full-config PUT).
     if let Err(errors) = candidate.validate() {
-        let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "message": "Configuration validation failed",
-                    "type": "validation_error",
-                    "details": msgs
-                }
-            })),
-        )
-            .into_response();
+    let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    emit_admin_audit(&headers, "webhooks.update", "webhooks", "failure");
+    return (
+    StatusCode::BAD_REQUEST,
+    Json(json!({
+    "error": {
+    "message": "Configuration validation failed",
+    "type": "validation_error",
+    "details": msgs
+    }
+    })),
+    )
+    .into_response();
     }
 
     // Stamp the resolved security mode so the on-disk YAML no longer
     // reads as legacy (mirrors the full-config PUT path).
     candidate.admin.security_mode =
-        Some(crate::admin::auth_policy::resolve_admin_security_mode(&candidate));
+    Some(crate::admin::auth_policy::resolve_admin_security_mode(&candidate));
     if let Err(rejection) =
-        crate::gateway::precheck_runtime_config_update(&state, &candidate).await
+    crate::gateway::precheck_runtime_config_update(&state, &candidate).await
     {
-        return rejection.into_response();
+    emit_admin_audit(&headers, "webhooks.update", "webhooks", "failure");
+    return rejection.into_response();
     }
 
- // Config-history safety net (config-change-safety-net, Task 4):
- // snapshot the on-disk bytes BEFORE the overwrite, then record the
- // applied hash AFTER save+apply. Best-effort — capture never fails
- // this save.
- crate::config_history::capture_before_overwrite(
- &state,
- crate::config_history::SnapshotSource::ApiSave,
- &candidate,
- )
- .await;
- if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
- tracing::error!("Failed to write config file: {}", error);
- return (
- StatusCode::INTERNAL_SERVER_ERROR,
- Json(json!({
- "error": {
- "message": "Failed to write configuration file",
- "type": "io_error"
- }
- })),
- )
- .into_response();
- }
+    // Config-history safety net (config-change-safety-net, Task 4):
+    // snapshot the on-disk bytes BEFORE the overwrite, then record the
+    // applied hash AFTER save+apply. Best-effort — capture never fails
+    // this save.
+crate::config_history::capture_before_overwrite(
+    &state,
+    crate::config_history::SnapshotSource::ApiSave,
+    &candidate,
+)
+.await;
+// Atomic save/apply (Req 5.1): keep the exact bytes being replaced so a
+// pre-publish apply rejection can restore them. Captured independently
+// of config-history because that store is best-effort — rollback must
+// not depend on it. Prior-bytes read and YAML write are sync disk I/O,
+// so both run on the blocking pool (update_config pattern).
+let saved = {
+    let config_path = state.config_path.clone();
+    let config_to_write = candidate.clone();
+    tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u8>>, crate::config::Config), String> {
+        let prior_file_bytes = std::fs::read(config_path.as_ref()).ok();
+        save_config(config_path.as_ref(), &config_to_write)?;
+        Ok((prior_file_bytes, config_to_write))
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("config save task failed to run: {error}")))
+};
+let (prior_file_bytes, candidate) = match saved {
+    Ok((prior, config)) => (prior, config),
+    Err(error) => {
+        tracing::error!("Failed to write config file: {}", error);
+        emit_admin_audit(&headers, "webhooks.update", "webhooks", "failure");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": {
+                    "message": "Failed to write configuration file",
+                    "type": "io_error"
+                }
+            })),
+        )
+            .into_response();
+    }
+};
 
- if let Err(rejection) = crate::gateway::apply_runtime_config_update(&state, candidate).await {
- return rejection.into_response();
- }
- crate::config_history::record_applied_hash_for_current(&state).await;
+if let Err(rejection) = crate::gateway::apply_runtime_config_update(&state, candidate).await {
+    emit_admin_audit(&headers, "webhooks.update", "webhooks", "failure");
+    // Post-publish partial apply (Req 5.2): the live config WAS swapped
+    // and only the memory component failed to reload — disclose instead
+    // of erroring. Every other rejection is pre-publish: restore the
+    // prior on-disk bytes so disk is not silently ahead of live.
+    if crate::admin::is_post_publish_memory_failure(&rejection) {
+        tracing::error!(
+            "Webhooks config saved and published but memory reload failed: {}",
+            rejection.message
+        );
+        return crate::admin::atomic_apply_partial_response(&state, &rejection.message).await;
+    }
+    return crate::admin::atomic_apply_rejected_response(&state, prior_file_bytes.as_deref(), &rejection);
+}
+    crate::config_history::record_applied_hash_for_current(&state).await;
 
     tracing::info!("Webhooks configuration updated and saved");
+    emit_admin_audit(&headers, "webhooks.update", "webhooks", "success");
 
     (
         StatusCode::OK,

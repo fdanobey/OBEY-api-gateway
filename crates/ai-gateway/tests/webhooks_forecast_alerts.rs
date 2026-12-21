@@ -634,8 +634,9 @@ async fn vk_windowed_overpace_fires_once_and_rearms_on_admin_reset() {
 
  // Admin reset re-arms: budget.reset(admin) emitted; fresh young
  // window accrual fires nothing new.
- let reset_req = Request::post(format!("/admin/keys/{}/reset", created.id))
- .body(Body::empty())
+    let reset_req = Request::post(format!("/admin/keys/{}/reset", created.id))
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
  .unwrap();
  let resp = app.clone().oneshot(reset_req).await.unwrap();
  assert_eq!(resp.status(), StatusCode::OK);

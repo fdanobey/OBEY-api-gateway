@@ -14,21 +14,64 @@ The Admin Panel provides a visual interface for managing all gateway configurati
 
 ### Tabs
 
+The panel nav is grouped by section. Pages within each group:
+
+**General**
+
 | Tab | Purpose |
 |-----|---------|
 | **Server Settings** | Host, port, timeouts, TLS, admin auth |
+| **Virtual Keys** | Key creation, management, usage tracking |
+
+**Providers & Models**
+
+| Tab | Purpose |
+|-----|---------|
 | **Providers** | Add/edit/remove providers, configure API keys |
 | **Model Groups** | Define model groups and priority ordering |
+| **Model Deprecations** | Track deprecated models and fallback targets |
+
+**Routing & Reliability**
+
+| Tab | Purpose |
+|-----|---------|
 | **Routing Settings** | CORS, request handling |
+| **Smart Routing** | Cache-aware routing, cost-sort, version-fallback |
 | **Circuit Breaker** | Failure thresholds, backoff sequences |
-| **Logging** | Log levels, retention, body logging |
-| **Caching** | Exact cache and semantic cache settings |
+| **Loop Detection** | Detect and break request loops |
+
+**Request Pipeline**
+
+| Tab | Purpose |
+|-----|---------|
 | **Context** | Context window management settings |
 | **Streaming** | SSE reliability configuration |
-| **Virtual Keys** | Key creation, management, usage tracking |
+| **Compression** | Token and tool compression settings |
+| **Caching** | Exact cache and semantic cache settings |
+
+**Safety & Validation**
+
+| Tab | Purpose |
+|-----|---------|
 | **Guardrails** | Pipeline configuration, provider setup |
 | **Structured Output** | JSON Schema validation settings, retries, passthrough providers |
+
+**Observability**
+
+| Tab | Purpose |
+|-----|---------|
+| **Logging** | Log levels, retention, body logging |
+| **Tracing** | OpenTelemetry trace export |
+| **Cost Reports** | Billing-grade cost reporting and reconciliation |
+| **Updates** | Check for and apply gateway updates |
+
+**Integrations**
+
+| Tab | Purpose |
+|-----|---------|
 | **Persistent Memory** | Memory store config, browser, extraction, vector search, live stats |
+| **Webhooks** | Outbound webhook delivery configuration |
+| **Prompts** | Prompt template management |
 
 ### Configuration Actions
 
@@ -38,7 +81,7 @@ The Admin Panel provides a visual interface for managing all gateway configurati
 | **Reset** | Revert form to current saved state |
 | **Reload Config** | Re-read config.yaml from disk |
 | **Export YAML** | Download current config as YAML file |
-| **Import YAML** | Upload and apply a YAML config file |
+| **Import YAML** | Upload a YAML file for review — parses and validates it, returns the config for inspection; does not save. After reviewing, apply with Save (PUT /admin/config). YAML anchors and aliases are rejected before parsing |
 
 ### Authentication
 
@@ -148,7 +191,7 @@ curl -X POST http://localhost:8080/admin/config/reload
 # Export YAML
 curl http://localhost:8080/admin/config/export
 
-# Import YAML
+# Import YAML (parses, validates, returns config for review; does NOT save)
 curl -X POST http://localhost:8080/admin/config/import \
   -H 'Content-Type: application/yaml' \
   --data-binary @config.yaml

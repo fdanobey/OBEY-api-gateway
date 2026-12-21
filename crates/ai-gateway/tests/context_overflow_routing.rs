@@ -388,9 +388,10 @@ async fn admin_config_get_put_round_trips_and_hot_applies_context_policy() {
     let response = app
         .clone()
         .oneshot(
-            Request::put("/admin/config")
-                .header("content-type", "application/json")
-                .body(Body::from(updated.to_string()))
+    Request::put("/admin/config")
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::from(updated.to_string()))
                 .unwrap(),
         )
         .await

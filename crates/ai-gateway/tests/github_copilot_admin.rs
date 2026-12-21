@@ -169,7 +169,12 @@ async fn send(app: axum::Router, req: Request<Body>) -> (StatusCode, serde_json:
 }
 
 fn post(uri: &str) -> Request<Body> {
-    Request::post(uri).body(Body::empty()).unwrap()
+// CSRF middleware (Req 2): state-changing admin requests need the
+// custom header or they 403 `csrf_rejection`.
+Request::post(uri)
+.header("x-requested-with", "XMLHttpRequest")
+.body(Body::empty())
+.unwrap()
 }
 
 fn get(uri: &str) -> Request<Body> {

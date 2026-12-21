@@ -849,10 +849,11 @@ async fn budget_exhausted_webhook_uses_effective_limit() {
 /// omission on the wire bytes).
 async fn admin_request(app: axum::Router, method: &str, uri: String) -> (StatusCode, String) {
     let request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .body(Body::empty())
-        .unwrap();
+    .method(method)
+    .uri(uri)
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
+    .unwrap();
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)

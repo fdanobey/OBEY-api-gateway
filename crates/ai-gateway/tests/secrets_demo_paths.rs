@@ -100,8 +100,9 @@ async fn put_admin_config(app: axum::Router, body: Value) -> (StatusCode, Value)
         app,
         Request::builder()
             .method("PUT")
-            .uri("/admin/config")
-            .header("content-type", "application/json")
+        .uri("/admin/config")
+        .header("content-type", "application/json")
+        .header("x-requested-with", "XMLHttpRequest")
             .body(Body::from(body.to_string()))
             .expect("PUT request builds"),
     )
@@ -115,6 +116,7 @@ async fn post_log_cleanup(app: axum::Router) -> (StatusCode, Value) {
         Request::builder()
             .method("POST")
             .uri("/admin/logs/cleanup")
+        .header("x-requested-with", "XMLHttpRequest")
             .body(Body::empty())
             .expect("cleanup request builds"),
     )
@@ -128,6 +130,7 @@ async fn delete_logs_by_trace(app: axum::Router, trace_id: &str) -> (StatusCode,
         Request::builder()
             .method("DELETE")
             .uri(format!("/admin/logs?trace_id={trace_id}"))
+        .header("x-requested-with", "XMLHttpRequest")
             .body(Body::empty())
             .expect("DELETE request builds"),
     )

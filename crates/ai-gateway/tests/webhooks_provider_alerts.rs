@@ -419,7 +419,8 @@ async fn admin_reset_emits_reset_event_with_admin_source() {
     server.state.metrics.add_cost(PROVIDER_NAME, 6.0);
 
     let req = Request::post(format!("/admin/providers/{PROVIDER_NAME}/budget/reset"))
-        .body(Body::empty())
+    .header("x-requested-with", "XMLHttpRequest")
+    .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

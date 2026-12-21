@@ -1,13 +1,17 @@
 //! XSS lint regression test for the embedded SPAs
-//! (spec: black-october-security-hardening, task 12, Req 5).
+//! (spec: black-october-security-hardening, task 12, Req 5;
+//! admin-panel-parity-remediation Req 21 / F-39).
 //!
 //! Scans the same static assets that rust-embed embeds into the binary and
-//! fails when an `innerHTML`/`outerHTML`/`insertAdjacentHTML` sink references
-//! a dynamic value (bare variable or concatenation with an identifier, or a
-//! template-literal interpolation) unless every dynamic operand on the sink
-//! line is wrapped in an `escapeHtml(`/`esc(` call, or the line carries a
-//! reviewed `xss-audit:` marker (on the sink line or the line directly above
-//! it).
+//! fails when an `innerHTML`/`outerHTML`/`insertAdjacentHTML` sink — or a
+//! `document.write(...)` call or `location.hash`/`location.href` write —
+//! references a dynamic value (bare variable or concatenation with an
+//! identifier, or a template-literal interpolation) unless every dynamic
+//! operand on the sink statement is wrapped in an `escapeHtml(`/`esc(`
+//! call, or the statement carries a reviewed `xss-audit:` marker (on the
+//! sink line or the line directly above it). Compound assignments
+//! (`innerHTML +=`) and multi-line statements (operand on a continuation
+//! line) are folded into one statement before analysis.
 
 static ADMIN_INDEX: &str = include_str!("../src/admin/static/index.html");
 static DASHBOARD_INDEX: &str = include_str!("../src/dashboard/static/index.html");
@@ -38,36 +42,59 @@ fn strip_string_literals(s: &str) -> String {
 
 /// Strip comments (`// ...` and `/* ... */`) so an escape call mentioned in
 /// a trailing comment cannot satisfy the escape requirement, and so
-/// commented-out sink lines are never flagged.
+/// commented-out sink lines are never flagged. Comment openers inside
+/// quoted string literals (e.g. a `'http://host/path'` URL) are content,
+/// not comments, so they are preserved verbatim.
 fn strip_comments(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars().peekable();
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-    while let Some(c) = chars.next() {
-        match (c, in_line_comment, in_block_comment) {
-            ('\n', true, _) => {
-                in_line_comment = false;
-                out.push(c);
-            }
-            (_, true, _) | (_, _, true) => {
-                if in_block_comment && c == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    in_block_comment = false;
-                }
-            }
-            ('/', false, false) if chars.peek() == Some(&'/') => {
-                chars.next();
-                in_line_comment = true;
-            }
-            ('/', false, false) if chars.peek() == Some(&'*') => {
-                chars.next();
-                in_block_comment = true;
-            }
-            (c, false, false) => out.push(c),
-        }
-    }
-    out
+ let mut out = String::new();
+ let mut chars = s.chars().peekable();
+ let mut in_line_comment = false;
+ let mut in_block_comment = false;
+ while let Some(c) = chars.next() {
+ if in_line_comment {
+ if c == '\n' {
+ in_line_comment = false;
+ out.push(c);
+ }
+ continue;
+ }
+ if in_block_comment {
+ if c == '*' && chars.peek() == Some(&'/') {
+ chars.next();
+ in_block_comment = false;
+ }
+ continue;
+ }
+ if c == '\'' || c == '"' || c == '`' {
+ let quote = c;
+ out.push(c);
+ while let Some(nc) = chars.next() {
+ out.push(nc);
+ if nc == '\\' {
+ if let Some(esc) = chars.next() {
+ out.push(esc);
+ }
+ continue;
+ }
+ if nc == quote {
+ break;
+ }
+ }
+ continue;
+ }
+ match c {
+ '/' if chars.peek() == Some(&'/') => {
+ chars.next();
+ in_line_comment = true;
+ }
+ '/' if chars.peek() == Some(&'*') => {
+ chars.next();
+ in_block_comment = true;
+ }
+ _ => out.push(c),
+ }
+ }
+ out
 }
 
 /// True when every non-literal (dynamic) operand inside `expr` is wrapped in
@@ -125,75 +152,152 @@ fn dynamic_operands_all_escaped(expr: &str) -> bool {
         .any(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
 }
 
+/// After a sink property, accept a plain (`=`) or compound (`+=`)
+/// assignment operator and return the RHS. Comparisons (`==`, `===`),
+/// arrow functions (`=>`) and reads (`||`, `.replace(`, `;`) return None.
+fn assignment_rhs(after: &str) -> Option<&str> {
+ let t = after.trim_start();
+ if let Some(rest) = t.strip_prefix("+=") {
+ return Some(rest);
+ }
+ if let Some(rest) = t.strip_prefix('=') {
+ // Reject `==`/`===` (comparison) and `=>` (arrow function).
+ if rest.starts_with('=') || rest.starts_with('>') {
+ return None;
+ }
+ return Some(rest);
+ }
+ None
+}
+
+/// Property writes that render raw HTML (`innerHTML`/`outerHTML`) or
+/// navigate (`location.hash`/`location.href`), and HTML-writing calls
+/// (`insertAdjacentHTML(`/`document.write(`).
+const SINK_PROPERTIES: [&str; 4] = [".innerHTML", ".outerHTML", "location.hash", "location.href"];
+const SINK_CALLS: [&str; 3] = ["insertAdjacentHTML(", "document.write(", "document.writeln("];
+
+/// Every operand flowing into a sink in `code`: each assignment RHS and
+/// each call argument list. A statement with a read before the write
+/// (`a.innerHTML.replace(..)` then `b.innerHTML = x`) still yields the
+/// write operand.
+fn sink_operands(code: &str) -> Vec<&str> {
+ let mut operands = Vec::new();
+ for prop in SINK_PROPERTIES {
+ let mut search_from = 0;
+ while let Some(off) = code[search_from..].find(prop) {
+ let pos = search_from + off;
+ let after = &code[pos + prop.len()..];
+ // `location.*` needles need an identifier boundary so
+ // `myLocation.hash` is not treated as a location write; `.innerHTML`
+ // style needles already start on a property dot.
+ let boundary_ok = prop.starts_with('.')
+ || pos == 0
+ || {
+ let prev = code[..pos].chars().last().unwrap_or(' ');
+ !(prev.is_ascii_alphanumeric() || prev == '_' || prev == '$')
+ };
+ if boundary_ok {
+ if let Some(rhs) = assignment_rhs(after) {
+ operands.push(rhs);
+ }
+ }
+ search_from = pos + prop.len();
+ }
+ }
+ for call in SINK_CALLS {
+ let mut search_from = 0;
+ while let Some(off) = code[search_from..].find(call) {
+ let pos = search_from + off;
+ operands.push(&code[pos + call.len()..]);
+ search_from = pos + call.len();
+ }
+ }
+ operands
+}
+
+/// True when a statement's code ends mid-expression (trailing `+`, or a
+/// trailing assignment `=`), so an operand continues on the next line.
+fn statement_continues(code: &str) -> bool {
+ let t = code.trim_end();
+ t.ends_with('+')
+ || (t.ends_with('=')
+ && !t.ends_with("==")
+ && !t.ends_with("<=")
+ && !t.ends_with(">=")
+ && !t.ends_with("!="))
+}
+
+/// Violation kind for one sink operand, or None when the operand is
+/// static or fully escaped. S10: the escape heuristic is operand-level
+/// (see `dynamic_operands_all_escaped`); a bare `esc(` substring anywhere
+/// on the line no longer silences a sink.
+fn operand_violation(rhs: &str) -> Option<&'static str> {
+ if rhs.contains("${") {
+ let literal_interpolation_only = {
+ // Template literal with only literal/escaped content still
+ // interpolates dynamically unless each `${...}` wraps an
+ // escape call; check the template as a whole.
+ let template = rhs.trim().strip_suffix(';').unwrap_or(rhs.trim());
+ template.starts_with('`')
+ && template.ends_with('`')
+ && template.matches("${").count() > 0
+ && template_interpolations_all_escaped(template)
+ };
+ if !literal_interpolation_only {
+ return Some("template interpolation into HTML sink");
+ }
+ }
+ if !dynamic_operands_all_escaped(rhs) {
+ return Some("dynamic value into HTML sink without escaping or review marker");
+ }
+ None
+}
+
 fn lint_asset(name: &str, source: &str) -> Vec<String> {
-    let mut violations = Vec::new();
-    let lines: Vec<&str> = source.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
-            continue;
-        }
-        let is_assignment_sink = line.contains(".innerHTML=")
-            || line.contains(".innerHTML =")
-            || line.contains(".outerHTML=")
-            || line.contains(".outerHTML =");
-        let is_call_sink = line.contains("insertAdjacentHTML(");
-        if !is_assignment_sink && !is_call_sink {
-            continue;
-        }
-        // Reviewed allowlist: marker comment on the sink line or right above.
-        if line.contains("xss-audit:") || (i > 0 && lines[i - 1].contains("xss-audit:")) {
-            continue;
-        }
-        // S10: escape heuristic is operand-level (see
-        // `dynamic_operands_all_escaped`); a bare `esc(` substring anywhere
-        // on the line no longer silences a sink.
-        // RHS analysis: assignment RHS or insertAdjacentHTML(...) arguments.
-        let code = strip_comments(line);
-        let rhs: &str = if is_assignment_sink {
-            let pos = code
-                .find(".innerHTML")
-                .or_else(|| code.find(".outerHTML"))
-                .unwrap_or(0);
-            match code[pos..].find('=') {
-                Some(eq) => &code[pos + eq + 1..],
-                None => "",
-            }
-        } else {
-            match code.find("insertAdjacentHTML(") {
-                Some(pos) => &code[pos + "insertAdjacentHTML(".len()..],
-                None => "",
-            }
-        };
-        if rhs.contains("${") {
-            let literal_interpolation_only = {
-                // Template literal with only literal/escaped content still
-                // interpolates dynamically unless each `${...}` wraps an
-                // escape call; check the template as a whole.
-                let template = rhs.trim().strip_suffix(';').unwrap_or(rhs.trim());
-                template.starts_with('`')
-                    && template.ends_with('`')
-                    && template.matches("${").count() > 0
-                    && template_interpolations_all_escaped(template)
-            };
-            if !literal_interpolation_only {
-                violations.push(format!(
-                    "{name}:{}: template interpolation into HTML sink: {}",
-                    i + 1,
-                    line.trim()
-                ));
-                continue;
-            }
-        }
-        if !dynamic_operands_all_escaped(rhs) {
-            violations.push(format!(
-                "{name}:{}: dynamic value into HTML sink without escaping or review marker: {}",
-                i + 1,
-                line.trim()
-            ));
-        }
-    }
-    violations
+ let mut violations = Vec::new();
+ let lines: Vec<&str> = source.lines().collect();
+ let mut i = 0;
+ while i < lines.len() {
+ let trimmed = lines[i].trim_start();
+ if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+ i += 1;
+ continue;
+ }
+ // Multi-line statements: fold continuation lines into one statement so
+ // an operand on the line below a sink (`el.innerHTML = '<b>' +` / `=`)
+ // is analyzed as part of the sink's RHS. Comments are stripped per
+ // physical line, so a trailing `// ...` cannot fake a continuation and
+ // an escape call in a comment cannot satisfy the escape requirement.
+ let start = i;
+ let mut code = strip_comments(lines[i]);
+ while statement_continues(&code) && i + 1 < lines.len() {
+ i += 1;
+ code.push(' ');
+ code.push_str(&strip_comments(lines[i]));
+ }
+ let sink_line = lines[start];
+ let operands = sink_operands(&code);
+ if !operands.is_empty() {
+ // Reviewed allowlist: marker comment on the sink line, right above
+ // it, or on any folded continuation line of the statement.
+ let reviewed = sink_line.contains("xss-audit:")
+ || (start > 0 && lines[start - 1].contains("xss-audit:"))
+ || lines[start..=i].iter().any(|l| l.contains("xss-audit:"));
+ if let Some(kind) = operands
+ .iter()
+ .find_map(|rhs| operand_violation(rhs))
+ .filter(|_| !reviewed)
+ {
+ violations.push(format!(
+ "{name}:{}: {kind}: {}",
+ start + 1,
+ sink_line.trim()
+ ));
+ }
+ }
+ i += 1;
+ }
+ violations
 }
 
 /// Every `${...}` interpolation inside a template literal must itself be an
@@ -308,9 +412,158 @@ fn xss_lint_flags_insert_adjacent_html_variant() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Extended sink coverage (admin-panel-parity-remediation Req 21 / F-39):
+// outerHTML, compound `innerHTML +=`, multi-line statements,
+// document.write and location.hash/href writes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn xss_lint_flags_outer_html_assignment_with_dynamic_operand() {
+ let violations = count_violations("el.outerHTML = userData;");
+ assert_eq!(
+ violations.len(),
+ 1,
+ "bare variable outerHTML sink must flag: {violations:?}"
+ );
+ assert!(
+ violations[0].contains("fixture.html:1"),
+ "{}",
+ violations[0]
+ );
+ assert_eq!(
+ count_violations("card.outerHTML = `<b>${userName}</b>`;").len(),
+ 1,
+ "template interpolation into outerHTML must flag"
+ );
+ // Escaped / static outerHTML writes pass.
+ assert!(count_violations("el.outerHTML = '<b>' + escapeHtml(userName) + '</b>';").is_empty());
+ assert!(count_violations("el.outerHTML = '<span>ok</span>';").is_empty());
+}
+
+#[test]
+fn xss_lint_flags_compound_inner_html_append() {
+ let violations = count_violations("el.innerHTML += userData;");
+ assert_eq!(
+ violations.len(),
+ 1,
+ "compound innerHTML += with a dynamic operand must flag: {violations:?}"
+ );
+ assert_eq!(
+ count_violations("list.innerHTML += '<b>' + userName + '</b>';").len(),
+ 1,
+ "compound innerHTML += concatenation must flag"
+ );
+ assert_eq!(
+ count_violations("el.innerHTML += `<i>${userName}</i>`;").len(),
+ 1,
+ "compound innerHTML += template interpolation must flag"
+ );
+ // Escaped / static appends pass.
+ assert!(count_violations("el.innerHTML += '<b>' + escapeHtml(userName) + '</b>';").is_empty());
+ assert!(count_violations("el.innerHTML += '<hr>';").is_empty());
+}
+
+#[test]
+fn xss_lint_flags_multi_line_inner_html_assignment() {
+ // Operand on a continuation line: the sink line itself ends with `+`.
+ let source = "el.innerHTML = '<div>' +\n  userData +\n  '</div>';";
+ let violations = count_violations(source);
+ assert_eq!(
+ violations.len(),
+ 1,
+ "dynamic operand on a continuation line must flag: {violations:?}"
+ );
+ assert!(
+ violations[0].contains("fixture.html:1"),
+ "violation is reported on the sink line: {}",
+ violations[0]
+ );
+ // Multi-line with every dynamic operand escaped passes.
+ assert!(count_violations(
+ "el.innerHTML = '<div>' +\n  escapeHtml(userData) +\n  '</div>';"
+ )
+ .is_empty());
+ // Multi-line static-only concatenation passes.
+ assert!(count_violations("el.innerHTML = '<div>' +\n  '<span>ok</span>';").is_empty());
+ // Reviewed marker on the sink line or right above still suppresses a
+ // multi-line sink.
+ assert!(
+ count_violations("/* xss-audit: reviewed */\nel.innerHTML = '<div>' +\n  userData;")
+ .is_empty()
+ );
+ assert!(count_violations(
+ "el.innerHTML = '<div>' + /* xss-audit: reviewed */\n  userData;"
+ )
+ .is_empty());
+ // A trailing `// ...` comment cannot fake a continuation: the sink line
+ // is static and the next line is an unrelated statement.
+ assert!(count_violations("el.innerHTML = '<div>' // +\nuserData;").is_empty());
+ // A `// ...` comment on a real continuation line cannot hide a raw
+ // operand from the escape check.
+ assert_eq!(
+ count_violations("el.innerHTML = '<div>' + // esc(x)\n  userData;")
+ .len(),
+ 1,
+ "commented escape call must not silence a multi-line sink"
+ );
+}
+
+#[test]
+fn xss_lint_flags_document_write_with_dynamic_operand() {
+ let violations = count_violations("document.write('<b>' + userInput + '</b>');");
+ assert_eq!(
+ violations.len(),
+ 1,
+ "document.write with a dynamic argument must flag: {violations:?}"
+ );
+ assert!(
+ violations[0].contains("fixture.html:1"),
+ "{}",
+ violations[0]
+ );
+ assert_eq!(
+ count_violations("document.writeln(userData);").len(),
+ 1,
+ "document.writeln with a dynamic argument must flag"
+ );
+ // Static / escaped writes pass.
+ assert!(count_violations("document.write('<b>ok</b>');").is_empty());
+ assert!(count_violations("document.write(escapeHtml(userInput));").is_empty());
+}
+
+#[test]
+fn xss_lint_flags_location_hash_and_href_writes() {
+ let violations = count_violations("window.location.hash = 'tab-' + pageId;");
+ assert_eq!(
+ violations.len(),
+ 1,
+ "dynamic location.hash write must flag: {violations:?}"
+ );
+ assert!(
+ violations[0].contains("fixture.html:1"),
+ "{}",
+ violations[0]
+ );
+ assert_eq!(
+ count_violations("location.href = redirectUrl;").len(),
+ 1,
+ "dynamic location.href write must flag"
+ );
+ // Escaped / static navigation writes pass.
+ assert!(count_violations("window.location.hash = '#' + escapeHtml(pageId);").is_empty());
+ assert!(count_violations("location.href = '/admin';").is_empty());
+ // Reads and comparisons are not writes: the SPA reads
+ // `window.location.hash` to restore the active tab.
+ assert!(count_violations("var h = (window.location.hash || '').replace(/^#/, '');").is_empty());
+ assert!(count_violations("if (window.location.href == expected) { return; }").is_empty());
+ // Plain anchor `a.href` writes are not location navigation sinks.
+ assert!(count_violations("a.href = URL.createObjectURL(blob);").is_empty());
+}
+
 #[test]
 fn xss_lint_accepts_fully_escaped_and_static_lines() {
-    // Fully-escaped concatenation passes.
+ // Fully-escaped concatenation passes.
     assert!(count_violations("el.innerHTML = '<b>' + escapeHtml(userName) + '</b>';").is_empty());
     // Fully-escaped template interpolation passes.
     assert!(count_violations("el.innerHTML = `<b>${esc(userName)}</b>`;").is_empty());

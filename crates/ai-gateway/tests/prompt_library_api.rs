@@ -121,9 +121,10 @@ async fn admin_post(app: axum::Router, uri: &str, body: Value) -> (StatusCode, V
     send(
         app,
         Request::post(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
+        .header("content-type", "application/json")
+        .header("x-requested-with", "XMLHttpRequest")
+        .body(Body::from(body.to_string()))
+        .unwrap(),
     )
     .await
 }

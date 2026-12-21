@@ -11,20 +11,27 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::common;
+
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 fn git_repo_present() -> bool {
-    repo_root().join(".git").exists()
+repo_root().join(".git").exists()
 }
 
+/// Spawn `git` by bare name under the shared child-spawn lock: a
+/// concurrent `HeadlessPathGuard` (integration.rs) swaps the process
+/// PATH for a decoy directory, which would make `git` unresolvable.
+/// Every suite test that spawns a child process serializes here.
 fn run_git(args: &[&str]) -> std::process::Output {
-    std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo_root())
-        .output()
-        .expect("failed to spawn git")
+let _spawn_lock = common::child_spawn_lock();
+std::process::Command::new("git")
+.args(args)
+.current_dir(repo_root())
+.output()
+.expect("failed to spawn git")
 }
 
 #[test]

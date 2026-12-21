@@ -27,6 +27,46 @@
 
 use ai_gateway::config::*;
 
+/// Restore a process-global env var on scope exit, including
+/// assertion-failure unwinds, so one failing test never leaks credentials
+/// into the shared test process (admin-panel-parity-remediation Req 20.2).
+///
+/// Use unique env-var names per test: the environment is process-global,
+/// so parallel tests must never collide on the same key. The guard
+/// restores the prior value (or removes the var) on every exit path.
+pub struct EnvVarGuard {
+key: &'static str,
+prior: Option<String>,
+}
+
+impl EnvVarGuard {
+pub fn new(key: &'static str, value: &str) -> Self {
+let prior = std::env::var(key).ok();
+std::env::set_var(key, value);
+Self { key, prior }
+}
+}
+
+impl Drop for EnvVarGuard {
+fn drop(&mut self) {
+match self.prior.take() {
+Some(value) => std::env::set_var(self.key, value),
+None => std::env::remove_var(self.key),
+}
+}
+}
+
+/// Process-wide lock serializing every suite test that spawns a child
+/// process (`supply_chain.rs` `run_git`) against tests that mutate the
+/// process-global `PATH` (`integration.rs` `HeadlessPathGuard`): a child
+/// spawned while PATH points at a decoy directory would fail to resolve
+/// its executable. Hold this lock for the whole duration of a
+/// PATH-swapped scope AND around any bare-name `Command::new` spawn.
+pub fn child_spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Redirect the logging / assistants / virtual-key SQLite databases into a
 /// unique temporary directory so parallel tests never share `./logs.db`.
 ///

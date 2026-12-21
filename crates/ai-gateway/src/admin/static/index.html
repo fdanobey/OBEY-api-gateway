@@ -299,8 +299,11 @@ svg.vk-chart .vk-chart-xlabel{fill:var(--text-muted);font-size:10px}
 .compression-override{margin-top:1rem;background:var(--bg)}
 .compression-override-fields{padding-top:.5rem}
 .compression-override-fields[hidden]{display:none}
-.prov-http-headers{margin-top:1rem;background:var(--bg)}
-.prov-http-headers>summary{cursor:pointer;font-weight:600;color:var(--primary);padding:.35rem 0;font-size:.9rem}
+.prov-http-headers,.prov-advanced,.grp-advanced{margin-top:1rem;background:var(--bg)}
+.prov-http-headers>summary,.prov-advanced>summary,.grp-advanced>summary{cursor:pointer;font-weight:600;color:var(--primary);padding:.35rem 0;font-size:.9rem}
+.grp-memory-fields,.grp-so-fields{padding-top:.5rem}
+.grp-memory-fields[hidden],.grp-so-fields[hidden]{display:none}
+.vk-db-path-group{min-width:220px}
 .prov-header-row .form-group{margin:0}
 /* Webhooks (budget-alerts-unified-webhooks, Req 5.1, 5.2, 5.5) */
 .wh-table-wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
@@ -485,7 +488,7 @@ body.sec-banner-active{padding-top:3.2rem}
 
 <main>
   <!-- Server Settings (Req 13.3) -->
-  <section class="page active" id="page-server" role="tabpanel" aria-labelledby="tab-server">
+  <section class="page active" id="page-server" role="tabpanel" tabindex="-1" aria-labelledby="tab-server">
     <h2>Server Settings</h2>
     <fieldset><legend>Network</legend>
       <div class="form-row">
@@ -674,10 +677,40 @@ body.sec-banner-active{padding-top:3.2rem}
 </div>
 </fieldset>
 
+<!-- Security (Req 15.1) -->
+<fieldset><legend>Security</legend>
+<div class="hint" style="margin-bottom:.75rem">Outbound-fetch (SSRF) guard for caller-supplied URLs. Applies to caller-tier fetches: web search, tool-compression asset downloads, model-deprecation scanner, and guardrail/custom-HTTP endpoints. Leave strict unless a trusted backend needs private-network or plain-http access.</div>
+<div class="form-check">
+<input type="checkbox" id="sec-allow-private-hosts">
+<label for="sec-allow-private-hosts">Allow private hosts</label>
+<div class="hint">Permit loopback, link-local, CGNAT, RFC1918 private, and cloud metadata addresses for caller-supplied URLs. Default off — caller input is untrusted.</div>
+</div>
+<div class="form-check">
+<input type="checkbox" id="sec-allow-http">
+<label for="sec-allow-http">Allow plain http</label>
+<div class="hint">Permit plain <code>http:</code> URLs. Default off — https only.</div>
+</div>
+<div class="form-group">
+<label for="sec-allowed-hosts-input">Allowed Private Hosts <span class="hint-inline">(exact hostnames)</span></label>
+<div style="display:flex;gap:.5rem;margin-bottom:.75rem;align-items:center">
+<input type="text" id="sec-allowed-hosts-input" placeholder="e.g. ollama" style="max-width:300px">
+<button type="button" class="btn btn-secondary btn-sm" id="sec-allowed-hosts-add-btn">+ Add</button>
+</div>
+<div id="sec-allowed-hosts-list" style="display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.5rem"></div>
+<div class="hint">Hostnames whose private-IP resolution is permitted even when "Allow private hosts" is off — e.g. a LAN LLM box. Exact match only; no wildcards or suffixes.</div>
+</div>
+</fieldset>
+
 <!-- Config History (config-change-safety-net, Task 7) -->
 <fieldset><legend>Config History</legend>
+<div class="form-group">
+<label for="ch-max-snapshots">Max snapshots</label>
+<input type="number" id="ch-max-snapshots" min="0" max="10000" step="1" value="50">
+<div class="hint">Snapshots retained per store (config, logging, secrets). 0 disables history. Range 0–10000; takes effect on the next save or reload.</div>
+<div class="error" role="alert"></div>
+</div>
 <div id="ch-disabled" hidden>
-<p class="hint">History disabled — set <code>config_history.max_snapshots</code> in config.yaml to enable.</p>
+<p class="hint">History disabled — set <code>config_history.max_snapshots</code> below to enable.</p>
 </div>
 <div id="ch-content">
 <div class="ch-drift" id="ch-drift" role="alert" hidden>Config file changed on disk since last apply</div>
@@ -720,6 +753,31 @@ body.sec-banner-active{padding-top:3.2rem}
 </div>
 </fieldset>
 
+<!-- Tray (admin-panel-parity-remediation Req 15.3, F-19) -->
+<fieldset><legend>System Tray (Desktop)</legend>
+<p class="hint">Tray settings only apply to Windows desktop builds with the tray feature; the plain gateway binary ignores them. <code>first_launch_completed</code> is an internal one-shot marker and stays YAML-only.</p>
+<div class="form-row">
+<div class="form-group">
+<div class="form-check">
+<input type="checkbox" id="tray-show-notifications">
+<label for="tray-show-notifications">Show notifications</label>
+</div>
+</div>
+<div class="form-group">
+<div class="form-check">
+<input type="checkbox" id="tray-auto-open-browser">
+<label for="tray-auto-open-browser">Auto-open admin in browser</label>
+</div>
+</div>
+</div>
+<div class="form-group">
+<label for="tray-splash-duration">Splash duration (ms)</label>
+<input type="number" id="tray-splash-duration" min="0" step="100" value="3000">
+<div class="hint">Splash screen duration. 0 skips the splash. Default: 3000.</div>
+<div class="error" role="alert"></div>
+</div>
+</fieldset>
+
 <!-- Config History diff modal (config-change-safety-net, Task 7) -->
 <div class="vk-modal-backdrop" id="ch-diff-backdrop">
 <div class="vk-modal" role="dialog" aria-modal="true" aria-labelledby="ch-diff-title" id="ch-diff-modal" style="max-width:720px">
@@ -741,7 +799,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
   <!-- Providers (Req 13.4) -->
-  <section class="page" id="page-providers" role="tabpanel" aria-labelledby="tab-providers">
+  <section class="page" id="page-providers" role="tabpanel" tabindex="-1" aria-labelledby="tab-providers">
     <h2>Providers</h2>
     <div class="item-list" id="providers-list"></div>
     <button class="btn btn-primary" id="add-provider">+ Add Provider</button>
@@ -1079,12 +1137,41 @@ body.sec-banner-active{padding-top:3.2rem}
               <div class="form-group"><label>Enabled</label><select class="prov-compression-enabled"><option value="">Inherit</option><option value="true">On</option><option value="false">Off</option></select></div>
               <div class="form-group"><label>Level</label><select class="prov-compression-level"><option value="">Inherit</option><option value="none">None</option><option value="lite">Lite</option><option value="standard">Standard</option><option value="aggressive">Aggressive</option><option value="ultra">Ultra</option><option value="rtk">RTK</option><option value="stacked">Stacked</option></select></div>
             </div>
-            <div class="form-row">
-              <div class="form-group"><label>Automatic threshold (tokens)</label><input type="number" class="prov-compression-threshold" min="0" placeholder="Inherit"><div class="hint">Blank inherits; 0 applies to every enabled request.</div><div class="error" role="alert"></div></div>
-              <div class="form-group"><label>Caveman output</label><select class="prov-compression-caveman"><option value="">Inherit</option><option value="true">On</option><option value="false">Off</option></select></div>
-            </div>
-          </div>
-        </details>
+<div class="form-row">
+<div class="form-group"><label>Automatic threshold (tokens)</label><input type="number" class="prov-compression-threshold" min="0" placeholder="Inherit"><div class="hint">Blank inherits; 0 applies to every enabled request.</div><div class="error" role="alert"></div></div>
+<div class="form-group"><label>Caveman output</label><select class="prov-compression-caveman"><option value="">Inherit</option><option value="true">On</option><option value="false">Off</option></select></div>
+</div>
+</div>
+</details>
+<details class="prov-advanced">
+<summary>Advanced (API secret, Codex overrides)</summary>
+<div class="form-row">
+<div class="form-group">
+<label>API Secret or Env Variable</label>
+<input type="text" class="prov-secret-env" placeholder="sk-... or OPENAI_API_SECRET" autocomplete="off">
+<div class="hint">Second credential for providers that need a secret alongside the API key (e.g. Z.ai). Plaintext values are encrypted on save; leave blank to keep an existing one.</div>
+<div class="secret-status status-missing prov-secret-status">No API secret configured.</div>
+</div>
+<div class="form-group">
+<label>Codex Base URL Override</label>
+<input type="url" class="prov-codex-base-url" placeholder="https://chatgpt.com/backend-api/codex" autocomplete="off">
+<div class="hint">Replaces the Codex upstream base URL for OAuth Codex requests on this provider.</div>
+<div class="error" role="alert"></div>
+</div>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label>Codex Model Override</label>
+<input type="text" class="prov-codex-model" placeholder="gpt-5.1-codex" autocomplete="off">
+<div class="hint">Forces every Codex request on this provider to use this model.</div>
+</div>
+<div class="form-group">
+<label>Instructions Override</label>
+<textarea class="prov-instructions-override" rows="3" placeholder="System instructions replacing the built-in Codex prompt" style="font-size:.8rem;font-family:monospace"></textarea>
+<div class="hint">Full replacement for the per-model Codex instructions catalog.</div>
+</div>
+</div>
+</details>
         <div style="margin-top:.5rem">
           <button class="btn btn-secondary btn-sm test-connection">Test Connection</button>
           <span class="test-result" style="font-size:.8rem;margin-left:.5rem"></span>
@@ -1122,7 +1209,7 @@ body.sec-banner-active{padding-top:3.2rem}
   </section>
 
   <!-- Model Groups (Req 13.5) -->
-  <section class="page" id="page-model-groups" role="tabpanel" aria-labelledby="tab-model-groups">
+  <section class="page" id="page-model-groups" role="tabpanel" tabindex="-1" aria-labelledby="tab-model-groups">
     <h2>Model Groups</h2>
     <div class="item-list" id="groups-list"></div>
     <button class="btn btn-primary" id="add-group">+ Add Model Group</button>
@@ -1164,10 +1251,51 @@ body.sec-banner-active{padding-top:3.2rem}
               <div class="form-group"><label>Level</label><select class="grp-compression-level"><option value="">Inherit</option><option value="none">None</option><option value="lite">Lite</option><option value="standard">Standard</option><option value="aggressive">Aggressive</option><option value="ultra">Ultra</option><option value="rtk">RTK</option><option value="stacked">Stacked</option></select></div>
               <div class="form-group"><label>Automatic threshold (tokens)</label><input type="number" class="grp-compression-threshold" min="0" placeholder="Inherit"><div class="hint">Blank inherits; 0 applies to every enabled request.</div><div class="error" role="alert"></div></div>
             </div>
-            <div class="form-group"><label>Caveman output</label><select class="grp-compression-caveman"><option value="">Inherit</option><option value="true">On</option><option value="false">Off</option></select></div>
-          </div>
-        </details>
-        <div class="models-container">
+<div class="form-group"><label>Caveman output</label><select class="grp-compression-caveman"><option value="">Inherit</option><option value="true">On</option><option value="false">Off</option></select></div>
+</div>
+</details>
+<details class="grp-advanced">
+<summary>Advanced (memory &amp; structured-output overrides)</summary>
+<div class="form-check">
+<input type="checkbox" class="grp-memory-use">
+<label>Use model-group memory override</label>
+</div>
+<div class="grp-memory-fields" hidden>
+<div class="form-row">
+<div class="form-group">
+<label>Max injection tokens</label>
+<input type="number" class="grp-memory-max-tokens" min="0" max="10000" step="1" placeholder="Inherit">
+<div class="hint">Blank inherits; 0 disables injection for this group.</div>
+<div class="error" role="alert"></div>
+</div>
+<div class="form-group">
+<label>Injection strategy</label>
+<select class="grp-memory-strategy"><option value="">Inherit</option><option value="system_prompt_prefix">System prompt prefix</option><option value="synthetic_message">Synthetic message</option></select>
+</div>
+</div>
+</div>
+<div class="form-check">
+<input type="checkbox" class="grp-so-use">
+<label>Use structured-output override</label>
+</div>
+<div class="grp-so-fields" hidden>
+<div class="form-row">
+<div class="form-group">
+<label>Max retries</label>
+<input type="number" class="grp-so-max-retries" min="0" max="5" step="1" placeholder="Inherit">
+<div class="hint">Repair attempts per request (0â€“5). Blank inherits.</div>
+<div class="error" role="alert"></div>
+</div>
+<div class="form-group">
+<label>Retry temperature</label>
+<input type="number" class="grp-so-retry-temp" min="0" max="2" step="0.1" placeholder="Inherit">
+<div class="hint">0â€“2. Blank inherits.</div>
+<div class="error" role="alert"></div>
+</div>
+</div>
+</div>
+</details>
+<div class="models-container">
           <strong style="font-size:.8rem;display:block;margin-bottom:.5rem">Models</strong>
         </div>
         <button class="btn btn-secondary btn-sm add-model" style="margin-top:.5rem">+ Add Model</button>
@@ -1320,7 +1448,7 @@ body.sec-banner-active{padding-top:3.2rem}
   </section>
 
   <!-- Routing Settings (Req 13.6) -->
-  <section class="page" id="page-routing" role="tabpanel" aria-labelledby="tab-routing">
+  <section class="page" id="page-routing" role="tabpanel" tabindex="-1" aria-labelledby="tab-routing">
     <h2>Routing Settings</h2>
     <fieldset><legend>Retry Configuration</legend>
       <div class="form-row">
@@ -1528,13 +1656,39 @@ body.sec-banner-active{padding-top:3.2rem}
 <div class="hint">Strip/normalize decisions by trace ID (counts and model IDs only)</div>
 </div>
 </fieldset>
+<fieldset><legend>Codex Reasoning Allowlists</legend>
+<div class="hint" style="margin-bottom:.75rem">Extra model identifiers beyond the built-in Codex model map. Exact model IDs only; no wildcards or suffixes.</div>
+<div class="form-group">
+<label for="xhigh-allowlist-input">XHigh Models Allowlist <span class="hint-inline">(exact model IDs)</span></label>
+<div style="display:flex;gap:.5rem;margin-bottom:.75rem;align-items:center">
+<input type="text" id="xhigh-allowlist-input" placeholder="e.g. gpt-5.1-codex-max" style="max-width:300px">
+<button type="button" class="btn btn-secondary btn-sm" id="xhigh-allowlist-add-btn">+ Add</button>
+</div>
+<div id="xhigh-allowlist-list" style="display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.5rem"></div>
+<div class="hint">Models that accept Codex <code>xhigh</code> reasoning effort in addition to the built-in set.</div>
+</div>
+<div class="form-group">
+<label for="reasoning-allowlist-input">Reasoning Models Allowlist <span class="hint-inline">(exact model IDs)</span></label>
+<div style="display:flex;gap:.5rem;margin-bottom:.75rem;align-items:center">
+<input type="text" id="reasoning-allowlist-input" placeholder="e.g. custom-reasoning-model" style="max-width:300px">
+<button type="button" class="btn btn-secondary btn-sm" id="reasoning-allowlist-add-btn">+ Add</button>
+</div>
+<div id="reasoning-allowlist-list" style="display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.5rem"></div>
+<div class="hint">Models that accept Codex reasoning parameters in addition to the built-in set.</div>
+</div>
+</fieldset>
 <fieldset><legend>CORS</legend>
-      <div class="form-check">
-        <input type="checkbox" id="cors-enabled">
-        <label for="cors-enabled">Enable CORS</label>
-      </div>
-      <div class="form-group">
-        <label for="cors-origins">Allowed Origins (comma-separated)</label>
+<div class="form-check">
+<input type="checkbox" id="cors-enabled">
+<label for="cors-enabled">Enable CORS</label>
+</div>
+<div class="form-check">
+<input type="checkbox" id="cors-allow-credentials">
+<label for="cors-allow-credentials">Allow credentials</label>
+<div class="hint">Sets <code>Access-Control-Allow-Credentials: true</code>. Rejected at validation when combined with wildcard origins.</div>
+</div>
+<div class="form-group">
+<label for="cors-origins">Allowed Origins (comma-separated)</label>
         <input type="text" id="cors-origins" placeholder="http://localhost:3000, https://app.example.com">
       </div>
       <div class="form-group">
@@ -1553,7 +1707,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
 <!-- Smart Model Routing -->
-<section class="page" id="page-smart-routing" role="tabpanel" aria-labelledby="tab-smart-routing">
+<section class="page" id="page-smart-routing" role="tabpanel" tabindex="-1" aria-labelledby="tab-smart-routing">
 <h2>Smart Model Routing</h2>
 <p class="hint" style="margin-bottom:1rem">Configure complexity-aware tier selection, safety checks, cascade behavior, optional classifiers, budgets, caching, optimization, and experiments. Runtime statistics remain in the Dashboard.</p>
 
@@ -1668,6 +1822,13 @@ body.sec-banner-active{padding-top:3.2rem}
 <div class="form-group"><label for="smart-budget-limits">Budget Limits JSON</label><textarea id="smart-budget-limits" rows="8" spellcheck="false" placeholder='{"default":{"hourly_limit_usd":10,"daily_limit_usd":100,"monthly_limit_usd":1000}}'></textarea><div class="error" id="smart-budget-error" role="alert"></div></div>
 </fieldset>
 
+<fieldset><legend>Advanced Routing Overrides (JSON)</legend>
+<p class="hint" style="margin-bottom:.75rem">Raw JSON fallback editors for routing structures with no dedicated form controls. Leave a field blank to keep the loaded value.</p>
+<div class="form-group"><label for="smart-group-overrides">Model Group Overrides JSON</label><textarea id="smart-group-overrides" rows="6" spellcheck="false" style="font-size:.8rem;font-family:monospace" placeholder='{"my-group":{"budget_class":"standard"}}'></textarea><div class="hint">Per-group routing overrides keyed by model group name.</div><div class="error" role="alert"></div></div>
+<div class="form-group"><label for="smart-heuristic-weights">Heuristic Weights JSON</label><textarea id="smart-heuristic-weights" rows="6" spellcheck="false" style="font-size:.8rem;font-family:monospace" placeholder='{"complexity":0.2,"specificity":0.2}'></textarea><div class="hint">Signal weights for the heuristic scorer. Equal weights are applied when unset.</div><div class="error" role="alert"></div></div>
+<div class="form-group"><label for="smart-composite-weights">Composite Weights JSON</label><textarea id="smart-composite-weights" rows="4" spellcheck="false" style="font-size:.8rem;font-family:monospace" placeholder='{"heuristic":0.3,"ml":0.7}'></textarea><div class="hint">Blend between the heuristic and ML scorers. Defaults: heuristic 0.3, ML 0.7.</div><div class="error" role="alert"></div></div>
+</fieldset>
+
 <fieldset><legend>ONNX Model Assets</legend>
 <div class="form-row">
 <div class="form-group"><strong>Status</strong><div id="smart-model-status" class="hint">Not checked</div></div>
@@ -1686,7 +1847,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
 <!-- Circuit Breaker (Req 13.7) -->
-  <section class="page" id="page-circuit-breaker" role="tabpanel" aria-labelledby="tab-circuit-breaker">
+  <section class="page" id="page-circuit-breaker" role="tabpanel" tabindex="-1" aria-labelledby="tab-circuit-breaker">
     <h2>Circuit Breaker</h2>
     <fieldset><legend>Thresholds</legend>
       <div class="form-row">
@@ -1737,13 +1898,24 @@ body.sec-banner-active{padding-top:3.2rem}
   </section>
 
   <!-- Logging (Req 13.8) -->
-  <section class="page" id="page-logging" role="tabpanel" aria-labelledby="tab-logging">
+  <section class="page" id="page-logging" role="tabpanel" tabindex="-1" aria-labelledby="tab-logging">
     <h2>Logging</h2>
-    <fieldset><legend>Request Logging</legend>
-      <div class="form-check">
-        <input type="checkbox" id="log-request-body">
-        <label for="log-request-body">Log Request Bodies</label>
-      </div>
+<fieldset><legend>Request Logging</legend>
+<div class="form-group">
+<label for="log-level">Log Level</label>
+<select id="log-level" aria-describedby="log-level-hint">
+<option value="trace">Trace</option>
+<option value="debug">Debug</option>
+<option value="info">Info</option>
+<option value="warn">Warn</option>
+<option value="error">Error</option>
+</select>
+<div class="hint" id="log-level-hint">Fallback tracing filter when <code>RUST_LOG</code> is unset. Precedence: <code>RUST_LOG</code> &gt; this setting &gt; <code>info</code>. Applied on restart.</div>
+</div>
+<div class="form-check">
+<input type="checkbox" id="log-request-body">
+<label for="log-request-body">Log Request Bodies</label>
+</div>
       <div class="form-check">
         <input type="checkbox" id="log-response-body">
         <label for="log-response-body">Log Response Bodies</label>
@@ -1837,7 +2009,7 @@ body.sec-banner-active{padding-top:3.2rem}
   </section>
 
   <!-- Caching (Req 13.9) -->
-  <section class="page" id="page-caching" role="tabpanel" aria-labelledby="tab-caching">
+  <section class="page" id="page-caching" role="tabpanel" tabindex="-1" aria-labelledby="tab-caching">
     <h2>Caching</h2>
     <fieldset><legend>Exact Match Cache (Tier 1 — In-Memory)</legend>
       <div class="form-check">
@@ -1918,7 +2090,7 @@ body.sec-banner-active{padding-top:3.2rem}
   </section>
 
   <!-- Token Compression -->
-  <section class="page" id="page-compression" role="tabpanel" aria-labelledby="tab-compression-config">
+  <section class="page" id="page-compression" role="tabpanel" tabindex="-1" aria-labelledby="tab-compression-config">
     <h2>Token Compression</h2>
     <div class="error" id="compression-validation-summary" role="alert"></div>
     <div class="compression-note"><strong>Compression is disabled by default.</strong> Enable it only after selecting and testing a suitable level. The Perplexity / ONNX section can install its approved model and runtime directly into the configured gateway path.</div>
@@ -1937,8 +2109,9 @@ body.sec-banner-active{padding-top:3.2rem}
 <div class="form-group"><label for="compression-ultra-code-block-lines">Ultra code-block line threshold</label><input type="number" id="compression-ultra-code-block-lines" min="20" value="50"><div class="hint">Minimum content lines before the ultra engine thins a fenced code block interior (min 20, default 50). Only applies when Code blocks is not a protection rule.</div><div class="error" role="alert"></div></div>
 <div class="form-group"><label for="compression-aggressive-digest-tokens">Aggressive tool-result digest threshold (tokens)</label><input type="number" id="compression-aggressive-digest-tokens" min="1" value="500"><div class="hint">Plain-text tool results above this token count may be replaced by a digest (min 1, default 500). Only applies when Structured tool output is not a protection rule.</div><div class="error" role="alert"></div></div>
 </div>
-      <div class="form-check"><input type="checkbox" id="compression-caveman"><label for="compression-caveman">Use terse “caveman” output</label></div>
-    </fieldset>
+<div class="form-check"><input type="checkbox" id="compression-caveman"><label for="compression-caveman">Use terse “caveman” output</label></div>
+<div class="form-check"><input type="checkbox" id="compression-compress-tool-definitions"><label for="compression-compress-tool-definitions">Compress tool definitions</label><div class="hint">Also run the compression pipeline over tool schemas. Off keeps tool definitions verbatim.</div></div>
+</fieldset>
     <fieldset><legend>Time Budgets (milliseconds)</legend>
       <div class="hint" style="margin-bottom:.75rem">Each enabled engine must have a positive processing budget.</div>
       <div class="form-row">
@@ -2046,9 +2219,22 @@ body.sec-banner-active{padding-top:3.2rem}
       </div>
     </fieldset>
 
-    <fieldset><legend>Auto-Tuning</legend>
-      <div class="form-check"><input type="checkbox" id="tc-cfg-autotune-enabled" checked><label for="tc-cfg-autotune-enabled">Enable Auto-Tuning</label></div>
-    </fieldset>
+<fieldset><legend>Auto-Tuning</legend>
+<div class="form-check"><input type="checkbox" id="tc-cfg-autotune-enabled" checked><label for="tc-cfg-autotune-enabled">Enable Auto-Tuning</label></div>
+</fieldset>
+
+<fieldset><legend>Advanced</legend>
+<div class="form-row">
+<div class="form-group"><label for="tc-cfg-disclosure-max-tools">Max disclosed tools per drill-down</label><input type="number" id="tc-cfg-disclosure-max-tools" min="0" max="1000" value="64"><div class="hint">Caps the tool schemas re-injected on one progressive-disclosure drill-down. 0 disables the cap (default 64).</div></div>
+</div>
+<div class="form-check"><input type="checkbox" id="tc-cfg-debug-validation"><label for="tc-cfg-debug-validation">Debug validation</label><div class="hint">Validate each pipeline stage's output structurally and log warnings. Development aid; leaves a runtime cost.</div></div>
+<div class="form-group">
+<label for="tc-cfg-provider-overrides">Provider capability overrides (JSON)</label>
+<textarea id="tc-cfg-provider-overrides" rows="5" spellcheck="false" style="font-family:monospace" aria-describedby="tc-cfg-provider-overrides-hint tc-cfg-provider-overrides-error"></textarea>
+<div class="hint" id="tc-cfg-provider-overrides-hint">Provider name → partial capability settings, e.g. <code>{"openai":{"max_tools":128}}</code>. Keys: supports_ref, supports_nullable, supports_prompt_caching, supports_tool_search, supports_canonical_format, max_tools, model_tier. <code>{}</code> or blank clears.</div>
+<div class="error" id="tc-cfg-provider-overrides-error" role="alert"></div>
+</div>
+</fieldset>
 
     <fieldset><legend>Always-Include Allowlist</legend>
       <div class="hint" style="margin-bottom:.75rem">Tool names or glob patterns that should never be pruned.</div>
@@ -2091,7 +2277,7 @@ body.sec-banner-active{padding-top:3.2rem}
   </section>
 
   <!-- Context (Req 13.10) -->
-  <section class="page" id="page-context" role="tabpanel" aria-labelledby="tab-context">
+  <section class="page" id="page-context" role="tabpanel" tabindex="-1" aria-labelledby="tab-context">
     <h2>Context Management</h2>
     <fieldset><legend>Automatic Context Truncation</legend>
       <div class="form-check">
@@ -2209,7 +2395,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
   <!-- Streaming Reliability -->
-  <section class="page" id="page-streaming" role="tabpanel" aria-labelledby="tab-streaming">
+  <section class="page" id="page-streaming" role="tabpanel" tabindex="-1" aria-labelledby="tab-streaming">
     <h2>Streaming Reliability</h2>
     <fieldset><legend>Early Event &amp; Keep-Alive</legend>
       <div class="form-check">
@@ -2293,7 +2479,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </div>
 </section>
 
-<section class="page" id="page-loop-detection" role="tabpanel" aria-labelledby="tab-loop-detection">
+<section class="page" id="page-loop-detection" role="tabpanel" tabindex="-1" aria-labelledby="tab-loop-detection">
     <h2>Loop Detection</h2>
     <p class="hint">Detect repeating agent behavior and progressively warn, slow, redirect, or stop requests.</p>
     <div class="form-check"><input type="checkbox" id="loop-enabled"><label for="loop-enabled">Enable loop detection</label></div>
@@ -2326,16 +2512,23 @@ body.sec-banner-active{padding-top:3.2rem}
         <div class="form-group"><label for="loop-weight-cost">Cost velocity</label><input class="loop-weight" type="number" id="loop-weight-cost" min="0" max="1" step="0.01"></div>
       </div><div class="error" id="loop-validation-error" role="alert"></div>
     </fieldset>
-    <fieldset><legend>Enforcement</legend><div class="form-row">
-      <div class="form-group"><label for="loop-throttle-delay">Throttle delay (seconds)</label><input type="number" id="loop-throttle-delay" min="1" max="30"></div>
-      <div class="form-group"><label for="loop-injection-strategy">Injection strategy</label><select id="loop-injection-strategy"><option value="system_prompt_append">Append to system prompt</option><option value="context_aware">Context-aware</option></select></div>
-    </div><div class="form-group"><label for="loop-break-template">Custom break instruction</label><textarea id="loop-break-template" maxlength="2000" rows="5" aria-describedby="loop-template-count"></textarea><div class="hint" id="loop-template-count">0 / 2000 characters. Blank uses the built-in instruction.</div></div></fieldset>
+<fieldset><legend>Enforcement</legend><div class="form-row">
+<div class="form-group"><label for="loop-throttle-delay">Throttle delay (seconds)</label><input type="number" id="loop-throttle-delay" min="1" max="30"></div>
+<div class="form-group"><label for="loop-injection-strategy">Injection strategy</label><select id="loop-injection-strategy"><option value="system_prompt_append">Append to system prompt</option><option value="context_aware">Context-aware</option></select></div>
+</div><div class="form-group"><label for="loop-break-template">Custom break instruction</label><textarea id="loop-break-template" maxlength="2000" rows="5" aria-describedby="loop-template-count"></textarea><div class="hint" id="loop-template-count">0 / 2000 characters. Blank uses the built-in instruction.</div></div></fieldset>
+<fieldset><legend>Advanced Signal Tuning</legend><div class="form-row">
+<div class="form-group"><label for="loop-ema-alpha">Signal smoothing (EMA alpha)</label><input type="number" id="loop-ema-alpha" min="0.01" max="1" step="0.01"><div class="hint">Exponential moving average factor for confidence signals, 0.01–1.0 (default 0.3).</div></div>
+<div class="form-group"><label for="loop-eviction-interval">Session eviction interval (seconds)</label><input type="number" id="loop-eviction-interval" min="10" max="3600"><div class="hint">How often expired sessions are evicted, 10–3,600 (default 60).</div></div>
+</div><div class="form-row">
+<div class="form-group"><label for="loop-token-velocity">Token velocity threshold</label><input type="number" id="loop-token-velocity" min="0" step="any"><div class="hint">Tokens per minute above which token velocity counts as a loop signal (default 10000).</div></div>
+<div class="form-group"><label for="loop-cost-velocity">Cost velocity threshold (USD)</label><input type="number" id="loop-cost-velocity" min="0" step="any"><div class="hint">Dollars per minute above which cost velocity counts as a loop signal (default 0.5).</div></div>
+</div></fieldset>
     <div class="error" id="loop-server-error" role="alert"></div>
     <div class="actions"><button class="btn btn-primary" type="button" id="loop-save">Save Loop Detection</button><button class="btn btn-secondary" type="button" id="loop-reset-defaults">Reset to Defaults</button></div>
   </section>
 
   <!-- Virtual Keys (Req 12.1, 12.2, 12.8, 12.9, 12.10) -->
-<section class="page" id="page-virtual-keys" role="tabpanel" aria-labelledby="tab-virtual-keys">
+<section class="page" id="page-virtual-keys" role="tabpanel" tabindex="-1" aria-labelledby="tab-virtual-keys">
 <h2>Virtual Keys</h2>
 <!-- Restart-required banner when the pending config names a different keys.db path
      than the active store (virtual-keys-enterprise-readiness Req 4.2). -->
@@ -2348,9 +2541,15 @@ body.sec-banner-active{padding-top:3.2rem}
           <option value="optional">Optional</option>
           <option value="required">Required</option>
         </select>
-        <div class="hint" id="vk-enforcement-hint">Whether callers must present a valid virtual key to authenticate.</div>
-      </div>
-      <div class="form-group vk-search-group">
+<div class="hint" id="vk-enforcement-hint">Whether callers must present a valid virtual key to authenticate.</div>
+</div>
+<div class="form-group vk-db-path-group">
+<label for="vk-db-path">Database path</label>
+<input type="text" id="vk-db-path" placeholder="keys.db" autocomplete="off" spellcheck="false">
+<div class="hint">Virtual-key store path. Changing it requires a gateway restart; the active store keeps serving until then.</div>
+<div class="error" role="alert"></div>
+</div>
+<div class="form-group vk-search-group">
         <label for="vk-search">Search</label>
         <input type="search" id="vk-search" placeholder="Filter by name or key prefix" autocomplete="off">
         <div class="hint">Filters the currently loaded page of keys.</div>
@@ -2504,7 +2703,7 @@ body.sec-banner-active{padding-top:3.2rem}
   </section>
 
   <!-- Guardrails -->
-  <section class="page" id="page-guardrails" role="tabpanel" aria-labelledby="tab-guardrails">
+  <section class="page" id="page-guardrails" role="tabpanel" tabindex="-1" aria-labelledby="tab-guardrails">
     <h2>Guardrails</h2>
 
     <fieldset class="guardrail-quick-start"><legend>Quick Setup</legend>
@@ -2578,7 +2777,7 @@ body.sec-banner-active{padding-top:3.2rem}
   </section>
 
   <!-- Structured Output Validation -->
-  <section class="page" id="page-structured-output" role="tabpanel" aria-labelledby="tab-structured-output">
+  <section class="page" id="page-structured-output" role="tabpanel" tabindex="-1" aria-labelledby="tab-structured-output">
     <h2>Structured Output Validation</h2>
     <p class="hint">Validate model responses against caller-declared JSON schemas and auto-retry with corrective prompts when validation fails.</p>
     <fieldset><legend>Global Settings</legend>
@@ -2612,7 +2811,7 @@ body.sec-banner-active{padding-top:3.2rem}
   </section>
 
   <!-- Persistent Memory -->
-  <section class="page" id="page-memory" role="tabpanel" aria-labelledby="tab-memory">
+  <section class="page" id="page-memory" role="tabpanel" tabindex="-1" aria-labelledby="tab-memory">
     <h2>Persistent Memory</h2>
     <p class="hint" style="margin-bottom:1.5rem">Cross-session memory system that extracts facts, preferences, and decisions from conversations and injects them into future requests.</p>
     <div id="mem-reload-error" role="alert" style="display:none;margin-bottom:1rem;padding:.6rem .75rem;border:1px solid var(--danger);border-radius:var(--radius);color:var(--danger);font-size:.85rem"></div>
@@ -3028,7 +3227,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
 <!-- Webhooks (budget-alerts-unified-webhooks, Req 5.1, 5.2) -->
-<section class="page" id="page-webhooks" role="tabpanel" aria-labelledby="tab-webhooks">
+<section class="page" id="page-webhooks" role="tabpanel" tabindex="-1" aria-labelledby="tab-webhooks">
 <h2>Webhooks</h2>
 <p class="hint" style="margin-bottom:1.5rem">Budget alert webhooks. Configure an endpoint and budget warning, exhaustion, and reset events are delivered as signed JSON. No endpoints = fully dormant.</p>
 
@@ -3164,7 +3363,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
 <!-- Model Deprecations (model-deprecation-alerts, Req 1.4, 2.3, 7.1-7.4) -->
-<section class="page" id="page-model-deprecations" role="tabpanel" aria-labelledby="tab-model-deprecations">
+<section class="page" id="page-model-deprecations" role="tabpanel" tabindex="-1" aria-labelledby="tab-model-deprecations">
 <h2>Model Deprecations</h2>
 <p class="hint" style="margin-bottom:1.5rem">Deprecation status per configured provider model, combining provider metadata scans, operator overrides (set per model in Model Groups), and runtime detection. Events fire through webhooks only for models with recent traffic.</p>
 
@@ -3210,7 +3409,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
 <!-- Tracing (opentelemetry-trace-export, Req 8.1, 8.2, 7.3) -->
-<section class="page" id="page-tracing" role="tabpanel" aria-labelledby="tab-tracing">
+<section class="page" id="page-tracing" role="tabpanel" tabindex="-1" aria-labelledby="tab-tracing">
 <h2>Tracing</h2>
 <p class="hint" style="margin-bottom:1.5rem">OpenTelemetry trace export. When enabled, every client request becomes one trace (gateway root span + one child span per provider attempt) sent to your OTLP/HTTP collector. Disabled = no OTLP network activity.</p>
 
@@ -3273,7 +3472,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
 <!-- Cost Reports (billing-grade-cost-reporting, Req 5) -->
-<section class="page" id="page-cost-reports" role="tabpanel" aria-labelledby="tab-cost-reports">
+<section class="page" id="page-cost-reports" role="tabpanel" tabindex="-1" aria-labelledby="tab-cost-reports">
 <h2>Cost Reports</h2>
 <p class="hint" style="margin-bottom:1.5rem">Aggregated request-ledger costs per day, provider, model, or virtual key. Read-only over durable ledgers; restarts never change historical numbers.</p>
 
@@ -3366,7 +3565,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
 <!-- Updates (update-system, Req 6.3) -->
-<section class="page" id="page-updates" role="tabpanel" aria-labelledby="tab-updates">
+<section class="page" id="page-updates" role="tabpanel" tabindex="-1" aria-labelledby="tab-updates">
 <h2>Updates</h2>
 <p class="hint" style="margin-bottom:1.5rem">Manifest-driven in-place updater. The gateway checks GitHub Releases every 24 hours when enabled; Check Now fetches fresh on demand; Apply downloads, verifies, and swaps the running binary (or hands off to the installer).</p>
 
@@ -3401,7 +3600,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </section>
 
 <!-- Prompts (prompt-library-versioning, Req 1, 2, 3, 6.3) -->
-<section class="page" id="page-prompts" role="tabpanel" aria-labelledby="tab-prompts">
+<section class="page" id="page-prompts" role="tabpanel" tabindex="-1" aria-labelledby="tab-prompts">
 <h2>Prompts</h2>
 <p class="hint" style="margin-bottom:1.5rem">Named, versioned chat prompt templates. Every save creates a new immutable version with a change note; environment labels (production/staging/development) move between versions. Call prompts from any OpenAI SDK via the <code>prompt</code> body field.</p>
 
@@ -3588,6 +3787,12 @@ body.sec-banner-active{padding-top:3.2rem}
 "use strict";
 (function() {
   var config = null;
+// Whole-config revision from the last GET /admin/config response
+// (X-Obey-Config-Revision, a hash of the exact served body). Echoed on
+// whole-config PUTs so a save based on an outdated config is rejected
+// (409 revision_conflict) instead of silently overwriting a concurrent
+// change (lost-update guard).
+var configRevision = null;
 
   // BEGIN BEDROCK MANTLE CHAT FALLBACK MODELS
   // Chat Completions-compatible IDs for API-key providers on bedrock-mantle.
@@ -3651,8 +3856,25 @@ body.sec-banner-active{padding-top:3.2rem}
 
   // Compute the admin API base path so fetch URLs work regardless of trailing slash.
   // e.g. /admin or /admin/ both yield "/admin/"
-  var basePath = window.location.pathname.replace(/\/?$/, '/');
-  function apiUrl(endpoint) { return basePath + endpoint; }
+var basePath = window.location.pathname.replace(/\/?$/, '/');
+function apiUrl(endpoint) { return basePath + endpoint; }
+
+/* Shared fetch wrapper for admin API calls (F-02, UI side): the backend
+ * rejects POST/PUT/PATCH/DELETE requests without the X-Requested-With
+ * header (403 csrf_rejection), so every state-changing request must go
+ * through here. Safe methods (GET/HEAD/OPTIONS) pass through unchanged. */
+function adminFetch(url, options) {
+    var opts = options || {};
+    var method = String(opts.method || 'GET').toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') { return fetch(url, opts); }
+    // Headers() normalizes plain objects, Headers instances and array-form
+    // headers alike; Object.assign({}, opts.headers) would silently drop
+    // the latter two. has() is case-insensitive, so a caller that already
+    // set x-requested-with in any casing is not duplicated.
+    var h = new Headers(opts.headers || {});
+    if (!h.has('X-Requested-With')) { h.set('X-Requested-With', 'XMLHttpRequest'); }
+    return fetch(url, Object.assign({}, opts, { headers: h }));
+}
 
   var NAV_GROUPS = [
     { id: 'general', label: 'General', tabs: ['server', 'virtual-keys'] },
@@ -3722,17 +3944,25 @@ function refreshModelGroupModels() {
     tab.addEventListener('keydown', function(e) {
       var items = Array.from(tabs).filter(function(t) { var g = t.closest('.nav-group-children'); return !g || !g.hidden; });
       var idx = items.indexOf(this);
-      if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
-        e.preventDefault();
-        var next = items[(idx + 1) % items.length];
-        next.focus(); next.click();
-      } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
-        e.preventDefault();
-        var prev = items[(idx - 1 + items.length) % items.length];
-        prev.focus(); prev.click();
-      }
-    });
-  });
+if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+    e.preventDefault();
+    var next = items[(idx + 1) % items.length];
+    next.focus(); next.click();
+  } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+    e.preventDefault();
+    var prev = items[(idx - 1 + items.length) % items.length];
+    prev.focus(); prev.click();
+  } else if (e.key === 'Home') {
+    e.preventDefault();
+    var first = items[0];
+    first.focus(); first.click();
+  } else if (e.key === 'End') {
+    e.preventDefault();
+    var last = items[items.length - 1];
+    last.focus(); last.click();
+  }
+});
+});
 
   // --- Nav Groups ---
   var NAV_GROUPS_STORAGE_KEY = 'admin-nav-groups';
@@ -4041,13 +4271,25 @@ function populateNonNegativeInt(id, configured, fallback) {
   // --- Page-specific validators ---
   // Each returns true if the active page is valid.
 
-  function validateServerPage() {
-    var ok = true;
-    if (!validatePort(document.getElementById('srv-port'))) ok = false;
-    if (!validatePositiveInt(document.getElementById('srv-timeout'), 'Timeout')) ok = false;
-    if (!validatePositiveInt(document.getElementById('srv-max-body'), 'Max request size')) ok = false;
-    return ok;
-  }
+function validateServerPage() {
+var ok = true;
+if (!validatePort(document.getElementById('srv-port'))) ok = false;
+if (!validatePositiveInt(document.getElementById('srv-timeout'), 'Timeout')) ok = false;
+if (!validatePositiveInt(document.getElementById('srv-max-body'), 'Max request size')) ok = false;
+var chMax = document.getElementById('ch-max-snapshots');
+if (chMax) {
+var chVal = parseInt(chMax.value, 10);
+if (!Number.isInteger(chVal) || chVal < 0 || chVal > 10000) { showError(chMax, 'Max snapshots must be an integer between 0 and 10000'); ok = false; }
+else clearError(chMax);
+}
+var traySplash = document.getElementById('tray-splash-duration');
+if (traySplash) {
+var splashVal = parseInt(traySplash.value, 10);
+if (!Number.isInteger(splashVal) || splashVal < 0) { showError(traySplash, 'Splash duration must be a non-negative integer'); ok = false; }
+else clearError(traySplash);
+}
+return ok;
+}
 
   function parseOverrideBool(value) {
     return value === '' ? null : value === 'true';
@@ -4066,7 +4308,24 @@ function populateNonNegativeInt(id, configured, fallback) {
 
   var compressionControlId = 0;
 
-  function setupCompressionOverrideIds(card, prefix) {
+  var cardControlSeq = 0;
+
+function wireCardLabelIds(root, prefix) {
+  cardControlSeq += 1;
+  var seq = prefix + '-' + cardControlSeq;
+  root.querySelectorAll('label').forEach(function(label) {
+    if (label.htmlFor) { return; }
+    var group = label.closest('.form-group, .form-check');
+    if (!group) { return; }
+    var control = group.querySelector('input, select, textarea');
+    if (!control || control.id) { return; }
+    if (control.parentElement === label) { return; }
+    control.id = (control.className.split(' ')[0] || 'ctrl') + '-' + seq;
+    label.htmlFor = control.id;
+  });
+}
+
+function setupCompressionOverrideIds(card, prefix) {
     compressionControlId += 1;
     var suffix = prefix + '-' + compressionControlId;
     var details = card.querySelector('.compression-override');
@@ -4152,6 +4411,8 @@ clearError(input); return true;
  else clearError(budgetThresholdIn);
  }
  if (!validateCompressionOverride(card, 'prov')) ok = false;
+var codexUrlIn = card.querySelector('.prov-codex-base-url');
+if (codexUrlIn && codexUrlIn.value.trim() && !validateUrl(codexUrlIn, 'Codex base URL override')) ok = false;
 
         // Custom header rows need a name when a value is present
         card.querySelectorAll('.prov-header-row').forEach(function(row) {
@@ -4248,12 +4509,50 @@ clearError(input); return true;
  } else if (cacheBpIn) {
  clearError(cacheBpIn);
  }
- var acceptedEffortsIn = row.querySelector('.mdl-accepted-efforts');
- if (acceptedEffortsIn && validateAcceptedEfforts(acceptedEffortsIn) === null) ok = false;
- });
-    });
-    return ok;
-  }
+var acceptedEffortsIn = row.querySelector('.mdl-accepted-efforts');
+if (acceptedEffortsIn && validateAcceptedEfforts(acceptedEffortsIn) === null) ok = false;
+});
+if (!validateGroupAdvanced(card)) ok = false;
+});
+return ok;
+}
+
+// Advanced (memory / structured-output) override bounds mirror the backend:
+// max_injection_tokens 0..=10000, max_retries 0..=5, retry_temperature 0..=2.
+function validateGroupAdvanced(card) {
+var ok = true;
+if (card.querySelector('.grp-memory-use').checked) {
+var memTokens = card.querySelector('.grp-memory-max-tokens');
+if (memTokens.value.trim() !== '') {
+var tokensVal = parseInt(memTokens.value, 10);
+if (isNaN(tokensVal) || tokensVal < 0 || tokensVal > 10000) { showError(memTokens, 'Max injection tokens must be between 0 and 10000'); ok = false; }
+else clearError(memTokens);
+} else { clearError(memTokens); }
+}
+if (card.querySelector('.grp-so-use').checked) {
+var soRetries = card.querySelector('.grp-so-max-retries');
+if (soRetries.value.trim() !== '') {
+var retriesVal = parseInt(soRetries.value, 10);
+if (isNaN(retriesVal) || retriesVal < 0 || retriesVal > 5) { showError(soRetries, 'Max retries must be between 0 and 5'); ok = false; }
+else clearError(soRetries);
+} else { clearError(soRetries); }
+var soTemp = card.querySelector('.grp-so-retry-temp');
+if (soTemp.value.trim() !== '') {
+var tempVal = parseFloat(soTemp.value);
+if (isNaN(tempVal) || tempVal < 0 || tempVal > 2) { showError(soTemp, 'Retry temperature must be between 0 and 2'); ok = false; }
+else clearError(soTemp);
+} else { clearError(soTemp); }
+}
+return ok;
+}
+
+function validateVirtualKeysPage() {
+var ok = true;
+var dbPath = document.getElementById('vk-db-path');
+if (dbPath && dbPath.value.trim() === '') { showError(dbPath, 'Database path is required'); ok = false; }
+else if (dbPath) { clearError(dbPath); }
+return ok;
+}
 
   function validateRoutingPage() {
     var ok = true;
@@ -4339,19 +4638,30 @@ if (!validateCompressionInteger(document.getElementById('compression-aggressive-
       if (!validateRequired(row.querySelector('.compression-pre-source'), 'Source path')) ok = false;
       if (!validateRequired(row.querySelector('.compression-pre-output'), 'Compressed path')) ok = false;
     });
-    document.querySelectorAll('#compression-pipelines-list .compression-pipeline-row').forEach(function(row) {
-      var name = row.querySelector('.compression-pipeline-name');
-      var engines = row.querySelector('.compression-pipeline-engines');
-      if (!validateRequired(name, 'Pipeline name')) ok = false;
-      var duplicate = false;
-      document.querySelectorAll('#compression-pipelines-list .compression-pipeline-name').forEach(function(other) { if (other !== name && other.value.trim() === name.value.trim() && name.value.trim()) duplicate = true; });
-      if (duplicate) { showError(name, 'Pipeline names must be unique'); ok = false; }
-      var values = engines.value.split(',').map(function(value) { return value.trim(); }).filter(Boolean);
-      var invalid = values.filter(function(value) { return COMPRESSION_ENGINES.indexOf(value) === -1; });
-      if (!values.length) { showError(engines, 'Pipeline must contain at least one engine'); ok = false; }
-      else if (invalid.length) { showError(engines, 'Unknown engine: ' + invalid.join(', ')); ok = false; }
-      else { clearError(engines); }
-    });
+document.querySelectorAll('#compression-pipelines-list .compression-pipeline-row').forEach(function(row) {
+var name = row.querySelector('.compression-pipeline-name');
+var engines = row.querySelector('.compression-pipeline-engines');
+if (!validateRequired(name, 'Pipeline name')) ok = false;
+var duplicate = false;
+document.querySelectorAll('#compression-pipelines-list .compression-pipeline-name').forEach(function(other) { if (other !== name && other.value.trim() === name.value.trim() && name.value.trim()) duplicate = true; });
+if (duplicate) { showError(name, 'Pipeline names must be unique'); ok = false; }
+var values = engines.value.split(',').map(function(value) { return value.trim(); }).filter(Boolean);
+var invalid = values.filter(function(value) { return COMPRESSION_ENGINES.indexOf(value) === -1; });
+if (!values.length) { showError(engines, 'Pipeline must contain at least one engine'); ok = false; }
+else if (invalid.length) { showError(engines, 'Unknown engine: ' + invalid.join(', ')); ok = false; }
+else { clearError(engines); }
+});
+// Tool compression advanced: provider_overrides must parse to a JSON object.
+var tcOverridesInput = document.getElementById('tc-cfg-provider-overrides');
+var tcOverridesText = tcOverridesInput.value.trim();
+if (tcOverridesText) {
+var tcOverridesParsed = null;
+try { tcOverridesParsed = JSON.parse(tcOverridesText); } catch (error) { tcOverridesParsed = null; }
+if (!tcOverridesParsed || typeof tcOverridesParsed !== 'object' || Array.isArray(tcOverridesParsed)) {
+showError(tcOverridesInput, 'Provider capability overrides must be a JSON object keyed by provider name');
+ok = false;
+} else { clearError(tcOverridesInput); }
+} else { clearError(tcOverridesInput); }
     if (!ok) { summary.textContent = 'Fix the highlighted token-compression settings before saving.'; summary.classList.add('visible'); }
     return ok;
   }
@@ -4455,13 +4765,18 @@ return ok;
     document.getElementById('so-passthrough').value = (so.passthrough_providers || []).join(', ');
   }
 
-  function collectStructuredOutput() {
-    var enabled = document.getElementById('so-enabled').checked;
-    var maxRetries = parseInt(document.getElementById('so-max-retries').value, 10);
-    var retryTemp = parseFloat(document.getElementById('so-retry-temp').value);
-    var passthrough = document.getElementById('so-passthrough').value.split(',').map(function(s){return s.trim();}).filter(Boolean);
-    return { enabled: enabled, max_retries: isNaN(maxRetries) ? 1 : maxRetries, retry_temperature: isNaN(retryTemp) ? 0 : retryTemp, passthrough_providers: passthrough };
-  }
+// Overlays the form onto a deep copy of the loaded structured_output section,
+// so newer fields without a control survive a save.
+function collectStructuredOutput() {
+var so = (config && config.structured_output && typeof config.structured_output === 'object') ? JSON.parse(JSON.stringify(config.structured_output)) : {};
+so.enabled = document.getElementById('so-enabled').checked;
+var maxRetries = parseInt(document.getElementById('so-max-retries').value, 10);
+so.max_retries = isNaN(maxRetries) ? 1 : maxRetries;
+var retryTemp = parseFloat(document.getElementById('so-retry-temp').value);
+so.retry_temperature = isNaN(retryTemp) ? 0 : retryTemp;
+so.passthrough_providers = document.getElementById('so-passthrough').value.split(',').map(function(s){return s.trim();}).filter(Boolean);
+return so;
+}
 
 function validateStructuredOutputPage() {
 clearAllErrors(document.getElementById('page-structured-output'));
@@ -4549,6 +4864,7 @@ return ok;
 'page-structured-output': validateStructuredOutputPage,
 'page-tracing': validateTracingPage,
 'page-model-deprecations': validateModelDeprecationsPage,
+'page-virtual-keys': validateVirtualKeysPage,
 'page-server': function() { var ok = validateServerPage(); if (!validateWebSearchSection()) ok = false; return ok; }
 };
 
@@ -4714,41 +5030,47 @@ function renderProviderKeyStatus(card) {
 function postProviderModelsRequest(baseUrl, apiKey, providerName, providerType, timeoutMs) {
  var body = { base_url: baseUrl, provider_name: providerName || '', provider_type: providerType || '' };
  if (apiKey) { body.api_key = apiKey; }
- return fetch(apiUrl('providers/models'), {
- method: 'POST',
+	return adminFetch(apiUrl('providers/models'), {
+	method: 'POST',
  headers: { 'Content-Type': 'application/json' },
  body: JSON.stringify(body),
  signal: AbortSignal.timeout(timeoutMs || 12000)
  });
 }
 
-  function addProviderHeaderRow(listEl, key, value) {
-    var row = document.createElement('div');
-    row.className = 'form-row prov-header-row';
-    var nameGroup = document.createElement('div');
-    nameGroup.className = 'form-group';
-    var nameLabel = document.createElement('label');
-    nameLabel.textContent = 'Header Name';
-    var nameIn = document.createElement('input');
-    nameIn.type = 'text';
-    nameIn.className = 'prov-header-name';
-    nameIn.placeholder = 'X-Custom-Header';
-    nameIn.autocomplete = 'off';
-    nameIn.value = key || '';
-    nameGroup.appendChild(nameLabel);
-    nameGroup.appendChild(nameIn);
-    var valGroup = document.createElement('div');
-    valGroup.className = 'form-group';
-    var valLabel = document.createElement('label');
-    valLabel.textContent = 'Value';
-    var valIn = document.createElement('input');
-    valIn.type = 'text';
-    valIn.className = 'prov-header-value';
-    valIn.placeholder = 'value or ${ENV_VAR}';
-    valIn.autocomplete = 'off';
-    valIn.value = value || '';
-    valGroup.appendChild(valLabel);
-    valGroup.appendChild(valIn);
+function addProviderHeaderRow(listEl, key, value) {
+  var row = document.createElement('div');
+  row.className = 'form-row prov-header-row';
+  cardControlSeq += 1;
+  var seq = 'phdr-' + cardControlSeq;
+  var nameGroup = document.createElement('div');
+  nameGroup.className = 'form-group';
+  var nameLabel = document.createElement('label');
+  nameLabel.textContent = 'Header Name';
+  nameLabel.htmlFor = 'prov-header-name-' + seq;
+  var nameIn = document.createElement('input');
+  nameIn.type = 'text';
+  nameIn.id = 'prov-header-name-' + seq;
+  nameIn.className = 'prov-header-name';
+  nameIn.placeholder = 'X-Custom-Header';
+  nameIn.autocomplete = 'off';
+  nameIn.value = key || '';
+  nameGroup.appendChild(nameLabel);
+  nameGroup.appendChild(nameIn);
+  var valGroup = document.createElement('div');
+  valGroup.className = 'form-group';
+  var valLabel = document.createElement('label');
+  valLabel.textContent = 'Value';
+  valLabel.htmlFor = 'prov-header-value-' + seq;
+  var valIn = document.createElement('input');
+  valIn.type = 'text';
+  valIn.id = 'prov-header-value-' + seq;
+  valIn.className = 'prov-header-value';
+  valIn.placeholder = 'value or ${ENV_VAR}';
+  valIn.autocomplete = 'off';
+  valIn.value = value || '';
+  valGroup.appendChild(valLabel);
+  valGroup.appendChild(valIn);
     var btnGroup = document.createElement('div');
     btnGroup.className = 'form-group';
     var btn = document.createElement('button');
@@ -4772,6 +5094,7 @@ function addProviderCard(data) {
     card.dataset.apiKeyStatus = (data && data.api_key_status) || 'missing';
     card.dataset.apiKeyConfigured = (data && data.api_key_configured) ? 'true' : 'false';
     setupCompressionOverrideIds(card, 'prov');
+wireCardLabelIds(card, 'prov');
     if (data) {
       nameInput.value = data.name || ''; titleEl.textContent = data.name || 'New Provider';
       var uiType = (data.type === 'openai' && data.auth_method === 'oauth') ? 'openai_oauth' : (data.type || 'openai');
@@ -4801,6 +5124,7 @@ function addProviderCard(data) {
             });
         }
         populateCompressionOverride(card, data.compression, 'prov');
+populateProviderAdvanced(card, data);
  // Restore Bedrock-specific checkbox values (Req 8.2, 8.4)
  if (data.type === 'bedrock') {
  card.querySelector('.prov-global-inference').checked = !!data.global_inference_profile;
@@ -4815,8 +5139,8 @@ function addProviderCard(data) {
  card.querySelector('.prov-copilot-auth-method').value = data.auth_method || 'device-oauth';
  }
     }
-    if (!data) populateCompressionOverride(card, null, 'prov');
-    wireCompressionOverride(card, 'prov');
+if (!data) { populateCompressionOverride(card, null, 'prov'); populateProviderAdvanced(card, null); }
+wireCompressionOverride(card, 'prov');
     nameInput.addEventListener('input', function() { titleEl.textContent = this.value || 'New Provider'; populateProviderSelects(); });
     keyInput.addEventListener('input', function() { renderProviderKeyStatus(card); });
     card.querySelector('.prov-add-header').addEventListener('click', function() {
@@ -5294,8 +5618,9 @@ models.forEach(function(m) {
   }
 
   function addModelRow(container, data) {
-    var clone = mdlTpl.content.cloneNode(true);
-    var row = clone.querySelector('.form-row');
+var clone = mdlTpl.content.cloneNode(true);
+var row = clone.querySelector('.form-row');
+wireCardLabelIds(row, 'mdl');
 	if (data) {
 		row.querySelector('.mdl-cost-in').value = data.cost_per_million_input_tokens || 0;
 		row.querySelector('.mdl-cost-out').value = data.cost_per_million_output_tokens || 0;
@@ -5417,10 +5742,13 @@ if (provSel) {
     var nameInput = card.querySelector('.grp-name');
     var titleEl = card.querySelector('.group-title');
     setupCompressionOverrideIds(card, 'grp');
+wireCardLabelIds(card, 'grp');
     if (data) { nameInput.value = data.name || ''; titleEl.textContent = data.name || 'New Group'; card.querySelector('.grp-version-fallback').checked = !!data.version_fallback_enabled; card.querySelector('.grp-max-output-tokens').value = (data.max_output_tokens != null) ? data.max_output_tokens : ''; }
-    populateCompressionOverride(card, data && data.compression, 'grp');
-    wireCompressionOverride(card, 'grp');
-    nameInput.addEventListener('input', function() { titleEl.textContent = this.value || 'New Group'; });
+populateCompressionOverride(card, data && data.compression, 'grp');
+wireCompressionOverride(card, 'grp');
+populateGroupAdvanced(card, data);
+wireGroupAdvanced(card);
+nameInput.addEventListener('input', function() { titleEl.textContent = this.value || 'New Group'; });
     card.querySelector('.remove-group').addEventListener('click', function() { card.remove(); });
     var modelsContainer = card.querySelector('.models-container');
     card.querySelector('.add-model').addEventListener('click', function() { addModelRow(modelsContainer, null); });
@@ -5498,6 +5826,7 @@ document.querySelectorAll('[data-compression-rule]').forEach(function(input) { i
     document.getElementById('compression-default-level').value = compression.default_level || 'lite';
     document.getElementById('compression-threshold').value = compression.auto_threshold_tokens != null ? compression.auto_threshold_tokens : 0;
     document.getElementById('compression-caveman').checked = !!compression.caveman_output;
+document.getElementById('compression-compress-tool-definitions').checked = !!compression.compress_tool_definitions;
     document.getElementById('compression-language').value = compression.language != null ? compression.language : 'en';
     document.getElementById('compression-language-packs-dir').value = compression.language_packs_dir != null ? compression.language_packs_dir : './language_packs';
 document.getElementById('compression-ultra-code-block-lines').value = compression.ultra_code_block_line_threshold != null ? compression.ultra_code_block_line_threshold : COMPRESSION_DEFAULTS.ultra_code_block_line_threshold;
@@ -5521,26 +5850,32 @@ updateCompressionRulesWarning();
     Object.keys(pipelines).sort().forEach(function(name) { addCompressionPipelineRow(name, pipelines[name]); });
   }
 
-  function collectCompression() {
-    var budgets = {};
-    ['lite','standard','aggressive','ultra','rtk','stacked'].forEach(function(level) { budgets[level] = parseInt(document.getElementById('compression-budget-' + level).value, 10); });
-    var contexts = [];
-    document.querySelectorAll('#compression-precompressed-list .compression-pre-row').forEach(function(row) {
-      var hash = row.querySelector('.compression-pre-hash').value.trim();
-      contexts.push({source_path:row.querySelector('.compression-pre-source').value.trim(),compressed_path:row.querySelector('.compression-pre-output').value.trim(),content_hash:hash || null});
-    });
-    var pipelines = {};
-    document.querySelectorAll('#compression-pipelines-list .compression-pipeline-row').forEach(function(row) {
-      pipelines[row.querySelector('.compression-pipeline-name').value.trim()] = {engines:row.querySelector('.compression-pipeline-engines').value.split(',').map(function(value) { return value.trim(); }).filter(Boolean)};
-    });
-    return {
-      enabled:document.getElementById('compression-enabled').checked,default_level:document.getElementById('compression-default-level').value,auto_threshold_tokens:parseInt(document.getElementById('compression-threshold').value,10),
-      caveman_output:document.getElementById('compression-caveman').checked,language:document.getElementById('compression-language').value.trim(),language_packs_dir:document.getElementById('compression-language-packs-dir').value.trim(),
- ultra_code_block_line_threshold:(function(v){var n=parseInt(v,10);return Number.isFinite(n)?n:COMPRESSION_DEFAULTS.ultra_code_block_line_threshold;})(document.getElementById('compression-ultra-code-block-lines').value),aggressive_tool_result_digest_tokens:(function(v){var n=parseInt(v,10);return Number.isFinite(n)?n:COMPRESSION_DEFAULTS.aggressive_tool_result_digest_tokens;})(document.getElementById('compression-aggressive-digest-tokens').value),
-      time_budget_ms:budgets,protection_rules:Array.from(document.querySelectorAll('[data-compression-rule]:checked')).map(function(input) { return input.dataset.compressionRule; }),precompressed_contexts:contexts,
-      rtk:{grouping_strategy:document.getElementById('compression-rtk-grouping').value},perplexity:{enabled:document.getElementById('compression-perplexity-enabled').checked,redundancy_threshold:parseFloat(document.getElementById('compression-redundancy-threshold').value),compression_ratio_target:parseInt(document.getElementById('compression-ratio-target').value,10),model_path:document.getElementById('compression-model-path').value.trim()},custom_pipelines:pipelines
-    };
-  }
+// Overlays the form onto a deep copy of the loaded compression section, so
+// YAML-tuned fields without a control (and newer fields) survive a save.
+function collectCompression() {
+var section = (config && config.compression) ? JSON.parse(JSON.stringify(config.compression)) : {};
+var budgets = {};
+['lite','standard','aggressive','ultra','rtk','stacked'].forEach(function(level) { budgets[level] = parseInt(document.getElementById('compression-budget-' + level).value, 10); });
+var contexts = [];
+document.querySelectorAll('#compression-precompressed-list .compression-pre-row').forEach(function(row) {
+var hash = row.querySelector('.compression-pre-hash').value.trim();
+contexts.push({source_path:row.querySelector('.compression-pre-source').value.trim(),compressed_path:row.querySelector('.compression-pre-output').value.trim(),content_hash:hash || null});
+});
+var pipelines = {};
+document.querySelectorAll('#compression-pipelines-list .compression-pipeline-row').forEach(function(row) {
+pipelines[row.querySelector('.compression-pipeline-name').value.trim()] = {engines:row.querySelector('.compression-pipeline-engines').value.split(',').map(function(value) { return value.trim(); }).filter(Boolean)};
+});
+section.enabled=document.getElementById('compression-enabled').checked;section.default_level=document.getElementById('compression-default-level').value;section.auto_threshold_tokens=parseInt(document.getElementById('compression-threshold').value,10);
+section.caveman_output=document.getElementById('compression-caveman').checked;section.compress_tool_definitions=document.getElementById('compression-compress-tool-definitions').checked;section.language=document.getElementById('compression-language').value.trim();section.language_packs_dir=document.getElementById('compression-language-packs-dir').value.trim();
+section.ultra_code_block_line_threshold=(function(v){var n=parseInt(v,10);return Number.isFinite(n)?n:COMPRESSION_DEFAULTS.ultra_code_block_line_threshold;})(document.getElementById('compression-ultra-code-block-lines').value);section.aggressive_tool_result_digest_tokens=(function(v){var n=parseInt(v,10);return Number.isFinite(n)?n:COMPRESSION_DEFAULTS.aggressive_tool_result_digest_tokens;})(document.getElementById('compression-aggressive-digest-tokens').value);
+section.time_budget_ms=budgets;section.protection_rules=Array.from(document.querySelectorAll('[data-compression-rule]:checked')).map(function(input) { return input.dataset.compressionRule; });section.precompressed_contexts=contexts;
+var rtk = (section.rtk && typeof section.rtk === 'object') ? section.rtk : {};
+rtk.grouping_strategy=document.getElementById('compression-rtk-grouping').value;section.rtk=rtk;
+var perplexity = (section.perplexity && typeof section.perplexity === 'object') ? section.perplexity : {};
+perplexity.enabled=document.getElementById('compression-perplexity-enabled').checked;perplexity.redundancy_threshold=parseFloat(document.getElementById('compression-redundancy-threshold').value);perplexity.compression_ratio_target=parseInt(document.getElementById('compression-ratio-target').value,10);perplexity.model_path=document.getElementById('compression-model-path').value.trim();
+section.perplexity=perplexity;section.custom_pipelines=pipelines;
+return section;
+}
 
   var onnxStatusTimer = null;
   var onnxStatusRequest = 0;
@@ -5603,7 +5938,7 @@ updateCompressionRulesWarning();
     button.textContent = 'Downloading ONNX assets…';
     document.getElementById('onnx-asset-message').textContent = 'The gateway is downloading and verifying model/runtime files.';
     setStatus('Installing ONNX assets…');
-    fetch(apiUrl('onnx/install'), {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model_path:path})})
+    adminFetch(apiUrl('onnx/install'), {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model_path:path})})
       .then(onnxResponseJson)
       .then(function(result) {
         renderOnnxStatus(result.status);
@@ -5624,7 +5959,7 @@ updateCompressionRulesWarning();
   document.getElementById('compression-add-precompressed').addEventListener('click', function() { addPrecompressedRow(null); });
   document.getElementById('compression-add-pipeline').addEventListener('click', function() { addCompressionPipelineRow('', null); });
 
-  var LOOP_DEFAULTS={enabled:false,session_timeout_minutes:30,max_sessions:10000,history_depth:5,thresholds:{warn_confidence:0.3,throttle_confidence:0.5,inject_confidence:0.7,hardstop_confidence:0.9},consecutive_counts:{warn:3,throttle:5,inject:7,hardstop:10},weights:{content_similarity:0.25,tool_call_repetition:0.20,response_stagnation:0.15,token_velocity:0.10,error_cycling:0.15,context_growth:0.10,cost_velocity:0.05},throttle_delay_seconds:2,injection_strategy:'system_prompt_append',break_instruction_template:null};
+  var LOOP_DEFAULTS={enabled:false,session_timeout_minutes:30,max_sessions:10000,history_depth:5,thresholds:{warn_confidence:0.3,throttle_confidence:0.5,inject_confidence:0.7,hardstop_confidence:0.9},consecutive_counts:{warn:3,throttle:5,inject:7,hardstop:10},weights:{content_similarity:0.25,tool_call_repetition:0.20,response_stagnation:0.15,token_velocity:0.10,error_cycling:0.15,context_growth:0.10,cost_velocity:0.05},throttle_delay_seconds:2,injection_strategy:'system_prompt_append',ema_alpha:0.3,eviction_interval_seconds:60,token_velocity_threshold:10000,cost_velocity_threshold:0.5,break_instruction_template:null};
   var LOOP_PRESETS={
     balanced:{content_similarity:0.25,tool_call_repetition:0.20,response_stagnation:0.15,token_velocity:0.10,error_cycling:0.15,context_growth:0.10,cost_velocity:0.05},
     'tool-heavy':{content_similarity:0.15,tool_call_repetition:0.35,response_stagnation:0.15,token_velocity:0.08,error_cycling:0.15,context_growth:0.07,cost_velocity:0.05},
@@ -5639,16 +5974,18 @@ updateCompressionRulesWarning();
     document.getElementById('loop-threshold-warn').value=thresholds.warn_confidence;document.getElementById('loop-threshold-throttle').value=thresholds.throttle_confidence;document.getElementById('loop-threshold-inject').value=thresholds.inject_confidence;document.getElementById('loop-threshold-hardstop').value=thresholds.hardstop_confidence;
     document.getElementById('loop-count-warn').value=counts.warn;document.getElementById('loop-count-throttle').value=counts.throttle;document.getElementById('loop-count-inject').value=counts.inject;document.getElementById('loop-count-hardstop').value=counts.hardstop;
     Object.keys(LOOP_WEIGHT_IDS).forEach(function(key){document.getElementById(LOOP_WEIGHT_IDS[key]).value=weights[key];});
-    document.getElementById('loop-throttle-delay').value=loop.throttle_delay_seconds||2;document.getElementById('loop-injection-strategy').value=loop.injection_strategy||'system_prompt_append';document.getElementById('loop-break-template').value=loop.break_instruction_template||'';document.getElementById('loop-preset').value='';updateLoopWeightSum();updateLoopTemplateCount();clearLoopErrors();
-  }
-  function collectLoopDetection(){var weights={};Object.keys(LOOP_WEIGHT_IDS).forEach(function(key){weights[key]=parseFloat(document.getElementById(LOOP_WEIGHT_IDS[key]).value);});var template=document.getElementById('loop-break-template').value;return {enabled:document.getElementById('loop-enabled').checked,session_timeout_minutes:parseInt(document.getElementById('loop-session-timeout').value,10),max_sessions:parseInt(document.getElementById('loop-max-sessions').value,10),history_depth:parseInt(document.getElementById('loop-history-depth').value,10),thresholds:{warn_confidence:parseFloat(document.getElementById('loop-threshold-warn').value),throttle_confidence:parseFloat(document.getElementById('loop-threshold-throttle').value),inject_confidence:parseFloat(document.getElementById('loop-threshold-inject').value),hardstop_confidence:parseFloat(document.getElementById('loop-threshold-hardstop').value)},consecutive_counts:{warn:parseInt(document.getElementById('loop-count-warn').value,10),throttle:parseInt(document.getElementById('loop-count-throttle').value,10),inject:parseInt(document.getElementById('loop-count-inject').value,10),hardstop:parseInt(document.getElementById('loop-count-hardstop').value,10)},weights:weights,throttle_delay_seconds:parseInt(document.getElementById('loop-throttle-delay').value,10),injection_strategy:document.getElementById('loop-injection-strategy').value,break_instruction_template:template.trim()?template:null};}
+document.getElementById('loop-throttle-delay').value=loop.throttle_delay_seconds||2;document.getElementById('loop-injection-strategy').value=loop.injection_strategy||'system_prompt_append';document.getElementById('loop-break-template').value=loop.break_instruction_template||'';document.getElementById('loop-ema-alpha').value=loop.ema_alpha!=null?loop.ema_alpha:LOOP_DEFAULTS.ema_alpha;document.getElementById('loop-eviction-interval').value=loop.eviction_interval_seconds!=null?loop.eviction_interval_seconds:LOOP_DEFAULTS.eviction_interval_seconds;document.getElementById('loop-token-velocity').value=loop.token_velocity_threshold!=null?loop.token_velocity_threshold:LOOP_DEFAULTS.token_velocity_threshold;document.getElementById('loop-cost-velocity').value=loop.cost_velocity_threshold!=null?loop.cost_velocity_threshold:LOOP_DEFAULTS.cost_velocity_threshold;document.getElementById('loop-preset').value='';updateLoopWeightSum();updateLoopTemplateCount();clearLoopErrors();
+}
+  // Overlays the form onto a deep copy of the loaded loop_detection section, so
+// YAML-tuned fields without a control (and newer fields) survive a save.
+function collectLoopDetection(){var loop=(config&&config.loop_detection)?JSON.parse(JSON.stringify(config.loop_detection)):{};var weights={};Object.keys(LOOP_WEIGHT_IDS).forEach(function(key){weights[key]=parseFloat(document.getElementById(LOOP_WEIGHT_IDS[key]).value);});var template=document.getElementById('loop-break-template').value;loop.enabled=document.getElementById('loop-enabled').checked;loop.session_timeout_minutes=parseInt(document.getElementById('loop-session-timeout').value,10);loop.max_sessions=parseInt(document.getElementById('loop-max-sessions').value,10);loop.history_depth=parseInt(document.getElementById('loop-history-depth').value,10);loop.thresholds={warn_confidence:parseFloat(document.getElementById('loop-threshold-warn').value),throttle_confidence:parseFloat(document.getElementById('loop-threshold-throttle').value),inject_confidence:parseFloat(document.getElementById('loop-threshold-inject').value),hardstop_confidence:parseFloat(document.getElementById('loop-threshold-hardstop').value)};loop.consecutive_counts={warn:parseInt(document.getElementById('loop-count-warn').value,10),throttle:parseInt(document.getElementById('loop-count-throttle').value,10),inject:parseInt(document.getElementById('loop-count-inject').value,10),hardstop:parseInt(document.getElementById('loop-count-hardstop').value,10)};loop.weights=weights;loop.throttle_delay_seconds=parseInt(document.getElementById('loop-throttle-delay').value,10);loop.injection_strategy=document.getElementById('loop-injection-strategy').value;loop.ema_alpha=parseFloat(document.getElementById('loop-ema-alpha').value)||LOOP_DEFAULTS.ema_alpha;loop.eviction_interval_seconds=parseInt(document.getElementById('loop-eviction-interval').value,10)||LOOP_DEFAULTS.eviction_interval_seconds;loop.token_velocity_threshold=parseFloat(document.getElementById('loop-token-velocity').value)||LOOP_DEFAULTS.token_velocity_threshold;loop.cost_velocity_threshold=parseFloat(document.getElementById('loop-cost-velocity').value)||LOOP_DEFAULTS.cost_velocity_threshold;loop.break_instruction_template=template.trim()?template:null;return loop;}
   function loopWeightSum(){return Object.keys(LOOP_WEIGHT_IDS).reduce(function(sum,key){return sum+(parseFloat(document.getElementById(LOOP_WEIGHT_IDS[key]).value)||0);},0);}
   function updateLoopWeightSum(){var sum=loopWeightSum(),output=document.getElementById('loop-weight-sum'),valid=Math.abs(sum-1)<=0.001;output.textContent=sum.toFixed(3);output.style.color=valid?'var(--success)':'var(--danger)';output.setAttribute('aria-label','Weight sum '+sum.toFixed(3)+(valid?', valid':', invalid'));}
   function updateLoopTemplateCount(){var el=document.getElementById('loop-break-template');document.getElementById('loop-template-count').textContent=el.value.length+' / 2000 characters. Blank uses the built-in instruction.';}
   function clearLoopErrors(){document.getElementById('loop-validation-error').textContent='';document.getElementById('loop-server-error').textContent='';}
   function validateLoopDetectionPage(){clearLoopErrors();var loop=collectLoopDetection(),errors=[];if(Math.abs(loopWeightSum()-1)>0.001)errors.push('Signal weights must sum to 1.0 ±0.001.');var t=loop.thresholds;if(!(t.warn_confidence<t.throttle_confidence&&t.throttle_confidence<t.inject_confidence&&t.inject_confidence<t.hardstop_confidence))errors.push('Thresholds must be strictly ascending.');var c=loop.consecutive_counts;if(!(c.warn<=c.throttle&&c.throttle<=c.inject&&c.inject<=c.hardstop))errors.push('Consecutive counts must be non-decreasing.');if(loop.throttle_delay_seconds<1||loop.throttle_delay_seconds>30)errors.push('Throttle delay must be between 1 and 30 seconds.');if(document.getElementById('loop-break-template').value.length>2000)errors.push('Break instruction must be 2,000 characters or fewer.');document.getElementById('loop-validation-error').textContent=errors.join(' ');return errors.length===0;}
   function applyLoopPreset(name){var weights=LOOP_PRESETS[name];if(!weights)return;Object.keys(LOOP_WEIGHT_IDS).forEach(function(key){document.getElementById(LOOP_WEIGHT_IDS[key]).value=weights[key];});updateLoopWeightSum();}
-  function saveLoopDetection(){if(!validateLoopDetectionPage()){setStatus('Validation failed — fix Loop Detection settings');return;}var cfg=config?JSON.parse(JSON.stringify(config)):{};cfg.loop_detection=collectLoopDetection();setStatus('Saving loop detection…');fetch(apiUrl('config'),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)}).then(function(r){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}if(!r.ok)throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));return data;});}).then(function(){config=cfg;document.getElementById('loop-server-error').textContent='';setStatus('Loop detection saved and applied');showToast('Loop detection saved and applied');}).catch(function(error){document.getElementById('loop-server-error').textContent=error.message;setStatus('Loop detection save failed');showToast('Loop detection save failed',true);});}
+  function saveLoopDetection(){if(!validateLoopDetectionPage()){setStatus('Validation failed — fix Loop Detection settings');return Promise.resolve();}var cfg=config?JSON.parse(JSON.stringify(config)):{};cfg.loop_detection=collectLoopDetection();setStatus('Saving loop detection…');var revisionConflict=false;return adminFetch(apiUrl('config'),{method:'PUT',headers:configPutHeaders(),body:JSON.stringify(cfg)}).then(function(r){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}if(!r.ok){if(isRevisionConflict(r,data)){revisionConflict=true;}throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));}return data;});}).then(function(){config=cfg;document.getElementById('loop-server-error').textContent='';setStatus('Loop detection saved and applied');showToast('Loop detection saved and applied');refreshConfigRevision();}).catch(function(error){document.getElementById('loop-server-error').textContent=error.message;setStatus('Loop detection save failed');showToast('Loop detection save failed',true);if(revisionConflict){loadConfig();}});}
 
   // --- Reasoning Compatibility (reasoning_compat) ---
 var RC_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
@@ -5678,6 +6015,7 @@ card.querySelector('.rc-prov-name').value = name;
 function addReasoningProviderCard(data) {
 var clone = document.getElementById('tpl-rc-provider').content.cloneNode(true);
 var card = clone.querySelector('.item-card');
+wireCardLabelIds(card, 'rcp');
 data = data || {};
 if (data.strip_on_model_change != null) { card.querySelector('.rc-prov-strip').value = data.strip_on_model_change ? 'true' : 'false'; }
 if (data.normalize_reasoning_parameters != null) { card.querySelector('.rc-prov-normalize').value = data.normalize_reasoning_parameters ? 'true' : 'false'; }
@@ -5693,7 +6031,10 @@ document.getElementById('rc-providers-list').appendChild(clone);
 return card;
 }
 
+// Overlays the form onto a deep copy of the loaded reasoning_compat section,
+// so YAML-tuned fields without a control (and newer fields) survive a save.
 function collectReasoningCompat() {
+var rc = (config && config.reasoning_compat) ? JSON.parse(JSON.stringify(config.reasoning_compat)) : {};
 var map = {};
 RC_EFFORTS.forEach(function(e) { map[e] = parseInt(document.getElementById('rc-budget-' + e).value, 10) || RC_DEFAULT_BUDGETS[e]; });
 var perProvider = {};
@@ -5712,14 +6053,13 @@ override.effort_budget_map = overrideMap;
 }
 perProvider[name] = override;
 });
-return {
-enabled: document.getElementById('rc-enabled').checked,
-strip_on_model_change: document.getElementById('rc-strip-on-model-change').checked,
-attribute_reasoning_cost: document.getElementById('rc-attribute-cost').checked,
-effort_budget_map: map,
-per_provider: perProvider,
-conversation_model_affinity: document.getElementById('rc-model-affinity').checked
-};
+rc.enabled = document.getElementById('rc-enabled').checked;
+rc.strip_on_model_change = document.getElementById('rc-strip-on-model-change').checked;
+rc.attribute_reasoning_cost = document.getElementById('rc-attribute-cost').checked;
+rc.effort_budget_map = map;
+rc.per_provider = perProvider;
+rc.conversation_model_affinity = document.getElementById('rc-model-affinity').checked;
+return rc;
 }
 
 function validateReasoningCompat() {
@@ -5764,11 +6104,38 @@ function refreshReasoningProviderNames() {
 
 // --- Load Config from API ---
 function loadConfig() {
-setStatus('Loading configuration…');
-fetch(apiUrl('config'))
-.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-.then(function(cfg) { config = cfg; populateFromConfig(cfg); setStatus('Configuration loaded'); refreshWebSearchReadiness(); })
-.catch(function(err) { setStatus('Failed to load config: ' + err.message); });
+    setStatus('Loading configuration…');
+    fetch(apiUrl('config'))
+    .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); configRevision = r.headers.get('X-Obey-Config-Revision') || configRevision; return r.json(); })
+    .then(function(cfg) { config = cfg; populateFromConfig(cfg); setStatus('Configuration loaded'); refreshWebSearchReadiness(); })
+    .catch(function(err) { setStatus('Failed to load config: ' + err.message); });
+}
+
+// Revision headers every whole-config PUT echoes: the whole-config
+// revision (lost-update guard) plus the memory revision the form was
+// loaded from (a stale one with a changed memory section is rejected
+// with 409 instead of overwriting).
+function configPutHeaders() {
+    var putHeaders = {'Content-Type': 'application/json'};
+    if (configRevision) { putHeaders['X-Obey-Config-Revision'] = configRevision; }
+    if (config && config.memory_revision) { putHeaders['X-Obey-Memory-Revision'] = config.memory_revision; }
+    return putHeaders;
+}
+
+// True when a failed whole-config save was a 409 revision conflict
+// (another admin or a reload/restore changed the live config first).
+function isRevisionConflict(response, data) {
+    return response.status === 409 && !!(data && data.error && data.error.type === 'revision_conflict');
+}
+
+// Background re-read of the whole-config revision after a successful
+// whole-config save: the save changed the live config, so the stored
+// revision is stale and would 409 the next save. Only the header is
+// kept — the cached config and the open form stay untouched.
+function refreshConfigRevision() {
+    fetch(apiUrl('config'))
+    .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); configRevision = r.headers.get('X-Obey-Config-Revision') || configRevision; })
+    .catch(function() {});
 }
 
 // --- Web Search readiness badge (spec provider-agnostic-web-search-injection, Req 6.2) ---
@@ -5818,9 +6185,9 @@ if (badge) { badge.className = 'oauth-state-badge state-unauthenticated'; badge.
     if(cfg.retry){document.getElementById('retry-max').value=cfg.retry.max_retries_per_provider||1; document.getElementById('retry-backoff').value=(cfg.retry.backoff_sequence_seconds&&cfg.retry.backoff_sequence_seconds[0])||1; if(cfg.retry.backoff_sequence_seconds&&cfg.retry.backoff_sequence_seconds.length>1&&cfg.retry.backoff_sequence_seconds[0]){document.getElementById('retry-multiplier').value=(cfg.retry.backoff_sequence_seconds[1]/cfg.retry.backoff_sequence_seconds[0]).toFixed(2).replace(/\.00$/,'');}else{document.getElementById('retry-multiplier').value=2;} document.getElementById('retry-backoff').dataset.derivedFrom=document.getElementById('retry-backoff').value; document.getElementById('retry-multiplier').dataset.derivedFrom=document.getElementById('retry-multiplier').value; document.getElementById('retry-jitter-enabled').value=cfg.retry.jitter_enabled===false?'false':'true'; document.getElementById('retry-jitter-ratio').value=cfg.retry.jitter_ratio!=null?cfg.retry.jitter_ratio:0.2; populateNonNegativeInt('retry-after-max-wait',cfg.retry.upstream_retry_after_max_wait_ms,0); populateNonNegativeInt('retry-max-cooldown',cfg.retry.max_rate_limit_cooldown_seconds,86400); populateNonNegativeInt('retry-default-cooldown',cfg.retry.default_rate_limit_cooldown_seconds,30);}
     var car=cfg.cache_aware_routing||{};document.getElementById('car-enabled').checked=!!car.enabled;document.getElementById('car-ttl').value=car.stickiness_ttl_seconds!=null?car.stickiness_ttl_seconds:300;document.getElementById('car-default-min-tokens').value=car.default_cache_min_tokens!=null?car.default_cache_min_tokens:1024;document.getElementById('car-hit-rate').value=car.cost_sort_hit_rate!=null?car.cost_sort_hit_rate:0;
 populateReasoningCompat(cfg.reasoning_compat);
-if(cfg.cors){document.getElementById('cors-enabled').checked=!!cfg.cors.enabled; document.getElementById('cors-origins').value=(cfg.cors.allowed_origins||[]).join(', '); document.getElementById('cors-methods').value=(cfg.cors.allowed_methods||[]).join(', '); document.getElementById('cors-headers').value=(cfg.cors.allowed_headers||[]).join(', ');}
+if(cfg.cors){document.getElementById('cors-enabled').checked=!!cfg.cors.enabled; document.getElementById('cors-allow-credentials').checked=!!cfg.cors.allow_credentials; document.getElementById('cors-origins').value=(cfg.cors.allowed_origins||[]).join(', '); document.getElementById('cors-methods').value=(cfg.cors.allowed_methods||[]).join(', '); document.getElementById('cors-headers').value=(cfg.cors.allowed_headers||[]).join(', ');}
     if(cfg.circuit_breaker){document.getElementById('cb-threshold').value=cfg.circuit_breaker.failure_threshold||1; document.getElementById('cb-initial-backoff').value=(cfg.circuit_breaker.backoff_sequence_seconds&&cfg.circuit_breaker.backoff_sequence_seconds[0])||5; document.getElementById('cb-max-backoff').value=(cfg.circuit_breaker.backoff_sequence_seconds&&cfg.circuit_breaker.backoff_sequence_seconds[cfg.circuit_breaker.backoff_sequence_seconds.length-1])||300; if(cfg.circuit_breaker.backoff_sequence_seconds&&cfg.circuit_breaker.backoff_sequence_seconds.length>1&&cfg.circuit_breaker.backoff_sequence_seconds[0]){document.getElementById('cb-multiplier').value=(cfg.circuit_breaker.backoff_sequence_seconds[1]/cfg.circuit_breaker.backoff_sequence_seconds[0]).toFixed(2).replace(/\.00$/,'');}else{document.getElementById('cb-multiplier').value=2;} document.getElementById('cb-initial-backoff').dataset.derivedFrom=document.getElementById('cb-initial-backoff').value; document.getElementById('cb-max-backoff').dataset.derivedFrom=document.getElementById('cb-max-backoff').value; document.getElementById('cb-multiplier').dataset.derivedFrom=document.getElementById('cb-multiplier').value;}
-    if(cfg.logging){document.getElementById('log-request-body').checked=!!cfg.logging.request_body_logging; document.getElementById('log-response-body').checked=!!cfg.logging.response_body_logging; document.getElementById('log-max-body').value=cfg.logging.max_body_size_bytes||10240; document.getElementById('log-db-path').value=cfg.logging.database_path||'logs.db'; document.getElementById('log-excluded-fields').value=(cfg.logging.excluded_fields||[]).join(', '); document.getElementById('log-retention').value=cfg.logging.retention_days||30; document.getElementById('log-cleanup').value=cfg.logging.cleanup_schedule_hours||24;}
+    if(cfg.logging){document.getElementById('log-level').value=cfg.logging.level||'info'; document.getElementById('log-request-body').checked=!!cfg.logging.request_body_logging; document.getElementById('log-response-body').checked=!!cfg.logging.response_body_logging; document.getElementById('log-max-body').value=cfg.logging.max_body_size_bytes||10240; document.getElementById('log-db-path').value=cfg.logging.database_path||'logs.db'; document.getElementById('log-excluded-fields').value=(cfg.logging.excluded_fields||[]).join(', '); document.getElementById('log-retention').value=cfg.logging.retention_days||30; document.getElementById('log-cleanup').value=cfg.logging.cleanup_schedule_hours||24;}
     if(cfg.semantic_cache){document.getElementById('cache-enabled').checked=!!cfg.semantic_cache.enabled; document.getElementById('cache-qdrant-url').value=cfg.semantic_cache.qdrant_url||''; document.getElementById('cache-collection').value=cfg.semantic_cache.collection_name||'ai_gateway_cache'; document.getElementById('cache-threshold').value=cfg.semantic_cache.similarity_threshold||0.95; document.getElementById('cache-ttl').value=cfg.semantic_cache.ttl_seconds||3600; document.getElementById('cache-max-entries').value=cfg.semantic_cache.max_cache_size||10000;}
     if(cfg.context){document.getElementById('context-enabled').checked=!!cfg.context.enabled; document.getElementById('context-strategy').value=cfg.context.truncation_strategy||'remove_oldest'; document.getElementById('context-window-size').value=populateNonNegativeInt('context-window-size',cfg.context.sliding_window_size,10); document.getElementById('context-cache-ttl').value=populateNonNegativeInt('context-cache-ttl',cfg.context.capabilities_cache_ttl_seconds,3600); document.getElementById('context-max-retries').value=populateNonNegativeInt('context-max-retries',cfg.context.max_truncation_retries,3); document.getElementById('context-default-window').value=populateNonNegativeInt('context-default-window',cfg.context.default_context_window,32768); document.getElementById('context-proactive').checked=!!cfg.context.proactive_enforcement; document.getElementById('context-overflow-policy').value=cfg.context.overflow_policy||'reduce'; document.getElementById('context-reduction-strategy').value=cfg.context.reduction_strategy||'remove_oldest'; document.getElementById('context-tool-keep-recent').value=populateNonNegativeInt('context-tool-keep-recent',cfg.context.tool_result_keep_recent,3); document.getElementById('context-tool-exclude').value=(cfg.context.tool_result_exclude_tools||[]).join(', '); document.getElementById('context-tool-placeholder').value=cfg.context.tool_result_placeholder!=null?cfg.context.tool_result_placeholder:'[Earlier tool output omitted to meet the context budget.]'; document.getElementById('context-summarize-trigger').value=populateNonNegativeInt('context-summarize-trigger',cfg.context.summarize_trigger_percent,80); document.getElementById('context-summarize-target').value=populateNonNegativeInt('context-summarize-target',cfg.context.summarize_target_percent,65); document.getElementById('context-summarize-timeout').value=populateNonNegativeInt('context-summarize-timeout',cfg.context.summarize_timeout_seconds,10); populateContextSummarizeModels(cfg.context.summarize_model||''); updateContextOverflowVisibility();}
     populateCompression(cfg.compression || COMPRESSION_DEFAULTS);
@@ -5841,6 +6208,11 @@ populateNonNegativeInt('md-warn-days',mdCfg.warn_days_before,30);
 document.getElementById('pa-enabled').checked=(cfg.performance_alerts||{}).enabled!==false;
 document.getElementById('uaa-enabled').checked=(cfg.usage_anomaly_alerts||{}).enabled!==false;
 document.getElementById('upd-enabled').checked=(cfg.updates||{}).enabled!==false;
+populateSecurity(cfg.security);
+populateReasoningAllowlists(cfg);
+populateTray(cfg.tray);
+populateConfigHistoryMax(cfg.config_history);
+populateVirtualKeysDbPath(cfg);
 }
 
   function populateSmartRouting(value){
@@ -5868,6 +6240,10 @@ document.getElementById('smart-optimizer-enabled').checked=!!optimizer.enabled;
 document.getElementById('smart-optimizer-alpha').value=Number.isFinite(Number(optimizer.alpha))?optimizer.alpha:0.1;
 document.getElementById('smart-budget-limits').value=JSON.stringify(v.budget_limits||{},null,2);
 document.getElementById('smart-budget-error').textContent='';
+document.getElementById('smart-group-overrides').value=v.model_group_overrides&&Object.keys(v.model_group_overrides).length?JSON.stringify(v.model_group_overrides,null,2):'';
+document.getElementById('smart-heuristic-weights').value=v.heuristic_weights?JSON.stringify(v.heuristic_weights,null,2):'';
+document.getElementById('smart-composite-weights').value=v.composite_weights?JSON.stringify(v.composite_weights,null,2):'';
+clearSmartJsonErrors();
 var jev=v.jev||{};
 var jevWeights=jev.dimension_weights||{};
 document.getElementById('smart-jev-base-url').value=jev.base_url||'';
@@ -5916,6 +6292,9 @@ prior.tier_boundaries={fast_max:parseFloat(document.getElementById('smart-fast-m
 cascade.enabled=document.getElementById('smart-cascade-enabled').checked;cascade.max_escalations=parseInt(document.getElementById('smart-max-escalations').value,10);cascade.early_signal_tokens=parseInt(document.getElementById('smart-early-signal-tokens').value,10);prior.cascade=cascade;prior.streaming_cascade_mode=document.getElementById('smart-streaming-mode').value;
 quality.enabled=document.getElementById('smart-quality-enabled').checked;quality.threshold=parseFloat(document.getElementById('smart-quality-threshold').value);prior.quality_evaluator=quality;cache.enabled=document.getElementById('smart-semcache-enabled').checked;cache.similarity_threshold=parseFloat(document.getElementById('smart-semcache-threshold').value);prior.semantic_cache=cache;optimizer.enabled=document.getElementById('smart-optimizer-enabled').checked;optimizer.alpha=parseFloat(document.getElementById('smart-optimizer-alpha').value);prior.online_optimizer=optimizer;
 try{prior.budget_limits=JSON.parse(document.getElementById('smart-budget-limits').value||'{}');document.getElementById('smart-budget-error').textContent='';}catch(error){document.getElementById('smart-budget-error').textContent='Invalid JSON: '+error.message;throw error;}
+applySmartJsonField('smart-group-overrides','model_group_overrides',prior);
+applySmartJsonField('smart-heuristic-weights','heuristic_weights',prior);
+applySmartJsonField('smart-composite-weights','composite_weights',prior);
 var jev=prior.jev||{};
 delete jev.api_key_configured;
 jev.base_url=document.getElementById('smart-jev-base-url').value.trim()||'https://api.typesafe.ai';
@@ -5966,8 +6345,37 @@ laya.dimension_weights.ambiguity=parseFloat(document.getElementById('smart-laya-
 prior.laya=laya;
 return prior;
 }
-function smartRoutingRequest(path,options){return fetch(apiUrl('smart-routing'+path),options||{}).then(function(response){return response.text().then(function(text){var body={};try{body=text?JSON.parse(text):{};}catch(_){}if(!response.ok)throw new Error((body.error&&body.error.message)||text||('HTTP '+response.status));return body;});});}
-function saveSmartRouting(){var candidate;try{candidate=collectSmartRouting();}catch(_){return;}setStatus('Saving Smart Routing…');smartRoutingRequest('/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(candidate)}).then(function(){config.smart_routing=candidate;setStatus('Smart Routing saved and applied');showToast('Smart Routing saved and applied');}).catch(function(error){document.getElementById('smart-server-error').textContent=error.message;setStatus('Smart Routing save failed');showToast('Smart Routing save failed',true);});}
+
+// Advanced smart-routing JSON fallback editors (Req 15.6, F-22). A blank
+// textarea keeps the loaded value untouched; a filled one must parse as an
+// object, otherwise the field error shows and the save aborts.
+function clearSmartJsonErrors() {
+['smart-group-overrides','smart-heuristic-weights','smart-composite-weights'].forEach(function(id) {
+var errEl = document.getElementById(id).parentElement.querySelector('.error');
+if (errEl) { errEl.textContent = ''; errEl.classList.remove('visible'); }
+});
+}
+
+function applySmartJsonField(textareaId, key, prior) {
+var raw = document.getElementById(textareaId).value.trim();
+var errEl = document.getElementById(textareaId).parentElement.querySelector('.error');
+if (!raw) { return; }
+var parsed;
+try { parsed = JSON.parse(raw); }
+catch (error) {
+if (errEl) { errEl.textContent = 'Invalid JSON: ' + error.message; errEl.classList.add('visible'); }
+throw error;
+}
+if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+var msg = 'Must be a JSON object';
+if (errEl) { errEl.textContent = msg; errEl.classList.add('visible'); }
+throw new Error(msg);
+}
+if (errEl) { errEl.textContent = ''; errEl.classList.remove('visible'); }
+prior[key] = parsed;
+}
+function smartRoutingRequest(path,options){return adminFetch(apiUrl('smart-routing'+path),options||{}).then(function(response){return response.text().then(function(text){var body={};try{body=text?JSON.parse(text):{};}catch(_){}if(!response.ok)throw new Error((body.error&&body.error.message)||text||('HTTP '+response.status));return body;});});}
+function saveSmartRouting(){var candidate;try{candidate=collectSmartRouting();}catch(_){return Promise.resolve();}setStatus('Saving Smart Routing…');return smartRoutingRequest('/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(candidate)}).then(function(){config.smart_routing=candidate;setStatus('Smart Routing saved and applied');showToast('Smart Routing saved and applied');}).catch(function(error){document.getElementById('smart-server-error').textContent=error.message;setStatus('Smart Routing save failed');showToast('Smart Routing save failed',true);});}
 function checkSmartModel(){document.getElementById('smart-model-status').textContent='Checking…';smartRoutingRequest('/model/status').then(function(body){document.getElementById('smart-model-status').textContent=body.active?'Ready and active':(body.configured?(body.reason||'Configured but unavailable'):'Not configured');}).catch(function(error){document.getElementById('smart-model-status').textContent=error.message;});}
 function installSmartModel(){var path=document.getElementById('smart-ml-path').value.trim();document.getElementById('smart-model-status').textContent='Installing approved assets…';smartRoutingRequest('/model/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model_path:path||null})}).then(function(body){document.getElementById('smart-model-status').textContent=body.ready?'Assets ready':'Install completed; readiness check required';}).catch(function(error){document.getElementById('smart-model-status').textContent='Install failed: '+error.message;});}
 function simulateSmartRouting(){var group=document.getElementById('smart-sim-group').value.trim();var prompt=document.getElementById('smart-sim-prompt').value;document.getElementById('smart-sim-result').textContent='Simulating…';smartRoutingRequest('/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model_group:group,messages:[{role:'user',content:prompt}]})}).then(function(body){document.getElementById('smart-sim-result').textContent=JSON.stringify(body,null,2);}).catch(function(error){document.getElementById('smart-sim-result').textContent='Simulation failed: '+error.message;});}
@@ -5992,22 +6400,24 @@ var csBaseUrl=document.getElementById('codex-search-base-url').value.trim(); if(
 var csTimeout=parseInt(document.getElementById('codex-search-timeout').value,10); if(csTimeout){csSearch.timeout_seconds=csTimeout;}
  var csIter=parseInt(document.getElementById('codex-search-iterations').value,10); if(csIter){csSearch.max_iterations=csIter;}
  cfg.codex_search=csSearch;
- var wsBackend=document.getElementById('web-search-backend').value;
- if(wsBackend){
- var wsSearch={backend:wsBackend,enabled:document.getElementById('web-search-enabled').checked,output_to_chat:document.getElementById('web-search-output-chat').checked};
- var wsKey=document.getElementById('web-search-api-key-env').value.trim(); if(wsKey){wsSearch.api_key_env=wsKey;}
- var wsBaseUrl=document.getElementById('web-search-base-url').value.trim(); if(wsBaseUrl){wsSearch.base_url=wsBaseUrl;}
- var wsTimeout=parseInt(document.getElementById('web-search-timeout').value,10); if(wsTimeout){wsSearch.timeout_seconds=wsTimeout;}
- var wsIter=parseInt(document.getElementById('web-search-iterations').value,10); if(wsIter){wsSearch.max_iterations=wsIter;}
- cfg.web_search=wsSearch;
- }else{
- delete cfg.web_search;
- }
+var wsBackend=document.getElementById('web-search-backend').value;
+if(wsBackend){
+// Deep copy-assign so api_key_encrypted and other stored fields survive the save.
+var wsSearch=(config&&config.web_search&&typeof config.web_search==='object')?JSON.parse(JSON.stringify(config.web_search)):{};
+wsSearch.backend=wsBackend;wsSearch.enabled=document.getElementById('web-search-enabled').checked;wsSearch.output_to_chat=document.getElementById('web-search-output-chat').checked;
+var wsKey=document.getElementById('web-search-api-key-env').value.trim(); if(wsKey){wsSearch.api_key_env=wsKey;}else{delete wsSearch.api_key_env;}
+var wsBaseUrl=document.getElementById('web-search-base-url').value.trim(); if(wsBaseUrl){wsSearch.base_url=wsBaseUrl;}else{delete wsSearch.base_url;}
+var wsTimeout=parseInt(document.getElementById('web-search-timeout').value,10); if(wsTimeout){wsSearch.timeout_seconds=wsTimeout;}else{delete wsSearch.timeout_seconds;}
+var wsIter=parseInt(document.getElementById('web-search-iterations').value,10); if(wsIter){wsSearch.max_iterations=wsIter;}else{delete wsSearch.max_iterations;}
+cfg.web_search=wsSearch;
+}else{
+delete cfg.web_search;
+}
     cfg.exact_cache={enabled:document.getElementById('ecache-enabled').checked,max_entries:parseInt(document.getElementById('ecache-max-entries').value,10)||5000,ttl_seconds:parseInt(document.getElementById('ecache-ttl').value,10)||3600,temperature_threshold:parseFloat(document.getElementById('ecache-temp-threshold').value)||0.15};
     var originalProviders = (config && config.providers) || [];
-    cfg.providers=[]; document.querySelectorAll('#providers-list .item-card').forEach(function(card,providerIndex){var ttfbVal=card.querySelector('.prov-ttfb-timeout').value.trim();var totalVal=card.querySelector('.prov-total-timeout').value.trim();var originalProvider=findOriginalByName(originalProviders,card.querySelector('.prov-name').value.trim(),providerIndex);var p=originalProvider?JSON.parse(JSON.stringify(originalProvider)):{};Object.assign(p,{name:card.querySelector('.prov-name').value.trim(),type:card.querySelector('.prov-type').value,base_url:card.querySelector('.prov-url').value.trim(),api_key_env:card.querySelector('.prov-key-env').value.trim()||null,api_key_status:card.dataset.apiKeyStatus||'missing',api_key_configured:card.dataset.apiKeyConfigured==='true',timeout_seconds:parseInt(card.querySelector('.prov-timeout').value,10),ttfb_timeout_seconds:ttfbVal?parseInt(ttfbVal,10):null,total_timeout_seconds:totalVal?parseInt(totalVal,10):null,buffered_upstream_streaming:card.querySelector('.prov-buffered-upstream-streaming').checked,disable_parallel_tool_calls:card.querySelector('.prov-disable-parallel-tool-calls').checked,rate_limit_per_minute:parseInt(card.querySelector('.prov-rate').value,10),rate_limit_max_wait_ms:(function(v){return v?parseInt(v,10):null;})(card.querySelector('.prov-rate-max-wait').value.trim()),max_connections:parseInt(card.querySelector('.prov-max-conn').value,10),connection_pool:{max_idle_per_host:parseInt(card.querySelector('.prov-pool-max-idle').value,10),idle_timeout_seconds:parseInt(card.querySelector('.prov-pool-idle-timeout').value,10)}});var r=card.querySelector('.prov-region').value.trim();if(r)p.region=r;if(p.type==='bedrock'){var bedrockRegion=r||'us-east-1';p.base_url='https://bedrock-mantle.'+bedrockRegion+'.api.aws/v1';if(!p.region)p.region=bedrockRegion;}var budgetLimit=card.querySelector('.prov-budget-limit').value.trim();if(budgetLimit){p.budget={limit_usd:parseFloat(budgetLimit),reset_policy:card.querySelector('.prov-budget-reset').value};var budgetThreshold=card.querySelector('.prov-budget-threshold').value.trim();if(budgetThreshold)p.budget.alert_threshold_percent=parseInt(budgetThreshold,10);}else delete p.budget;var mm=card.querySelector('.prov-manual-models').value.split('\n').map(function(s){return s.trim();}).filter(Boolean);if(mm.length)p.manual_models=mm;else delete p.manual_models;if(p.type==='bedrock'){p.global_inference_profile=card.querySelector('.prov-global-inference').checked;p.cross_region_inference=card.querySelector('.prov-cross-region').checked;p.prompt_caching=card.querySelector('.prov-prompt-caching').checked;p.custom_vpc_endpoint=card.querySelector('.prov-custom-vpc').checked;p.reasoning=card.querySelector('.prov-reasoning').checked;}if(p.type==='openai_oauth'){p.type='openai';p.auth_method='oauth';p.base_url='https://api.openai.com/v1';p.api_key_env=null;}if(p.type==='github-copilot'){p.auth_method=card.querySelector('.prov-copilot-auth-method')?card.querySelector('.prov-copilot-auth-method').value:'device-oauth';if(p.auth_method==='device-oauth'){p.api_key_env=null;}if(!p.base_url)p.base_url=null;}var uaVal=card.querySelector('.prov-user-agent').value.trim();if(uaVal)p.user_agent=uaVal;else delete p.user_agent;var hdrMap={};card.querySelectorAll('.prov-header-row').forEach(function(row){var hk=row.querySelector('.prov-header-name').value.trim();var hv=row.querySelector('.prov-header-value').value;if(hk)hdrMap[hk]=hv;});if(Object.keys(hdrMap).length)p.custom_headers=hdrMap;else delete p.custom_headers;p.compression=collectCompressionOverride(card,'prov');if(p.compression===null)delete p.compression;cfg.providers.push(p);});
+    cfg.providers=[]; document.querySelectorAll('#providers-list .item-card').forEach(function(card,providerIndex){var ttfbVal=card.querySelector('.prov-ttfb-timeout').value.trim();var totalVal=card.querySelector('.prov-total-timeout').value.trim();var originalProvider=findOriginalByName(originalProviders,card.querySelector('.prov-name').value.trim(),providerIndex);var p=originalProvider?JSON.parse(JSON.stringify(originalProvider)):{};Object.assign(p,{name:card.querySelector('.prov-name').value.trim(),type:card.querySelector('.prov-type').value,base_url:card.querySelector('.prov-url').value.trim(),api_key_env:card.querySelector('.prov-key-env').value.trim()||null,api_key_status:card.dataset.apiKeyStatus||'missing',api_key_configured:card.dataset.apiKeyConfigured==='true',timeout_seconds:parseInt(card.querySelector('.prov-timeout').value,10),ttfb_timeout_seconds:ttfbVal?parseInt(ttfbVal,10):null,total_timeout_seconds:totalVal?parseInt(totalVal,10):null,buffered_upstream_streaming:card.querySelector('.prov-buffered-upstream-streaming').checked,disable_parallel_tool_calls:card.querySelector('.prov-disable-parallel-tool-calls').checked,rate_limit_per_minute:parseInt(card.querySelector('.prov-rate').value,10),rate_limit_max_wait_ms:(function(v){return v?parseInt(v,10):null;})(card.querySelector('.prov-rate-max-wait').value.trim()),max_connections:parseInt(card.querySelector('.prov-max-conn').value,10),connection_pool:{max_idle_per_host:parseInt(card.querySelector('.prov-pool-max-idle').value,10),idle_timeout_seconds:parseInt(card.querySelector('.prov-pool-idle-timeout').value,10)}});var r=card.querySelector('.prov-region').value.trim();if(r)p.region=r;if(p.type==='bedrock'){var bedrockRegion=r||'us-east-1';p.base_url='https://bedrock-mantle.'+bedrockRegion+'.api.aws/v1';if(!p.region)p.region=bedrockRegion;}var budgetLimit=card.querySelector('.prov-budget-limit').value.trim();if(budgetLimit){p.budget={limit_usd:parseFloat(budgetLimit),reset_policy:card.querySelector('.prov-budget-reset').value};var budgetThreshold=card.querySelector('.prov-budget-threshold').value.trim();if(budgetThreshold)p.budget.alert_threshold_percent=parseInt(budgetThreshold,10);}else delete p.budget;var mm=card.querySelector('.prov-manual-models').value.split('\n').map(function(s){return s.trim();}).filter(Boolean);if(mm.length)p.manual_models=mm;else delete p.manual_models;if(p.type==='bedrock'){p.global_inference_profile=card.querySelector('.prov-global-inference').checked;p.cross_region_inference=card.querySelector('.prov-cross-region').checked;p.prompt_caching=card.querySelector('.prov-prompt-caching').checked;p.custom_vpc_endpoint=card.querySelector('.prov-custom-vpc').checked;p.reasoning=card.querySelector('.prov-reasoning').checked;}if(p.type==='openai_oauth'){p.type='openai';p.auth_method='oauth';p.base_url='https://api.openai.com/v1';p.api_key_env=null;}if(p.type==='github-copilot'){p.auth_method=card.querySelector('.prov-copilot-auth-method')?card.querySelector('.prov-copilot-auth-method').value:'device-oauth';if(p.auth_method==='device-oauth'){p.api_key_env=null;}if(!p.base_url)p.base_url=null;}var uaVal=card.querySelector('.prov-user-agent').value.trim();if(uaVal)p.user_agent=uaVal;else delete p.user_agent;var hdrMap={};card.querySelectorAll('.prov-header-row').forEach(function(row){var hk=row.querySelector('.prov-header-name').value.trim();var hv=row.querySelector('.prov-header-value').value;if(hk)hdrMap[hk]=hv;});if(Object.keys(hdrMap).length)p.custom_headers=hdrMap;else delete p.custom_headers;collectProviderAdvanced(card,p);p.compression=collectCompressionOverride(card,'prov');if(p.compression===null)delete p.compression;cfg.providers.push(p);});
     var originalGroups = (config && config.model_groups) || [];
-    cfg.model_groups=[]; document.querySelectorAll('#groups-list .item-card').forEach(function(card,groupIndex){var originalGroup=findOriginalByName(originalGroups,card.querySelector('.grp-name').value.trim(),groupIndex);var g=originalGroup?JSON.parse(JSON.stringify(originalGroup)):{};var grpMaxOut=card.querySelector('.grp-max-output-tokens').value.trim();Object.assign(g,{name:card.querySelector('.grp-name').value.trim(),version_fallback_enabled:card.querySelector('.grp-version-fallback').checked,max_output_tokens:grpMaxOut?parseInt(grpMaxOut,10):null,compression:collectCompressionOverride(card,'grp'),models:[]});if(g.max_output_tokens===null)delete g.max_output_tokens;if(g.compression===null)delete g.compression;card.querySelectorAll('.models-container > .form-row').forEach(function(row,modelIndex){var originalModel=(originalGroup&&originalGroup.models&&originalGroup.models[modelIndex])||{};var m=JSON.parse(JSON.stringify(originalModel));Object.assign(m,{provider:(row.querySelector('.mdl-provider')||{}).value||'',model:(row.querySelector('.mdl-name')||{}).value||'',priority:parseInt((row.querySelector('.mdl-priority')||{}).value||'100',10),cost_per_million_input_tokens:parseFloat((row.querySelector('.mdl-cost-in')||{}).value||'0'),cost_per_million_output_tokens:parseFloat((row.querySelector('.mdl-cost-out')||{}).value||'0')});var mdlDepDateVal=(row.querySelector('.mdl-deprecation-date')||{}).value;var mdlReplacementVal=(row.querySelector('.mdl-replacement-model')||{}).value;m.deprecation_date=mdlDepDateVal&&mdlDepDateVal.trim()!==''?mdlDepDateVal.trim():null;m.replacement_model=mdlReplacementVal&&mdlReplacementVal.trim()!==''?mdlReplacementVal.trim():null;var mdlCacheReadVal=(row.querySelector('.mdl-cache-read')||{}).value;var mdlCacheWriteVal=(row.querySelector('.mdl-cache-write')||{}).value;var mdlCacheMinVal=(row.querySelector('.mdl-cache-min-tokens')||{}).value;var mdlCacheSupportVal=(row.querySelector('.mdl-cache-support')||{}).value||'none';m.cost_per_million_cache_read_input_tokens=mdlCacheReadVal!==''?parseFloat(mdlCacheReadVal):null;m.cost_per_million_cache_creation_input_tokens=mdlCacheWriteVal!==''?parseFloat(mdlCacheWriteVal):null;m.cache_min_tokens=mdlCacheMinVal!==''?parseInt(mdlCacheMinVal,10):null;m.cache_support=mdlCacheSupportVal==='explicit'?{type:'explicit',max_breakpoints:parseInt((row.querySelector('.mdl-cache-max-bp')||{}).value||'4',10)}:(mdlCacheSupportVal==='automatic'?{type:'automatic'}:null);var mdlReasoningFamilyVal=(row.querySelector('.mdl-reasoning-family')||{}).value||'';var mdlReasoningParamVal=(row.querySelector('.mdl-reasoning-param')||{}).value||'';var mdlReasoningCostVal=(row.querySelector('.mdl-reasoning-cost')||{}).value;m.reasoning_family=mdlReasoningFamilyVal!==''?mdlReasoningFamilyVal:null;m.reasoning_parameter=mdlReasoningParamVal!==''?mdlReasoningParamVal:null;m.cost_per_million_reasoning_tokens=mdlReasoningCostVal!==''?parseFloat(mdlReasoningCostVal):null;var mdlAcceptedEffortsVal=parseAcceptedEfforts((row.querySelector('.mdl-accepted-efforts')||{}).value||'');if(mdlAcceptedEffortsVal.length){m.accepted_efforts=mdlAcceptedEffortsVal;}else{delete m.accepted_efforts;}var mdlTierVal=(row.querySelector('.mdl-tier')||{}).value||'';m.tier=mdlTierVal!==''?mdlTierVal:null;var mdlContextVal=(row.querySelector('.mdl-context-window')||{}).value;m.context_window=mdlContextVal!==''&&mdlContextVal!=null?parseInt(mdlContextVal,10):0;m.specializations=Array.prototype.map.call(row.querySelectorAll('.mdl-spec:checked'),function(cb){return cb.value;});g.models.push(m);});cfg.model_groups.push(g);});
+    cfg.model_groups=[]; document.querySelectorAll('#groups-list .item-card').forEach(function(card,groupIndex){var originalGroup=findOriginalByName(originalGroups,card.querySelector('.grp-name').value.trim(),groupIndex);var g=originalGroup?JSON.parse(JSON.stringify(originalGroup)):{};var grpMaxOut=card.querySelector('.grp-max-output-tokens').value.trim();Object.assign(g,{name:card.querySelector('.grp-name').value.trim(),version_fallback_enabled:card.querySelector('.grp-version-fallback').checked,max_output_tokens:grpMaxOut?parseInt(grpMaxOut,10):null,compression:collectCompressionOverride(card,'grp'),models:[]});if(g.max_output_tokens===null)delete g.max_output_tokens;if(g.compression===null)delete g.compression;collectGroupAdvanced(card,g);card.querySelectorAll('.models-container > .form-row').forEach(function(row,modelIndex){var originalModel=(originalGroup&&originalGroup.models&&originalGroup.models[modelIndex])||{};var m=JSON.parse(JSON.stringify(originalModel));Object.assign(m,{provider:(row.querySelector('.mdl-provider')||{}).value||'',model:(row.querySelector('.mdl-name')||{}).value||'',priority:parseInt((row.querySelector('.mdl-priority')||{}).value||'100',10),cost_per_million_input_tokens:parseFloat((row.querySelector('.mdl-cost-in')||{}).value||'0'),cost_per_million_output_tokens:parseFloat((row.querySelector('.mdl-cost-out')||{}).value||'0')});var mdlDepDateVal=(row.querySelector('.mdl-deprecation-date')||{}).value;var mdlReplacementVal=(row.querySelector('.mdl-replacement-model')||{}).value;m.deprecation_date=mdlDepDateVal&&mdlDepDateVal.trim()!==''?mdlDepDateVal.trim():null;m.replacement_model=mdlReplacementVal&&mdlReplacementVal.trim()!==''?mdlReplacementVal.trim():null;var mdlCacheReadVal=(row.querySelector('.mdl-cache-read')||{}).value;var mdlCacheWriteVal=(row.querySelector('.mdl-cache-write')||{}).value;var mdlCacheMinVal=(row.querySelector('.mdl-cache-min-tokens')||{}).value;var mdlCacheSupportVal=(row.querySelector('.mdl-cache-support')||{}).value||'none';m.cost_per_million_cache_read_input_tokens=mdlCacheReadVal!==''?parseFloat(mdlCacheReadVal):null;m.cost_per_million_cache_creation_input_tokens=mdlCacheWriteVal!==''?parseFloat(mdlCacheWriteVal):null;m.cache_min_tokens=mdlCacheMinVal!==''?parseInt(mdlCacheMinVal,10):null;m.cache_support=mdlCacheSupportVal==='explicit'?{type:'explicit',max_breakpoints:parseInt((row.querySelector('.mdl-cache-max-bp')||{}).value||'4',10)}:(mdlCacheSupportVal==='automatic'?{type:'automatic'}:null);var mdlReasoningFamilyVal=(row.querySelector('.mdl-reasoning-family')||{}).value||'';var mdlReasoningParamVal=(row.querySelector('.mdl-reasoning-param')||{}).value||'';var mdlReasoningCostVal=(row.querySelector('.mdl-reasoning-cost')||{}).value;m.reasoning_family=mdlReasoningFamilyVal!==''?mdlReasoningFamilyVal:null;m.reasoning_parameter=mdlReasoningParamVal!==''?mdlReasoningParamVal:null;m.cost_per_million_reasoning_tokens=mdlReasoningCostVal!==''?parseFloat(mdlReasoningCostVal):null;var mdlAcceptedEffortsVal=parseAcceptedEfforts((row.querySelector('.mdl-accepted-efforts')||{}).value||'');if(mdlAcceptedEffortsVal.length){m.accepted_efforts=mdlAcceptedEffortsVal;}else{delete m.accepted_efforts;}var mdlTierVal=(row.querySelector('.mdl-tier')||{}).value||'';m.tier=mdlTierVal!==''?mdlTierVal:null;var mdlContextVal=(row.querySelector('.mdl-context-window')||{}).value;m.context_window=mdlContextVal!==''&&mdlContextVal!=null?parseInt(mdlContextVal,10):0;m.specializations=Array.prototype.map.call(row.querySelectorAll('.mdl-spec:checked'),function(cb){return cb.value;});g.models.push(m);});cfg.model_groups.push(g);});
 var retryMax=parseInt(document.getElementById('retry-max').value,10);
 var retryBackoff=parseFloat(document.getElementById('retry-backoff').value);
 var retryMultiplier=parseFloat(document.getElementById('retry-multiplier').value);
@@ -6025,7 +6435,7 @@ if(retryBackoff===retryDerivedBackoff&&retryMultiplier===retryDerivedMultiplier)
 cfg.retry={max_retries_per_provider:retryMax,backoff_sequence_seconds:retrySequence,jitter_enabled:document.getElementById('retry-jitter-enabled').value==='true',jitter_ratio:parseFloat(document.getElementById('retry-jitter-ratio').value),upstream_retry_after_max_wait_ms:collectNonNegativeInt('retry-after-max-wait',0),max_rate_limit_cooldown_seconds:collectNonNegativeInt('retry-max-cooldown',86400),default_rate_limit_cooldown_seconds:collectNonNegativeInt('retry-default-cooldown',30)};
 cfg.cache_aware_routing={enabled:document.getElementById('car-enabled').checked,stickiness_ttl_seconds:Math.max(0,parseInt(document.getElementById('car-ttl').value,10)||0),default_cache_min_tokens:Math.max(0,parseInt(document.getElementById('car-default-min-tokens').value,10)||0),cost_sort_hit_rate:Math.min(1,Math.max(0,parseFloat(document.getElementById('car-hit-rate').value)||0))};
 cfg.reasoning_compat=collectReasoningCompat();
-    cfg.cors={enabled:document.getElementById('cors-enabled').checked,allowed_origins:document.getElementById('cors-origins').value.split(',').map(function(s){return s.trim();}).filter(Boolean),allowed_methods:document.getElementById('cors-methods').value.split(',').map(function(s){return s.trim();}).filter(Boolean),allowed_headers:document.getElementById('cors-headers').value.split(',').map(function(s){return s.trim();}).filter(Boolean)};
+    cfg.cors=(cfg.cors&&typeof cfg.cors==='object')?cfg.cors:{};cfg.cors.enabled=document.getElementById('cors-enabled').checked;cfg.cors.allow_credentials=document.getElementById('cors-allow-credentials').checked;cfg.cors.allowed_origins=document.getElementById('cors-origins').value.split(',').map(function(s){return s.trim();}).filter(Boolean);cfg.cors.allowed_methods=document.getElementById('cors-methods').value.split(',').map(function(s){return s.trim();}).filter(Boolean);cfg.cors.allowed_headers=document.getElementById('cors-headers').value.split(',').map(function(s){return s.trim();}).filter(Boolean);
     cfg.circuit_breaker=cfg.circuit_breaker||{}; cfg.circuit_breaker.failure_threshold=parseInt(document.getElementById('cb-threshold').value,10); cfg.circuit_breaker.success_threshold=cfg.circuit_breaker.success_threshold||1; var cbInitial=parseInt(document.getElementById('cb-initial-backoff').value,10); var cbMultiplier=parseFloat(document.getElementById('cb-multiplier').value||'2'); var cbMax=parseInt(document.getElementById('cb-max-backoff').value,10); var cbSequence=[cbInitial,Math.round(cbInitial*cbMultiplier),Math.round(cbMax/2),cbMax].filter(function(v,i,arr){return Number.isFinite(v)&&v>0&&(i===0||v!==arr[i-1]);});
 // Lossless breaker backoff round-trip (review F-7): mirror the retry
 // derivedFrom pattern — when the derived parameters are unchanged since
@@ -6039,7 +6449,7 @@ var cbDerivedMax=parseFloat(document.getElementById('cb-max-backoff').dataset.de
 if(cbInitial===cbDerivedInitial&&cbMultiplier===cbDerivedMultiplier&&cbMax===cbDerivedMax){cbSequence=cbOriginal.slice();}
 }
 cfg.circuit_breaker.backoff_sequence_seconds=cbSequence;
-    cfg.logging={request_body_logging:document.getElementById('log-request-body').checked,response_body_logging:document.getElementById('log-response-body').checked,max_body_size_bytes:parseInt(document.getElementById('log-max-body').value,10),database_path:document.getElementById('log-db-path').value.trim(),excluded_fields:document.getElementById('log-excluded-fields').value.split(',').map(function(s){return s.trim();}).filter(Boolean),retention_days:parseInt(document.getElementById('log-retention').value,10),cleanup_schedule_hours:parseInt(document.getElementById('log-cleanup').value,10)};
+    cfg.logging=(cfg.logging&&typeof cfg.logging==='object')?cfg.logging:{};cfg.logging.level=document.getElementById('log-level').value;cfg.logging.request_body_logging=document.getElementById('log-request-body').checked;cfg.logging.response_body_logging=document.getElementById('log-response-body').checked;cfg.logging.max_body_size_bytes=parseInt(document.getElementById('log-max-body').value,10);cfg.logging.database_path=document.getElementById('log-db-path').value.trim();cfg.logging.excluded_fields=document.getElementById('log-excluded-fields').value.split(',').map(function(s){return s.trim();}).filter(Boolean);cfg.logging.retention_days=parseInt(document.getElementById('log-retention').value,10);cfg.logging.cleanup_schedule_hours=parseInt(document.getElementById('log-cleanup').value,10);
     cfg.semantic_cache={enabled:document.getElementById('cache-enabled').checked,qdrant_url:document.getElementById('cache-qdrant-url').value.trim(),collection_name:document.getElementById('cache-collection').value.trim(),embedding_provider:document.getElementById('cache-embed-provider').value,embedding_model:document.getElementById('cache-embed-model').value.trim(),similarity_threshold:parseFloat(document.getElementById('cache-threshold').value),ttl_seconds:parseInt(document.getElementById('cache-ttl').value,10),max_cache_size:parseInt(document.getElementById('cache-max-entries').value,10)};
     cfg.context={enabled:document.getElementById('context-enabled').checked,truncation_strategy:document.getElementById('context-strategy').value,sliding_window_size:collectNonNegativeInt('context-window-size',10),capabilities_cache_ttl_seconds:collectNonNegativeInt('context-cache-ttl',3600),max_truncation_retries:collectNonNegativeInt('context-max-retries',3),default_context_window:collectNonNegativeInt('context-default-window',32768),proactive_enforcement:document.getElementById('context-proactive').checked,overflow_policy:document.getElementById('context-overflow-policy').value,reduction_strategy:document.getElementById('context-reduction-strategy').value,tool_result_keep_recent:collectNonNegativeInt('context-tool-keep-recent',3),tool_result_exclude_tools:document.getElementById('context-tool-exclude').value.split(',').map(function(s){return s.trim();}).filter(Boolean),tool_result_placeholder:document.getElementById('context-tool-placeholder').value,summarize_trigger_percent:collectNonNegativeInt('context-summarize-trigger',80),summarize_target_percent:collectNonNegativeInt('context-summarize-target',65),summarize_model:document.getElementById('context-summarize-model').value||null,summarize_timeout_seconds:collectNonNegativeInt('context-summarize-timeout',10)};
     cfg.compression=collectCompression();
@@ -6055,8 +6465,14 @@ cfg.model_deprecations={warn_days_before:(Number.isFinite(mdWarnDays)&&mdWarnDay
 cfg.performance_alerts={enabled:document.getElementById('pa-enabled').checked};
 cfg.usage_anomaly_alerts={enabled:document.getElementById('uaa-enabled').checked};
 cfg.updates={enabled:document.getElementById('upd-enabled').checked};
+cfg.security=collectSecurity();
+cfg.xhigh_models_allowlist=xhighAllowlist.slice();
+cfg.reasoning_models_allowlist=reasoningAllowlist.slice();
+cfg.tray=collectTray();
+cfg.config_history=collectConfigHistoryMax();
+collectVirtualKeysDbPath(cfg);
 return cfg;
-  }
+}
 
   // --- Save Config ---
   function showToast(msg, isError) {
@@ -6077,31 +6493,39 @@ function validateAllPages() {
 }
 
 function saveConfig() {
-if(!validateAllPages()){setStatus('Validation failed — fix highlighted errors');showToast('Validation failed — fix highlighted errors',true);return;}
+if(!validateAllPages()){setStatus('Validation failed — fix highlighted errors');showToast('Validation failed — fix highlighted errors',true);return Promise.resolve();}
     var cfg=collectConfig();
     var controller=new AbortController();
     var timeoutId=setTimeout(function(){controller.abort();},15000);
     setStatus('Saving…');
-    // The memory revision the form was loaded from: a stale one with a
-    // changed memory section is rejected (409) instead of overwriting.
-    var putHeaders={'Content-Type':'application/json'};
-    if(config&&config.memory_revision){putHeaders['X-Obey-Memory-Revision']=config.memory_revision;}
-    fetch(apiUrl('config'),{method:'PUT',headers:putHeaders,body:JSON.stringify(cfg),signal:controller.signal})
-      .then(function(r){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}if(!r.ok)throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));return data;});})
-      .then(function(data){if(data&&data.memory_revision){cfg.memory_revision=data.memory_revision;}delete cfg.memory_reload_error;config=cfg;populateFromConfig(cfg);setStatus('Configuration saved');showToast('Configuration saved to file. Applying the config reset runtime state: circuit breakers, rate limiters, retry budgets and the sticky cache were cleared.');refreshWebSearchReadiness();memRefreshAfterSave();})
-      .catch(function(err){var message=err.name==='AbortError'?'request timed out after 15 seconds':err.message;setStatus('Save failed: '+message);showToast('Save failed: '+message,true);})
-      .finally(function(){clearTimeout(timeoutId);});
-  }
+    // The revisions the form was loaded from: a stale whole-config or
+    // memory revision is rejected (409) instead of overwriting.
+    var putHeaders = configPutHeaders();
+    var revisionConflict = false;
+    return adminFetch(apiUrl('config'),{method:'PUT',headers:putHeaders,body:JSON.stringify(cfg),signal:controller.signal})
+    .then(function(r){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}if(!r.ok){if(isRevisionConflict(r,data)){revisionConflict=true;}throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));}return data;});})
+    .then(function(data){if(data&&data.memory_revision){cfg.memory_revision=data.memory_revision;}delete cfg.memory_reload_error;config=cfg;populateFromConfig(cfg);setStatus('Configuration saved');showToast('Configuration saved to file. Applying the config reset runtime state: circuit breakers, rate limiters, retry budgets and the sticky cache were cleared.');refreshWebSearchReadiness();memRefreshAfterSave();refreshConfigRevision();})
+    .catch(function(err){var message=err.name==='AbortError'?'request timed out after 15 seconds':err.message;setStatus('Save failed: '+message);showToast('Save failed: '+message,true);if(revisionConflict){loadConfig();}})
+ .finally(function(){clearTimeout(timeoutId);});
+}
 
-  document.getElementById('loop-weight-fields').addEventListener('input',updateLoopWeightSum);
+  function withBusyButton(btn, promise) {
+if (!btn) { return promise; }
+btn.disabled = true;
+return Promise.resolve(promise)
+.catch(function(){})
+.finally(function(){ btn.disabled = false; });
+}
+
+document.getElementById('loop-weight-fields').addEventListener('input',updateLoopWeightSum);
   document.getElementById('loop-break-template').addEventListener('input',updateLoopTemplateCount);
   document.getElementById('loop-preset').addEventListener('change',function(){applyLoopPreset(this.value);});
-  document.getElementById('loop-save').addEventListener('click',saveLoopDetection);
+  document.getElementById('loop-save').addEventListener('click',function(){withBusyButton(this,saveLoopDetection());});
   document.getElementById('loop-reset-defaults').addEventListener('click',function(){if(window.confirm('Reset all Loop Detection settings to defaults?'))populateLoopDetection(LOOP_DEFAULTS);});
 
 document.getElementById('rc-add-provider').addEventListener('click',function(){addReasoningProviderCard();});
 
-document.getElementById('smart-save').addEventListener('click',saveSmartRouting);
+document.getElementById('smart-save').addEventListener('click',function(){withBusyButton(this,saveSmartRouting());});
 document.getElementById('smart-reset').addEventListener('click',function(){populateSmartRouting((config&&config.smart_routing)||{});});
 document.getElementById('smart-model-check').addEventListener('click',checkSmartModel);
 document.getElementById('smart-model-install').addEventListener('click',installSmartModel);
@@ -6141,8 +6565,8 @@ document.getElementById('cb-reset-btn').addEventListener('click', function() {
   var errEl = document.getElementById('cb-reset-error');
   if (errEl) errEl.textContent = '';
   if (!window.confirm('Reset circuit breaker for ' + (provider === 'all' ? 'ALL providers' : "'" + provider + "'") + '?')) return;
-  fetch(apiUrl('circuit-breaker/reset'), {
-    method: 'POST',
+adminFetch(apiUrl('circuit-breaker/reset'), {
+	method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ provider: provider })
   })
@@ -6163,35 +6587,43 @@ document.getElementById('cb-reset-btn').addEventListener('click', function() {
     var btn = e.target.closest('[data-action]');
     if (!btn) return;
     switch (btn.dataset.action) {
-      case 'save': saveConfig(); break;
-      case 'reset': loadConfig(); break;
-      case 'reload':
-        fetch(apiUrl('config/reload'),{method:'POST'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);setStatus('Config reloaded');loadConfig();}).catch(function(err){setStatus('Reload failed: '+err.message);});        break;
-      case 'export':
-        fetch(apiUrl('config/export')).then(function(r){return r.blob();}).then(function(b){var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='config.yaml';a.click();}).catch(function(err){setStatus('Export failed: '+err.message);});
-        break;
-      case 'import': fileInput.click(); break;
-    }
-  });
+ case 'save': withBusyButton(btn, saveConfig()); break;
+ case 'reset': loadConfig(); break;
+ case 'reload':
+ withBusyButton(btn, adminFetch(apiUrl('config/reload'),{method:'POST'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);setStatus('Config reloaded');loadConfig();}).catch(function(err){setStatus('Reload failed: '+err.message);}));
+ break;
+ case 'export':
+ withBusyButton(btn, adminFetch(apiUrl('config/export')).then(function(r){
+ if(!r.ok){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));});}
+ return r.blob();
+ }).then(function(b){var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='config.yaml';a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},0);}).catch(function(err){setStatus('Export failed: '+err.message);showToast('Export failed: '+err.message,true);}));
+ break;
+ case 'import': fileInput.click(); break;
+}
+});
 
-  var fileInput = document.createElement('input');
-  fileInput.type='file'; fileInput.accept='.yaml,.yml'; fileInput.style.display='none';
-  document.body.appendChild(fileInput);
-  fileInput.addEventListener('change', function() {
-    if(!this.files.length)return;
-    var file=this.files[0];
-    file.text().then(function(text){
-      return fetch(apiUrl('config/import'),{method:'POST',headers:{'Content-Type':'text/plain; charset=utf-8'},body:text});
-    }).then(function(r){
-      return r.json().then(function(data){
-        if(!r.ok){throw new Error((data.error&&data.error.message)||(data.errors&&data.errors.join(', '))||('HTTP '+r.status));}
-        return data;
-      });
-    }).then(function(data){
-      config=data.config; populateFromConfig(config); setStatus('Config imported into form. Save to apply changes.'); showToast('Imported config loaded into the form. Save to apply it.'); refreshWebSearchReadiness();
-    }).catch(function(err){setStatus('Import failed: '+err.message);showToast('Import failed: '+err.message,true);});
-    this.value='';
-  });
+var fileInput = document.createElement('input');
+fileInput.type='file'; fileInput.accept='.yaml,.yml'; fileInput.style.display='none';
+document.body.appendChild(fileInput);
+fileInput.addEventListener('change', function() {
+if(!this.files.length)return;
+var file=this.files[0];
+var importBtns=document.querySelectorAll('[data-action="import"]');
+importBtns.forEach(function(b){b.disabled=true;});
+file.text().then(function(text){
+return adminFetch(apiUrl('config/import'),{method:'POST',headers:{'Content-Type':'text/plain; charset=utf-8'},body:text});
+}).then(function(r){
+return r.text().then(function(text){
+var data=null;try{data=text?JSON.parse(text):null;}catch(_){data=null;}
+if(!r.ok){throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||(data&&data.errors&&data.errors.join(', '))||text||('HTTP '+r.status));}
+return data;
+});
+}).then(function(data){
+config=data.config; populateFromConfig(config); setStatus('Config imported into form. Save to apply changes.'); showToast('Imported config loaded into the form. Save to apply it.'); refreshWebSearchReadiness();
+}).catch(function(err){setStatus('Import failed: '+err.message);showToast('Import failed: '+err.message,true);})
+.finally(function(){importBtns.forEach(function(b){b.disabled=false;});});
+this.value='';
+});
 
   // --- OAuth Provider Helpers ---
   function fetchOAuthStatusForCard(card) {
@@ -6300,7 +6732,7 @@ message: 'Reset the budget window for "' + name + '"? Current-window spend retur
 confirmLabel: 'Reset budget', danger: true,
 onConfirm: function () {
 setStatus('Resetting budget for ' + name + '\u2026');
-fetch(apiUrl('providers/' + encodeURIComponent(name) + '/budget/reset'), { method: 'POST' })
+adminFetch(apiUrl('providers/' + encodeURIComponent(name) + '/budget/reset'), { method: 'POST' })
 .then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json().catch(function () { return {}; }); })
 .then(function (data) {
 var prev = data && data.previous_spend_usd;
@@ -6399,7 +6831,7 @@ function formatUsageWindow(window) {
       loginBtn.disabled = true;
       msgEl.style.display = 'none';
       setStatus('Initiating OpenAI OAuth login…');
-      fetch(apiUrl('oauth/openai/login'), { method: 'POST' })
+      adminFetch(apiUrl('oauth/openai/login'), { method: 'POST' })
         .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
         .then(function(res) {
           if (!res.ok) {
@@ -6466,8 +6898,8 @@ function formatUsageWindow(window) {
         msgEl.className = 'oauth-fields-msg prov-oauth-msg msg-info';
         msgEl.style.display = 'block';
         setStatus('Completing OAuth sign-in…');
-        fetch(apiUrl('oauth/openai/complete'), {
-          method: 'POST',
+adminFetch(apiUrl('oauth/openai/complete'), {
+	method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code: code })
         })
@@ -6497,7 +6929,7 @@ function formatUsageWindow(window) {
     logoutBtn.addEventListener('click', function() {
       logoutBtn.disabled = true;
       msgEl.style.display = 'none';
-      fetch(apiUrl('oauth/openai/logout'), { method: 'POST' })
+      adminFetch(apiUrl('oauth/openai/logout'), { method: 'POST' })
         .then(function() {
           msgEl.textContent = 'Signed out.';
           msgEl.className = 'oauth-fields-msg prov-oauth-msg msg-info';
@@ -6786,7 +7218,7 @@ function wireCopilotButtons(card) {
  loginBtn.disabled = true;
  if (msgEl) msgEl.style.display = 'none';
  setStatus('Initiating GitHub Copilot login…');
- fetch(apiUrl('oauth/github-copilot/login'), { method: 'POST' })
+ adminFetch(apiUrl('oauth/github-copilot/login'), { method: 'POST' })
  .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
  .then(function(res) {
  if (!res.ok) {
@@ -6838,7 +7270,7 @@ function wireCopilotButtons(card) {
  logoutBtn.addEventListener('click', function() {
  logoutBtn.disabled = true;
  if (msgEl) msgEl.style.display = 'none';
- fetch(apiUrl('oauth/github-copilot/logout'), { method: 'POST' })
+ adminFetch(apiUrl('oauth/github-copilot/logout'), { method: 'POST' })
  .then(function() {
  if (msgEl) {
  msgEl.textContent = 'Signed out.';
@@ -6868,7 +7300,7 @@ function wireCopilotButtons(card) {
  });
  document.getElementById('copilot-device-cancel').addEventListener('click', function() {
  // Cancel the in-flight login on the backend (Req 2.2), then close.
- fetch(apiUrl('oauth/github-copilot/cancel'), { method: 'POST' })
+ adminFetch(apiUrl('oauth/github-copilot/cancel'), { method: 'POST' })
  .then(function() {
  copilotDeviceSetStatus('Login cancelled.', 'msg-info');
  setStatus('Copilot login cancelled');
@@ -7053,7 +7485,7 @@ message: 'Revoke key "' + label + '"? Callers using this key will be rejected im
 confirmLabel: 'Revoke', danger: true,
 onConfirm: function () {
 setStatus('Revoking virtual key\u2026');
-fetch(apiUrl('keys/' + encodeURIComponent(key.id) + '/revoke'), { method: 'POST' })
+adminFetch(apiUrl('keys/' + encodeURIComponent(key.id) + '/revoke'), { method: 'POST' })
 .then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json().catch(function () { return {}; }); })
 .then(function () { setStatus('Virtual key revoked'); showToast('Virtual key revoked'); vkReload(); })
 .catch(function (err) {
@@ -7073,7 +7505,7 @@ message: 'Reset the current-window spend and tokens for "' + label + '" to zero?
 confirmLabel: 'Reset spend', danger: true,
 onConfirm: function () {
 setStatus('Resetting spend for ' + label + '\u2026');
-fetch(apiUrl('keys/' + encodeURIComponent(key.id) + '/reset'), { method: 'POST' })
+adminFetch(apiUrl('keys/' + encodeURIComponent(key.id) + '/reset'), { method: 'POST' })
 .then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json().catch(function () { return {}; }); })
 .then(function (data) {
 var prev = data && data.previous;
@@ -7099,7 +7531,7 @@ showToast('Failed to reset spend: ' + err.message, true);
       confirmLabel: 'Delete', danger: true,
       onConfirm: function () {
         setStatus('Deleting virtual key\u2026');
-        fetch(apiUrl('keys/' + encodeURIComponent(key.id)), { method: 'DELETE' })
+        adminFetch(apiUrl('keys/' + encodeURIComponent(key.id)), { method: 'DELETE' })
           .then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } })
           .then(function () {
             setStatus('Virtual key deleted');
@@ -7906,7 +8338,7 @@ function vkOpenEditForm(key) {
     var submitBtn = document.getElementById('vk-form-submit');
     submitBtn.disabled = true;
     setStatus(mode === 'create' ? 'Creating virtual key\u2026' : 'Updating virtual key\u2026');
-    fetch(url, { method: method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    adminFetch(url, { method: method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       .then(function (r) {
         return r.text().then(function (t) {
           var data = null; try { data = t ? JSON.parse(t) : null; } catch (_) { data = null; }
@@ -8027,28 +8459,41 @@ function vkRenderDbRestart(db) {
   }
 }
 
-  /** Persist enforcement mode change: GET config, set field, PUT config (Req 12.10). */
-  function vkSaveEnforcement(mode) {
-    setStatus('Updating enforcement mode\u2026');
-    fetch(apiUrl('config'))
-      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-      .then(function (cfg) {
-        cfg.virtual_keys = cfg.virtual_keys || {};
-        cfg.virtual_keys.enforcement = mode;
-        return fetch(apiUrl('config'), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
-      })
-      .then(function (r) { if (!r.ok) return r.text().then(function (t) { throw new Error(t); }); return r.json().catch(function () { return {}; }); })
-      .then(function () {
-        if (config) { config.virtual_keys = config.virtual_keys || {}; config.virtual_keys.enforcement = mode; }
-        setStatus('Enforcement mode set to ' + mode);
-        showToast('Enforcement mode updated to ' + mode);
-      })
-      .catch(function (err) {
-        setStatus('Failed to update enforcement: ' + err.message);
-        showToast('Failed to update enforcement: ' + err.message, true);
-        vkLoadEnforcement();
-      });
-  }
+/** Persist enforcement mode change: GET config, set field, PUT config (Req 12.10). */
+function vkSaveEnforcement(mode) {
+setStatus('Updating enforcement mode\u2026');
+var revisionConflict = false;
+fetch(apiUrl('config'))
+.then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); configRevision = r.headers.get('X-Obey-Config-Revision') || configRevision; return r.json(); })
+.then(function (cfg) {
+    cfg.virtual_keys = cfg.virtual_keys || {};
+    cfg.virtual_keys.enforcement = mode;
+    var putHeaders = configPutHeaders();
+    return adminFetch(apiUrl('config'), { method: 'PUT', headers: putHeaders, body: JSON.stringify(cfg) });
+})
+.then(function (r) {
+    if (!r.ok) {
+        return r.text().then(function (t) {
+            var data = null;
+            try { data = t ? JSON.parse(t) : null; } catch (_) {}
+            if (isRevisionConflict(r, data)) { revisionConflict = true; }
+            throw new Error((data && data.error && data.error.message) || t || ('HTTP ' + r.status));
+        });
+    }
+    return r.json().catch(function () { return {}; });
+})
+.then(function () {
+    if (config) { config.virtual_keys = config.virtual_keys || {}; config.virtual_keys.enforcement = mode; }
+    setStatus('Enforcement mode set to ' + mode);
+    showToast('Enforcement mode updated to ' + mode);
+    refreshConfigRevision();
+})
+.catch(function (err) {
+    setStatus('Failed to update enforcement: ' + err.message);
+    showToast('Failed to update enforcement: ' + err.message, true);
+    if (revisionConflict) { loadConfig(); } else { vkLoadEnforcement(); }
+});
+}
 
   /** Called whenever the Virtual Keys section is opened. */
   function vkOnOpen() {
@@ -8148,9 +8593,10 @@ return element.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
   function addGuardrailProviderCard(data) {
     var d = data || {};
-    var card = document.createElement('div');
-    card.className = 'item-card';
-    card.innerHTML = '<div class="item-card-header"><strong class="gr-prov-title">' + escapeHtml(d.name || 'New Guardrail Type') + '</strong><button type="button" class="btn btn-danger btn-sm gr-remove-prov">Remove</button></div>' +
+var card = document.createElement('div');
+card.className = 'item-card';
+// xss-audit: static — multi-line builder is fixed markup + escapeHtml(name/regex/entity); the only raw operand is the numeric guardrail timeout (d.timeout_seconds, u64) rendered into a value="..." attribute
+card.innerHTML = '<div class="item-card-header"><strong class="gr-prov-title">' + escapeHtml(d.name || 'New Guardrail Type') + '</strong><button type="button" class="btn btn-danger btn-sm gr-remove-prov">Remove</button></div>' +
       '<div class="form-row"><div class="form-group"><label>Name</label><input type="text" class="gr-prov-name" value="' + escapeHtml(d.name || '') + '" autocomplete="off"><div class="hint">A unique internal name used by rules.</div></div>' +
       '<div class="form-group"><label>Guardrail Type</label><select class="gr-prov-type"><option value="regex">Text pattern</option><option value="presidio">Personal information (Presidio)</option><option value="openai_moderation">Harmful content (OpenAI Moderation)</option><option value="lakera">Prompt attacks (Lakera)</option><option value="custom_http">Custom checking service</option><option value="unicode_stego">Hidden-character injection</option><option value="semantic">Meaning-based match</option></select><div class="hint">The service or method that checks the content.</div></div></div>' +
       '<div class="guardrail-type-fields gr-fields-regex" hidden><strong style="font-size:.8rem;display:block;margin-bottom:.4rem">Text patterns</strong><div class="hint" style="margin-bottom:.5rem">Deny patterns create findings. Allow patterns take priority when both match.</div><div class="gr-patterns-list"></div><button type="button" class="btn btn-secondary btn-sm gr-add-pattern">+ Add Text Pattern</button></div>' +
@@ -8414,10 +8860,17 @@ var pipeSel = row.querySelector('.gr-binding-pipeline');
     loadGuardrailVirtualKeys();
   }
 
-  function collectGuardrails() {
-    var providers = [];
-    grProvList.querySelectorAll('.item-card').forEach(function(card) {
-      var p = { name: card.querySelector('.gr-prov-name').value.trim(), type: card.querySelector('.gr-prov-type').value, failure_policy: card.querySelector('.gr-prov-failure-policy').value, timeout_seconds: parseInt(card.querySelector('.gr-prov-timeout').value, 10) || 5 };
+// Overlays the form onto a deep copy of the loaded guardrails section, so
+// YAML-tuned fields without a control (scoped failover maps, stored provider
+// api_key_encrypted, newer fields) survive a save.
+function collectGuardrails() {
+var stored = (config && config.guardrails && typeof config.guardrails === 'object') ? config.guardrails : null;
+var originalProviders = (stored && Array.isArray(stored.providers)) ? stored.providers : [];
+var originalPipelines = (stored && Array.isArray(stored.pipelines)) ? stored.pipelines : [];
+var providers = [];
+grProvList.querySelectorAll('.item-card').forEach(function(card, providerIndex) {
+var p = originalProviders[providerIndex] ? JSON.parse(JSON.stringify(originalProviders[providerIndex])) : {};
+p.name = card.querySelector('.gr-prov-name').value.trim(); p.type = card.querySelector('.gr-prov-type').value; p.failure_policy = card.querySelector('.gr-prov-failure-policy').value; p.timeout_seconds = parseInt(card.querySelector('.gr-prov-timeout').value, 10) || 5;
       if (p.type === 'regex') {
         p.patterns = [];
         card.querySelectorAll('.gr-patterns-list .guardrail-pattern').forEach(function(row) {
@@ -8453,9 +8906,10 @@ var pipeSel = row.querySelector('.gr-binding-pipeline');
       }
       providers.push(p);
     });
-    var pipelines = [];
-    grPipeList.querySelectorAll('.item-card').forEach(function(card) {
-      var pipe = { name: card.querySelector('.gr-pipe-name').value.trim(), failover_on_refusal: card.querySelector('.gr-pipe-failover').checked, instruction_insertion_mode: card.querySelector('.gr-pipe-insertion-mode').value, tool_result: { scan_json_content: card.querySelector('.gr-pipe-scan-json').checked }, stages: [] };
+var pipelines = [];
+grPipeList.querySelectorAll('.item-card').forEach(function(card, pipelineIndex) {
+var pipe = originalPipelines[pipelineIndex] ? JSON.parse(JSON.stringify(originalPipelines[pipelineIndex])) : {};
+pipe.name = card.querySelector('.gr-pipe-name').value.trim(); pipe.failover_on_refusal = card.querySelector('.gr-pipe-failover').checked; pipe.instruction_insertion_mode = card.querySelector('.gr-pipe-insertion-mode').value; pipe.tool_result = { scan_json_content: card.querySelector('.gr-pipe-scan-json').checked }; pipe.stages = [];
       var refusal = card.querySelector('.gr-pipe-refusal-phrases').value.trim();
       pipe.refusal_phrase_list = refusal ? refusal.split('\n').map(function(s) { return s.trim(); }).filter(Boolean) : null;
       var redaction = card.querySelector('.gr-pipe-redaction-notice').value.trim();
@@ -8465,10 +8919,14 @@ var pipeSel = row.querySelector('.gr-binding-pipeline');
       });
       pipelines.push(pipe);
     });
-    var globalPipeline = document.getElementById('gr-global-pipeline').value || null;
-    var maxReinjection = parseInt(document.getElementById('gr-max-reinjection').value, 10);
-    if (isNaN(maxReinjection)) maxReinjection = 500;
-    var bindings = { virtual_keys: {}, model_groups: {}, routes: {}, failover_on_refusal: {} };
+var globalPipeline = document.getElementById('gr-global-pipeline').value || null;
+var maxReinjection = parseInt(document.getElementById('gr-max-reinjection').value, 10);
+if (isNaN(maxReinjection)) maxReinjection = 500;
+if (!providers.length && !pipelines.length && !globalPipeline) return null;
+// Deep copy first so the scoped failover_on_refusal_* maps (no UI) survive.
+var gr = stored ? JSON.parse(JSON.stringify(stored)) : {};
+var bindings = (gr.bindings && typeof gr.bindings === 'object') ? gr.bindings : {};
+bindings.virtual_keys = {}; bindings.model_groups = {}; bindings.routes = {}; bindings.failover_on_refusal = {};
     document.getElementById('gr-bindings-vk').querySelectorAll('.guardrail-binding-row').forEach(function(row) {
       var k = row.querySelector('.gr-binding-key').value.trim();
       var v = row.querySelector('.gr-binding-pipeline').value;
@@ -8484,9 +8942,10 @@ var pipeSel = row.querySelector('.gr-binding-pipeline');
       var v = row.querySelector('.gr-binding-pipeline').value;
       if (k && v) { bindings.routes[k] = v; if (row.querySelector('.gr-binding-failover').checked) bindings.failover_on_refusal[k] = true; }
     });
-    if (!providers.length && !pipelines.length && !globalPipeline) return null;
-    return { providers: providers, pipelines: pipelines, global_default_pipeline: globalPipeline, bindings: bindings, max_reinjection_entries: maxReinjection };
- }
+if (!providers.length && !pipelines.length && !globalPipeline) return null;
+gr.providers = providers; gr.pipelines = pipelines; gr.global_default_pipeline = globalPipeline; gr.bindings = bindings; gr.max_reinjection_entries = maxReinjection;
+return gr;
+}
 
   function validateGuardrailsPage() {
     var valid = true;
@@ -8652,6 +9111,10 @@ if (!rule.value || !ruleNames[rule.value]) { showError(rule, 'Choose an existing
 
   // ─── Tool Compression Config ───────────────────────────────────────────────
   var tcOverridesData = {};
+// Deep copy of the loaded provider_overrides and the exact textarea text it
+// rendered as; an untouched textarea keeps the stored value verbatim.
+var tcProviderOverridesStored = null;
+var tcProviderOverridesBaseline = '';
   var tcAlwaysIncludeList = [];
 
   function populateToolCompression(tc) {
@@ -8695,60 +9158,86 @@ document.getElementById('tc-cfg-disabled-providers').value = (tc.disabled_provid
     tcAlwaysIncludeList = (prun.always_include || []).slice();
     renderTcAlwaysInclude();
 
-    // Overrides
-    tcOverridesData = tc.model_group_overrides ? JSON.parse(JSON.stringify(tc.model_group_overrides)) : {};
-    renderTcOverrides();
-    populateTcOverrideGroupDropdown();
-  }
+// Overrides
+tcOverridesData = tc.model_group_overrides ? JSON.parse(JSON.stringify(tc.model_group_overrides)) : {};
+renderTcOverrides();
+populateTcOverrideGroupDropdown();
 
-  function collectToolCompression() {
-return {
-enabled: document.getElementById('tc-cfg-enabled').checked,
-level: document.getElementById('tc-cfg-level').value,
-disabled_providers: document.getElementById('tc-cfg-disabled-providers').value.split(',').map(function(s) { return s.trim(); }).filter(Boolean),
-deduplication: document.getElementById('tc-cfg-deduplication').checked,
-      progressive_disclosure: document.getElementById('tc-cfg-progressive-disclosure').checked,
-      cache_placement: document.getElementById('tc-cfg-cache-placement').checked,
-      minification: {
-        remove_titles: document.getElementById('tc-cfg-minification').checked,
-        collapse_single_unions: document.getElementById('tc-cfg-minification').checked,
-        remove_additional_properties: document.getElementById('tc-cfg-minification').checked,
-        remove_empty_descriptions: document.getElementById('tc-cfg-minification').checked
-      },
-      pruning: {
-        enabled: document.getElementById('tc-cfg-pruning').checked,
-        always_include: tcAlwaysIncludeList.slice()
-      },
-      description_truncation: {
-        tool_level: document.getElementById('tc-cfg-trunc-tool').value,
-        parameter_level: document.getElementById('tc-cfg-trunc-param').value,
-        remove_examples: document.getElementById('tc-cfg-trunc-examples').checked,
-        min_preserve_length: parseInt(document.getElementById('tc-cfg-trunc-min-len').value, 10) || 20
-      },
-      feedback_loop: {
-        enabled: document.getElementById('tc-cfg-feedback-enabled').checked,
-        error_threshold: parseFloat(document.getElementById('tc-cfg-feedback-threshold').value) || 0.10,
-        recovery_window: parseInt(document.getElementById('tc-cfg-feedback-recovery').value, 10) || 50,
-        rolling_window: parseInt(document.getElementById('tc-cfg-feedback-window').value, 10) || 100
-      },
-      auto_tuning: {
-        enabled: document.getElementById('tc-cfg-autotune-enabled').checked
-      },
-      semantic_retrieval: {
-        enabled: document.getElementById('tc-cfg-semantic-retrieval').checked
-      },
-      canonical_rewriting: {
-        enabled: document.getElementById('tc-cfg-canonical-rewriting').checked
-      },
-      namespace_grouping: {
-        enabled: document.getElementById('tc-cfg-namespace-grouping').checked
-      },
-      precomputed_descriptions: {
-        enabled: document.getElementById('tc-cfg-description-compression').checked
-      },
-      model_group_overrides: JSON.parse(JSON.stringify(tcOverridesData))
-    };
-  }
+// Advanced
+document.getElementById('tc-cfg-disclosure-max-tools').value = tc.disclosure_max_tools != null ? tc.disclosure_max_tools : 64;
+document.getElementById('tc-cfg-debug-validation').checked = !!tc.debug_validation;
+tcProviderOverridesStored = (tc.provider_overrides && typeof tc.provider_overrides === 'object') ? JSON.parse(JSON.stringify(tc.provider_overrides)) : {};
+tcProviderOverridesBaseline = Object.keys(tcProviderOverridesStored).length ? JSON.stringify(tcProviderOverridesStored, null, 2) : '';
+document.getElementById('tc-cfg-provider-overrides').value = tcProviderOverridesBaseline;
+document.getElementById('tc-cfg-provider-overrides-error').textContent = '';
+}
+
+// Overlays the form onto a deep copy of the loaded tool_compression section,
+// so YAML-tuned nested fields without a control (and newer fields) survive a
+// save. provider_overrides is a JSON textarea fallback: an untouched textarea
+// keeps the stored value verbatim; an edited one must parse as an object.
+function collectToolCompression() {
+var tc = (config && config.tool_compression) ? JSON.parse(JSON.stringify(config.tool_compression)) : {};
+tc.enabled = document.getElementById('tc-cfg-enabled').checked;
+tc.level = document.getElementById('tc-cfg-level').value;
+tc.disabled_providers = document.getElementById('tc-cfg-disabled-providers').value.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+tc.deduplication = document.getElementById('tc-cfg-deduplication').checked;
+tc.progressive_disclosure = document.getElementById('tc-cfg-progressive-disclosure').checked;
+tc.cache_placement = document.getElementById('tc-cfg-cache-placement').checked;
+var minifOn = document.getElementById('tc-cfg-minification').checked;
+var minif = (tc.minification && typeof tc.minification === 'object') ? tc.minification : {};
+minif.remove_titles = minifOn;
+minif.collapse_single_unions = minifOn;
+minif.remove_additional_properties = minifOn;
+minif.remove_empty_descriptions = minifOn;
+tc.minification = minif;
+var prun = (tc.pruning && typeof tc.pruning === 'object') ? tc.pruning : {};
+prun.enabled = document.getElementById('tc-cfg-pruning').checked;
+prun.always_include = tcAlwaysIncludeList.slice();
+tc.pruning = prun;
+var trunc = (tc.description_truncation && typeof tc.description_truncation === 'object') ? tc.description_truncation : {};
+trunc.tool_level = document.getElementById('tc-cfg-trunc-tool').value;
+trunc.parameter_level = document.getElementById('tc-cfg-trunc-param').value;
+trunc.remove_examples = document.getElementById('tc-cfg-trunc-examples').checked;
+trunc.min_preserve_length = parseInt(document.getElementById('tc-cfg-trunc-min-len').value, 10) || 20;
+tc.description_truncation = trunc;
+var fb = (tc.feedback_loop && typeof tc.feedback_loop === 'object') ? tc.feedback_loop : {};
+fb.enabled = document.getElementById('tc-cfg-feedback-enabled').checked;
+fb.error_threshold = parseFloat(document.getElementById('tc-cfg-feedback-threshold').value) || 0.10;
+fb.recovery_window = parseInt(document.getElementById('tc-cfg-feedback-recovery').value, 10) || 50;
+fb.rolling_window = parseInt(document.getElementById('tc-cfg-feedback-window').value, 10) || 100;
+tc.feedback_loop = fb;
+var at = (tc.auto_tuning && typeof tc.auto_tuning === 'object') ? tc.auto_tuning : {};
+at.enabled = document.getElementById('tc-cfg-autotune-enabled').checked;
+tc.auto_tuning = at;
+var sr = (tc.semantic_retrieval && typeof tc.semantic_retrieval === 'object') ? tc.semantic_retrieval : {};
+sr.enabled = document.getElementById('tc-cfg-semantic-retrieval').checked;
+tc.semantic_retrieval = sr;
+var cr = (tc.canonical_rewriting && typeof tc.canonical_rewriting === 'object') ? tc.canonical_rewriting : {};
+cr.enabled = document.getElementById('tc-cfg-canonical-rewriting').checked;
+tc.canonical_rewriting = cr;
+var ns = (tc.namespace_grouping && typeof tc.namespace_grouping === 'object') ? tc.namespace_grouping : {};
+ns.enabled = document.getElementById('tc-cfg-namespace-grouping').checked;
+tc.namespace_grouping = ns;
+var pd = (tc.precomputed_descriptions && typeof tc.precomputed_descriptions === 'object') ? tc.precomputed_descriptions : {};
+pd.enabled = document.getElementById('tc-cfg-description-compression').checked;
+tc.precomputed_descriptions = pd;
+tc.disclosure_max_tools = parseInt(document.getElementById('tc-cfg-disclosure-max-tools').value, 10);
+if (!Number.isFinite(tc.disclosure_max_tools) || tc.disclosure_max_tools < 0) tc.disclosure_max_tools = 64;
+tc.debug_validation = document.getElementById('tc-cfg-debug-validation').checked;
+var overridesText = document.getElementById('tc-cfg-provider-overrides').value.trim();
+if (overridesText !== tcProviderOverridesBaseline) {
+var parsed = {};
+try { parsed = overridesText ? JSON.parse(overridesText) : {}; } catch (error) { parsed = null; }
+if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+tc.provider_overrides = tcProviderOverridesStored ? JSON.parse(JSON.stringify(tcProviderOverridesStored)) : {};
+} else {
+tc.provider_overrides = parsed;
+}
+}
+tc.model_group_overrides = JSON.parse(JSON.stringify(tcOverridesData));
+return tc;
+}
 
   // Always-include management
   function renderTcAlwaysInclude() {
@@ -8782,9 +9271,279 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
     input.value = '';
     renderTcAlwaysInclude();
   });
-  document.getElementById('tc-always-input').addEventListener('keydown', function(e) {
-    if (e.key === 'Enter') { e.preventDefault(); document.getElementById('tc-always-add-btn').click(); }
-  });
+document.getElementById('tc-always-input').addEventListener('keydown', function(e) {
+if (e.key === 'Enter') { e.preventDefault(); document.getElementById('tc-always-add-btn').click(); }
+});
+
+// --- Security outbound-fetch parity (Req 15.1) ---
+// Mirrors security.outbound_fetch.caller: allow_private_hosts, allow_http,
+// allowed_private_hosts. Tag list follows the tcAlwaysIncludeList pattern.
+var secAllowedHostsList = [];
+
+function populateSecurity(sec) {
+var caller = (sec && sec.outbound_fetch && sec.outbound_fetch.caller) || {};
+document.getElementById('sec-allow-private-hosts').checked = !!caller.allow_private_hosts;
+document.getElementById('sec-allow-http').checked = !!caller.allow_http;
+secAllowedHostsList = (caller.allowed_private_hosts || []).slice();
+renderSecAllowedHosts();
+}
+
+function renderSecAllowedHosts() {
+var container = document.getElementById('sec-allowed-hosts-list');
+container.innerHTML = ''; /* xss-audit: static */
+secAllowedHostsList.forEach(function(item) {
+var tag = document.createElement('span');
+tag.style.cssText = 'display:inline-flex;align-items:center;gap:.3rem;padding:.2rem .5rem;border-radius:999px;background:rgba(13,110,253,.08);border:1px solid rgba(13,110,253,.2);font-size:.8rem;color:var(--primary)';
+tag.textContent = item;
+var btn = document.createElement('button');
+btn.type = 'button';
+btn.textContent = '\u00d7';
+btn.title = 'Remove ' + item;
+btn.setAttribute('aria-label', 'Remove ' + item + ' from allowed private hosts');
+btn.style.cssText = 'background:none;border:none;color:var(--danger);cursor:pointer;font-size:1rem;line-height:1;padding:0';
+btn.addEventListener('click', function() { secAllowedHostsList = secAllowedHostsList.filter(function(x) { return x !== item; }); renderSecAllowedHosts(); });
+tag.appendChild(btn);
+container.appendChild(tag);
+});
+if (!secAllowedHostsList.length) {
+container.innerHTML = '<span style="font-size:.8rem;color:var(--text-muted)">No hosts configured</span>'; /* xss-audit: static */
+}
+}
+
+document.getElementById('sec-allowed-hosts-add-btn').addEventListener('click', function() {
+var input = document.getElementById('sec-allowed-hosts-input');
+var val = input.value.trim();
+if (!val) return;
+if (secAllowedHostsList.indexOf(val) !== -1) { input.value = ''; return; }
+secAllowedHostsList.push(val);
+input.value = '';
+renderSecAllowedHosts();
+});
+document.getElementById('sec-allowed-hosts-input').addEventListener('keydown', function(e) {
+if (e.key === 'Enter') { e.preventDefault(); document.getElementById('sec-allowed-hosts-add-btn').click(); }
+});
+
+// Overlays the form onto a deep copy of the loaded security section, so
+// fields without a control (and newer tier settings) survive a save.
+function collectSecurity() {
+var sec = (config && config.security) ? JSON.parse(JSON.stringify(config.security)) : {};
+var of = (sec.outbound_fetch && typeof sec.outbound_fetch === 'object') ? sec.outbound_fetch : {};
+var caller = (of.caller && typeof of.caller === 'object') ? of.caller : {};
+caller.allow_private_hosts = document.getElementById('sec-allow-private-hosts').checked;
+caller.allow_http = document.getElementById('sec-allow-http').checked;
+caller.allowed_private_hosts = secAllowedHostsList.slice();
+of.caller = caller;
+sec.outbound_fetch = of;
+return sec;
+}
+
+// --- Codex reasoning allowlist parity (Req 15.2) ---
+// Mirrors the top-level xhigh_models_allowlist / reasoning_models_allowlist
+// config vectors. Tag lists follow the tcAlwaysIncludeList pattern; collect
+// assigns onto the deep-copied config in collectConfig, never rebuilding the
+// parent from scratch.
+var xhighAllowlist = [];
+var reasoningAllowlist = [];
+
+function renderReasoningTagList(containerId, list, removeLabel) {
+var container = document.getElementById(containerId);
+container.innerHTML = ''; /* xss-audit: static */
+list.forEach(function(item) {
+var tag = document.createElement('span');
+tag.style.cssText = 'display:inline-flex;align-items:center;gap:.3rem;padding:.2rem .5rem;border-radius:999px;background:rgba(13,110,253,.08);border:1px solid rgba(13,110,253,.2);font-size:.8rem;color:var(--primary)';
+tag.textContent = item;
+var btn = document.createElement('button');
+btn.type = 'button';
+btn.textContent = '\u00d7';
+btn.title = 'Remove ' + item;
+btn.setAttribute('aria-label', 'Remove ' + item + ' from ' + removeLabel);
+btn.style.cssText = 'background:none;border:none;color:var(--danger);cursor:pointer;font-size:1rem;line-height:1;padding:0';
+btn.addEventListener('click', function() {
+var updated = list.filter(function(x) { return x !== item; });
+list.length = 0;
+Array.prototype.push.apply(list, updated);
+renderReasoningTagList(containerId, list, removeLabel);
+});
+tag.appendChild(btn);
+container.appendChild(tag);
+});
+if (!list.length) {
+container.innerHTML = '<span style="font-size:.8rem;color:var(--text-muted)">No models configured</span>'; /* xss-audit: static */
+}
+}
+
+function replaceListInPlace(list, values) {
+list.length = 0;
+Array.prototype.push.apply(list, values || []);
+}
+
+function populateReasoningAllowlists(cfg) {
+cfg = cfg || {};
+replaceListInPlace(xhighAllowlist, cfg.xhigh_models_allowlist);
+replaceListInPlace(reasoningAllowlist, cfg.reasoning_models_allowlist);
+renderReasoningTagList('xhigh-allowlist-list', xhighAllowlist, 'the xhigh models allowlist');
+renderReasoningTagList('reasoning-allowlist-list', reasoningAllowlist, 'the reasoning models allowlist');
+}
+
+function wireReasoningTagInput(inputId, addBtnId, list, listId, removeLabel) {
+document.getElementById(addBtnId).addEventListener('click', function() {
+var input = document.getElementById(inputId);
+var val = input.value.trim();
+if (!val) return;
+if (list.indexOf(val) !== -1) { input.value = ''; return; }
+list.push(val);
+input.value = '';
+renderReasoningTagList(listId, list, removeLabel);
+});
+document.getElementById(inputId).addEventListener('keydown', function(e) {
+if (e.key === 'Enter') { e.preventDefault(); document.getElementById(addBtnId).click(); }
+});
+}
+
+wireReasoningTagInput('xhigh-allowlist-input', 'xhigh-allowlist-add-btn', xhighAllowlist, 'xhigh-allowlist-list', 'the xhigh models allowlist');
+wireReasoningTagInput('reasoning-allowlist-input', 'reasoning-allowlist-add-btn', reasoningAllowlist, 'reasoning-allowlist-list', 'the reasoning models allowlist');
+
+// --- Tray parity (admin-panel-parity-remediation Req 15.3, F-19) ---
+// Desktop-only surface: the tray exists only in Windows desktop builds with
+// the tray feature. first_launch_completed is an internal one-shot marker
+// and intentionally stays YAML-only (design.md parity exclusion rationale).
+function populateTray(tray) {
+var t = tray || {};
+document.getElementById('tray-show-notifications').checked = t.show_notifications !== false;
+document.getElementById('tray-auto-open-browser').checked = t.auto_open_browser !== false;
+document.getElementById('tray-splash-duration').value = t.splash_duration_ms != null ? t.splash_duration_ms : 3000;
+}
+
+function collectTray() {
+var t = (config && config.tray && typeof config.tray === 'object') ? JSON.parse(JSON.stringify(config.tray)) : {};
+t.show_notifications = document.getElementById('tray-show-notifications').checked;
+t.auto_open_browser = document.getElementById('tray-auto-open-browser').checked;
+var splash = parseInt(document.getElementById('tray-splash-duration').value, 10);
+t.splash_duration_ms = Number.isFinite(splash) && splash >= 0 ? splash : 0;
+return t;
+}
+
+// --- Config History retention parity (Req 15.4, F-20) ---
+// config_history.max_snapshots editable on the Config History card; 0
+// disables snapshot capture. Applied on the next save or reload.
+function populateConfigHistoryMax(ch) {
+var v = (ch && ch.max_snapshots != null) ? ch.max_snapshots : 50;
+document.getElementById('ch-max-snapshots').value = v;
+}
+
+function collectConfigHistoryMax() {
+var ch = (config && config.config_history && typeof config.config_history === 'object') ? JSON.parse(JSON.stringify(config.config_history)) : {};
+var v = parseInt(document.getElementById('ch-max-snapshots').value, 10);
+ch.max_snapshots = Number.isFinite(v) && v >= 0 ? v : 50;
+return ch;
+}
+
+// --- Virtual-key database path parity (Req 15.5, F-21) ---
+// virtual_keys.database_path with the existing restart-required banner
+// semantics: the active store keeps serving until a gateway restart
+// activates the pending path (vkRenderDbStatus, from GET /admin/config).
+function populateVirtualKeysDbPath(cfg) {
+cfg = cfg || {};
+var vk = cfg.virtual_keys || {};
+var input = document.getElementById('vk-db-path');
+if (input) { input.value = vk.database_path || ''; }
+vkRenderDbRestart(cfg.virtual_keys_database || null);
+}
+
+function collectVirtualKeysDbPath(cfg) {
+var vk = (cfg.virtual_keys && typeof cfg.virtual_keys === 'object') ? cfg.virtual_keys : {};
+var val = document.getElementById('vk-db-path').value.trim();
+// database_path is a required string server-side (default keys.db);
+// validation blocks blank, so this fallback only guards direct calls.
+vk.database_path = val || 'keys.db';
+cfg.virtual_keys = vk;
+}
+
+// --- Provider advanced parity (Req 15.6, F-22) ---
+// api_secret_env mirrors the api_key handling: plaintext values encrypt on
+// save server-side; blank keeps the stored encrypted secret. The three
+// Codex override fields are plain Option<String> passthroughs.
+function populateProviderAdvanced(card, data) {
+var p = data || {};
+var secretInput = card.querySelector('.prov-secret-env');
+secretInput.value = p.api_secret_env || '';
+secretInput.placeholder = p.api_secret_configured ? 'Configured (encrypted) — leave blank to keep' : 'sk-... or OPENAI_API_SECRET (not configured)';
+var secretStatus = card.querySelector('.prov-secret-status');
+if (secretStatus) {
+secretStatus.className = 'secret-status prov-secret-status' + (p.api_secret_configured ? ' status-encrypted' : ' status-missing');
+secretStatus.textContent = p.api_secret_configured ? 'Encrypted secret stored locally. Leave blank to keep it, or enter a new secret to replace it.' : 'No API secret configured.';
+}
+card.querySelector('.prov-codex-base-url').value = p.codex_base_url_override || '';
+card.querySelector('.prov-codex-model').value = p.codex_model_override || '';
+card.querySelector('.prov-instructions-override').value = p.instructions_override || '';
+}
+
+function collectProviderAdvanced(card, p) {
+var secretVal = card.querySelector('.prov-secret-env').value.trim();
+if (secretVal) { p.api_secret_env = secretVal; } else if (p.api_secret_env) { delete p.api_secret_env; }
+delete p.api_secret_status;
+delete p.api_secret_configured;
+var codexUrl = card.querySelector('.prov-codex-base-url').value.trim();
+if (codexUrl) { p.codex_base_url_override = codexUrl; } else { delete p.codex_base_url_override; }
+var codexModel = card.querySelector('.prov-codex-model').value.trim();
+if (codexModel) { p.codex_model_override = codexModel; } else { delete p.codex_model_override; }
+var instructions = card.querySelector('.prov-instructions-override').value;
+if (instructions.trim()) { p.instructions_override = instructions; } else { delete p.instructions_override; }
+}
+
+// --- Model-group advanced parity (Req 15.6, F-22) ---
+// memory -> ModelGroupMemoryOverride {enabled, injection_strategy,
+// max_injection_tokens, show_feedback}; structured_output ->
+// StructuredOutputOverride {enabled, max_retries, retry_temperature,
+// passthrough_providers}. The checkbox gates the whole override; collect
+// deep-copies the original section so unformmed fields survive.
+function populateGroupAdvanced(card, data) {
+var g = data || {};
+var mem = g.memory || null;
+card.querySelector('.grp-memory-use').checked = !!mem;
+card.querySelector('.grp-memory-fields').hidden = !mem;
+card.querySelector('.grp-memory-max-tokens').value = (mem && mem.max_injection_tokens != null) ? mem.max_injection_tokens : '';
+card.querySelector('.grp-memory-strategy').value = (mem && mem.injection_strategy) || '';
+var so = g.structured_output || null;
+card.querySelector('.grp-so-use').checked = !!so;
+card.querySelector('.grp-so-fields').hidden = !so;
+card.querySelector('.grp-so-max-retries').value = (so && so.max_retries != null) ? so.max_retries : '';
+card.querySelector('.grp-so-retry-temp').value = (so && so.retry_temperature != null) ? so.retry_temperature : '';
+}
+
+function collectGroupAdvanced(card, g) {
+if (card.querySelector('.grp-memory-use').checked) {
+var originalGroup = g || {};
+var mem = (originalGroup.memory && typeof originalGroup.memory === 'object') ? JSON.parse(JSON.stringify(originalGroup.memory)) : {};
+var tokens = card.querySelector('.grp-memory-max-tokens').value.trim();
+if (tokens !== '') { mem.max_injection_tokens = parseInt(tokens, 10); } else { delete mem.max_injection_tokens; }
+var strategy = card.querySelector('.grp-memory-strategy').value;
+if (strategy) { mem.injection_strategy = strategy; } else { delete mem.injection_strategy; }
+g.memory = mem;
+} else {
+delete g.memory;
+}
+if (card.querySelector('.grp-so-use').checked) {
+var so = (g.structured_output && typeof g.structured_output === 'object') ? JSON.parse(JSON.stringify(g.structured_output)) : {};
+var retries = card.querySelector('.grp-so-max-retries').value.trim();
+if (retries !== '') { so.max_retries = parseInt(retries, 10); } else { delete so.max_retries; }
+var temp = card.querySelector('.grp-so-retry-temp').value.trim();
+if (temp !== '') { so.retry_temperature = parseFloat(temp); } else { delete so.retry_temperature; }
+g.structured_output = so;
+} else {
+delete g.structured_output;
+}
+}
+
+function wireGroupAdvanced(card) {
+var memUse = card.querySelector('.grp-memory-use');
+var memFields = card.querySelector('.grp-memory-fields');
+if (memUse && memFields) { memUse.addEventListener('change', function() { memFields.hidden = !memUse.checked; }); }
+var soUse = card.querySelector('.grp-so-use');
+var soFields = card.querySelector('.grp-so-fields');
+if (soUse && soFields) { soUse.addEventListener('change', function() { soFields.hidden = !soUse.checked; }); }
+}
+
 
   // Override management
   function renderTcOverrides() {
@@ -8866,15 +9625,19 @@ deduplication: document.getElementById('tc-cfg-deduplication').checked,
     document.getElementById('tc-override-namespace').checked = false;
   });
 
-  // Dedicated save/reset for tool compression section
-  document.getElementById('tc-save-btn').addEventListener('click', function() {
-    var tcCfg = collectToolCompression();
-    setStatus('Saving tool compression…');
-    fetch(apiUrl('config/reload'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tool_compression: tcCfg }) })
-      .then(function(r) { if (!r.ok) return r.text().then(function(t) { throw new Error(t || 'HTTP ' + r.status); }); return r.text(); })
-      .then(function() { setStatus('Tool compression saved'); showToast('Tool compression settings saved'); if (config) config.tool_compression = tcCfg; })
-      .catch(function(err) { setStatus('Failed: ' + err.message); showToast('Save failed: ' + err.message, true); });
-  });
+// Dedicated save/reset for tool compression section
+document.getElementById('tc-save-btn').addEventListener('click', function() {
+var cfg=config?JSON.parse(JSON.stringify(config)):{};
+cfg.tool_compression=collectToolCompression();
+setStatus('Saving tool compression…');
+var revisionConflict=false;
+withBusyButton(this, adminFetch(apiUrl('config'),{method:'PUT',headers:configPutHeaders(),body:JSON.stringify(cfg)})
+.then(function(r){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}if(!r.ok){if(isRevisionConflict(r,data)){revisionConflict=true;}throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));}return data;});})
+// PUT /admin/config answers {status, message, warnings, memory_revision}
+// without a config body, so the saved form copy stays the cache.
+.then(function(data){if(data&&data.memory_revision){cfg.memory_revision=data.memory_revision;}config=cfg;setStatus('Tool compression saved');showToast('Tool compression settings saved');refreshConfigRevision();})
+.catch(function(err){setStatus('Failed: '+err.message);showToast('Save failed: '+err.message,true);if(revisionConflict){loadConfig();}}));
+});
   document.getElementById('tc-reset-btn').addEventListener('click', function() {
     if (config) populateToolCompression(config.tool_compression);
   });
@@ -9127,7 +9890,7 @@ document.getElementById('mem-qdrant-query-max-chars').value = memValue(q.retriev
     var btn = this;
     btn.disabled = true;
     btn.textContent = 'Reconciling...';
-    fetch(memApiUrl('qdrant/reconcile'), { method: 'POST' })
+    adminFetch(memApiUrl('qdrant/reconcile'), { method: 'POST' })
       .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error((d.error && d.error.message) || 'HTTP ' + r.status); return d; }); })
       .then(function(d) {
         btn.textContent = 'Reconcile vectors';
@@ -9512,8 +10275,8 @@ confirmLabel: 'Save',
 onConfirm: function() {
 var content = ta.value.trim();
 if (!content) { showToast('Content must not be empty', true); return; }
-fetch(memApiUrl('entries/' + entry.id), {
-method: 'PATCH',
+adminFetch(memApiUrl('entries/' + entry.id), {
+	method: 'PATCH',
 headers: { 'Content-Type': 'application/json' },
 body: JSON.stringify({ content: content, memory_type: typeSel.value })
 })
@@ -9541,8 +10304,8 @@ confirmLabel: 'Supersede',
 onConfirm: function() {
 var supersededBy = input.value.trim();
 if (!supersededBy) { showToast('superseded_by id is required', true); return; }
-fetch(memApiUrl('entries/' + entry.id + '/supersede'), {
-method: 'POST',
+adminFetch(memApiUrl('entries/' + entry.id + '/supersede'), {
+	method: 'POST',
 headers: { 'Content-Type': 'application/json' },
 body: JSON.stringify({ superseded_by: supersededBy })
 })
@@ -9560,7 +10323,7 @@ document.getElementById('mem-prompt-body').appendChild(input);
       message: 'Delete this memory entry? This cannot be undone.',
       confirmLabel: 'Delete',
       onConfirm: function() {
-        fetch(memApiUrl('entries/' + id), { method: 'DELETE' })
+        adminFetch(memApiUrl('entries/' + id), { method: 'DELETE' })
           .then(function(r) { if (!r.ok && r.status !== 204) throw new Error('HTTP ' + r.status); showToast('Entry deleted'); memRefreshList(); })
           .catch(function(err) { showToast('Delete failed: ' + err.message, true); });
       }
@@ -9571,7 +10334,7 @@ document.getElementById('mem-prompt-body').appendChild(input);
     var ns = document.getElementById('mem-browse-ns').value.trim();
     if (!ns) return;
     if (!confirm('Delete ALL entries in namespace "' + ns + '"? This cannot be undone.')) return;
-    fetch(memApiUrl('namespaces/' + encodeURIComponent(ns)), { method: 'DELETE' })
+    adminFetch(memApiUrl('namespaces/' + encodeURIComponent(ns)), { method: 'DELETE' })
       .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function(data) { showToast('Cleared ' + (data.deleted_count || 0) + ' entries'); memBrowseEntries(); memLoadStats(); })
       .catch(function(err) { showToast('Clear failed: ' + err.message, true); });
@@ -9584,8 +10347,8 @@ document.getElementById('mem-prompt-body').appendChild(input);
     var statusEl = document.getElementById('mem-create-status');
     if (!ns || !content) { statusEl.textContent = 'Namespace and content are required'; statusEl.style.color = 'var(--danger)'; return; }
     statusEl.textContent = 'Creating…'; statusEl.style.color = 'var(--text-muted)';
-    fetch(memApiUrl('entries'), {
-      method: 'POST',
+adminFetch(memApiUrl('entries'), {
+	method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ namespace: ns, content: content, memory_type: memType })
     })
@@ -9743,7 +10506,7 @@ var statusEl = document.getElementById('mem-consolidate-status');
 btn.disabled = true;
 statusEl.textContent = 'Submitting…';
 statusEl.style.color = 'var(--text-muted)';
-fetch(memApiUrl('consolidate'), { method: 'POST' })
+adminFetch(memApiUrl('consolidate'), { method: 'POST' })
 .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw Object.assign(new Error((d.error && d.error.message) || 'HTTP ' + r.status), { status: r.status, type: d.error && d.error.type }); return d; }); })
 .then(function(d) {
 if (memConsolidatePoll) { clearTimeout(memConsolidatePoll); memConsolidatePoll = null; }
@@ -9779,7 +10542,7 @@ document.getElementById('mem-qdrant-recreate').addEventListener('click', functio
   if (!confirm('This will DELETE the Qdrant collection and all its vector data, then recreate it from the current config. Continue?')) return;
   btn.disabled = true;
   btn.textContent = 'Recreating...';
-  fetch(memApiUrl('qdrant/collection'), { method: 'DELETE' })
+  adminFetch(memApiUrl('qdrant/collection'), { method: 'DELETE' })
     .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error((d.error && d.error.message) || 'HTTP ' + r.status); return d; }); })
     .then(function(d) {
       btn.disabled = false;
@@ -9853,11 +10616,11 @@ document.getElementById('mem-qdrant-recreate').addEventListener('click', functio
   }
   // The tab Save sends only the changed keys (null = reset to default) with
   // the revision the form was loaded from; hidden settings are never sent.
-  document.getElementById('mem-save-btn').addEventListener('click', function() {
-    var changes = memChanges(memBaseline || {}, collectMemory());
-    if (!Object.keys(changes).length) { setStatus('No memory changes to save'); showToast('No memory changes to save'); return; }
-    memSendPatch(changes, 'Memory config saved', 'Memory settings saved');
-  });
+document.getElementById('mem-save-btn').addEventListener('click', function() {
+var changes = memChanges(memBaseline || {}, collectMemory());
+if (!Object.keys(changes).length) { setStatus('No memory changes to save'); showToast('No memory changes to save'); return; }
+withBusyButton(this, memSendPatch(changes, 'Memory config saved', 'Memory settings saved'));
+});
   // Clear Key removes the stored Qdrant key or variable name at once. Other
   // unsaved edits must be saved or reset first so none are lost.
   document.getElementById('mem-qdrant-api-key-clear').addEventListener('click', function() {
@@ -9866,13 +10629,13 @@ document.getElementById('mem-qdrant-recreate').addEventListener('click', functio
       showToast('Save or reset the other memory changes before clearing the Qdrant key', true);
       return;
     }
-    if (!confirm('Remove the stored Qdrant API key? Qdrant calls are unauthenticated until a new key is saved.')) return;
-    memSendPatch({ qdrant: { api_key_env: null, api_key_encrypted: null } }, 'Qdrant API key cleared', 'Qdrant API key cleared');
-  });
-  function memSendPatch(changes, statusText, toastText) {
-    setStatus('Saving memory config…');
-    fetch(apiUrl('config/memory'), {
-      method: 'PATCH',
+if (!confirm('Remove the stored Qdrant API key? Qdrant calls are unauthenticated until a new key is saved.')) return;
+withBusyButton(this, memSendPatch({ qdrant: { api_key_env: null, api_key_encrypted: null } }, 'Qdrant API key cleared', 'Qdrant API key cleared'));
+});
+function memSendPatch(changes, statusText, toastText) {
+setStatus('Saving memory config…');
+return adminFetch(apiUrl('config/memory'), {
+	method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ base_revision: (config && config.memory_revision) || '', changes: changes })
     })
@@ -9980,7 +10743,10 @@ otelAddHeaderRow(k, otel.headers[k]);
 clearAllErrors(document.getElementById('page-tracing'));
 }
 
+// Overlays the form onto a deep copy of the loaded opentelemetry section, so
+// newer fields without a control survive a save.
 function collectTelemetry() {
+var otel = (config && config.opentelemetry && typeof config.opentelemetry === 'object') ? JSON.parse(JSON.stringify(config.opentelemetry)) : {};
 var headers = {};
 document.querySelectorAll('#otel-headers-list .otel-header-row').forEach(function(row) {
 var k = row.querySelector('.otel-header-name').value.trim();
@@ -9989,14 +10755,13 @@ if (k) headers[k] = v;
 });
 var ratio = parseFloat(document.getElementById('otel-sampling-ratio').value);
 var endpoint = document.getElementById('otel-endpoint').value.trim();
-return {
-enabled: document.getElementById('otel-enabled').checked,
-endpoint: endpoint || null,
-headers: headers,
-sampling_ratio: isFinite(ratio) ? ratio : 1,
-capture_content: document.getElementById('otel-capture-content').checked,
-service_name: document.getElementById('otel-service-name').value.trim() || 'ai-gateway'
-};
+otel.enabled = document.getElementById('otel-enabled').checked;
+otel.endpoint = endpoint || null;
+otel.headers = headers;
+otel.sampling_ratio = isFinite(ratio) ? ratio : 1;
+otel.capture_content = document.getElementById('otel-capture-content').checked;
+otel.service_name = document.getElementById('otel-service-name').value.trim() || 'ai-gateway';
+return otel;
 }
 
 function validateTracingPage() {
@@ -10133,7 +10898,7 @@ var whState = { endpoints: [], allowlist: [], editingIndex: -1 };
 * argument overrides the default 'webhooks' URL prefix (e.g. plReq passes
 * 'prompt-library/' + path); omitting it keeps webhook behavior unchanged. */
 function whReq(path, options, base) {
- return fetch(apiUrl((base != null ? base : 'webhooks') + path), options || {})
+return adminFetch(apiUrl((base != null ? base : 'webhooks') + path), options || {})
  .then(function(response) {
  return response.text().then(function(text) {
  var body = null;
@@ -11737,7 +12502,7 @@ message: 'Restore snapshot #' + s.id + ' (' + (CH_SOURCE_LABELS[s.source] || s.s
 confirmLabel: 'Restore', danger: true,
 onConfirm: function () {
 setStatus('Restoring config snapshot #' + s.id + '\u2026');
-fetch(apiUrl('config/history/' + encodeURIComponent(s.id) + '/restore'), { method: 'POST' })
+adminFetch(apiUrl('config/history/' + encodeURIComponent(s.id) + '/restore'), { method: 'POST' })
 .then(function(r) { return r.text().then(function(text) { var data = null; try { data = text ? JSON.parse(text) : null; } catch (_) {} if (!r.ok) throw new Error((data && data.error && ((data.error.details || []).join(' ') || data.error.message)) || text || ('HTTP ' + r.status)); return data; }); })
 .then(function(data) {
 var disclosure = (data && data.disclosure) || '';

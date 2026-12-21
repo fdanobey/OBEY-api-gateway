@@ -109,8 +109,9 @@ async fn ratio_0_then_hot_reload_to_1_exports() {
  let put_response = app
  .clone()
  .oneshot(
- Request::put("/admin/config")
- .header("content-type", "application/json")
+    Request::put("/admin/config")
+    .header("content-type", "application/json")
+    .header("x-requested-with", "XMLHttpRequest")
  .body(Body::from(body.to_string()))
  .unwrap(),
  )

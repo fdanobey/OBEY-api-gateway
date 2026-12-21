@@ -55,8 +55,9 @@ json
 async fn put_config(app: axum::Router, body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
 send(
 app,
-Request::put("/admin/config")
-.header("content-type", "application/json")
+        Request::put("/admin/config")
+        .header("content-type", "application/json")
+        .header("x-requested-with", "XMLHttpRequest")
 .body(Body::from(body.to_string()))
 .unwrap(),
 )
@@ -172,7 +173,8 @@ std::fs::write(&config_path, serde_yaml::to_string(&config).unwrap()).unwrap();
 
 let (status, body) = send(
 app,
-Request::post("/admin/config/reload")
+    Request::post("/admin/config/reload")
+    .header("x-requested-with", "XMLHttpRequest")
 .body(Body::empty())
 .unwrap(),
 )

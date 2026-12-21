@@ -165,18 +165,47 @@ async fn test_health_check_integration() {
 // 2. Admin config GET
 // ---------------------------------------------------------------------------
 
+/// `X-Requested-With` value the admin CSRF check requires on every
+/// state-changing request (POST/PUT/PATCH/DELETE; admin-panel-parity
+/// remediation Req 2). Without it the admin router answers 403 before any
+/// handler runs, regardless of the auth mode.
+const XHR_HEADER: &str = "XMLHttpRequest";
+
 #[tokio::test]
 async fn test_admin_config_get() {
-    let app = build_app(test_config()).await;
+    // Plaintext provider key: the GET body must never echo it back, only
+    // the masking metadata (`api_key_status`/`api_key_configured`).
+    // `sk-` prefix so `looks_like_plaintext_secret` classifies it as key
+    // material rather than an env var reference.
+    let mut cfg = test_config();
+    cfg.providers[0].api_key_env = Some("sk-integ-plaintext-key-0123456789".to_string());
+    cfg.providers[0].resolved_api_key = Some("sk-integ-plaintext-key-0123456789".to_string());
+
+    let app = build_app(cfg).await;
     let req = Request::get("/admin/config").body(Body::empty()).unwrap();
     let (status, body) = send(app, req).await;
 
     assert_eq!(status, StatusCode::OK);
+    // Masking fact 1: the raw key substring appears nowhere in the body.
+    assert!(
+        !body.windows(20).any(|w| w == b"sk-integ-plaintext"),
+        "config GET leaked plaintext provider key: {}",
+        String::from_utf8_lossy(&body)
+    );
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     // Config should contain our test provider
     let providers = json["providers"].as_array().unwrap();
     assert!(!providers.is_empty());
     assert_eq!(providers[0]["name"], "test-provider");
+    // Masking fact 2: key material is replaced by status metadata — the
+    // plaintext input is nulled out (not an env var name, so nothing is
+    // echoed), the encrypted/resolved fields never serialize, and the
+    // status booleans expose only configuration state.
+    assert_eq!(providers[0]["api_key_env"], serde_json::Value::Null);
+    assert!(providers[0].get("api_key_encrypted").is_none());
+    assert!(providers[0].get("resolved_api_key").is_none());
+    assert_eq!(providers[0]["api_key_status"], "plaintext");
+    assert_eq!(providers[0]["api_key_configured"], true);
 }
 
 #[tokio::test]
@@ -208,6 +237,7 @@ async fn test_admin_config_validate() {
 
     let req = Request::post("/admin/config/validate")
         .header("content-type", "application/json")
+        .header("x-requested-with", XHR_HEADER)
         .body(Body::from(valid_config))
         .unwrap();
     let (status, body) = send(app, req).await;
@@ -304,6 +334,7 @@ async fn test_admin_config_get_masks_webhook_secret_and_put_preserves() {
     // stored secret for the same URL.
     let req = Request::put("/admin/config")
         .header("content-type", "application/json")
+        .header("x-requested-with", XHR_HEADER)
         .body(Body::from(text))
         .unwrap();
     let (status, body) = send(app, req).await;
@@ -347,6 +378,7 @@ retry:
 
     let req = Request::post("/admin/config/import")
         .header("content-type", "text/plain; charset=utf-8")
+        .header("x-requested-with", XHR_HEADER)
         .body(Body::from(yaml))
         .unwrap();
     let (status, body) = send(app, req).await;
@@ -867,6 +899,7 @@ async fn test_admin_config_validate_accepts_reliability_fields() {
 
     let req = Request::post("/admin/config/validate")
         .header("content-type", "application/json")
+        .header("x-requested-with", XHR_HEADER)
         .body(Body::from(serde_json::to_string(&validatable).unwrap()))
         .unwrap();
     let (status, body) = send(app, req).await;
@@ -899,11 +932,136 @@ async fn test_admin_auth_integration() {
 
     // Unauthenticated request → 401
     let req = Request::get("/admin/config").body(Body::empty()).unwrap();
-    let (status, _) = send(app, req).await;
+    let (status, _) = send(app.clone(), req).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Valid credentials → 200: Basic auth over the configured env creds
+    // clears the middleware and reaches the handler.
+    let credentials = "admin:secret";
+    let encoded = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(credentials)
+    };
+    let req = Request::get("/admin/config")
+        .header("authorization", format!("Basic {encoded}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = send(app, req).await;
+    assert_eq!(status, StatusCode::OK, "authenticated body: {body:?}");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["providers"][0]["name"], "test-provider");
 
     std::env::remove_var(user_env);
     std::env::remove_var(pass_env);
+}
+
+// ---------------------------------------------------------------------------
+// 9b. OAuth login — deterministic headless path (admin-panel-parity Req 20.3; F-36)
+// ---------------------------------------------------------------------------
+
+/// Serialize the PATH mutation below test-wide: `std::env::set_var` on a
+/// process-global variable is not thread-safe against concurrent readers,
+/// so only one headless-OAuth test may run at a time.
+///
+/// Invariant: `supply_chain.rs` (`run_git`) is the ONLY other suite test
+/// that spawns a child process, and it resolves `git` by bare name while
+/// this guard holds the process PATH — a colliding `run_git` would search
+/// the decoy dir (no `git` there) and fail to spawn. Both tests therefore
+/// serialize on the shared `common::child_spawn_lock()` mutex. Keep it
+/// that way: any new suite test that spawns a child process must take
+/// that lock (or resolve its executable by absolute path) BEFORE the
+/// PATH swap can race it.
+static HEADLESS_PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Forces the OAuth login flow down the headless path on every machine:
+/// `open::that()` resolves its launcher (`powershell.exe`/`explorer.exe` on
+/// Windows, `xdg-open`/`gio`/`gnome-open`/`kde-open*` on Unix) by bare
+/// program name, and the Rust std child-process resolution searches the
+/// child's `PATH` first. Pointing `PATH` at a directory of non-executable
+/// decoys with those names makes every launcher fail to spawn, so
+/// `initiate_login` deterministically returns `ManualNavigationRequired`
+/// instead of racing a real desktop/browser (the old assertion accepted
+/// either outcome, so it could never catch a regression).
+///
+/// The prior `PATH` is restored on every exit path, including panics.
+struct HeadlessPathGuard {
+prior: Option<std::ffi::OsString>,
+/// Held for the whole PATH-swapped scope: drops before `prior` is
+/// restored, so `run_git` (supply_chain.rs) can never resolve `git`
+/// against the decoy PATH.
+_spawn_lock: std::sync::MutexGuard<'static, ()>,
+_lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl HeadlessPathGuard {
+fn install(decoy_dir: &std::path::Path) -> Self {
+// Order matters: take the child-spawn lock first and keep both for
+// the whole scope. A concurrent `run_git` (supply_chain.rs) then
+// serializes behind the guard instead of resolving `git` against the
+// decoy PATH; the PATH lock serializes concurrent headless tests.
+let spawn_lock = common::child_spawn_lock();
+let path_lock = HEADLESS_PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+let prior = std::env::var_os("PATH");
+std::env::set_var("PATH", decoy_dir);
+Self {
+prior,
+_spawn_lock: spawn_lock,
+_lock: path_lock,
+}
+}
+}
+
+impl Drop for HeadlessPathGuard {
+fn drop(&mut self) {
+// PATH is restored while both locks are still held (field drop
+// order runs after this body), so no observer ever sees the decoy
+// PATH outlive the guard.
+match self.prior.take() {
+Some(value) => std::env::set_var("PATH", value),
+None => std::env::remove_var("PATH"),
+}
+}
+}
+
+/// POST /admin/oauth/openai/login — with the browser launch forced to
+/// fail (headless / no display server), the route returns 200 with
+/// `manual_required` and the `auth_url` for manual navigation (Req 1.6).
+#[tokio::test]
+async fn test_oauth_login_returns_manual_required_when_headless() {
+    let decoy_dir = tempfile::tempdir().expect("decoy launcher dir");
+    let decoy_names: &[&str] = if cfg!(windows) {
+        &["powershell.exe", "explorer.exe"]
+    } else {
+        &["xdg-open", "gio", "gnome-open", "kde-open6", "kde-open5", "kde-open"]
+    };
+    for name in decoy_names {
+        // Content is irrelevant: a non-PE/non-ELF file fails to launch.
+        std::fs::write(decoy_dir.path().join(name), b"not-an-executable")
+            .expect("write decoy launcher");
+    }
+    let _path_guard = HeadlessPathGuard::install(decoy_dir.path());
+
+    // The login handler needs an OAuth manager, which the gateway only
+    // builds when the master-key path resolves. `build_app` →
+    // `GatewayServer::new` wires it whenever `secrets::master_key_path()`
+    // succeeds, so no extra setup is needed here.
+    let app = build_app(test_config()).await;
+    let req = Request::post("/admin/oauth/openai/login")
+        .header("x-requested-with", XHR_HEADER)
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = send(app, req).await;
+
+    assert_eq!(status, StatusCode::OK, "login body: {body:?}");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // Deterministic: with every launcher spawn failing there is exactly
+    // one possible outcome — never "initiated".
+    assert_eq!(json["status"], "manual_required", "login body: {body:?}");
+    let auth_url = json["auth_url"].as_str().expect("auth_url present");
+    assert!(
+        auth_url.starts_with("https://auth.openai.com/"),
+        "auth_url should point to OpenAI, got: {auth_url}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -526,6 +526,7 @@ body.sec-banner-active{padding-top:3.2rem}
 <div class="chart-box"><h3>Budget limits</h3><pre id="sr-budget" class="failure-reason">—</pre></div>
 <div class="chart-box"><h3>A/B experiment</h3><pre id="sr-ab" class="failure-reason">No active experiment</pre></div>
 </div>
+<!-- xss-audit: reviewed — window.__adminBasePath is server-injected by dashboard/mod.rs (Rust {:?} string-literal encoding); fallback '/admin' is static -->
 <p class="empty">Configuration is managed in the authenticated <a href="#" onclick="window.location.href=window.__adminBasePath||'/admin';return false;">Admin Panel</a> under Smart Routing. This dashboard displays runtime statistics only and never receives raw prompts or responses.</p>
 </section>
 

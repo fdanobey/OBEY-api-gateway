@@ -826,7 +826,15 @@ async fn admin_patch_updates_key_cap_and_clears_it() {
         ..Default::default()
     })
     .unwrap();
-    let (status, patched) = send(test.router(), "PATCH", &url, None, &[], patch).await;
+    let (status, patched) = send(
+        test.router(),
+        "PATCH",
+        &url,
+        None,
+        &[("x-requested-with", "XMLHttpRequest")],
+        patch,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {patched}");
 
     let (status, body) = send(
@@ -851,7 +859,15 @@ async fn admin_patch_updates_key_cap_and_clears_it() {
         ..Default::default()
     })
     .unwrap();
-    let (status, cleared) = send(test.router(), "PATCH", &url, None, &[], clear).await;
+    let (status, cleared) = send(
+        test.router(),
+        "PATCH",
+        &url,
+        None,
+        &[("x-requested-with", "XMLHttpRequest")],
+        clear,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {cleared}");
 
     let (status, body) = send(
