@@ -628,6 +628,7 @@ async fn stats(State(state): State<MemoryAdminState>) -> Response {
                 "merged": pass.counts.merged,
                 "superseded": pass.counts.superseded,
                 "kept": pass.counts.kept,
+                "pruned": pass.counts.pruned,
                 "skipped_batches": pass.counts.skipped_batches,
                 "provider_errors": pass.counts.provider_errors,
                 "last_run": pass.completed_at,

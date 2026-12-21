@@ -20,7 +20,7 @@ use super::extractor::{
 };
 use super::sensitive::{SensitiveContentScanner, SensitiveScanOptions};
 use super::store::MemoryStore;
-use super::validation::{validate_memory_content, MemoryContentError};
+use super::validation::{is_no_value_meta_statement, validate_memory_content, MemoryContentError};
 use super::vector_worker::{VectorJob, VectorJobSender};
 use super::{
     spawn_store_task, MemoryEntry, MemoryError, MemoryType, MEMORY_EXTRACTION_INTERNAL_TAG,
@@ -92,6 +92,11 @@ pub struct ConsolidationCounts {
     /// entries was edited, deleted or superseded during the provider call.
     #[serde(default)]
     pub stale_decisions: u32,
+    /// No-value meta statements ("nothing could be extracted ...") that
+    /// earlier extraction runs stored before the validation rule existed;
+    /// deleted without a provider call.
+    #[serde(default)]
+    pub pruned: u32,
 }
 
 /// Live progress counters for one running pass, shared with the job
@@ -418,13 +423,31 @@ pub async fn run_consolidation(
                 })
                 .await?
             };
-            let page_len = page.entries.len();
-            entries.extend(page.entries);
-            if page_len < page.limit || entries.len() >= page.total_count as usize {
-                break;
-            }
+        let page_len = page.entries.len();
+        entries.extend(page.entries);
+        if page_len < page.limit || entries.len() >= page.total_count as usize {
+            break;
         }
-        let groups = group_candidates(&entries);
+    }
+    // Prune no-value meta statements ("no durable information could be
+    // extracted ...") that earlier extraction runs stored before the
+    // validation rule existed. Pure store work: no provider call, and a
+    // row edited since the snapshot is left untouched.
+    let mut pruned_entries = Vec::new();
+    entries.retain(|entry| {
+        if is_no_value_meta_statement(&entry.content) {
+            pruned_entries.push(entry.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for entry in &pruned_entries {
+        if prune_no_value_entry(&context, entry).await {
+            counts.pruned = saturating_count(counts.pruned as usize + 1);
+        }
+    }
+    let groups = group_candidates(&entries);
         // Reject singletons and cap oversized groups up front so the
         // per-batch work is pure dispatch; overflow entries stay untouched
         // and are accounted as kept, matching the sequential pass.
@@ -529,6 +552,31 @@ fn finish_namespace_outcome(
     if remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
         if let Some(progress) = progress {
             progress.finish_namespace();
+        }
+    }
+}
+
+/// Delete one stored no-value meta statement and queue the removal of its
+/// vector point. Returns `true` when the entry was pruned (or its vector
+/// point is gone), so the caller drops it from further grouping; a row
+/// that changed since the snapshot stays and returns `false`.
+async fn prune_no_value_entry(context: &ConsolidationContext, entry: &MemoryEntry) -> bool {
+    let store = Arc::clone(&context.store);
+    let snapshot = entry.clone();
+    match spawn_store_task(move || store.delete_entry_if_unchanged(&snapshot)).await {
+        Ok(Some(_)) => {
+            if let Some(jobs) = context.vector_jobs.as_ref() {
+                jobs.enqueue(VectorJob::Delete {
+                    id: entry.id,
+                    namespace: entry.namespace.clone(),
+                });
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(error) => {
+            tracing::warn!(error = %error, "memory consolidation prune delete failed");
+            false
         }
     }
 }
@@ -769,17 +817,21 @@ async fn validate_merge(
         tracing::warn!("memory consolidation merge mixes namespaces or types");
         return false;
     }
-    match validate_memory_content(merged_content) {
-        Ok(()) => {}
-        Err(MemoryContentError::TooFewWords { .. }) => {
-            tracing::warn!("memory consolidation merged content is below minimum word count");
-            return false;
-        }
-        Err(MemoryContentError::TooShort { .. } | MemoryContentError::TooLong { .. }) => {
-            tracing::warn!("memory consolidation merged content has invalid length");
-            return false;
-        }
-    }
+	match validate_memory_content(merged_content) {
+		Ok(()) => {}
+		Err(MemoryContentError::TooFewWords { .. }) => {
+			tracing::warn!("memory consolidation merged content is below minimum word count");
+			return false;
+		}
+		Err(MemoryContentError::NoValueMeta) => {
+			tracing::warn!("memory consolidation merged content is a no-value meta statement");
+			return false;
+		}
+		Err(MemoryContentError::TooShort { .. } | MemoryContentError::TooLong { .. }) => {
+			tracing::warn!("memory consolidation merged content has invalid length");
+			return false;
+		}
+	}
     let scan = match context
         .scanner
         .scan_with_options(
@@ -1498,34 +1550,117 @@ mod tests {
         assert_eq!(counts.merged, 1);
     }
 
-    #[tokio::test]
-    async fn single_word_merged_content_is_skipped() {
-        let provider = Arc::new(FakeConsolidationProvider::decisions(String::new()));
-        let (context, store) = test_context(provider.clone(), None).await;
-        let (first, second) = seed_near_duplicates(&store).await;
-        *provider.contents.lock().unwrap() = vec![format!(
+#[tokio::test]
+async fn single_word_merged_content_is_skipped() {
+    let provider = Arc::new(FakeConsolidationProvider::decisions(String::new()));
+    let (context, store) = test_context(provider.clone(), None).await;
+    let (first, second) = seed_near_duplicates(&store).await;
+    *provider.contents.lock().unwrap() = vec![format!(
         "[{{\"action\":\"merge\",\"source_ids\":[\"{first}\",\"{second}\"],\"merged_content\":\"sufficiently-long-single-word\"}}]"
     )];
 
-        let counts = run_consolidation(context).await.unwrap();
+    let counts = run_consolidation(context).await.unwrap();
 
-        assert_eq!(counts.skipped_batches, 1);
-        assert_eq!(counts.merged, 0);
-        assert_eq!(
-            store
-                .list_entries("user::test", 10, 0)
-                .unwrap()
-                .entries
-                .len(),
-            2
-        );
-        assert!(store
-            .get_entry_by_id(first)
+    assert_eq!(counts.skipped_batches, 1);
+    assert_eq!(counts.merged, 0);
+    assert_eq!(
+        store
+            .list_entries("user::test", 10, 0)
             .unwrap()
+            .entries
+            .len(),
+        2
+    );
+    assert!(store
+        .get_entry_by_id(first)
+        .unwrap()
+        .unwrap()
+        .superseded_by
+        .is_none());
+}
+
+/// Legacy no-value meta statements stored before the validation rule are
+/// deleted by a pass without any provider call, and their vector points
+/// are queued for removal.
+#[tokio::test]
+async fn pass_prunes_stored_no_value_meta_statements() {
+    let provider = Arc::new(FakeConsolidationProvider::decisions("[]".to_owned()));
+    let (jobs, mut queued) = VectorJobSender::detached();
+    let (context, store) = test_context(provider.clone(), Some(jobs)).await;
+    let junk = [
+        "No durable information could be extracted from the provided conversation; only transient task state was discussed.",
+        "Nothing worth remembering was found in the provided conversation.",
+    ]
+    .map(|content| {
+        store
+            .store_entry(
+                NewMemoryEntry {
+                    namespace: "user::test".to_owned(),
+                    content: content.to_owned(),
+                    memory_type: MemoryType::Fact,
+                    source_request_id: None,
+                },
+                None,
+            )
             .unwrap()
-            .superseded_by
-            .is_none());
+            .id
+    });
+    let keeper = seed_near_duplicates(&store).await;
+
+    let counts = run_consolidation(context).await.unwrap();
+
+    assert_eq!(counts.pruned, 2);
+    // The only provider call is the legitimate near-duplicate batch of
+    // the two keeper entries; pruning itself never dispatches.
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(provider.max_payload_entries.load(Ordering::SeqCst), 2);
+    for id in junk {
+        assert!(store.get_entry_by_id(id).unwrap().is_none());
     }
+    // Real entries are untouched.
+    for id in [keeper.0, keeper.1] {
+        assert!(store.get_entry_by_id(id).unwrap().is_some());
+    }
+    let mut deletes = Vec::new();
+    while let Ok(job) = queued.try_recv() {
+        if let VectorJob::Delete { id, .. } = job {
+            deletes.push(id);
+        }
+    }
+    assert_eq!(deletes.len(), 2, "{deletes:?}");
+    assert!(deletes.iter().all(|id| junk.contains(id)));
+}
+
+/// A no-value meta statement edited during the pass is not deleted.
+#[tokio::test]
+async fn prune_leaves_entries_edited_during_the_pass() {
+    let provider = Arc::new(FakeConsolidationProvider::decisions("[]".to_owned()));
+    let (context, store) = test_context(provider, None).await;
+    let junk_id = store
+        .store_entry(
+            NewMemoryEntry {
+                namespace: "user::test".to_owned(),
+                content: "No durable information could be extracted from this conversation."
+                    .to_owned(),
+                memory_type: MemoryType::Fact,
+                source_request_id: None,
+            },
+            None,
+        )
+        .unwrap()
+        .id;
+
+    // Simulate the race directly: the snapshot no longer matches the row
+    // by the time the checked delete runs.
+    let snapshot = store.get_entry_by_id(junk_id).unwrap().unwrap();
+    store
+        .update_entry(junk_id, "The deploy target is fly.io eu-west", "fact")
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.delete_entry_if_unchanged(&snapshot).unwrap(), None);
+    assert!(store.get_entry_by_id(junk_id).unwrap().is_some());
+    drop(context);
+}
 
     #[tokio::test]
     async fn batches_are_capped_at_forty_entries_per_provider_call() {

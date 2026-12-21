@@ -17,6 +17,7 @@ const DECAY_EVICTIONS_METRIC: &str = "obey_memory_decay_evictions_total";
 const CONSOLIDATION_MERGED_METRIC: &str = "obey_memory_consolidation_merged_total";
 const CONSOLIDATION_SUPERSEDED_METRIC: &str = "obey_memory_consolidation_superseded_total";
 const CONSOLIDATION_KEPT_METRIC: &str = "obey_memory_consolidation_kept_total";
+const CONSOLIDATION_PRUNED_METRIC: &str = "obey_memory_consolidation_pruned_total";
 const CONSOLIDATION_SKIPPED_METRIC: &str = "obey_memory_consolidation_skipped_batches_total";
 const CONSOLIDATION_PROVIDER_ERRORS_METRIC: &str =
     "obey_memory_consolidation_provider_errors_total";
@@ -144,6 +145,7 @@ pub struct MemoryMetrics {
     consolidation_merged: AtomicU64,
     consolidation_superseded: AtomicU64,
     consolidation_kept: AtomicU64,
+    consolidation_pruned: AtomicU64,
     consolidation_skipped_batches: AtomicU64,
     consolidation_provider_errors: AtomicU64,
     /// PII provider failures, indexed fail_closed / fail_open.
@@ -210,11 +212,12 @@ impl MemoryMetrics {
             &self.consolidation_superseded,
             u64::from(counts.superseded),
         );
-        saturating_add(&self.consolidation_kept, u64::from(counts.kept));
-        saturating_add(
-            &self.consolidation_skipped_batches,
-            u64::from(counts.skipped_batches),
-        );
+    saturating_add(&self.consolidation_kept, u64::from(counts.kept));
+    saturating_add(&self.consolidation_pruned, u64::from(counts.pruned));
+    saturating_add(
+        &self.consolidation_skipped_batches,
+        u64::from(counts.skipped_batches),
+    );
         saturating_add(
             &self.consolidation_provider_errors,
             u64::from(counts.provider_errors),
@@ -315,15 +318,25 @@ impl MemoryMetrics {
             load(&self.consolidation_superseded),
         );
 
-        output.push_str(
-            "# HELP obey_memory_consolidation_kept_total Memories left untouched by consolidation passes\n",
-        );
-        output.push_str("# TYPE obey_memory_consolidation_kept_total counter\n");
-        write_counter(
-            output,
-            CONSOLIDATION_KEPT_METRIC,
-            load(&self.consolidation_kept),
-        );
+output.push_str(
+"# HELP obey_memory_consolidation_kept_total Memories left untouched by consolidation passes\n",
+);
+output.push_str("# TYPE obey_memory_consolidation_kept_total counter\n");
+write_counter(
+output,
+CONSOLIDATION_KEPT_METRIC,
+load(&self.consolidation_kept),
+);
+
+output.push_str(
+"# HELP obey_memory_consolidation_pruned_total No-value meta-statement memories deleted by consolidation passes\n",
+);
+output.push_str("# TYPE obey_memory_consolidation_pruned_total counter\n");
+write_counter(
+output,
+CONSOLIDATION_PRUNED_METRIC,
+load(&self.consolidation_pruned),
+);
 
         output.push_str(
             "# HELP obey_memory_consolidation_skipped_batches_total Batches skipped by consolidation passes\n",
@@ -541,6 +554,7 @@ fn consolidation_passes_accumulate_counters_and_last_pass_summary() {
         skipped_batches: 1,
         provider_errors: 0,
         stale_decisions: 0,
+        pruned: 1,
     });
     metrics.record_consolidation_pass(ConsolidationCounts {
         merged: 1,
@@ -549,12 +563,14 @@ fn consolidation_passes_accumulate_counters_and_last_pass_summary() {
         skipped_batches: 0,
         provider_errors: 4,
         stale_decisions: 0,
+        pruned: 0,
     });
 
     let output = metrics.gather();
     assert!(output.contains("obey_memory_consolidation_merged_total 3\n"));
     assert!(output.contains("obey_memory_consolidation_superseded_total 5\n"));
     assert!(output.contains("obey_memory_consolidation_kept_total 12\n"));
+    assert!(output.contains("obey_memory_consolidation_pruned_total 1\n"));
     assert!(output.contains("obey_memory_consolidation_skipped_batches_total 1\n"));
     assert!(output.contains("obey_memory_consolidation_provider_errors_total 4\n"));
 
@@ -568,6 +584,7 @@ fn consolidation_passes_accumulate_counters_and_last_pass_summary() {
             skipped_batches: 0,
             provider_errors: 4,
             stale_decisions: 0,
+            pruned: 0,
         }
     );
     assert!(last.completed_at <= Utc::now());

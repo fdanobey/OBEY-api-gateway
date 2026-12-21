@@ -430,25 +430,44 @@ impl MemoryStore {
         .map_err(Into::into)
     }
 
-    /// Delete one entry and bump its namespace generation atomically.
-    pub fn delete_entry(&self, id: Uuid) -> Result<bool, MemoryError> {
-        let mut conn = self.connection()?;
-        let transaction = conn.transaction()?;
-        let namespace = transaction
-            .query_row(
-                "SELECT namespace FROM memories WHERE id = ?1",
-                [id.to_string()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(namespace) = namespace else {
-            return Ok(false);
-        };
-        transaction.execute("DELETE FROM memories WHERE id = ?1", [id.to_string()])?;
-        bump_generation(&transaction, &namespace)?;
-        transaction.commit()?;
-        Ok(true)
+/// Delete one entry and bump its namespace generation atomically.
+pub fn delete_entry(&self, id: Uuid) -> Result<bool, MemoryError> {
+    let mut conn = self.connection()?;
+    let transaction = conn.transaction()?;
+    let namespace = transaction
+        .query_row(
+            "SELECT namespace FROM memories WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(namespace) = namespace else {
+        return Ok(false);
+    };
+    transaction.execute("DELETE FROM memories WHERE id = ?1", [id.to_string()])?;
+    bump_generation(&transaction, &namespace)?;
+    transaction.commit()?;
+    Ok(true)
+}
+
+/// Delete `entry` only if the stored row still matches the snapshot's
+/// content and type and is still active (not superseded).
+///
+/// Used by the consolidation prune so a deletion computed from a snapshot
+/// read before a provider call can never remove an entry an administrator
+/// edited while the pass was running. `Ok(None)`, with nothing written,
+/// when the row changed or is gone.
+pub fn delete_entry_if_unchanged(&self, entry: &MemoryEntry) -> Result<Option<usize>, MemoryError> {
+    let mut conn = self.connection()?;
+    let transaction = conn.transaction()?;
+    if !entry_unchanged(&transaction, entry, true)? {
+        return Ok(None);
     }
+    let deleted = transaction.execute("DELETE FROM memories WHERE id = ?1", [entry.id.to_string()])?;
+    bump_generation(&transaction, &entry.namespace)?;
+    transaction.commit()?;
+    Ok(Some(deleted))
+}
 
     /// Delete every entry of `namespace` and bump its generation atomically.
     ///

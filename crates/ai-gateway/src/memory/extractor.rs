@@ -1157,41 +1157,51 @@ async fn store_candidates(
     let policy = target.policy;
     let mut counts = ExtractionCounts::default();
 
-    let candidates = {
-        let mut below_minimum_word_count = 0u32;
-        let mut kept = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            match validate_memory_content(candidate.content.trim()) {
-                Ok(()) => kept.push(candidate),
-                Err(
-                    MemoryContentError::TooShort {
-                        length: character_count,
-                        ..
-                    }
-                    | MemoryContentError::TooLong {
-                        length: character_count,
-                        ..
-                    },
-                ) => {
-                    counts.rejected = counts.rejected.saturating_add(1);
-                    tracing::warn!(
-                        character_count,
-                        "discarding memory extraction outside content length limits"
-                    );
-                }
-                Err(MemoryContentError::TooFewWords { .. }) => {
-                    counts.rejected = counts.rejected.saturating_add(1);
-                    below_minimum_word_count = below_minimum_word_count.saturating_add(1);
-                }
-            }
-        }
-        if below_minimum_word_count > 0 {
-            tracing::warn!(
-                "({below_minimum_word_count}) memory candidates discarded due to minimum word count not being met"
-            );
-        }
-        kept
-    };
+	let candidates = {
+		let mut below_minimum_word_count = 0u32;
+		let mut no_value_meta = 0u32;
+		let mut kept = Vec::with_capacity(candidates.len());
+		for candidate in candidates {
+			match validate_memory_content(candidate.content.trim()) {
+				Ok(()) => kept.push(candidate),
+				Err(
+					MemoryContentError::TooShort {
+						length: character_count,
+						..
+					}
+					| MemoryContentError::TooLong {
+						length: character_count,
+						..
+					},
+				) => {
+					counts.rejected = counts.rejected.saturating_add(1);
+					tracing::warn!(
+						character_count,
+						"discarding memory extraction outside content length limits"
+					);
+				}
+				Err(MemoryContentError::TooFewWords { .. }) => {
+					counts.rejected = counts.rejected.saturating_add(1);
+					below_minimum_word_count = below_minimum_word_count.saturating_add(1);
+				}
+				Err(MemoryContentError::NoValueMeta) => {
+					counts.rejected = counts.rejected.saturating_add(1);
+					no_value_meta = no_value_meta.saturating_add(1);
+				}
+			}
+		}
+		if below_minimum_word_count > 0 {
+			tracing::warn!(
+				"({below_minimum_word_count}) memory candidates discarded due to minimum word count not being met"
+			);
+		}
+		if no_value_meta > 0 {
+			tracing::warn!(
+				"({no_value_meta}) memory candidates discarded because the model answered with a no-value meta statement instead of a memory"
+			);
+		}
+		kept
+	};
 
     for candidate in candidates {
         let content = candidate.content.trim();
@@ -2308,8 +2318,7 @@ async fn provider_timeout_is_retunable_after_construction() {
 }
 
 #[test]
-fn image_candidate_warning_logs_metadata_only() {
-    let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+fn image_candidate_warning_logs_metadata_only() {    let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
     let (extractor, store) = test_extractor(provider, 1, Duration::from_secs(1));
     let candidates = vec![StructuredMemoryCandidate {
         content: "data:image/png;base64,zebracanaryPAYLOAD with several more words".to_owned(),
@@ -2333,12 +2342,52 @@ fn image_candidate_warning_logs_metadata_only() {
     })
     .unwrap();
 
-    assert_eq!(counts.rejected, 1);
-    assert_eq!(store.namespace_count("user::test::project::abc").unwrap(), 0);
-    let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-    assert!(text.contains("reason=\"image_or_binary\""), "{text}");
-    assert!(!text.contains("zebracanary"), "{text}");
-    assert!(!text.contains("data:image"), "{text}");
+ assert_eq!(counts.rejected, 1);
+ assert_eq!(store.namespace_count("user::test::project::abc").unwrap(), 0);
+ let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+ assert!(text.contains("reason=\"image_or_binary\""), "{text}");
+ assert!(!text.contains("zebracanary"), "{text}");
+ assert!(!text.contains("data:image"), "{text}");
+}
+
+/// A model that answers the extraction prompt with a prose refusal
+/// wrapped in candidate JSON must not get that refusal stored as a
+/// memory; the candidate is rejected like any other invalid content.
+#[test]
+fn no_value_meta_statement_candidates_are_rejected_not_stored() {
+ let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+ let (extractor, store) = test_extractor(provider, 1, Duration::from_secs(1));
+ let candidates = vec![StructuredMemoryCandidate {
+ content: "No durable information could be extracted from the provided conversation; only transient task state was discussed."
+ .to_owned(),
+ memory_type: MemoryType::Fact,
+ }];
+
+ let output = captured_warnings();
+ let capture = LogCapture(output.clone());
+ let subscriber = tracing_subscriber::fmt()
+ .with_ansi(false)
+ .without_time()
+ .with_writer(move || capture.clone())
+ .finish();
+ let counts = tracing::subscriber::with_default(subscriber, || {
+ run(extractor.persist_compression_candidates(
+ candidates,
+ &namespace(),
+ NamespaceGenerations::default(),
+ None,
+ ExtractionPolicy::default(),
+ ))
+ })
+ .unwrap();
+
+ assert_eq!(counts.rejected, 1);
+ assert_eq!(counts.stored, 0);
+ assert_eq!(store.namespace_count("user::test::project::abc").unwrap(), 0);
+ let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+ assert!(text.contains("no-value meta statement"), "{text}");
+ // The rejected candidate text never reaches the logs.
+ assert!(!text.contains("durable information"), "{text}");
 }
 
 struct FailingPiiProvider;

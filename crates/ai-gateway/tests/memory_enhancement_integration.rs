@@ -770,14 +770,15 @@ async fn consolidation_merges_near_duplicates_and_supersedes_sources() {
     let counts = run_consolidation_job_to_completion(&system).await;
     assert_eq!(
         counts,
-        ConsolidationCounts {
-            merged: 1,
-            superseded: 2,
-            kept: 0,
-            skipped_batches: 0,
-            provider_errors: 0,
-            stale_decisions: 0,
-        }
+ ConsolidationCounts {
+ merged: 1,
+ superseded: 2,
+ kept: 0,
+ skipped_batches: 0,
+ provider_errors: 0,
+ stale_decisions: 0,
+ pruned: 0,
+ }
     );
 
     // Both sources are superseded; exactly one active merged entry exists.

@@ -9928,11 +9928,12 @@ document.getElementById('mem-stat-consolidation').textContent = lastPass && last
 ? new Date(lastPass.last_run).toLocaleString()
 : 'Never';
 document.getElementById('mem-stat-consolidation').title = lastPass
-? 'Merged ' + passCount('merged')
-+ ', superseded ' + passCount('superseded')
-+ ', kept ' + passCount('kept')
-+ ', skipped batches ' + passCount('skipped_batches')
-+ ', provider errors ' + passCount('provider_errors')
+ ? 'Merged ' + passCount('merged')
+ + ', superseded ' + passCount('superseded')
+ + ', kept ' + passCount('kept')
+ + ', pruned ' + passCount('pruned')
+ + ', skipped batches ' + passCount('skipped_batches')
+ + ', provider errors ' + passCount('provider_errors')
 : 'No consolidation pass since the gateway started';
 memRenderProtection(s.sensitive_protection);
 memRenderVectorStatus(s.vector_status);

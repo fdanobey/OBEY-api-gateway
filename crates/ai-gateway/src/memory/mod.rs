@@ -589,16 +589,17 @@ impl MemoryConsolidationRunner {
         &self,
         context: ConsolidationContext,
     ) -> Result<ConsolidationCounts, MemoryError> {
-        let counts = run_consolidation(context).await?;
-        tracing::info!(
-            merged = counts.merged,
-            superseded = counts.superseded,
-            kept = counts.kept,
-            skipped_batches = counts.skipped_batches,
-            provider_errors = counts.provider_errors,
-            stale_decisions = counts.stale_decisions,
-            "memory consolidation pass completed"
-        );
+    let counts = run_consolidation(context).await?;
+    tracing::info!(
+        merged = counts.merged,
+        superseded = counts.superseded,
+        kept = counts.kept,
+        skipped_batches = counts.skipped_batches,
+        provider_errors = counts.provider_errors,
+        stale_decisions = counts.stale_decisions,
+        pruned = counts.pruned,
+        "memory consolidation pass completed"
+    );
         self.metrics.record_consolidation_pass(counts);
         Ok(counts)
     }
