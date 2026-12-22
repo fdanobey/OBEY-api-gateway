@@ -6823,11 +6823,145 @@ updates: Default::default(),
     init_body.contains("acSecurityMode()"),
     "acInit must probe the security mode first"
     );
-    assert!(
-    init_body.contains("mode !== 'authenticated'"),
-    "acInit must short-circuit the login gate in open modes"
-    );
-    }
+ assert!(
+ init_body.contains("mode !== 'authenticated'"),
+ "acInit must short-circuit the login gate in open modes"
+ );
+ }
+
+/// Balanced-parenthesis pin for the SPA's inline script: an unbalanced
+/// callback (a `})` lost in an edit) is a SyntaxError that kills the
+/// entire panel — every click handler dies and navigation is dead even
+/// though the page renders. A token-level balance check over string,
+/// comment, and regex-literal stripped source catches the class of
+/// defect cheaply (the SPA contains `/"`/g`-style regexes that a naive
+/// quote scanner would misread).
+#[test]
+fn admin_spa_inline_script_is_balanced() {
+ let asset = AdminAssets::get("index.html").expect("index embedded");
+ let html = std::str::from_utf8(&asset.data).unwrap();
+ let script_start = html.find("<script>").expect("inline script present");
+ let script_end = html.rfind("</script>").expect("script close present");
+ let js = &html[script_start + "<script>".len()..script_end];
+
+ let mut depth_paren = 0i64;
+ let mut depth_brace = 0i64;
+ let mut depth_bracket = 0i64;
+ let mut prev = '\0';
+ let mut chars = js.chars().peekable();
+ while let Some(c) = chars.next() {
+ match c {
+ '/' => {
+ if chars.peek() == Some(&'/') {
+ while let Some(nc) = chars.next() {
+ if nc == '\n' {
+ break;
+ }
+ }
+ continue;
+ }
+ if chars.peek() == Some(&'*') {
+ chars.next();
+ while let Some(nc) = chars.next() {
+ if nc == '*' && chars.peek() == Some(&'/') {
+ chars.next();
+ break;
+ }
+ }
+ continue;
+ }
+ // Regex literal (e.g. `/"`/g`): skip to the unescaped closing
+ // slash so quotes inside the pattern are not read as strings. Only
+ // attempted where a regex can syntactically start.
+ let regex_allowed = prev == '\0'
+ || "(,=:[!&|?{};+-*%~^<>".contains(prev)
+ || prev == '=';
+ if regex_allowed {
+ let mut escaped = false;
+ let mut in_class = false;
+ let mut closed = false;
+ while let Some(rc) = chars.next() {
+ if escaped {
+ escaped = false;
+ continue;
+ }
+ match rc {
+ '\\' => escaped = true,
+ '[' => in_class = true,
+ ']' => in_class = false,
+ '/' if !in_class => {
+ closed = true;
+ break;
+ }
+ '\n' => break,
+ _ => {}
+ }
+ }
+ if closed {
+ while let Some(fc) = chars.peek().copied() {
+ if fc.is_ascii_alphabetic() {
+ chars.next();
+ } else {
+ break;
+ }
+ }
+ prev = '/';
+ continue;
+ }
+ }
+ prev = '/';
+ }
+ '\'' | '"' | '`' => {
+ let quote = c;
+ let mut escaped = false;
+ while let Some(nc) = chars.next() {
+ if escaped {
+ escaped = false;
+ continue;
+ }
+ match nc {
+ '\\' => escaped = true,
+ nc if nc == quote => break,
+ _ => {}
+ }
+ }
+ prev = 'x';
+ }
+ '(' => {
+ depth_paren += 1;
+ prev = c;
+ }
+ ')' => {
+ depth_paren -= 1;
+ prev = c;
+ }
+ '{' => {
+ depth_brace += 1;
+ prev = c;
+ }
+ '}' => {
+ depth_brace -= 1;
+ prev = c;
+ }
+ '[' => {
+ depth_bracket += 1;
+ prev = c;
+ }
+ ']' => {
+ depth_bracket -= 1;
+ prev = c;
+ }
+ c if c.is_whitespace() => {}
+ _ => prev = c,
+ }
+ assert!(depth_paren >= 0, "unbalanced ')' in inline script");
+ assert!(depth_brace >= 0, "unbalanced '}}' in inline script");
+ assert!(depth_bracket >= 0, "unbalanced ']' in inline script");
+ }
+ assert_eq!(depth_paren, 0, "unbalanced '(' in inline script");
+ assert_eq!(depth_brace, 0, "unbalanced '{{' in inline script");
+ assert_eq!(depth_bracket, 0, "unbalanced '[' in inline script");
+}
 
     #[test]
     fn config_save_ui_times_out_and_reports_server_errors() {

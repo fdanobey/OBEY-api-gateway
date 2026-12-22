@@ -13237,10 +13237,11 @@ document.getElementById('ac-mfa-username-group').hidden = !!acState.username;
 				acState.isAdmin = true;
 				acState.users = users.users || [];
 				acRenderUsers();
-				return users;
-			});
-		})
-		.catch(function () { /* network failure: leave the panel as-is */ });
+ return users;
+ });
+})
+})
+.catch(function () { /* network failure: leave the panel as-is */ });
 }
 
 /** Resolved admin security mode from `security-status` (open modes are
