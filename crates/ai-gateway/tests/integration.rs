@@ -24,6 +24,7 @@ fn test_config() -> Config {
             port: 0,
             request_timeout_seconds: 30,
             max_request_size_mb: 10,
+            public_url: None,
         },
         tls: None,
         admin: AdminConfig::default(),
@@ -925,7 +926,7 @@ async fn test_admin_auth_integration() {
         enabled: true,
         username_env: Some(user_env.to_string()),
         password_env: Some(pass_env.to_string()),
-        allow_unauthenticated_non_loopback: false,
+        ..Default::default()
     };
 
     let app = build_app(cfg).await;

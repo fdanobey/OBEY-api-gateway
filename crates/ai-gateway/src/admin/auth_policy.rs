@@ -129,7 +129,7 @@ mod tests {
             enabled,
             username_env: None,
             password_env: None,
-            allow_unauthenticated_non_loopback: false,
+            ..Default::default()
         }
     }
 

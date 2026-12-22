@@ -18,6 +18,11 @@ server:
   port: 8080
   request_timeout_seconds: 30
   max_request_size_mb: 10
+  # Externally reachable base URL of this gateway (no trailing slash), e.g.
+  # "https://gateway.example.com". REQUIRED when admin SSO is enabled: the
+  # OIDC login redirect URL is derived from it (server.public_url + admin
+  # path). Optional otherwise.
+  # public_url: "https://gateway.example.com"
 
 # tls:
 #   enabled: true
@@ -251,6 +256,36 @@ admin:
     enabled: false
     username_env: "ADMIN_USERNAME"
     password_env: "ADMIN_PASSWORD"
+    # Admin-auth SQLite store (users, sessions, TOTP seeds, recovery-code
+    # hashes, audit events). Unset = default location alongside the other
+    # gateway databases. Works with SSO off (local users).
+    # store_path: "./admin-auth.db"
+    # Require TOTP enrollment for admin/operator users at their next login.
+    require_mfa: false
+    # OIDC single sign-on for the admin panel and dashboard. Off by default;
+    # while disabled, the Basic-auth behavior above is unchanged.
+    # oidc:
+    #   enabled: false
+    #   # Issuer identifier; discovery is fetched from
+    #   # {issuer}/.well-known/openid-configuration at login time.
+    #   issuer: "https://idp.example.com"
+    #   client_id: "obey-gateway"
+    #   # Env var NAME holding the client secret - never the literal secret.
+    #   client_secret_env: "OIDC_CLIENT_SECRET"
+    #   # Optional YAML-only endpoint overrides; discovery fills them when unset.
+    #   # authorization_endpoint: "https://idp.example.com/authorize"
+    #   # token_endpoint: "https://idp.example.com/token"
+    #   # jwks_endpoint: "https://idp.example.com/.well-known/jwks.json"
+    #   # Email-domain allow-list. Empty (default) = allow-all; a non-empty
+    #   # list rejects logins whose email domain matches no entry.
+    #   allowed_domains: []
+    #   # Explicit opt-in to keep the Basic-auth credential working as a
+    #   # break-glass path while SSO is enabled. Default false.
+    #   allow_basic_fallback: false
+    # Config save is static-only: issuer reachability is NOT probed at save
+    # time (an unreachable IdP surfaces as a login-time error). Enabling SSO
+    # without issuer/client_id/client_secret_env, or without
+    # server.public_url, is rejected at validation with an actionable error.
 
 dashboard:
   enabled: true

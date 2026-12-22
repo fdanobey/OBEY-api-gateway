@@ -40,6 +40,7 @@ fn test_config() -> Config {
             port: 0,
             request_timeout_seconds: 30,
             max_request_size_mb: 10,
+            public_url: None,
         },
         tls: None,
         admin: AdminConfig::default(),

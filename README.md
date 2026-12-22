@@ -1562,6 +1562,29 @@ dashboard:
   path: "/dashboard"
 ```
 
+### Admin SSO, RBAC & MFA
+
+The shared Basic-auth credential can be replaced with per-person sign-in: OIDC single sign-on, three fixed roles (`viewer`, `operator`, `admin`), and TOTP MFA with recovery codes. State lives in a local SQLite store, and everything is off by default. An enrolled user's password login answers `mfa_required` with a single-use ticket, and the second factor is completed with `{ticket, code}` (or a recovery code) on `/admin/auth/mfa/verify`.
+
+```yaml
+server:
+  public_url: "https://gateway.example.com" # required for SSO
+
+admin:
+  auth:
+    store_path: "./admin-auth.db"
+    require_mfa: true
+    oidc:
+      enabled: true
+      issuer: "https://idp.example.com"
+      client_id: "obey-gateway"
+      client_secret_env: "OIDC_CLIENT_SECRET" # env var name, never the secret
+      allowed_domains: ["example.com"] # empty = allow all
+      allow_basic_fallback: false # opt-in break-glass Basic auth
+```
+
+See the [Admin SSO, RBAC & MFA wiki page](https://github.com/fdanobey/OBEY-api-gateway/wiki/Admin-SSO-RBAC-MFA) for the full config reference, the role matrix, session limits, and troubleshooting.
+
 ## Responses API
 
 The gateway exposes a native `/v1/responses` endpoint that speaks the OpenAI Responses wire format — the format used by the Codex CLI and the OpenAI SDK's `responses.create()`. Clients that hardcode the Responses shape work against any Chat-Completions-native provider in your config, because the gateway bridges the two formats in both directions.

@@ -42,7 +42,7 @@ config.admin.auth = AdminAuthConfig {
 enabled: true,
 username_env: Some(user_env.to_string()),
 password_env: Some(pass_env.to_string()),
-allow_unauthenticated_non_loopback: false,
+..Default::default()
 };
 config
 }
@@ -235,49 +235,52 @@ assert_ne!(json["error"]["type"], "csrf_rejection");
 
 /// Five failed Basic-auth attempts inside the window stay 401; the next
 /// attempt from the same peer is rejected 429 with a numeric `Retry-After`
-/// inside the 15 s backoff. Recovery after backoff expiry is covered by the
+/// inside the 15 min backoff. Recovery after backoff expiry is covered by the
 /// lib tests (`admin_throttle_valid_attempt_after_backoff_succeeds`) under
 /// paused time and is deliberately not wall-clocked here.
 #[tokio::test]
 async fn failed_auth_attempts_throttle_to_429_with_retry_after() {
-let user_env = "ADMIN_CSRF_IT_THROTTLE_USER";
-let pass_env = "ADMIN_CSRF_IT_THROTTLE_PASS";
-let _user = EnvVarGuard::new(user_env, "admin");
-let _pass = EnvVarGuard::new(pass_env, "secret");
-let app = build_app(auth_enabled_config(user_env, pass_env)).await;
+ let user_env = "ADMIN_CSRF_IT_THROTTLE_USER";
+ let pass_env = "ADMIN_CSRF_IT_THROTTLE_PASS";
+ let _user = EnvVarGuard::new(user_env, "admin");
+ let _pass = EnvVarGuard::new(pass_env, "secret");
+ let app = build_app(auth_enabled_config(user_env, pass_env)).await;
 
-// Distinct peer identity per test: the throttle bucket is keyed by the
-// `X-Forwarded-For` first hop, and env/throttle state is process-global.
-let peer = "203.0.113.130";
-let wrong = basic_auth("admin", "wrong-password");
+ // Distinct peer identity per test: the throttle bucket is keyed by the
+ // `X-Forwarded-For` first hop, and env/throttle state is process-global.
+ let peer = "203.0.113.130";
+ let wrong = basic_auth("admin", "wrong-password");
 
-let attempt = |authorization: String| {
-Request::get("/admin/config")
-.header("x-forwarded-for", peer)
-.header("Authorization", authorization)
-.body(Body::empty())
-.unwrap()
-};
+ let attempt = |authorization: String| {
+ Request::get("/admin/config")
+ .header("x-forwarded-for", peer)
+ .header("Authorization", authorization)
+ .body(Body::empty())
+ .unwrap()
+ };
 
-for failure in 1..=5 {
-let (status, _, _) = send(app.clone(), attempt(wrong.clone())).await;
-assert_eq!(
-status,
-StatusCode::UNAUTHORIZED,
-"failure {failure} at/below the threshold must stay 401"
-);
-}
+ for failure in 1..=5 {
+ let (status, _, _) = send(app.clone(), attempt(wrong.clone())).await;
+ assert_eq!(
+ status,
+ StatusCode::UNAUTHORIZED,
+ "failure {failure} at/below the threshold must stay 401"
+ );
+ }
 
-let (status, headers, json) = send(app, attempt(wrong)).await;
-assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{json}");
-assert_eq!(json["error"]["type"], "authentication_throttled");
-let retry_after = headers
-.get(header::RETRY_AFTER)
-.and_then(|value| value.to_str().ok())
-.and_then(|value| value.parse::<u64>().ok())
-.expect("429 must carry a numeric Retry-After");
-assert!(
-(1..=15).contains(&retry_after),
-"Retry-After {retry_after} must be inside the 15 s backoff window"
-);
+ let (status, headers, json) = send(app, attempt(wrong)).await;
+ assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{json}");
+ assert_eq!(json["error"]["type"], "authentication_throttled");
+ let retry_after = headers
+ .get(header::RETRY_AFTER)
+ .and_then(|value| value.to_str().ok())
+ .and_then(|value| value.parse::<u64>().ok())
+ .expect("429 must carry a numeric Retry-After");
+ // Bounded by the crate constant, so the assertion tracks the Req
+ // 1.8/3.7 backoff (15 min) instead of hardcoding a duration.
+ let backoff_secs = ai_gateway::admin::ADMIN_THROTTLE_BACKOFF.as_secs();
+ assert!(
+ (1..=backoff_secs).contains(&retry_after),
+ "Retry-After {retry_after} must be inside the {backoff_secs} s backoff window"
+ );
 }

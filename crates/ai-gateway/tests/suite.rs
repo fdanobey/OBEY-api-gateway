@@ -18,6 +18,7 @@
 
 mod common;
 
+mod admin_auth;
 mod admin_auth_csrf;
 mod admin_budget_reset;
 mod admin_codex_test_connection;

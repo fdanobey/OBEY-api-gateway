@@ -447,7 +447,7 @@ let _pass = EnvVarGuard::new(pass_env, "admin-pass");
         enabled: true,
         username_env: Some(user_env.to_string()),
         password_env: Some(pass_env.to_string()),
-        allow_unauthenticated_non_loopback: false,
+        ..Default::default()
     };
     let (app, _server, _prompts_db) = build_app(config).await;
 

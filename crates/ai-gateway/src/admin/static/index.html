@@ -254,6 +254,51 @@ svg.vk-chart .vk-chart-axis{stroke:var(--border);stroke-width:1}
 svg.vk-chart .vk-chart-xlabel{fill:var(--text-muted);font-size:10px}
 .vk-chart-empty{font-size:.8rem;color:var(--text-muted);margin-top:.5rem}
 
+/* Access Control / auth views (spec admin-sso-rbac-mfa, task 8) */
+.ac-gate{max-width:420px;margin:8vh auto 0;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:1.75rem}
+.ac-gate h2{border-bottom:2px solid var(--primary)}
+.ac-gate .ac-gate-error{display:none;background:color-mix(in srgb,var(--danger) 8%,transparent);border:1px solid color-mix(in srgb,var(--danger) 25%,transparent);color:var(--danger);border-radius:var(--radius);padding:.5rem .75rem;font-size:.85rem;margin-bottom:1rem}
+.ac-gate .ac-gate-error.visible{display:block}
+.ac-gate .ac-gate-step[hidden]{display:none}
+.ac-gate .actions{justify-content:space-between;align-items:center}
+.ac-sso-sep{display:flex;align-items:center;gap:.75rem;margin:1rem 0 .25rem;color:var(--text-muted);font-size:.8rem}
+.ac-sso-sep::before,.ac-sso-sep::after{content:"";flex:1;border-top:1px solid var(--border)}
+.ac-controls{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-bottom:.75rem}
+.ac-controls .ac-spacer{flex:1}
+.ac-filter{display:flex;align-items:center;gap:.5rem;font-size:.85rem}
+.ac-filter select{width:auto;padding:.3rem .5rem;border:1px solid var(--border);border-radius:var(--radius);font-size:.85rem;background:var(--surface);color:var(--text)}
+.ac-table-wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);margin-bottom:1.25rem}
+table.ac-table{width:100%;border-collapse:collapse;font-size:.8rem}
+table.ac-table caption{caption-side:top;text-align:left;font-weight:600;font-size:.875rem;padding:.6rem .6rem .3rem}
+table.ac-table th,table.ac-table td{padding:.5rem .6rem;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
+table.ac-table th{white-space:nowrap;background:var(--bg);font-weight:600}
+table.ac-table tbody tr:hover{background:rgba(13,110,253,.04)}
+table.ac-table td.ac-row-actions{white-space:nowrap}
+.ac-role-badge{font-size:.7rem;padding:.15rem .5rem;border-radius:999px;font-weight:600;text-transform:capitalize}
+.ac-role-admin{background:rgba(13,110,253,.1);color:var(--primary);border:1px solid rgba(13,110,253,.25)}
+.ac-role-operator{background:rgba(255,193,7,.14);color:#8a6d00;border:1px solid rgba(255,193,7,.45)}
+.ac-role-viewer{background:rgba(108,117,125,.12);color:var(--text-muted);border:1px solid rgba(108,117,125,.3)}
+.ac-mfa-state{font-size:.75rem}
+.ac-mfa-state.on{color:var(--success);font-weight:600}
+.ac-mfa-state.off{color:var(--text-muted)}
+.ac-empty{padding:2rem 1rem;text-align:center;color:var(--text-muted)}
+.ac-audit-detail{font-family:monospace;font-size:.72rem;white-space:pre-wrap;word-break:break-word}
+.ac-audit-method{font-family:monospace;font-size:.72rem;color:var(--text-muted)}
+.ac-mfa-qr{display:flex;gap:1.25rem;align-items:flex-start;flex-wrap:wrap;margin-bottom:1rem}
+.ac-mfa-qr .ac-mfa-qr-svg{width:180px;height:180px;flex:0 0 auto;background:#fff;border:1px solid var(--border);border-radius:var(--radius);padding:.5rem}
+.ac-mfa-qr .ac-mfa-qr-svg svg{width:100%;height:100%;display:block}
+.ac-mfa-qr .ac-mfa-meta{flex:1;min-width:220px}
+.ac-mfa-meta .form-group{margin-bottom:.6rem}
+.ac-mono{font-family:monospace;font-size:.78rem}
+.ac-mfa-recovery{background:#fff3cd;border:1px solid #ffe69c;border-radius:var(--radius);padding:1rem;margin-bottom:1rem}
+.ac-mfa-recovery .ac-mfa-recovery-warn{color:#664d03;font-weight:600;font-size:.85rem;margin-bottom:.5rem}
+.ac-mfa-recovery ol{margin:0 0 .75rem 1.25rem;font-family:monospace;font-size:.85rem}
+.ac-mfa-recovery ol li{padding:.1rem 0}
+.ac-mfa-done{background:rgba(25,135,84,.08);border:1px solid rgba(25,135,84,.25);color:var(--success);border-radius:var(--radius);padding:.6rem .9rem;font-size:.875rem;margin-bottom:1rem}
+.ac-modal{max-width:620px}
+.ac-modal p{margin-bottom:1rem;font-size:.9rem}
+.ac-hidden[hidden]{display:none}
+
 /* Guardrails */
 .guardrail-quick-start{background:linear-gradient(135deg,rgba(13,110,253,.08),rgba(13,110,253,.02));border-color:rgba(13,110,253,.25)}
 .guardrail-presets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.6rem;margin:.75rem 0 1rem}
@@ -478,16 +523,76 @@ body.sec-banner-active{padding-top:3.2rem}
         <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="memory" id="tab-memory" aria-controls="page-memory">Persistent Memory</button></li>
         <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="webhooks" id="tab-webhooks" aria-controls="page-webhooks">Webhooks</button></li>
         <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="prompts" id="tab-prompts" aria-controls="page-prompts">Prompts</button></li>
-      </ul>
-    </li>
-  </ul>
-  <div class="nav-footer">
-    <a href="/dashboard" id="dashboard-link">Open Dashboard &rarr;</a>
-  </div>
+</ul>
+</li>
+<li class="nav-group" data-group="security" id="nav-group-security-wrap" hidden>
+<button type="button" class="nav-group-header" role="button" tabindex="0" aria-expanded="false" aria-controls="nav-group-security">Security &amp; Access</button>
+<ul class="nav-group-children" id="nav-group-security" role="group" aria-label="Security and Access" hidden>
+<li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="access-control" id="tab-access-control" aria-controls="page-access-control">Access Control</button></li>
+<li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="audit" id="tab-audit" aria-controls="page-audit">Audit</button></li>
+</ul>
+</li>
+</ul>
+<div class="nav-footer">
+<a href="/dashboard" id="dashboard-link">Open Dashboard &rarr;</a>
+</div>
 </nav>
 
 <main>
-  <!-- Server Settings (Req 13.3) -->
+<!-- Login gate (spec admin-sso-rbac-mfa, task 8): shown instead of the
+panel while no admin session exists. Local login posts JSON to
+/admin/auth/local/login; the TOTP step appears when the server answers
+mfa_required with a single-use ticket, and the verify step posts
+{ticket, code} (or {ticket, recovery_code}) to /admin/auth/mfa/verify.
+The SSO button navigates to /admin/auth/login, which redirects to the
+IdP when SSO is enabled. -->
+<div class="ac-gate" id="ac-login-gate" hidden>
+<h2>Sign in</h2>
+<div class="ac-gate-error" id="ac-login-error" role="alert"></div>
+<div class="ac-gate-step" id="ac-login-step-credentials">
+<form id="ac-login-form" novalidate>
+<div class="form-group">
+<label for="ac-login-username">Username</label>
+<input type="text" id="ac-login-username" autocomplete="username" aria-describedby="ac-login-username-error">
+<div class="error" id="ac-login-username-error" role="alert"></div>
+</div>
+<div class="form-group">
+<label for="ac-login-password">Password</label>
+<input type="password" id="ac-login-password" autocomplete="current-password" aria-describedby="ac-login-password-error">
+<div class="error" id="ac-login-password-error" role="alert"></div>
+</div>
+<div class="actions">
+<button type="submit" class="btn btn-primary" id="ac-login-submit">Sign in</button>
+</div>
+</form>
+<div class="ac-sso-sep">or</div>
+<a class="btn btn-secondary" id="ac-login-sso" href="auth/login">Sign in with SSO</a>
+<div class="hint" id="ac-login-hint" style="margin-top:.75rem">Use your admin account. If your account has multi-factor authentication, you will be asked for a code next.</div>
+</div>
+<div class="ac-gate-step" id="ac-login-step-mfa" hidden>
+<form id="ac-mfa-form" novalidate>
+<div class="form-group">
+<label for="ac-login-code">Authenticator code</label>
+<input type="text" id="ac-login-code" inputmode="numeric" autocomplete="one-time-code" aria-describedby="ac-login-code-error">
+<div class="hint">Open your authenticator app and enter the current 6-digit code. Lost the device? Enter a recovery code instead.</div>
+<div class="error" id="ac-login-code-error" role="alert"></div>
+</div>
+<div class="actions">
+<button type="button" class="btn btn-secondary" id="ac-mfa-back">Back</button>
+<button type="submit" class="btn btn-primary" id="ac-mfa-submit">Verify</button>
+</div>
+</form>
+</div>
+<div class="ac-gate-step" id="ac-login-step-enroll-required" hidden>
+<p style="font-size:.875rem;margin-bottom:1rem">MFA enrollment required before a session can be issued. Scan the QR code with your authenticator app and confirm with a code to finish signing in.</p>
+<div class="actions">
+<button type="button" class="btn btn-secondary" id="ac-enroll-required-back">Back</button>
+<button type="button" class="btn btn-primary" id="ac-enroll-required-start">Enroll now</button>
+</div>
+</div>
+</div>
+<div id="ac-panel-root">
+<!-- Server Settings (Req 13.3) -->
   <section class="page active" id="page-server" role="tabpanel" tabindex="-1" aria-labelledby="tab-server">
     <h2>Server Settings</h2>
     <fieldset><legend>Network</legend>
@@ -2702,7 +2807,184 @@ body.sec-banner-active{padding-top:3.2rem}
     </div>
   </section>
 
-  <!-- Guardrails -->
+  <!-- Access Control (spec admin-sso-rbac-mfa, task 8): users, own sessions,
+SSO settings and MFA enrollment. Admin-only nav item; the server still
+enforces RBAC on every route. -->
+<section class="page" id="page-access-control" role="tabpanel" tabindex="-1" aria-labelledby="tab-access-control">
+<h2>Access Control</h2>
+<div class="ac-gate-error" id="ac-error" role="alert"></div>
+
+<fieldset><legend>Users</legend>
+<div class="ac-controls">
+<button type="button" class="btn btn-primary btn-sm" id="ac-user-create-btn">+ Create user</button>
+<span class="ac-spacer"></span>
+<button type="button" class="btn btn-secondary btn-sm" id="ac-user-refresh-btn">Refresh</button>
+</div>
+<div class="ac-table-wrap">
+<table class="ac-table" id="ac-users-table">
+<caption>Local and SSO-provisioned admin accounts</caption>
+<thead>
+<tr><th scope="col">Username</th><th scope="col">Role</th><th scope="col">MFA</th><th scope="col">Last login</th><th scope="col">Actions</th></tr>
+</thead>
+<tbody id="ac-users-tbody"></tbody>
+</table>
+</div>
+<div class="ac-empty" id="ac-users-empty" hidden>No users exist yet.</div>
+</fieldset>
+
+<fieldset><legend>Single sign-on (OIDC)</legend>
+<div class="hint" style="margin-bottom:.75rem">The client secret is never stored in the panel: enter the <strong>name of the environment variable</strong> that holds it. Saving revalidates the whole configuration and is rejected if another admin changed it first.</div>
+<div class="ac-gate-error" id="ac-sso-error" role="alert"></div>
+<div class="form-check">
+<input type="checkbox" id="ac-sso-enabled">
+<label for="ac-sso-enabled">Enable SSO</label>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label for="ac-sso-issuer">Issuer</label>
+<input type="text" id="ac-sso-issuer" placeholder="https://idp.example.com" autocomplete="off" spellcheck="false">
+<div class="hint">Discovery is read from {issuer}/.well-known/openid-configuration at login time.</div>
+</div>
+<div class="form-group">
+<label for="ac-sso-client-id">Client ID</label>
+<input type="text" id="ac-sso-client-id" autocomplete="off" spellcheck="false">
+</div>
+</div>
+<div class="form-group">
+<label for="ac-sso-client-secret-env">Client secret env variable</label>
+<input type="text" id="ac-sso-client-secret-env" placeholder="OIDC_CLIENT_SECRET" autocomplete="off" spellcheck="false">
+<div class="hint">Environment variable name only. Never paste the secret itself.</div>
+</div>
+<div class="form-group">
+<label for="ac-sso-allowed-domains">Allowed email domains</label>
+<input type="text" id="ac-sso-allowed-domains" placeholder="example.com, corp.example.net" autocomplete="off" spellcheck="false">
+<div class="hint">Comma-separated. Empty allows any domain.</div>
+</div>
+<div class="form-check">
+<input type="checkbox" id="ac-sso-allow-basic-fallback">
+<label for="ac-sso-allow-basic-fallback">Allow Basic-auth break-glass fallback while SSO is enabled</label>
+</div>
+<div class="actions">
+<button type="button" class="btn btn-primary" id="ac-sso-save-btn">Save SSO settings</button>
+<button type="button" class="btn btn-secondary" id="ac-sso-reload-btn">Reload</button>
+</div>
+</fieldset>
+
+<fieldset><legend>Your account</legend>
+<div class="ac-controls">
+<span class="hint" id="ac-self-status" style="margin:0"></span>
+<span class="ac-spacer"></span>
+<button type="button" class="btn btn-primary btn-sm" id="ac-mfa-enroll-btn">Enroll in MFA</button>
+<button type="button" class="btn btn-secondary btn-sm" id="ac-mfa-disable-btn">Disable MFA</button>
+<button type="button" class="btn btn-danger btn-sm" id="ac-logout-btn">Sign out</button>
+</div>
+<div class="ac-table-wrap" style="margin-bottom:0">
+<table class="ac-table" id="ac-sessions-table">
+<caption>Your active sessions</caption>
+<thead>
+<tr><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Method</th><th scope="col">Source IP</th><th scope="col">Device</th><th scope="col">Actions</th></tr>
+</thead>
+<tbody id="ac-sessions-tbody"></tbody>
+</table>
+</div>
+<div class="ac-empty" id="ac-sessions-empty" hidden>No active sessions.</div>
+</fieldset>
+
+<!-- MFA enrollment modal: QR + secret + provisioning URI, code confirmation,
+then a one-time recovery-code reveal behind a save-confirmation checkbox. -->
+<div class="vk-modal-backdrop" id="ac-mfa-backdrop">
+<div class="vk-modal ac-modal" role="dialog" aria-modal="true" aria-labelledby="ac-mfa-title" id="ac-mfa-modal">
+<h3 id="ac-mfa-title">Enroll in multi-factor authentication</h3>
+<div class="ac-gate-error" id="ac-mfa-error" role="alert"></div>
+<div class="ac-mfa-step" id="ac-mfa-step-qr">
+<p>Scan the QR code with your authenticator app (or enter the secret manually), then confirm with the current code.</p>
+<div class="ac-mfa-qr">
+<div class="ac-mfa-qr-svg" id="ac-mfa-qr-svg" aria-label="QR code for your authenticator app" role="img"></div>
+<div class="ac-mfa-meta">
+<div class="form-group">
+<label for="ac-mfa-secret">Secret</label>
+<input type="text" id="ac-mfa-secret" class="ac-mono" readonly autocomplete="off" spellcheck="false">
+</div>
+<div class="form-group">
+<label for="ac-mfa-uri">Provisioning URI</label>
+<textarea id="ac-mfa-uri" class="ac-mono" rows="3" readonly></textarea>
+</div>
+</div>
+</div>
+<form id="ac-mfa-confirm-form" novalidate>
+<div class="form-group" id="ac-mfa-username-group" hidden>
+<label for="ac-mfa-username">Username</label>
+<input type="text" id="ac-mfa-username" autocomplete="username">
+<div class="hint">Filled in automatically after a fresh sign-in.</div>
+</div>
+<div class="form-group" id="ac-mfa-password-group">
+<label for="ac-mfa-password">Password</label>
+<input type="password" id="ac-mfa-password" autocomplete="current-password" aria-describedby="ac-mfa-password-error">
+<div class="hint">Confirming the enrollment proves the authenticator works, so sign in again with your password and the current code.</div>
+<div class="error" id="ac-mfa-password-error" role="alert"></div>
+</div>
+<div class="form-group">
+<label for="ac-mfa-code">Confirmation code</label>
+<input type="text" id="ac-mfa-code" inputmode="numeric" autocomplete="one-time-code" aria-describedby="ac-mfa-code-error">
+<div class="error" id="ac-mfa-code-error" role="alert"></div>
+</div>
+<div class="actions">
+<button type="button" class="btn btn-secondary" id="ac-mfa-cancel">Cancel</button>
+<button type="submit" class="btn btn-primary" id="ac-mfa-confirm">Confirm</button>
+</div>
+</form>
+</div>
+<div class="ac-mfa-step" id="ac-mfa-step-recovery" hidden>
+<div class="ac-mfa-recovery">
+<div class="ac-mfa-recovery-warn">Store these one-time recovery codes now. They are shown only once and cannot be retrieved later.</div>
+<ol id="ac-mfa-recovery-list"></ol>
+</div>
+<div class="form-check">
+<input type="checkbox" id="ac-mfa-saved">
+<label for="ac-mfa-saved">I have saved the recovery codes</label>
+</div>
+<div class="actions">
+<button type="button" class="btn btn-primary" id="ac-mfa-done" disabled>Done</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+
+<!-- Audit view (spec admin-sso-rbac-mfa, task 8): admin-only event list
+with class filter; the server filters by action prefix. -->
+<section class="page" id="page-audit" role="tabpanel" tabindex="-1" aria-labelledby="tab-audit">
+<h2>Audit</h2>
+<div class="ac-controls">
+<label class="ac-filter" for="ac-audit-class">Class
+<select id="ac-audit-class">
+<option value="">All</option>
+<option value="auth.success">Login</option>
+<option value="auth.logout">Logout</option>
+<option value="auth.denied">Denial</option>
+<option value="user.role_changed">Role change</option>
+<option value="user.mfa">MFA</option>
+<option value="user.">User</option>
+<option value="auth.success" data-method="break-glass">Break-glass</option>
+</select>
+</label>
+<span class="ac-spacer"></span>
+<button type="button" class="btn btn-secondary btn-sm" id="ac-audit-refresh-btn">Refresh</button>
+</div>
+<div class="ac-gate-error" id="ac-audit-error" role="alert"></div>
+<div class="ac-table-wrap">
+<table class="ac-table" id="ac-audit-table">
+<caption>Newest authentication and access events</caption>
+<thead>
+<tr><th scope="col">Time</th><th scope="col">Actor</th><th scope="col">Action</th><th scope="col">Detail</th></tr>
+</thead>
+<tbody id="ac-audit-tbody"></tbody>
+</table>
+</div>
+<div class="ac-empty" id="ac-audit-empty" hidden>No audit events match this filter.</div>
+</section>
+
+<!-- Guardrails -->
   <section class="page" id="page-guardrails" role="tabpanel" tabindex="-1" aria-labelledby="tab-guardrails">
     <h2>Guardrails</h2>
 
@@ -3776,6 +4058,7 @@ body.sec-banner-active{padding-top:3.2rem}
 </fieldset>
 </div>
 </section>
+</div><!-- /ac-panel-root -->
 </main>
 
 <div class="status-bar" role="status" aria-live="polite">
@@ -3883,8 +4166,9 @@ function adminFetch(url, options) {
     { id: 'pipeline', label: 'Request Pipeline', tabs: ['context', 'streaming', 'compression', 'caching'] },
     { id: 'safety', label: 'Safety & Validation', tabs: ['guardrails', 'structured-output'] },
     { id: 'observability', label: 'Observability', tabs: ['logging', 'tracing', 'cost-reports', 'updates'] },
-    { id: 'integrations', label: 'Integrations', tabs: ['memory', 'webhooks', 'prompts'] }
-  ];
+{ id: 'integrations', label: 'Integrations', tabs: ['memory', 'webhooks', 'prompts'] },
+{ id: 'security', label: 'Security & Access', tabs: ['access-control', 'audit'] }
+];
 
   // --- Tab Navigation ---
   var tabs = document.querySelectorAll('[role="tab"]');
@@ -3913,9 +4197,11 @@ if (pageId === 'updates') { updLoad(); }
 if (pageId === 'prompts') { plOnOpen(); }
  if (pageId === 'circuit-breaker') { loadCircuitBreakerStates(); }
  if (pageId === 'providers') { refreshProvBudgetsBulk(); refreshCopilotStatuses(); }
- if (pageId === 'server') { chLoad(); }
-    updateActiveGroupIndicator(pageId);
-    expandGroupForPage(pageId);
+if (pageId === 'server') { chLoad(); }
+if (pageId === 'access-control') { acOnOpen(); }
+if (pageId === 'audit') { acAuditLoad(); }
+updateActiveGroupIndicator(pageId);
+expandGroupForPage(pageId);
 }
 
   /**
@@ -12801,6 +13087,887 @@ document.getElementById('upd-apply-btn').addEventListener('click', updApply);
 })();
 
 
+// ===== Access Control / auth views (spec admin-sso-rbac-mfa, task 8) =====
+// Every state-changing request goes through adminFetch (CSRF header). The
+// SSO-settings save additionally echoes X-Obey-Config-Revision and treats a
+// 409 revision_conflict like the other config panels: clear message + reload.
+var acState = { username: '', role: '', isAdmin: false, mfaEnrolled: false, users: [], sessions: [], pendingCode: false, auditClass: '', qrSvg: null, ticket: '', enrollFromGate: false };
+
+function acErr(res) {
+	var body = res.data;
+	var err = body && body.error;
+	var msg = (err && ((err.details && err.details.join(' ')) || err.message)) || res.text || ('HTTP ' + res.status);
+	return new Error(msg);
+}
+
+/** adminFetch + JSON envelope. Resolves {ok, status, data, text}. */
+function acFetch(url, options) {
+return adminFetch(url, options || {})
+.then(function (r) {
+return r.text().then(function (t) {
+var data = null;
+try { data = t ? JSON.parse(t) : null; } catch (_) { data = null; }
+var res = { ok: r.ok, status: r.status, data: data, text: t, response: r };
+// A session that expired (or was revoked) mid-use answers 401 with the
+// authentication_required envelope (API clients follow its redirect).
+// The SPA shows the login gate in place instead.
+if (acIsAuthRequired(res)) { acSessionExpired(); }
+// A pre-enrollment session that strayed outside the enrollment surface
+// answers 401 mfa_enrollment_required: route back to the enrollment view.
+else if (acIsEnrollmentRequired(res)) { acShowGate(); acShowLoginStep('enroll-required'); }
+return res;
+});
+});
+}
+
+/** Is this the 401 authentication_required envelope? */
+function acIsAuthRequired(res) {
+return !!res && res.status === 401 &&
+!!(res.data && res.data.error && res.data.error.type === 'authentication_required');
+}
+
+/** Is this the 401 mfa_enrollment_required marker? */
+function acIsEnrollmentRequired(res) {
+return !!res && res.status === 401 &&
+!!(res.data && res.data.error && res.data.error.type === 'mfa_enrollment_required');
+}
+
+/** The session is gone: clear the remembered identity and show the gate. */
+function acSessionExpired() {
+acRememberUsername('');
+acRememberTicket('');
+acShowGate();
+setStatus('Session expired \u2014 sign in again');
+}
+
+function acSetError(id, message) {
+var el = document.getElementById(id);
+if (!el) { return; }
+el.textContent = message || '';
+if (message) { el.classList.add('visible'); } else { el.classList.remove('visible'); }
+}
+
+function acFmtTime(value) {
+	if (!value) { return '\u2014'; }
+	var d = new Date(value);
+	return isNaN(d.getTime()) ? String(value) : d.toLocaleString();
+}
+
+function acTd(text, className) {
+	var td = document.createElement('td');
+	if (className) { td.className = className; }
+	td.textContent = text == null ? '' : String(text);
+	return td;
+}
+
+// ---- Login gate ----
+function acShowGate() {
+	document.getElementById('ac-login-gate').hidden = false;
+	document.getElementById('ac-panel-root').style.display = 'none';
+	acShowLoginStep('credentials');
+}
+
+function acHideGate() {
+	document.getElementById('ac-login-gate').hidden = true;
+	document.getElementById('ac-panel-root').style.display = '';
+}
+
+function acShowLoginStep(step) {
+	['credentials', 'mfa', 'enroll-required'].forEach(function (name) {
+		document.getElementById('ac-login-step-' + name).hidden = (name !== step);
+	});
+	var focusId = step === 'mfa' ? 'ac-login-code' : 'ac-login-username';
+	var el = document.getElementById(focusId);
+	if (el) { el.focus(); }
+}
+
+/** Remember the signed-in username for the enrollment confirm step.
+ * Cleared whenever the gate is shown. */
+function acRememberUsername(username) {
+acState.username = username || '';
+try {
+if (username) { sessionStorage.setItem('ac-username', username); }
+else { sessionStorage.removeItem('ac-username'); }
+} catch (e) { /* storage unavailable */ }
+}
+
+/** Remember (or clear) the single-use pending-MFA ticket that pairs with
+ * the username for the second-factor step. Session-scoped like the
+ * username: a new browser tab must start over. */
+function acRememberTicket(ticket) {
+acState.ticket = ticket || '';
+try {
+if (ticket) { sessionStorage.setItem('ac-mfa-ticket', ticket); }
+else { sessionStorage.removeItem('ac-mfa-ticket'); }
+} catch (e) { /* storage unavailable */ }
+}
+
+/** Boot-time probe: a 401 from the self-service session list means no
+ * session exists, so the login gate replaces the panel. The 401 body
+ * carries the authentication_required redirect for API clients; the SPA
+ * shows the gate in place instead of navigating. */
+function acInit() {
+return fetch(apiUrl('auth/sessions'))
+.then(function (r) {
+if (r.status === 401) { acRememberUsername(''); acRememberTicket(''); acShowGate(); return null; }
+if (!r.ok) { return null; }
+return r.json();
+})
+.then(function (body) {
+if (!body) { return null; }
+try { acState.username = sessionStorage.getItem('ac-username') || ''; } catch (e) { acState.username = ''; }
+try { acState.ticket = sessionStorage.getItem('ac-mfa-ticket') || ''; } catch (e) { acState.ticket = ''; }
+acHideGate();
+document.getElementById('ac-mfa-username').value = acState.username;
+document.getElementById('ac-mfa-username-group').hidden = !!acState.username;
+			acState.sessions = body.sessions || [];
+			acRenderSessions();
+			// Admin-only surfaces: revealed only when the server allows the
+			// user directory (403 for operator/viewer keeps them hidden).
+			return fetch(apiUrl('auth/users')).then(function (r) {
+				if (!r.ok) { return null; }
+				document.getElementById('nav-group-security-wrap').hidden = false;
+				return r.json();
+			}).then(function (users) {
+				if (!users) { return null; }
+				acState.isAdmin = true;
+				acState.users = users.users || [];
+				acRenderUsers();
+				return users;
+			});
+		})
+		.catch(function () { /* network failure: leave the panel as-is */ });
+}
+
+function acLoginSubmit(e) {
+	e.preventDefault();
+	var usernameEl = document.getElementById('ac-login-username');
+	var passwordEl = document.getElementById('ac-login-password');
+	clearError(usernameEl);
+	clearError(passwordEl);
+	acSetError('ac-login-error', '');
+	var username = usernameEl.value.trim();
+	var password = passwordEl.value;
+	var ok = true;
+	if (!username) { showError(usernameEl, 'Username is required'); ok = false; }
+	if (!password) { showError(passwordEl, 'Password is required'); ok = false; }
+	if (!ok) { return; }
+	var btn = document.getElementById('ac-login-submit');
+	btn.disabled = true;
+	setStatus('Signing in\u2026');
+	acFetch(apiUrl('auth/local/login'), {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ username: username, password: password })
+	})
+.then(function (res) {
+btn.disabled = false;
+if (res.ok) {
+acRememberUsername((res.data && res.data.username) || username);
+acRememberTicket('');
+acState.role = (res.data && res.data.role) || '';
+passwordEl.value = '';
+setStatus('Signed in');
+location.reload();
+return;
+}
+var type = res.data && res.data.error && res.data.error.type;
+if (res.status === 401 && type === 'mfa_required') {
+// Ticket-based second factor: the server answered with a single-use
+// ticket bound to the password-checked user; the verify step sends
+// {ticket, code} (username+code verification no longer exists).
+acRememberUsername(username);
+acRememberTicket((res.data.error && res.data.error.ticket) || '');
+acState.pendingCode = true;
+passwordEl.value = '';
+acShowLoginStep('mfa');
+setStatus('Enter your authenticator code');
+return;
+}
+if (res.status === 401 && type === 'mfa_enrollment_required') {
+// M4: the server issued a pre-enrollment session (cookie) that can
+// reach ONLY the enroll route. Show the enrollment view and enroll
+// right away - no full re-login needed.
+acRememberUsername(username);
+acRememberTicket('');
+passwordEl.value = '';
+acShowLoginStep('enroll-required');
+acEnrollFromGate();
+return;
+}
+if (res.status === 429) {
+passwordEl.value = '';
+acSetError('ac-login-error', 'Too many failed attempts. Wait a moment and try again.');
+setStatus('Sign-in throttled');
+return;
+}
+if (res.status === 503) {
+passwordEl.value = '';
+acSetError('ac-login-error', 'Sign-in is temporarily unavailable. Try again shortly.');
+setStatus('Sign-in unavailable');
+return;
+}
+// Never surface internals: a generic credentials message for every
+// other failure, matching the server's own wording. The password
+// field is cleared so a wrong entry does not linger on screen.
+passwordEl.value = '';
+acSetError('ac-login-error', 'Invalid username or password');
+setStatus('Sign-in failed');
+})
+.catch(function () {
+btn.disabled = false;
+passwordEl.value = '';
+acSetError('ac-login-error', 'Sign-in failed. Check your connection and try again.');
+setStatus('Sign-in failed');
+});
+}
+
+function acMfaSubmit(e) {
+e.preventDefault();
+var codeEl = document.getElementById('ac-login-code');
+clearError(codeEl);
+var code = codeEl.value.trim();
+if (!code) { showError(codeEl, 'Enter the 6-digit code or a recovery code'); return; }
+if (!acState.ticket) {
+// No pending ticket (storage cleared, or the page was reloaded past
+// the password step): the password step must be redone.
+showError(codeEl, 'Your sign-in expired. Enter your password again.');
+acShowLoginStep('credentials');
+return;
+}
+// A 6-digit value is the TOTP; anything else is treated as a recovery
+// code (the lost-authenticator path), sent as `recovery_code`.
+var payload = /^\d{6}$/.test(code)
+? { ticket: acState.ticket, code: code }
+: { ticket: acState.ticket, recovery_code: code.toLowerCase() };
+var btn = document.getElementById('ac-mfa-submit');
+btn.disabled = true;
+setStatus('Verifying code\u2026');
+acFetch(apiUrl('auth/mfa/verify'), {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify(payload)
+})
+.then(function (res) {
+btn.disabled = false;
+if (res.ok) {
+// A ticket is single-use: it is consumed whether or not the code
+// was accepted, so the next attempt needs a fresh password step.
+acRememberTicket('');
+// A recovery-code login reports how many codes are left; prompt
+// to regenerate before the user runs out.
+acMaybePromptRecoveryRegen(res.data && res.data.recovery_codes_remaining);
+setStatus('Signed in');
+location.reload();
+return;
+}
+acRememberTicket('');
+if (res.status === 429) {
+showError(codeEl, 'Too many attempts. Wait a moment and try again.');
+setStatus('Code verification throttled');
+return;
+}
+showError(codeEl, 'Invalid code. Check the time on your device and try again.');
+setStatus('Code verification failed');
+})
+.catch(function () {
+btn.disabled = false;
+showError(codeEl, 'Verification failed. Try again.');
+setStatus('Code verification failed');
+});
+}
+
+/** After a recovery-code login the server reports
+ * `recovery_codes_remaining`. When the set runs low, prompt to
+ * regenerate; a declined prompt keeps the session as-is. */
+function acMaybePromptRecoveryRegen(remaining) {
+if (typeof remaining !== 'number' || !isFinite(remaining)) { return; }
+acState.recoveryCodesRemaining = remaining;
+if (remaining > 3) { return; }
+var message = remaining === 0
+? 'You used your last recovery code. Regenerate your recovery codes now?'
+: 'You have ' + remaining + ' recovery code' + (remaining === 1 ? '' : 's') + ' left. Regenerate them now?';
+if (!window.confirm(message)) { return; }
+acEnrollFromGate();
+}
+
+// ---- Users table ----
+function acRenderUsers() {
+	var tbody = document.getElementById('ac-users-tbody');
+	var empty = document.getElementById('ac-users-empty');
+	tbody.textContent = '';
+	if (!acState.users.length) {
+		empty.hidden = false;
+		return;
+	}
+	empty.hidden = true;
+	acState.users.forEach(function (user) {
+		var tr = document.createElement('tr');
+		tr.appendChild(acTd(user.username));
+		var tdRole = document.createElement('td');
+		var badge = document.createElement('span');
+		badge.className = 'ac-role-badge ac-role-' + (user.role || 'viewer');
+		badge.textContent = user.role || 'viewer';
+		tdRole.appendChild(badge);
+		tr.appendChild(tdRole);
+		var tdMfa = document.createElement('td');
+		var mfa = document.createElement('span');
+		mfa.className = 'ac-mfa-state ' + (user.totp_enabled ? 'on' : 'off');
+		mfa.textContent = user.totp_enabled ? 'Enrolled' : 'Off';
+		tdMfa.appendChild(mfa);
+		tr.appendChild(tdMfa);
+		tr.appendChild(acTd(acFmtTime(user.last_login_at)));
+		var tdActions = document.createElement('td');
+		tdActions.className = 'ac-row-actions';
+		tdActions.appendChild(acRowAction('Change role', 'btn-secondary', function () { acChangeRole(user); }));
+		tdActions.appendChild(acRowAction('MFA reset', 'btn-secondary', function () { acResetMfa(user); }));
+		tdActions.appendChild(acRowAction('End sessions', 'btn-secondary', function () { acEndSessions(user); }));
+		var del = acRowAction('Delete', 'btn-danger', function () { acDeleteUser(user); });
+		if (user.username === acState.username) { del.disabled = true; del.title = 'You cannot delete your own account'; }
+		tdActions.appendChild(del);
+		tr.appendChild(tdActions);
+		tbody.appendChild(tr);
+	});
+}
+
+function acRowAction(label, style, handler) {
+	var btn = document.createElement('button');
+	btn.type = 'button';
+	btn.className = 'btn btn-sm ' + style;
+	btn.textContent = label;
+	btn.addEventListener('click', handler);
+	return btn;
+}
+
+function acCreateUserForm() {
+	var username = window.prompt('New username');
+	if (!username || !username.trim()) { return; }
+	var password = window.prompt('Initial password (at least 12 characters)');
+	if (!password) { return; }
+	var role = window.prompt('Role: admin, operator or viewer', 'viewer');
+	if (!role) { return; }
+	role = role.trim().toLowerCase();
+	if (['admin', 'operator', 'viewer'].indexOf(role) === -1) {
+		acSetError('ac-error', 'Role must be one of admin, operator, viewer');
+		return;
+	}
+	acSetError('ac-error', '');
+	setStatus('Creating user\u2026');
+	acFetch(apiUrl('auth/users'), {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ username: username.trim(), password: password, role: role })
+	})
+	.then(function (res) {
+		if (!res.ok) { throw acErr(res); }
+		setStatus('User created');
+		showToast('User created');
+		acLoadUsers();
+	})
+	.catch(function (err) {
+		acSetError('ac-error', err.message);
+		setStatus('User creation failed');
+	});
+}
+
+function acChangeRole(user) {
+	var role = window.prompt('Role for ' + user.username + ' (admin, operator, viewer)', user.role || 'viewer');
+	if (!role) { return; }
+	role = role.trim().toLowerCase();
+	if (['admin', 'operator', 'viewer'].indexOf(role) === -1) {
+		acSetError('ac-error', 'Role must be one of admin, operator, viewer');
+		return;
+	}
+	if (role === user.role) { return; }
+	if (!window.confirm('Change ' + user.username + ' to ' + role + '? Their active sessions are ended so the new role applies immediately.')) { return; }
+	acSetError('ac-error', '');
+	setStatus('Changing role\u2026');
+	acFetch(apiUrl('auth/users/' + encodeURIComponent(user.username)), {
+		method: 'PUT',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ role: role })
+	})
+	.then(function (res) {
+		if (!res.ok) { throw acErr(res); }
+		setStatus('Role updated');
+		showToast('Role updated');
+		acLoadUsers();
+	})
+	.catch(function (err) {
+		acSetError('ac-error', err.message);
+		setStatus('Role change failed');
+	});
+}
+
+function acDeleteUser(user) {
+	if (!window.confirm('Delete user ' + user.username + '? This cannot be undone.')) { return; }
+	acSetError('ac-error', '');
+	setStatus('Deleting user\u2026');
+	acFetch(apiUrl('auth/users/' + encodeURIComponent(user.username)), { method: 'DELETE' })
+	.then(function (res) {
+		if (!res.ok) { throw acErr(res); }
+		setStatus('User deleted');
+		showToast('User deleted');
+		acLoadUsers();
+	})
+	.catch(function (err) {
+		acSetError('ac-error', err.message);
+		setStatus('User delete failed');
+	});
+}
+
+function acResetMfa(user) {
+	if (!window.confirm('Reset MFA for ' + user.username + '? They must enroll again at next sign-in.')) { return; }
+	acSetError('ac-error', '');
+	setStatus('Resetting MFA\u2026');
+	acFetch(apiUrl('auth/users/' + encodeURIComponent(user.username) + '/mfa/reset'), { method: 'POST' })
+	.then(function (res) {
+		if (!res.ok) { throw acErr(res); }
+		setStatus('MFA reset');
+		showToast('MFA reset for ' + user.username);
+		acLoadUsers();
+	})
+	.catch(function (err) {
+		acSetError('ac-error', err.message);
+		setStatus('MFA reset failed');
+	});
+}
+
+/** End a user's sessions. The API revokes them as a side effect of a role
+ * write, so the UI re-sends the current role (a no-op change server-side). */
+function acEndSessions(user) {
+	if (!window.confirm('End all active sessions for ' + user.username + '?')) { return; }
+	acSetError('ac-error', '');
+	setStatus('Ending sessions\u2026');
+	acFetch(apiUrl('auth/users/' + encodeURIComponent(user.username)), {
+		method: 'PUT',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ role: user.role || 'viewer' })
+	})
+	.then(function (res) {
+		if (!res.ok) { throw acErr(res); }
+		setStatus('Sessions ended');
+		showToast('Sessions ended for ' + user.username);
+	})
+	.catch(function (err) {
+		acSetError('ac-error', err.message);
+		setStatus('Ending sessions failed');
+	});
+}
+
+function acLoadUsers() {
+return fetch(apiUrl('auth/users'))
+.then(function (r) { if (r.status === 401) { acSessionExpired(); throw new Error('HTTP 401'); } if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); })
+	.then(function (body) {
+		acState.users = (body && body.users) || [];
+		acRenderUsers();
+	})
+	.catch(function (err) {
+		acSetError('ac-error', 'Failed to load users: ' + err.message);
+	});
+}
+
+// ---- Sessions (self-service) ----
+function acRenderSessions() {
+	var tbody = document.getElementById('ac-sessions-tbody');
+	var empty = document.getElementById('ac-sessions-empty');
+	tbody.textContent = '';
+	if (!acState.sessions.length) {
+		empty.hidden = false;
+		return;
+	}
+	empty.hidden = true;
+	acState.sessions.forEach(function (session) {
+		var tr = document.createElement('tr');
+		tr.appendChild(acTd(acFmtTime(session.created_at)));
+		tr.appendChild(acTd(acFmtTime(session.last_used_at)));
+		tr.appendChild(acTd(session.login_method || '\u2014'));
+		tr.appendChild(acTd(session.source_ip || '\u2014'));
+		tr.appendChild(acTd(session.user_agent || '\u2014'));
+		var tdActions = document.createElement('td');
+		tdActions.className = 'ac-row-actions';
+		tdActions.appendChild(acRowAction('Revoke', 'btn-danger', function () { acRevokeSession(session); }));
+		tr.appendChild(tdActions);
+		tbody.appendChild(tr);
+	});
+}
+
+function acRevokeSession(session) {
+	if (!window.confirm('Revoke this session? Any device using it is signed out.')) { return; }
+	setStatus('Revoking session\u2026');
+	acFetch(apiUrl('auth/sessions/' + encodeURIComponent(session.id)), { method: 'DELETE' })
+	.then(function (res) {
+		if (!res.ok) { throw acErr(res); }
+		setStatus('Session revoked');
+		showToast('Session revoked');
+		acLoadSessions();
+	})
+	.catch(function (err) {
+		acSetError('ac-error', err.message);
+		setStatus('Session revoke failed');
+	});
+}
+
+function acLoadSessions() {
+return fetch(apiUrl('auth/sessions'))
+.then(function (r) { if (r.status === 401) { acSessionExpired(); throw new Error('HTTP 401'); } if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); })
+	.then(function (body) {
+		acState.sessions = (body && body.sessions) || [];
+		acRenderSessions();
+	})
+	.catch(function (err) {
+		acSetError('ac-error', 'Failed to load sessions: ' + err.message);
+	});
+}
+
+// ---- SSO settings form (Req 5.2) ----
+function acSsoPopulate() {
+	var oidc = (config && config.admin && config.admin.auth && config.admin.auth.oidc) || {};
+	document.getElementById('ac-sso-enabled').checked = !!oidc.enabled;
+	document.getElementById('ac-sso-issuer').value = oidc.issuer || '';
+	document.getElementById('ac-sso-client-id').value = oidc.client_id || '';
+	document.getElementById('ac-sso-client-secret-env').value = oidc.client_secret_env || '';
+	document.getElementById('ac-sso-allowed-domains').value = (oidc.allowed_domains || []).join(', ');
+	document.getElementById('ac-sso-allow-basic-fallback').checked = !!oidc.allow_basic_fallback;
+}
+
+function acSsoSave() {
+	var enabled = document.getElementById('ac-sso-enabled').checked;
+	var issuer = document.getElementById('ac-sso-issuer').value.trim();
+	var clientId = document.getElementById('ac-sso-client-id').value.trim();
+	var clientSecretEnv = document.getElementById('ac-sso-client-secret-env').value.trim();
+	var domains = document.getElementById('ac-sso-allowed-domains').value.split(',').map(function (d) { return d.trim(); }).filter(Boolean);
+	var allowBasic = document.getElementById('ac-sso-allow-basic-fallback').checked;
+	acSetError('ac-sso-error', '');
+	if (enabled && (!issuer || !clientId || !clientSecretEnv)) {
+		acSetError('ac-sso-error', 'SSO requires issuer, client ID and the client secret env variable.');
+		setStatus('SSO settings incomplete');
+		return;
+	}
+	// The secret env field is a variable NAME; reject anything that looks
+	// like a pasted secret instead of an UPPER_SNAKE reference.
+	if (clientSecretEnv && !/^[A-Z_][A-Z0-9_]*$/.test(clientSecretEnv)) {
+		acSetError('ac-sso-error', 'Client secret env variable must be an environment variable name (letters, digits, underscores), not the secret itself.');
+		setStatus('SSO settings invalid');
+		return;
+	}
+	var oidc = {
+		enabled: enabled,
+		issuer: issuer || null,
+		client_id: clientId || null,
+		client_secret_env: clientSecretEnv || null,
+		allowed_domains: domains,
+		allow_basic_fallback: allowBasic
+	};
+	// Preserve the YAML-only endpoint overrides the form does not expose.
+	var current = (config && config.admin && config.admin.auth && config.admin.auth.oidc) || {};
+	['authorization_endpoint', 'token_endpoint', 'jwks_endpoint'].forEach(function (key) {
+		if (current[key]) { oidc[key] = current[key]; }
+	});
+	var headers = { 'Content-Type': 'application/json' };
+	if (configRevision) { headers['X-Obey-Config-Revision'] = configRevision; }
+	var btn = document.getElementById('ac-sso-save-btn');
+	btn.disabled = true;
+	setStatus('Saving SSO settings\u2026');
+	var revisionConflict = false;
+	acFetch(apiUrl('auth/settings'), { method: 'PUT', headers: headers, body: JSON.stringify({ oidc: oidc }) })
+	.then(function (res) {
+		btn.disabled = false;
+		if (!res.ok) {
+			if (res.status === 409 && res.data && res.data.error && res.data.error.type === 'revision_conflict') { revisionConflict = true; }
+			throw acErr(res);
+		}
+		if (config) { config.admin = config.admin || {}; config.admin.auth = config.admin.auth || {}; config.admin.auth.oidc = oidc; }
+		setStatus('SSO settings saved');
+		showToast('SSO settings saved');
+		refreshConfigRevision();
+	})
+	.catch(function (err) {
+		btn.disabled = false;
+		if (revisionConflict) {
+			acSetError('ac-sso-error', 'The configuration changed since it was loaded. The latest settings were reloaded; review them and save again.');
+			setStatus('SSO save conflicted with a newer configuration');
+			// Reload the live config so the form reflects the newer state.
+			loadConfig();
+			setTimeout(acSsoPopulate, 300);
+			return;
+		}
+		acSetError('ac-sso-error', err.message);
+		setStatus('SSO save failed');
+	});
+}
+
+// ---- MFA enrollment modal ----
+function acMfaShowModal() {
+	acState.lastFocus = document.activeElement;
+	document.getElementById('ac-mfa-backdrop').classList.add('open');
+	document.addEventListener('keydown', acMfaKeydown, true);
+}
+
+function acMfaHideModal() {
+document.getElementById('ac-mfa-backdrop').classList.remove('open');
+document.removeEventListener('keydown', acMfaKeydown, true);
+acSetError('ac-mfa-error', '');
+// One-time display: scrub the secret, provisioning URI, QR and recovery
+// codes whenever the modal closes (cancel, Escape or Done).
+document.getElementById('ac-mfa-secret').value = '';
+document.getElementById('ac-mfa-uri').value = '';
+document.getElementById('ac-mfa-qr-svg').textContent = '';
+document.getElementById('ac-mfa-recovery-list').textContent = '';
+document.getElementById('ac-mfa-code').value = '';
+document.getElementById('ac-mfa-password').value = '';
+acState.recoveryCodes = [];
+acState.qrSvg = null;
+if (acState.lastFocus && acState.lastFocus.focus) { acState.lastFocus.focus(); }
+}
+
+function acMfaKeydown(e) {
+	if (e.key === 'Escape') { e.preventDefault(); acMfaHideModal(); }
+}
+
+function acMfaSetStep(step) {
+	document.getElementById('ac-mfa-step-qr').hidden = (step !== 'qr');
+	document.getElementById('ac-mfa-step-recovery').hidden = (step !== 'recovery');
+}
+
+/** Open the enrollment modal from the login gate (mfa_enrollment_required):
+ * the server already issued a pre-enrollment session that can reach the
+ * enroll route, so the user enrolls without a full re-login. Also used
+ * after a recovery-code login to regenerate codes. */
+function acEnrollFromGate() {
+acState.enrollFromGate = true;
+document.getElementById('ac-mfa-username').value = acState.username;
+document.getElementById('ac-mfa-username-group').hidden = !!acState.username;
+acMfaEnroll();
+}
+
+/** Start enrollment: the server seals the seed and returns the secret,
+ * provisioning URI and QR SVG exactly once, plus one-time recovery codes. */
+function acMfaEnroll() {
+acSetError('ac-mfa-error', '');
+acMfaSetStep('qr');
+document.getElementById('ac-mfa-qr-svg').textContent = '';
+document.getElementById('ac-mfa-secret').value = '';
+document.getElementById('ac-mfa-uri').value = '';
+document.getElementById('ac-mfa-password').value = '';
+var codeEl = document.getElementById('ac-mfa-code');
+codeEl.value = '';
+clearError(codeEl);
+acMfaShowModal();
+setStatus('Starting MFA enrollment\u2026');
+acFetch(apiUrl('auth/mfa/enroll'), { method: 'POST' })
+.then(function (res) {
+if (!res.ok) { throw acErr(res); }
+var data = res.data || {};
+acState.qrSvg = data.qr_svg || '';
+document.getElementById('ac-mfa-secret').value = data.secret || '';
+document.getElementById('ac-mfa-uri').value = data.uri || '';
+// The SVG comes from the server's own QR generator; it is injected as
+// markup because an <svg> cannot be rendered via textContent.
+if (acState.qrSvg) {
+/* xss-audit: server-generated QR SVG from the gateway's own totp module */
+document.getElementById('ac-mfa-qr-svg').innerHTML = acState.qrSvg;
+}
+acState.recoveryCodes = data.recovery_codes || [];
+acState.pendingCode = true;
+setStatus('Scan the QR code and confirm with a code');
+})
+.catch(function (err) {
+acState.enrollFromGate = false;
+acMfaHideModal();
+acSetError(acState.username ? 'ac-login-error' : 'ac-error', err.message);
+setStatus('MFA enrollment failed to start');
+});
+}
+
+/** Confirm enrollment by proving the authenticator works: sign in again
+ * with the password plus the current TOTP code (`local/login` with
+ * `totp_code`). Success issues a fresh full session and reveals the
+ * recovery codes once. */
+function acMfaConfirm(e) {
+e.preventDefault();
+var codeEl = document.getElementById('ac-mfa-code');
+var passwordEl = document.getElementById('ac-mfa-password');
+clearError(codeEl);
+clearError(passwordEl);
+var code = codeEl.value.trim();
+if (!code) { showError(codeEl, 'Enter the current 6-digit code'); return; }
+var password = passwordEl.value;
+if (!password) { showError(passwordEl, 'Enter your password to confirm the code.'); return; }
+var usernameEl = document.getElementById('ac-mfa-username');
+var username = (usernameEl && usernameEl.value.trim()) || acState.username;
+if (!username) { acSetError('ac-mfa-error', 'Enter your username to confirm the code.'); return; }
+acRememberUsername(username);
+acSetError('ac-mfa-error', '');
+setStatus('Verifying enrollment code\u2026');
+acFetch(apiUrl('auth/local/login'), {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ username: username, password: password, totp_code: code })
+})
+.then(function (res) {
+passwordEl.value = '';
+if (!res.ok) {
+if (res.status === 401) { showError(codeEl, 'Invalid code or password. Check the time on your device and try again.'); }
+else if (res.status === 429) { showError(codeEl, 'Too many attempts. Wait a moment and try again.'); }
+else { throw acErr(res); }
+setStatus('Enrollment code rejected');
+return;
+}
+acState.mfaEnrolled = true;
+var list = document.getElementById('ac-mfa-recovery-list');
+list.textContent = '';
+(acState.recoveryCodes || []).forEach(function (code) {
+var li = document.createElement('li');
+li.textContent = code;
+list.appendChild(li);
+});
+document.getElementById('ac-mfa-saved').checked = false;
+document.getElementById('ac-mfa-done').disabled = true;
+acMfaSetStep('recovery');
+setStatus('MFA enrolled \u2014 save your recovery codes');
+})
+.catch(function (err) {
+passwordEl.value = '';
+acSetError('ac-mfa-error', err.message);
+setStatus('Enrollment confirmation failed');
+});
+}
+
+function acMfaDone() {
+if (!document.getElementById('ac-mfa-saved').checked) { return; }
+// One-time display: scrub the codes from memory when the modal closes.
+acState.recoveryCodes = [];
+acState.qrSvg = null;
+document.getElementById('ac-mfa-recovery-list').textContent = '';
+acMfaHideModal();
+if (acState.enrollFromGate) {
+// The confirm step signed in with the new factor: reload into the
+// panel (the gate probe now finds a full session).
+acState.enrollFromGate = false;
+location.reload();
+return;
+}
+acLoadSessions();
+setStatus('MFA enrollment complete');
+showToast('MFA enrollment complete');
+}
+
+function acMfaDisable() {
+	if (!window.confirm('Disable multi-factor authentication for your account?')) { return; }
+	acSetError('ac-error', '');
+	setStatus('Disabling MFA\u2026');
+	acFetch(apiUrl('auth/mfa/disable'), { method: 'POST' })
+	.then(function (res) {
+		if (!res.ok) { throw acErr(res); }
+		setStatus('MFA disabled');
+		showToast('MFA disabled');
+	})
+	.catch(function (err) {
+		acSetError('ac-error', err.message);
+		setStatus('MFA disable failed');
+	});
+}
+
+// ---- Logout ----
+function acLogout() {
+	setStatus('Signing out\u2026');
+	adminFetch(apiUrl('auth/logout'), { method: 'POST' })
+	.then(function () { location.reload(); })
+	.catch(function () { location.reload(); });
+}
+
+// ---- Audit view ----
+function acAuditLoad() {
+	var sel = document.getElementById('ac-audit-class');
+	var selected = sel.options[sel.selectedIndex];
+	var prefix = sel.value;
+	var methodFilter = selected ? selected.getAttribute('data-method') : null;
+	var url = apiUrl('auth/audit?limit=200' + (prefix ? '&class=' + encodeURIComponent(prefix) : ''));
+	acSetError('ac-audit-error', '');
+	setStatus('Loading audit events\u2026');
+	acFetch(url)
+	.then(function (res) {
+		if (!res.ok) { throw acErr(res); }
+		var events = (res.data && res.data.events) || [];
+		// Break-glass logins are audited as auth.success with method
+		// "break-glass"; the action prefix alone cannot select them.
+		if (methodFilter) {
+			events = events.filter(function (event) { return event.method === methodFilter; });
+		}
+		acRenderAudit(events);
+		setStatus('Loaded ' + events.length + ' audit event(s)');
+	})
+	.catch(function (err) {
+		acSetError('ac-audit-error', err.message);
+		setStatus('Failed to load audit events');
+	});
+}
+
+function acRenderAudit(events) {
+	var tbody = document.getElementById('ac-audit-tbody');
+	var empty = document.getElementById('ac-audit-empty');
+	tbody.textContent = '';
+	if (!events.length) {
+		empty.hidden = false;
+		return;
+	}
+	empty.hidden = true;
+	events.forEach(function (event) {
+		var tr = document.createElement('tr');
+		tr.appendChild(acTd(acFmtTime(event.ts)));
+		var tdActor = document.createElement('td');
+		tdActor.textContent = event.actor || 'anonymous';
+		if (event.method) {
+			var method = document.createElement('span');
+			method.className = 'ac-audit-method';
+			method.textContent = ' (' + event.method + ')';
+			tdActor.appendChild(method);
+		}
+		tr.appendChild(tdActor);
+		tr.appendChild(acTd(event.action || '\u2014'));
+		var tdDetail = document.createElement('td');
+		tdDetail.className = 'ac-audit-detail';
+		tdDetail.textContent = [event.detail || '', event.source_ip || ''].filter(Boolean).join(' \u00b7 ') || '\u2014';
+		tr.appendChild(tdDetail);
+		tbody.appendChild(tr);
+	});
+}
+
+function acOnOpen() {
+	if (config) { acSsoPopulate(); }
+	else { loadConfig(); setTimeout(acSsoPopulate, 400); }
+	acLoadUsers();
+	acLoadSessions();
+}
+
+// Wire the controls (elements exist: this script runs at end of body).
+(function acWire() {
+	var loginForm = document.getElementById('ac-login-form');
+	if (loginForm) { loginForm.addEventListener('submit', acLoginSubmit); }
+	var mfaForm = document.getElementById('ac-mfa-form');
+	if (mfaForm) { mfaForm.addEventListener('submit', acMfaSubmit); }
+document.getElementById('ac-mfa-back').addEventListener('click', function () { acRememberTicket(''); acShowLoginStep('credentials'); });
+document.getElementById('ac-enroll-required-back').addEventListener('click', function () { acShowLoginStep('credentials'); });
+document.getElementById('ac-enroll-required-start').addEventListener('click', function () { acEnrollFromGate(); });
+	document.getElementById('ac-user-create-btn').addEventListener('click', acCreateUserForm);
+	document.getElementById('ac-user-refresh-btn').addEventListener('click', function () { acLoadUsers(); acLoadSessions(); });
+	document.getElementById('ac-sso-save-btn').addEventListener('click', acSsoSave);
+	document.getElementById('ac-sso-reload-btn').addEventListener('click', function () { loadConfig(); setTimeout(acSsoPopulate, 300); });
+	document.getElementById('ac-mfa-enroll-btn').addEventListener('click', acMfaEnroll);
+	document.getElementById('ac-mfa-disable-btn').addEventListener('click', acMfaDisable);
+	document.getElementById('ac-logout-btn').addEventListener('click', acLogout);
+	var confirmForm = document.getElementById('ac-mfa-confirm-form');
+	if (confirmForm) { confirmForm.addEventListener('submit', acMfaConfirm); }
+	document.getElementById('ac-mfa-cancel').addEventListener('click', acMfaHideModal);
+	document.getElementById('ac-mfa-saved').addEventListener('change', function () { document.getElementById('ac-mfa-done').disabled = !this.checked; });
+	document.getElementById('ac-mfa-done').addEventListener('click', acMfaDone);
+	var bd = document.getElementById('ac-mfa-backdrop');
+	if (bd) { bd.addEventListener('click', function (e) { if (e.target === bd) { acMfaHideModal(); } }); }
+	document.getElementById('ac-audit-class').addEventListener('change', acAuditLoad);
+	document.getElementById('ac-audit-refresh-btn').addEventListener('click', acAuditLoad);
+})();
+
 // --- Security exposure banner (Req 1.8) ---
 var SEC_BANNER_KEY = 'sec-banner-dismissed';
   function renderSecurityBanner(mode) {
@@ -12840,12 +14007,17 @@ var SEC_BANNER_KEY = 'sec-banner-dismissed';
 restoreGroups();
 handleHashChange();
 initSecurityBanner();
-loadConfig();
-// The Server page (home of the Config History card) is default-active
-// without a switchPage call, so prime it once at boot too.
-chLoad();
-// Prime the Updates card once at boot as well; opening the tab re-fetches.
-updLoad();
+// Session probe first: when no admin session exists the login gate replaces
+// the panel and the config bootstrapping below is skipped (it would 401).
+acInit().then(function () {
+	if (!document.getElementById('ac-login-gate').hidden) { return; }
+	loadConfig();
+	// The Server page (home of the Config History card) is default-active
+	// without a switchPage call, so prime it once at boot too.
+	chLoad();
+	// Prime the Updates card once at boot as well; opening the tab re-fetches.
+	updLoad();
+});
 })();
 </script>
 </body>

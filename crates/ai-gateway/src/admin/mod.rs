@@ -1,5 +1,5 @@
 use axum::{
-    extract::{rejection::JsonRejection, Json, Path, Query, RawQuery, Request, State},
+    extract::{rejection::JsonRejection, Extension, Json, Path, Query, RawQuery, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -150,6 +150,11 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .nest("/tool-compression", tool_compression::routes())
         .nest("/smart-routing", smart_routing_api)
  .nest("/webhooks", crate::webhooks::admin::routes())
+ // admin-sso-rbac-mfa (task 7): pre-auth, self-service and admin-only
+ // identity routes. Merged INSIDE the same `route_layer` below so the
+ // csrf + security-mode stages run first; the stage-3 middleware skips
+ // the session requirement for the pre-auth subset.
+ .merge(crate::admin_auth::middleware::routes())
  .route("/model-deprecations", get(get_model_deprecations))
  .route("/model-deprecations/scan", post(post_model_deprecation_scan))
  .nest_service("/keys", virtual_keys_api)
@@ -203,7 +208,30 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
 /// Trusted-proxy support (only honoring forwarding headers from known
 /// proxy addresses) is a follow-up candidate, not implemented here.
 pub(crate) fn emit_admin_audit(
-    headers: &HeaderMap,
+ headers: &HeaderMap,
+ action: &str,
+ target: &str,
+ outcome: &str,
+) {
+ emit_admin_audit_as(
+ &admin_request_actor(headers),
+ admin_request_peer_ip(headers),
+ action,
+ target,
+ outcome,
+ );
+}
+
+/// Session-aware audit variant (finding B2, admin-sso-rbac-mfa): same
+/// record shape as [`emit_admin_audit`], but the actor is supplied by
+/// the caller — the stage-3 middleware resolves the session identity
+/// into `Extension<AdminIdentity>`, and handlers that can read it pass
+/// `identity.username` here instead of letting the Basic-only helper
+/// record `"anonymous"`. Peer IP keeps the same best-effort,
+/// spoofable forwarding-header semantics as [`emit_admin_audit`].
+pub(crate) fn emit_admin_audit_as(
+    actor: &str,
+    peer_ip: Option<String>,
     action: &str,
     target: &str,
     outcome: &str,
@@ -212,11 +240,25 @@ pub(crate) fn emit_admin_audit(
         target: "audit",
         action,
         target,
-        actor = %admin_request_actor(headers),
-        peer_ip = %admin_request_peer_ip(headers).unwrap_or_else(|| "unknown".to_string()),
+        actor,
+        peer_ip = %peer_ip.unwrap_or_else(|| "unknown".to_string()),
         outcome,
         "Admin mutation audit event"
     );
+}
+
+/// Actor resolution for handlers that can receive request extensions:
+/// the authenticated session identity wins over the Basic header, which
+/// only remains for Basic-mode / header-only traffic (finding B2). An
+/// absent identity extension falls back to [`admin_request_actor`], so
+/// the extractor being `Option` never changes Basic-mode audit rows.
+pub(crate) fn audit_actor(
+    headers: &HeaderMap,
+    identity: Option<&crate::admin_auth::session::AdminIdentity>,
+) -> String {
+    identity
+        .map(|identity| identity.username.clone())
+        .unwrap_or_else(|| admin_request_actor(headers))
 }
 
 /// Actor identity for admin audit trails (finding F-34, Req 18.1/18.2):
@@ -241,6 +283,21 @@ pub(crate) fn admin_request_actor(headers: &HeaderMap) -> String {
                 .map(|(user, _)| user.to_string())
         })
         .unwrap_or_else(|| "anonymous".to_string())
+}
+
+/// Actor identity preferring the authenticated session over the Basic
+/// header (admin-sso-rbac-mfa, task 7): the session `AdminIdentity`
+/// extension installed by the stage-3 middleware wins; without one the
+/// Basic-auth username (existing behavior) is used. Only the username is
+/// recorded — never the password or session token. Used by the stage-3
+/// middleware's denial audit; `emit_admin_audit` keeps the header-only
+/// form because its callers extract `HeaderMap` (extensions are not
+/// reachable there without changing handler signatures).
+pub(crate) fn admin_request_actor_from_parts(parts: &axum::http::request::Parts) -> String {
+ if let Some(identity) = parts.extensions.get::<crate::admin_auth::session::AdminIdentity>() {
+ return identity.username.clone();
+ }
+ admin_request_actor(&parts.headers)
 }
 
 /// Best-effort client address for audit trails: `X-Forwarded-For` first
@@ -271,9 +328,10 @@ pub const ADMIN_THROTTLE_MAX_FAILURES: u32 = 5;
 pub const ADMIN_THROTTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// Backoff applied once the failure threshold is reached: further
 /// attempts are rejected 429 with `Retry-After` until it expires
-/// (Req 4.2; default: 15 s). Time-based expiry only — no background
-/// tasks (Req 4.3: a valid attempt after expiry succeeds normally).
-pub const ADMIN_THROTTLE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(15);
+/// (Req 1.8/3.7; 5 failures in 60 s → 15 MINUTES). Time-based expiry
+/// only — no background tasks (Req 4.3: a valid attempt after expiry
+/// succeeds normally).
+pub const ADMIN_THROTTLE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// Failure state for one peer identity in [`AdminThrottleState`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -432,14 +490,25 @@ pub(crate) async fn admin_auth_middleware(
 ) -> Response {
     // Req 2.1/2.3: reject cross-origin state-changing requests before any
     // auth or handler work. Applies in open modes too.
-    if let Err(reason) = csrf_check(request.method(), request.headers()) {
-        tracing::warn!(
-            method = %request.method(),
-            path = %request.uri().path(),
-            reason = %reason,
-            "Rejected admin request: CSRF check failed"
-        );
-        return csrf_rejection_response(&reason);
+    //
+    // admin-sso-rbac-mfa (task 7): the OIDC callback is the SINGLE
+    // exact-path exemption — a cross-site IdP redirect cannot carry
+    // `X-Requested-With` (GET navigations pass already; IdPs using the
+    // form_post response mode would not). Its safety comes from the
+    // single-use `state` + PKCE flow, not from a custom header. No other
+    // route is exempt, and the exemption matches only the exact callback
+    // path under the configured admin path.
+    let callback_exempt = is_oidc_callback_request(&state, &request);
+    if !callback_exempt {
+        if let Err(reason) = csrf_check(request.method(), request.headers()) {
+            tracing::warn!(
+                method = %request.method(),
+                path = %request.uri().path(),
+                reason = %reason,
+                "Rejected admin request: CSRF check failed"
+            );
+            return csrf_rejection_response(&reason);
+        }
     }
 
     let config = state.config.read().await;
@@ -451,6 +520,17 @@ pub(crate) async fn admin_auth_middleware(
     if mode != AdminSecurityMode::Authenticated {
         drop(config);
         return next.run(request).await;
+    }
+
+    // admin-sso-rbac-mfa (task 7) stage 3: when SSO is enabled, session
+    // validation + RBAC replaces the Basic-only path. Loopback-open /
+    // warned-legacy / opt-in modes returned above byte-identically; the
+    // Basic-only path below stays untouched for SSO-disabled deployments
+    // (including break-glass, which requires SSO + explicit opt-in).
+    let sso_enabled = config.admin.auth.oidc.enabled;
+    if sso_enabled {
+        drop(config);
+        return crate::admin_auth::middleware::auth_middleware(state, request, next).await;
     }
 
 // Resolve expected credentials from env vars (Req 35.6). A var that is
@@ -618,6 +698,48 @@ fn unauthorized_response() -> Response {
         .unwrap_or_default(),
     )
         .into_response()
+}
+
+/// Exact-path CSRF exemption for the OIDC authorization callback
+/// (admin-sso-rbac-mfa, task 7): `true` only when the request targets
+/// the callback path exactly — no trailing slash, no extra segments, no
+/// query-based tricks (the query carries `code`/`state` and is
+/// irrelevant to the path match). This is the ONLY exemption from
+/// [`csrf_check`]; every other state-changing request keeps the full
+/// Origin/Sec-Fetch-Site/`X-Requested-With` contract.
+///
+/// Both path shapes are accepted, derived from the configured admin
+/// path: the unnested absolute form (`{admin.path}/auth/callback`) and
+/// the nested form (`/auth/callback`) — the production mount nests the
+/// admin router under `admin.path`, and axum strips that prefix before
+/// this middleware runs, so the nested request arrives without it. The
+/// nested form is only honored when the ORIGINAL (pre-nest-strip) URI
+/// also lives under `admin.path`: the dashboard nest runs this same
+/// middleware, and its stripped paths must not inherit the exemption.
+pub(crate) fn is_oidc_callback_request(state: &AppState, request: &Request) -> bool {
+    let admin_path = state
+        .config
+        .try_read()
+        .map(|config| config.admin.path.trim_end_matches('/').to_string())
+        .unwrap_or_else(|_| "/admin".to_string());
+    let path = request.uri().path();
+    if path == format!("{admin_path}/auth/callback") {
+        return true;
+    }
+    if path != crate::admin_auth::middleware::paths::CALLBACK {
+        return false;
+    }
+    // Nest-stripped form: trust it only inside the admin nest. The
+    // original URI keeps the pre-strip path, so compare its prefix.
+    request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|original| {
+            let original_path = original.0.path();
+            original_path == path
+                || original_path == format!("{admin_path}{}", path)
+        })
+        .unwrap_or(false)
 }
 
 /// CSRF check for state-changing admin requests (admin-panel-parity-
@@ -1955,80 +2077,86 @@ async fn get_smart_routing_config(State(state): State<AppState>) -> Response {
 }
 
 async fn update_smart_routing_config(
-	State(state): State<AppState>,
-	headers: HeaderMap,
-	Json(smart_routing): Json<SmartRoutingConfig>,
+ State(state): State<AppState>,
+ headers: HeaderMap,
+ identity: Option<Extension<crate::admin_auth::session::AdminIdentity>>,
+ Json(smart_routing): Json<SmartRoutingConfig>,
 ) -> Response {
-	// Same whole-config write lock as PUT/reload/restore (Req 6.4): the
-	// read-modify-write below must not interleave with another save.
-	let _write_guard = CONFIG_WRITE_LOCK.lock().await;
-	if let Some(conflict) = config_revision_guard_conflict(&state, &headers).await {
-		emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
-		return conflict;
-	}
-	if let Err(errors) = smart_routing.validate() {
-    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
-    return (
-    StatusCode::BAD_REQUEST,
-    Json(json!({"error":{"type":"validation_error","details":errors.iter().map(ToString::to_string).collect::<Vec<_>>()}})),
-    )
-    .into_response();
-    }
-    let mut candidate = state.config.read().await.clone();
-    let existing_smart_routing = candidate.smart_routing.clone();
-    candidate.smart_routing = smart_routing;
-    if let Err(error) = normalize_smart_routing_credentials(
-    &mut candidate.smart_routing,
-    Some(&existing_smart_routing),
-    ) {
-    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
-    return (
-    StatusCode::BAD_REQUEST,
-    Json(json!({"error":{"type":"encryption_error","message":error}})),
-    )
-    .into_response();
-    }
-    if let Err(errors) = candidate.validate() {
-    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
-    return (
-    StatusCode::BAD_REQUEST,
-    Json(json!({"error":{"type":"validation_error","details":errors.iter().map(ToString::to_string).collect::<Vec<_>>()}})),
-    )
-    .into_response();
-    }
-    // Stamp the resolved security mode (Req 1.10): every save path persists
-    // the migrated marker so the on-disk YAML no longer reads as legacy.
-    candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
-    if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
-    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
-    return rejection.into_response();
-    }
+ // Finding B2: audit under the session identity when the stage-3
+ // middleware authenticated one; the Basic header only wins for
+ // header-only callers (Basic mode / no session).
+ let actor = audit_actor(&headers, identity.as_deref());
+ let peer_ip = admin_request_peer_ip(&headers);
+ // Same whole-config write lock as PUT/reload/restore (Req 6.4): the
+ // read-modify-write below must not interleave with another save.
+ let _write_guard = CONFIG_WRITE_LOCK.lock().await;
+ if let Some(conflict) = config_revision_guard_conflict(&state, &headers).await {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "smart_routing.update", "smart_routing", "failure");
+ return conflict;
+ }
+ if let Err(errors) = smart_routing.validate() {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "smart_routing.update", "smart_routing", "failure");
+ return (
+ StatusCode::BAD_REQUEST,
+ Json(json!({"error":{"type":"validation_error","details":errors.iter().map(ToString::to_string).collect::<Vec<_>>()}})),
+ )
+ .into_response();
+ }
+ let mut candidate = state.config.read().await.clone();
+ let existing_smart_routing = candidate.smart_routing.clone();
+ candidate.smart_routing = smart_routing;
+ if let Err(error) = normalize_smart_routing_credentials(
+ &mut candidate.smart_routing,
+ Some(&existing_smart_routing),
+ ) {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "smart_routing.update", "smart_routing", "failure");
+ return (
+ StatusCode::BAD_REQUEST,
+ Json(json!({"error":{"type":"encryption_error","message":error}})),
+ )
+ .into_response();
+ }
+ if let Err(errors) = candidate.validate() {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "smart_routing.update", "smart_routing", "failure");
+ return (
+ StatusCode::BAD_REQUEST,
+ Json(json!({"error":{"type":"validation_error","details":errors.iter().map(ToString::to_string).collect::<Vec<_>>()}})),
+ )
+ .into_response();
+ }
+ // Stamp the resolved security mode (Req 1.10): every save path persists
+ // the migrated marker so the on-disk YAML no longer reads as legacy.
+ candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
+ if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "smart_routing.update", "smart_routing", "failure");
+ return rejection.into_response();
+ }
  // Config-history safety net (config-change-safety-net, Task 4): snapshot
  // the on-disk bytes BEFORE the overwrite, then record the applied hash
  // AFTER save+apply. Best-effort — capture never fails this save.
-crate::config_history::capture_before_overwrite_by(
-    &state,
-    crate::config_history::SnapshotSource::ApiSave,
-    &candidate,
-    &admin_request_actor(&headers),
-    admin_request_peer_ip(&headers).as_deref(),
-)
-.await;
-    if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
-    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
-    return (
-    StatusCode::INTERNAL_SERVER_ERROR,
-    Json(json!({"error":{"type":"io_error","message":error.to_string()}})),
-    )
-    .into_response();
-    }
-    if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
-    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "failure");
-    return rejection.into_response();
-    }
-    crate::config_history::record_applied_hash_for_current(&state).await;
-    emit_admin_audit(&headers, "smart_routing.update", "smart_routing", "success");
-    (StatusCode::OK, Json(json!({"status":"ok"}))).into_response()
+ crate::config_history::capture_before_overwrite_by(
+ &state,
+ crate::config_history::SnapshotSource::ApiSave,
+ &candidate,
+ &actor,
+ peer_ip.as_deref(),
+ )
+ .await;
+ if let Err(error) = save_config(state.config_path.as_ref(), &candidate) {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "smart_routing.update", "smart_routing", "failure");
+ return (
+ StatusCode::INTERNAL_SERVER_ERROR,
+ Json(json!({"error":{"type":"io_error","message":error.to_string()}})),
+ )
+ .into_response();
+ }
+ if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "smart_routing.update", "smart_routing", "failure");
+ return rejection.into_response();
+ }
+ crate::config_history::record_applied_hash_for_current(&state).await;
+ emit_admin_audit_as(&actor, peer_ip, "smart_routing.update", "smart_routing", "success");
+ (StatusCode::OK, Json(json!({"status":"ok"}))).into_response()
 }
 
 async fn simulate_smart_routing(
@@ -2712,45 +2840,51 @@ fn memory_patch_bad_request(message: String) -> Response {
 /// applied as one update; any failure leaves the file and live config
 /// unchanged.
 async fn patch_memory_config(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    payload: Result<Json<serde_json::Value>, JsonRejection>,
+ State(state): State<AppState>,
+ headers: HeaderMap,
+ identity: Option<Extension<crate::admin_auth::session::AdminIdentity>>,
+ payload: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let Json(payload) = match payload {
-    Ok(payload) => payload,
-    Err(error) => {
-    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
-    return memory_patch_bad_request(error.body_text());
-    }
-    };
-    let Some(base_revision) = payload.get("base_revision").and_then(|v| v.as_str()) else {
-    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
-    return memory_patch_bad_request("base_revision must be a string".to_string());
-    };
-    let Some(changes) = payload.get("changes").filter(|v| v.is_object()) else {
-    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
-    return memory_patch_bad_request("changes must be a JSON object".to_string());
-    };
+ // Finding B2: audit under the session identity when the stage-3
+ // middleware authenticated one; the Basic header only wins for
+ // header-only callers (Basic mode / no session).
+ let actor = audit_actor(&headers, identity.as_deref());
+ let peer_ip = admin_request_peer_ip(&headers);
+ let Json(payload) = match payload {
+ Ok(payload) => payload,
+ Err(error) => {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
+ return memory_patch_bad_request(error.body_text());
+ }
+ };
+ let Some(base_revision) = payload.get("base_revision").and_then(|v| v.as_str()) else {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
+ return memory_patch_bad_request("base_revision must be a string".to_string());
+ };
+ let Some(changes) = payload.get("changes").filter(|v| v.is_object()) else {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
+ return memory_patch_bad_request("changes must be a JSON object".to_string());
+ };
 
     let _write_guard = CONFIG_WRITE_LOCK.lock().await;
 	// Whole-config lost-update guard (Req 6.2): a stale
 	// `X-Obey-Config-Revision` conflicts before the memory-specific
 	// check below, which stays unchanged for backward compatibility.
     if let Some(conflict) = config_revision_guard_conflict(&state, &headers).await {
-		emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+		emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
 		return conflict;
 	}
 	let current_config = state.config.read().await.clone();
 	let current_revision = memory_revision(&current_config.memory);
 	if base_revision != current_revision {
-		emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+		emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
 		return revision_conflict_response(current_revision);
 	}
 
     let mut merged = match serde_json::to_value(current_config.memory.clone().unwrap_or_default()) {
     Ok(value) => value,
     Err(error) => {
-    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
     return (
     StatusCode::INTERNAL_SERVER_ERROR,
     Json(json!({"error":{"type":"api_error","message":error.to_string()}})),
@@ -2762,7 +2896,7 @@ async fn patch_memory_config(
     let memory: MemoryConfig = match serde_json::from_value(merged) {
     Ok(memory) => memory,
     Err(error) => {
-    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
     return memory_patch_bad_request(format!("Invalid memory configuration: {error}"))
     }
     };
@@ -2776,7 +2910,7 @@ async fn patch_memory_config(
     let mut candidate = match normalize_config_for_storage(candidate, Some(&existing)) {
     Ok(config) => config,
     Err(error) => {
-    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
     return (
     StatusCode::BAD_REQUEST,
     Json(json!({"error":{"type":"encryption_error","message":error}})),
@@ -2786,7 +2920,7 @@ async fn patch_memory_config(
     };
     if let Err(errors) = candidate.validate() {
     let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
     return (
     StatusCode::BAD_REQUEST,
     Json(json!({
@@ -2801,17 +2935,17 @@ async fn patch_memory_config(
     }
     candidate.admin.security_mode = Some(auth_policy::resolve_admin_security_mode(&candidate));
     if let Err(rejection) = precheck_runtime_config_update(&state, &candidate).await {
-    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
     return rejection.into_response();
     }
-crate::config_history::capture_before_overwrite_by(
-    &state,
-    crate::config_history::SnapshotSource::ApiSave,
-    &candidate,
-    &admin_request_actor(&headers),
-    admin_request_peer_ip(&headers).as_deref(),
-)
-.await;
+ crate::config_history::capture_before_overwrite_by(
+ &state,
+ crate::config_history::SnapshotSource::ApiSave,
+ &candidate,
+ &actor,
+ peer_ip.as_deref(),
+ )
+ .await;
 // Atomic save/apply (Req 5.1): keep the exact bytes being replaced so a
 // pre-publish apply rejection can restore them (update_config pattern).
 let saved_config = {
@@ -2831,7 +2965,7 @@ let (prior_file_bytes, candidate) = match saved_config {
     Ok((prior, config)) => (prior, config),
     Err(e) => {
         tracing::error!("Failed to write config file: {}", e);
-        emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+        emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -2845,7 +2979,7 @@ let (prior_file_bytes, candidate) = match saved_config {
     }
 };
 if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
-    emit_admin_audit(&headers, "config.memory_patch", "memory", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.memory_patch", "memory", "failure");
     // Post-publish partial apply (Req 5.2): the live config WAS swapped
     // and only the memory component failed to reload — disclose instead
     // of erroring. Every other rejection is pre-publish: restore the
@@ -2888,25 +3022,31 @@ if let Err(rejection) = apply_runtime_config_update(&state, candidate).await {
 /// (whole-config revision from `GET /admin/config`, Req 6.1) must match
 /// the live whole-config revision whenever present (409 `revision_conflict`).
 async fn update_config(
-	State(state): State<AppState>,
-	headers: HeaderMap,
-	Json(new_config): Json<Config>,
+ State(state): State<AppState>,
+ headers: HeaderMap,
+ identity: Option<Extension<crate::admin_auth::session::AdminIdentity>>,
+ Json(new_config): Json<Config>,
 ) -> Response {
-	let _write_guard = CONFIG_WRITE_LOCK.lock().await;
-	// Whole-config lost-update guard (Req 6.2): checked under the same
-	// write lock as the save, so a concurrent reload/restore cannot
-	// interleave between the check and the write (Req 6.3).
-	if let Some(conflict) = config_revision_guard_conflict(&state, &headers).await {
-		emit_admin_audit(&headers, "config.update", "config", "failure");
-		return conflict;
-	}
+ // Finding B2: audit under the session identity when the stage-3
+ // middleware authenticated one; the Basic header only wins for
+ // header-only callers (Basic mode / no session).
+ let actor = audit_actor(&headers, identity.as_deref());
+ let peer_ip = admin_request_peer_ip(&headers);
+ let _write_guard = CONFIG_WRITE_LOCK.lock().await;
+ // Whole-config lost-update guard (Req 6.2): checked under the same
+ // write lock as the save, so a concurrent reload/restore cannot
+ // interleave between the check and the write (Req 6.3).
+ if let Some(conflict) = config_revision_guard_conflict(&state, &headers).await {
+ emit_admin_audit_as(&actor, peer_ip.clone(), "config.update", "config", "failure");
+ return conflict;
+ }
 	let current_config = state.config.read().await.clone();
 
     let mut normalized_config =
     match normalize_config_for_storage(new_config, Some(&current_config)) {
     Ok(config) => config,
     Err(error) => {
-    emit_admin_audit(&headers, "config.update", "config", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.update", "config", "failure");
     return (
     StatusCode::BAD_REQUEST,
     Json(json!({
@@ -2928,7 +3068,7 @@ async fn update_config(
     {
     let current_revision = memory_revision(&current_config.memory);
     if normalized_config.memory != current_config.memory && sent_revision != current_revision {
-    emit_admin_audit(&headers, "config.update", "config", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.update", "config", "failure");
     return revision_conflict_response(current_revision);
     }
     }
@@ -2936,7 +3076,7 @@ async fn update_config(
     // Validate first
     if let Err(errors) = normalized_config.validate() {
     let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-    emit_admin_audit(&headers, "config.update", "config", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.update", "config", "failure");
     return (
     StatusCode::BAD_REQUEST,
     Json(json!({
@@ -2965,7 +3105,7 @@ let logging_path_probe = {
  })
 };
 if let Err(message) = logging_path_probe {
- emit_admin_audit(&headers, "config.update", "config", "failure");
+ emit_admin_audit_as(&actor, peer_ip.clone(), "config.update", "config", "failure");
  return (
  StatusCode::BAD_REQUEST,
  Json(json!({
@@ -2986,21 +3126,21 @@ if let Err(message) = logging_path_probe {
     // Reject restart-required or invalid component changes before the file is
     // touched, so a rejected update leaves the YAML byte-identical.
     if let Err(rejection) = precheck_runtime_config_update(&state, &normalized_config).await {
-    emit_admin_audit(&headers, "config.update", "config", "failure");
+    emit_admin_audit_as(&actor, peer_ip.clone(), "config.update", "config", "failure");
     return rejection.into_response();
     }
 
 // Config-history safety net (config-change-safety-net, Task 4): snapshot
 // the on-disk bytes BEFORE the overwrite, then record the applied hash
 // AFTER save+apply. Best-effort — capture never fails this save.
-crate::config_history::capture_before_overwrite_by(
-&state,
-crate::config_history::SnapshotSource::ApiSave,
-&normalized_config,
-&admin_request_actor(&headers),
-admin_request_peer_ip(&headers).as_deref(),
-)
-.await;
+ crate::config_history::capture_before_overwrite_by(
+ &state,
+ crate::config_history::SnapshotSource::ApiSave,
+ &normalized_config,
+ &actor,
+ peer_ip.as_deref(),
+ )
+ .await;
 // Atomic save/apply (Req 5.1): keep the exact bytes being replaced so a
 // pre-publish apply rejection can restore them. Captured independently
 // of config-history because that store is best-effort (degraded fallback,
@@ -3027,7 +3167,7 @@ let (prior_file_bytes, normalized_config) = match saved_config {
  Ok((prior, config)) => (prior, config),
  Err(e) => {
  tracing::error!("Failed to write config file: {}", e);
- emit_admin_audit(&headers, "config.update", "config", "failure");
+ emit_admin_audit_as(&actor, peer_ip.clone(), "config.update", "config", "failure");
  return (
  StatusCode::INTERNAL_SERVER_ERROR,
  Json(json!({
@@ -3050,7 +3190,7 @@ let (prior_file_bytes, normalized_config) = match saved_config {
 // failure (partial apply, disclosed separately below via the rejection
 // kind + field).
 if let Err(rejection) = apply_runtime_config_update(&state, normalized_config.clone()).await {
-emit_admin_audit(&headers, "config.update", "config", "failure");
+emit_admin_audit_as(&actor, peer_ip.clone(), "config.update", "config", "failure");
 // Post-publish partial apply (Req 5.2): the live config WAS swapped and
 // only the memory component failed to reload. Answer 200 with an
 // explicit partial-apply disclosure instead of an error.
@@ -3068,7 +3208,7 @@ rejection.message
         );
 }
 crate::config_history::record_applied_hash_for_current(&state).await;
-emit_admin_audit(&headers, "config.update", "config", "success");
+emit_admin_audit_as(&actor, peer_ip, "config.update", "config", "success");
 
 tracing::info!(
  "Configuration updated and saved to {}",
@@ -6419,6 +6559,7 @@ mod tests {
                 port,
                 request_timeout_seconds: timeout,
                 max_request_size_mb: max_size,
+                public_url: None,
             })
     }
 
@@ -8548,6 +8689,7 @@ fn test_config_with_auth_env(enabled: bool, user_env: &str, pass_env: &str) -> C
                 port: 0,
                 request_timeout_seconds: 30,
                 max_request_size_mb: 10,
+                public_url: None,
             },
             tls: None,
             admin: AdminConfig {
@@ -8557,7 +8699,7 @@ fn test_config_with_auth_env(enabled: bool, user_env: &str, pass_env: &str) -> C
                     enabled,
                     username_env: Some(user_env.to_string()),
                     password_env: Some(pass_env.to_string()),
-                    allow_unauthenticated_non_loopback: false,
+                    ..Default::default()
                 },
                 security_mode: None,
                 auth_section_present: false,
@@ -9074,7 +9216,7 @@ async fn admin_throttle_sixth_rapid_failure_is_429_with_retry_after() {
  );
  }
 
- // 6th rapid attempt → 429 with Retry-After (15 s backoff window).
+ // 6th rapid attempt → 429 with Retry-After (15 min backoff window).
  let resp = tower::ServiceExt::oneshot(
  app.clone(),
  admin_throttle_request(peer, Some(wrong.clone())),
@@ -9089,12 +9231,12 @@ async fn admin_throttle_sixth_rapid_failure_is_429_with_retry_after() {
  .and_then(|value| value.parse::<u64>().ok())
  .expect("429 must carry a numeric Retry-After");
  assert!(
- (1..=15).contains(&retry_after),
- "Retry-After {retry_after} must be inside the 15 s backoff window"
+ (1..=15 * 60).contains(&retry_after),
+ "Retry-After {retry_after} must be inside the 15 min backoff window"
  );
 }
 
-#[tokio::test(start_paused = true)]
+ #[tokio::test(start_paused = true)]
 async fn admin_throttle_valid_attempt_after_backoff_succeeds() {
  let _env = TestEnvGuard::set_all(&[
  ("ADMIN_THROTTLE_RECOVER_USER", "admin"),
@@ -11807,6 +11949,7 @@ async fn smart_routing_all_endpoint_methods_share_admin_auth() {
 let response = update_smart_routing_config(
 State(server.state.clone()),
 HeaderMap::new(),
+None,
 Json(smart_routing),
 )
 .await;

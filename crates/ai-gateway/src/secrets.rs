@@ -32,15 +32,16 @@ const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_ENCODED_PAYLOAD_BYTES: usize = MAX_PAYLOAD_BYTES / 3 * 4 + MAX_PAYLOAD_BYTES / 64 + 64;
 
 /// Closed list of purposes an `enc-v2` envelope may bind to via AAD.
-pub const PURPOSES: [&str; 8] = [
-    "provider_key",
-    "provider_secret",
-    "oauth_token",
-    "copilot_credential",
-    "virtual_key",
-    "config_snapshot",
-    "web_search_key",
-    "guardrail_key",
+pub const PURPOSES: [&str; 9] = [
+ "provider_key",
+ "provider_secret",
+ "oauth_token",
+ "copilot_credential",
+ "virtual_key",
+ "config_snapshot",
+ "web_search_key",
+ "guardrail_key",
+ "admin-totp",
 ];
 
 /// Whether the master key at the resolved path was created by this call or

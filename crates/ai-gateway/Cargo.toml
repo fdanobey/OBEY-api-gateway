@@ -84,6 +84,7 @@ flate2 = { workspace = true }
 async-stream = "0.3"
 axum-server = { workspace = true }
 base64 = "0.23"
+argon2 = "0.6"
 rand = "0.10"
 ring = "0.17"
 open = "5"

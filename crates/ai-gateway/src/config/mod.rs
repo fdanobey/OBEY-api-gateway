@@ -407,6 +407,13 @@ pub struct ServerConfig {
     pub request_timeout_seconds: u64,
     #[serde(default = "default_max_request_size")]
     pub max_request_size_mb: u64,
+    /// Externally reachable base URL of this gateway (e.g.
+    /// `https://gateway.example.com`), without a trailing slash. The OIDC
+    /// redirect URL is derived from it (spec admin-sso-rbac-mfa), so config
+    /// validation requires it when `admin.auth.oidc.enabled` is true.
+    /// Unset by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
 }
 
 fn default_request_timeout() -> u64 {
@@ -608,6 +615,19 @@ pub struct AdminAuthConfig {
     /// non-loopback bind (Req 1.4). Default false; startup/UI warnings accompany it.
     #[serde(default)]
     pub allow_unauthenticated_non_loopback: bool,
+    /// OIDC single sign-on settings (spec admin-sso-rbac-mfa). Absent section
+    /// applies [`AdminOidcConfig::default`] (SSO disabled).
+    #[serde(default)]
+    pub oidc: AdminOidcConfig,
+    /// Path of the admin-auth SQLite store (users, sessions, TOTP seeds,
+    /// recovery-code hashes, audit events). `None` keeps the store alongside
+    /// the other gateway databases; works with SSO off (local users).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<String>,
+    /// Require TOTP enrollment for admin/operator users at next login
+    /// (spec admin-sso-rbac-mfa). Default false.
+    #[serde(default)]
+    pub require_mfa: bool,
 }
 
 impl Default for AdminAuthConfig {
@@ -617,6 +637,69 @@ impl Default for AdminAuthConfig {
             username_env: None,
             password_env: None,
             allow_unauthenticated_non_loopback: false,
+            oidc: AdminOidcConfig::default(),
+            store_path: None,
+            require_mfa: false,
+        }
+    }
+}
+
+/// OIDC single sign-on configuration for the admin panel and dashboard
+/// (spec admin-sso-rbac-mfa), nested under `admin.auth.oidc`.
+///
+/// Static validation only: enabling SSO requires `issuer`, `client_id` and
+/// `client_secret_env`, plus `server.public_url` (the redirect URL cannot be
+/// derived without it). Issuer reachability is deliberately NOT probed at
+/// config-save time — a failing IdP surfaces as a login-time error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminOidcConfig {
+    /// Master switch. Off by default; existing Basic-auth behavior is
+    /// preserved byte-identically while disabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// OIDC issuer identifier, e.g. `https://idp.example.com`. Discovery is
+    /// fetched from `{issuer}/.well-known/openid-configuration` at login time.
+    #[serde(default)]
+    pub issuer: Option<String>,
+    /// Client ID issued by the IdP for this gateway.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Environment variable name holding the client secret — never a literal
+    /// secret (matches `username_env`/`password_env` discipline).
+    #[serde(default)]
+    pub client_secret_env: Option<String>,
+    /// YAML-only override; OIDC discovery fills the endpoint when unset.
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    /// YAML-only override; OIDC discovery fills the endpoint when unset.
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    /// YAML-only override; OIDC discovery fills the endpoint when unset.
+    #[serde(default)]
+    pub jwks_endpoint: Option<String>,
+    /// Email-domain allow-list for ID-token identities. Empty (default)
+    /// means allow-all; a non-empty list rejects any login whose email domain
+    /// does not match an entry.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Explicit opt-in to accept the Basic-auth credential as a break-glass
+    /// path while SSO is enabled. Default false.
+    #[serde(default)]
+    pub allow_basic_fallback: bool,
+}
+
+impl Default for AdminOidcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: None,
+            client_id: None,
+            client_secret_env: None,
+            authorization_endpoint: None,
+            token_endpoint: None,
+            jwks_endpoint: None,
+            allowed_domains: Vec::new(),
+            allow_basic_fallback: false,
         }
     }
 }
@@ -3149,7 +3232,7 @@ mod runtime_resolution_tests {
             enabled: true,
             username_env: Some("ADMIN_USER".to_string()),
             password_env: Some("ADMIN_PASS".to_string()),
-            allow_unauthenticated_non_loopback: false,
+            ..Default::default()
         };
 
         assert_eq!(auth.resolve_username(), Some("admin".to_string()));
@@ -3434,5 +3517,151 @@ model_groups: []
         let yaml = format!("{BASE_YAML}updates: {{ check_interval: 60 }}\n");
         let error = serde_yaml::from_str::<Config>(&yaml).unwrap_err();
         assert!(error.to_string().contains("unknown field `check_interval`"));
+        }
+}
+
+#[cfg(test)]
+mod admin_oidc_config_tests {
+    use super::*;
+
+    // admin-sso-rbac-mfa, Task 1: AdminOidcConfig + store_path/require_mfa
+    // schema additions and their static validation rules.
+    // **Validates: Requirements 1.1, 4.1, 4.3, 5.2, 5.5**
+
+    const BASE_YAML: &str = "server: { host: '127.0.0.1', port: 8080 }\nproviders:\n- name: 'test'\n  type: 'openai'\n  base_url: 'https://api.openai.com/v1'\nmodel_groups: []\n";
+
+    fn base_config() -> Config {
+    serde_yaml::from_str(BASE_YAML).expect("base config must parse")
+    }
+
+    #[test]
+    fn oidc_absent_section_parses_to_defaults() {
+    // No `admin.auth.oidc` key at all → disabled SSO with defaults, and the
+    // auth section itself keeps its pre-existing defaults.
+    let config = base_config();
+    assert_eq!(config.admin.auth.oidc, AdminOidcConfig::default());
+    assert!(!config.admin.auth.oidc.enabled);
+    assert!(config.admin.auth.oidc.issuer.is_none());
+    assert!(config.admin.auth.oidc.client_id.is_none());
+    assert!(config.admin.auth.oidc.client_secret_env.is_none());
+    assert!(config.admin.auth.oidc.authorization_endpoint.is_none());
+    assert!(config.admin.auth.oidc.token_endpoint.is_none());
+    assert!(config.admin.auth.oidc.jwks_endpoint.is_none());
+    assert!(config.admin.auth.oidc.allowed_domains.is_empty());
+    assert!(!config.admin.auth.oidc.allow_basic_fallback);
+    assert_eq!(config.admin.auth.store_path, None);
+    assert!(!config.admin.auth.require_mfa);
+
+    // Empty section and explicit null both equal the default.
+    let empty: AdminOidcConfig = serde_yaml::from_str("{}").unwrap();
+    assert_eq!(empty, AdminOidcConfig::default());
+    let config: Config =
+    serde_yaml::from_str(&format!("{BASE_YAML}admin:\n auth:\n oidc:\n")).unwrap();
+    assert_eq!(config.admin.auth.oidc, AdminOidcConfig::default());
+    }
+
+    #[test]
+    fn oidc_section_parses_full_shape_and_round_trips() {
+    let yaml = format!(
+     "{BASE_YAML}admin:\n  auth:\n    enabled: false\n    store_path: './admin-auth.db'\n    require_mfa: true\n    oidc:\n      enabled: true\n      issuer: 'https://idp.example.com'\n      client_id: 'obey-gateway'\n      client_secret_env: 'OIDC_CLIENT_SECRET'\n      authorization_endpoint: 'https://idp.example.com/authorize'\n      token_endpoint: 'https://idp.example.com/token'\n      jwks_endpoint: 'https://idp.example.com/.well-known/jwks.json'\n      allowed_domains: ['example.com']\n      allow_basic_fallback: true\n"
+    );
+    let mut config: Config = serde_yaml::from_str(&yaml).unwrap();
+    config.server.public_url = Some("https://gateway.example.com".to_string());
+    let oidc = &config.admin.auth.oidc;
+    assert!(oidc.enabled);
+    assert_eq!(oidc.issuer.as_deref(), Some("https://idp.example.com"));
+    assert_eq!(oidc.client_id.as_deref(), Some("obey-gateway"));
+    assert_eq!(oidc.client_secret_env.as_deref(), Some("OIDC_CLIENT_SECRET"));
+    assert_eq!(
+    oidc.authorization_endpoint.as_deref(),
+    Some("https://idp.example.com/authorize")
+    );
+    assert_eq!(
+    oidc.token_endpoint.as_deref(),
+    Some("https://idp.example.com/token")
+    );
+    assert_eq!(
+    oidc.jwks_endpoint.as_deref(),
+    Some("https://idp.example.com/.well-known/jwks.json")
+    );
+    assert_eq!(oidc.allowed_domains, vec!["example.com".to_string()]);
+    assert!(oidc.allow_basic_fallback);
+    assert_eq!(
+    config.admin.auth.store_path.as_deref(),
+    Some("./admin-auth.db")
+    );
+    assert!(config.admin.auth.require_mfa);
+
+    // Serialization round-trip preserves every field.
+    let serialized = serde_yaml::to_string(&config).unwrap();
+    let reparsed: Config = serde_yaml::from_str(&serialized).unwrap();
+    assert_eq!(reparsed.admin.auth, config.admin.auth);
+    assert_eq!(reparsed.server.public_url, config.server.public_url);
+    }
+
+    #[test]
+    fn oidc_enabled_without_required_fields_is_rejected_naming_each_field() {
+    let yaml = format!(
+     "{BASE_YAML}admin:\n  auth:\n    oidc:\n      enabled: true\n      issuer: 'https://idp.example.com'\n      client_id: 'obey-gateway'\n"
+    );
+    let mut config: Config = serde_yaml::from_str(&yaml).unwrap();
+    config.server.public_url = Some("https://gateway.example.com".to_string());
+    let errors = config.validate().expect_err("enabled SSO without client_secret_env must fail");
+    let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    assert!(
+    messages.iter().any(|m| m.contains("client_secret_env")),
+    "error must name the missing field: {messages:?}"
+    );
+    assert!(
+    !messages.iter().any(|m| m.contains("issuer")),
+    "issuer is set and must not be reported: {messages:?}"
+    );
+    assert!(
+    !messages.iter().any(|m| m.contains("client_id")),
+    "client_id is set and must not be reported: {messages:?}"
+    );
+
+     // All three missing at once: each field is named.
+     let yaml = format!(
+     "{BASE_YAML}admin:\n  auth:\n    oidc:\n      enabled: true\n"
+     );
+     let mut config: Config = serde_yaml::from_str(&yaml).unwrap();
+     config.server.public_url = Some("https://gateway.example.com".to_string());
+     let errors = config.validate().expect_err("enabled SSO without any field must fail");
+    let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    for field in ["issuer", "client_id", "client_secret_env"] {
+    assert!(
+    messages.iter().any(|m| m.contains(field)),
+    "error must name {field}: {messages:?}"
+    );
+    }
+    }
+
+    #[test]
+    fn oidc_enabled_without_public_url_is_rejected_naming_it() {
+    let yaml = format!(
+     "{BASE_YAML}admin:\n  auth:\n    oidc:\n      enabled: true\n      issuer: 'https://idp.example.com'\n      client_id: 'obey-gateway'\n      client_secret_env: 'OIDC_CLIENT_SECRET'\n"
+    );
+    let config: Config = serde_yaml::from_str(&yaml).unwrap();
+    let errors = config
+    .validate()
+    .expect_err("enabled SSO without server.public_url must fail");
+    let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    assert!(
+    messages
+    .iter()
+    .any(|m| m.contains("server.public_url")),
+    "error must name server.public_url: {messages:?}"
+    );
+    }
+
+    #[test]
+    fn oidc_disabled_config_stays_valid_without_required_fields() {
+    // SSO off: no field requirements apply, and no public_url is needed.
+    let yaml = format!(
+     "{BASE_YAML}admin:\n  auth:\n    oidc:\n      enabled: false\n      allowed_domains: ['example.com']\n    require_mfa: false\n"
+    );
+    let config: Config = serde_yaml::from_str(&yaml).unwrap();
+    assert!(config.validate().is_ok());
     }
 }

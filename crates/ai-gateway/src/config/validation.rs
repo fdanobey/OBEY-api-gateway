@@ -200,6 +200,21 @@ categories: String,
          localhost-attack class) where a malicious page on a LAN client reads gateway responses"
     )]
     CorsWildcardWithCredentials { reason: String },
+
+    // --- Admin SSO validation (admin-sso-rbac-mfa, Req 1.1/4.1/4.3) ---
+    #[error(
+        "admin.auth.oidc.enabled is true but admin.auth.oidc.{0} is not set. \
+         Fix: set admin.auth.oidc.{0} (or set admin.auth.oidc.enabled: false to disable SSO)"
+    )]
+    AdminOidcMissingField(&'static str),
+
+    #[error(
+        "admin.auth.oidc.enabled is true but server.public_url is not set. The OIDC \
+         redirect URL is derived from server.public_url + the admin path, so SSO \
+         cannot form a login redirect without it. Fix: set server.public_url to the \
+         externally reachable gateway base URL (e.g. \"https://gateway.example.com\")"
+    )]
+    AdminOidcMissingPublicUrl,
             }
 
 pub type ValidationResult<T> = Result<T, Vec<ValidationError>>;
@@ -1193,6 +1208,24 @@ errors.push(ValidationError::Raw(msg));
                 if env::var(env_var).is_err() {
                     tracing::warn!("Admin auth env var '{}' is not set — admin auth will be disabled until configured", env_var);
                 }
+            }
+        }
+
+        // Validate admin SSO (admin-sso-rbac-mfa, Req 1.1/4.1/4.3). Static checks
+        // only - issuer reachability is deliberately NOT probed here (no network
+        // I/O in validation); an unreachable IdP surfaces as a login-time error.
+        if self.admin.auth.oidc.enabled {
+            if self.admin.auth.oidc.issuer.is_none() {
+                errors.push(ValidationError::AdminOidcMissingField("issuer"));
+            }
+            if self.admin.auth.oidc.client_id.is_none() {
+                errors.push(ValidationError::AdminOidcMissingField("client_id"));
+            }
+            if self.admin.auth.oidc.client_secret_env.is_none() {
+                errors.push(ValidationError::AdminOidcMissingField("client_secret_env"));
+            }
+            if self.server.public_url.is_none() {
+                errors.push(ValidationError::AdminOidcMissingPublicUrl);
             }
         }
 
@@ -2259,6 +2292,7 @@ mod property_tests {
                 port: 8080,
                 request_timeout_seconds: 30,
                 max_request_size_mb: 10,
+                public_url: None,
             },
             tls: None,
             admin: AdminConfig::default(),

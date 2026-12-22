@@ -164,8 +164,31 @@ capabilities_cache_ttl_seconds: 3600 # Cache TTL for model capabilities
 max_truncation_retries: 3 # Max retries when context exceeds limits
 proactive_enforcement: false # Check context budget before dispatch (see Context Management)
 overflow_policy: "reduce" # "reject" | "route_larger_context" | "reduce" | "route_then_reduce"
-reduction_strategy: "remove_oldest" # "remove_oldest" | "sliding_window" | "clear_tools_then_remove" | "summarize_then_trim"
+ reduction_strategy: "remove_oldest" # "remove_oldest" | "sliding_window" | "clear_tools_then_remove" | "summarize_then_trim"
 ```
+
+### Admin SSO, RBAC & MFA (optional)
+
+The Basic-auth credential above can be replaced with per-person sign-in: OIDC single sign-on, three fixed roles (`viewer`, `operator`, `admin`), and TOTP MFA with recovery codes. Off by default; state lives in a local SQLite store. An enrolled user's password login answers `mfa_required` with a single-use ticket, and the second factor is completed with `{ticket, code}` (or a recovery code) on `/admin/auth/mfa/verify`.
+
+```yaml
+server:
+  public_url: "https://gateway.example.com" # required for SSO
+
+admin:
+  auth:
+    store_path: "./admin-auth.db"
+    require_mfa: true
+    oidc:
+      enabled: true
+      issuer: "https://idp.example.com"
+      client_id: "obey-gateway"
+      client_secret_env: "OIDC_CLIENT_SECRET" # env var name, never the secret
+      allowed_domains: ["example.com"] # empty = allow all
+      allow_basic_fallback: false # opt-in break-glass Basic auth
+```
+
+Full config reference, role matrix, session limits, and troubleshooting: [Admin SSO, RBAC & MFA](https://github.com/fdanobey/OBEY-api-gateway/wiki/Admin-SSO-RBAC-MFA).
 
 ## Environment Variables
 

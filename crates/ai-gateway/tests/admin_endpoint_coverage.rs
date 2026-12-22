@@ -426,7 +426,7 @@ async fn admin_keys_require_credentials_when_auth_enabled() {
  enabled: true,
  username_env: Some(user_env.to_string()),
  password_env: Some(pass_env.to_string()),
- allow_unauthenticated_non_loopback: false,
+ ..Default::default()
  };
  let app = build_app(config).await;
  let peer = "203.0.113.74";

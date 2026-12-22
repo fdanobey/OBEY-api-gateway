@@ -265,6 +265,17 @@ pub config_history_degraded: bool,
 /// circuit breakers/rate limiters (on `AppState`, never process-global).
 /// Expiry is purely time-based — no background eviction task.
 pub admin_throttle: Arc<crate::admin::AdminThrottleState>,
+/// Admin identity subsystem (admin-sso-rbac-mfa, task 7): the SQLite
+/// session/user/TOTP store, the session + user services, and the OIDC
+/// client when SSO is enabled. Constructed once at startup from
+/// `admin.auth.store_path` (default `./admin-auth.db`). In Basic-only
+/// mode (SSO disabled, no store file yet) the manager is built on an
+/// ephemeral in-memory store so startup never touches disk or aborts —
+/// see the construction site. SSO-enabled configs still fail closed at
+/// startup. SSO enable/disable changes apply on the next restart (the
+/// OIDC client is bound at construction), mirroring the virtual-key
+/// store's restart rule.
+pub admin_auth: Arc<crate::admin_auth::middleware::AdminAuthManager>,
 /// Patched admin index page cache (admin-panel-parity-remediation
 /// Req 7 & 9; F-07, F-08): the SPA HTML with base tag and dashboard
 /// link injected, keyed by `admin.path`. On `AppState` like the
@@ -330,11 +341,11 @@ fn load_settlement_permit(
 }
 
 impl GatewayServer {
-    /// Build a new GatewayServer from a validated Config.
-    pub async fn new(
-        config: Config,
-        config_path: Option<std::path::PathBuf>,
-    ) -> Result<Self, GatewayError> {
+/// Build a new GatewayServer from a validated Config.
+pub async fn new(
+ mut config: Config,
+ config_path: Option<std::path::PathBuf>,
+) -> Result<Self, GatewayError> {
         let logger = RequestLogger::new(config.logging.clone())
             .map_err(|e| GatewayError::Database(e.to_string()))?;
         let assistants_path = AssistantsStore::sibling_database_path(&config.logging.database_path);
@@ -1225,6 +1236,50 @@ anchor,
         let telemetry_exporter = TelemetryExporter::new(metrics.otlp_telemetry_metrics());
         let telemetry_snapshot = Arc::new(telemetry_seam::TelemetrySnapshot::new());
 
+        // --- Admin identity manager (admin-sso-rbac-mfa, task 7) ---
+        // Backed by the admin-auth SQLite store at `admin.auth.store_path`
+        // (default `./admin-auth.db`), plus the OIDC client when SSO is enabled.
+        // Construction policy (m21):
+        // * SSO enabled → the configured store is REQUIRED: an open or
+        // invalid-OIDC failure aborts startup (fail closed — the admin surface
+        // must never come up without its identity store). A startup warning
+        // also fires when SSO is enabled without `allow_basic_fallback`
+        // (Req 4.3): no credential fallback exists if the IdP is unavailable.
+        // * SSO disabled → the configured store is opened only when the file
+        // already exists (local users present). Otherwise the manager runs on
+        // an ephemeral in-memory store: Basic-only deployments start clean
+        // with no `admin-auth.db` side effect, and the (unreachable-by-default)
+        // identity routes still behave instead of crashing. Only the local
+        // `config` value is redirected — the live `config_arc` above keeps the
+        // configured path, so nothing user-visible changes.
+        let sso_enabled = config.admin.auth.oidc.enabled;
+        if sso_enabled && !config.admin.auth.oidc.allow_basic_fallback {
+        tracing::warn!(
+        "SSO is enabled without allow_basic_fallback: no Basic-auth fallback exists — an IdP outage locks out the admin panel until it recovers (Req 4.3)"
+        );
+        }
+        let configured_store_path = config
+        .admin
+        .auth
+        .store_path
+        .clone()
+        .unwrap_or_else(|| "./admin-auth.db".to_string());
+        if !sso_enabled && !std::path::Path::new(&configured_store_path).exists() {
+        tracing::info!(
+        "SSO disabled and no admin-auth store at {configured_store_path}: using an ephemeral in-memory identity store (Basic-only mode)"
+        );
+        config.admin.auth.store_path = Some(":memory:".to_string());
+        }
+        let admin_path = config.admin.path.clone();
+        let admin_auth = Arc::new(
+        crate::admin_auth::middleware::AdminAuthManager::from_config(&config, &admin_path)
+        .map_err(|error| {
+        GatewayError::Configuration(format!(
+        "Failed to initialize admin auth manager: {error}"
+        ))
+        })?,
+        );
+
         let state = AppState {
             config: config_arc,
             config_path: Arc::new(
@@ -1291,8 +1346,9 @@ anchor,
         ))),
         config_history: config_history.clone(),
         config_history_degraded,
-        admin_throttle: Arc::new(crate::admin::AdminThrottleState::default()),
-        admin_index_cache: Arc::new(crate::admin::AdminIndexCache::default()),
+ admin_throttle: Arc::new(crate::admin::AdminThrottleState::default()),
+ admin_auth,
+ admin_index_cache: Arc::new(crate::admin::AdminIndexCache::default()),
 };
 // streaming-resume Task 11 (Req 9): attach the metrics hook so journal
 // open/record/replay/evict/reap advance the stream_resume_* counters
@@ -3311,6 +3367,7 @@ mod tests {
                 port: 0, // OS-assigned
                 request_timeout_seconds: 30,
                 max_request_size_mb: 10,
+                public_url: None,
             },
             tls: None,
             admin: AdminConfig::default(),
@@ -4704,6 +4761,7 @@ let _ = std::fs::remove_dir_all(&storage_dir);
                                port: 0,
                                request_timeout_seconds: 30,
                                max_request_size_mb: 10,
+                               public_url: None,
                            },
                            tls: None,
                            admin: AdminConfig::default(),
@@ -5258,6 +5316,7 @@ updates: Default::default(),
                                port: new_port,
                                request_timeout_seconds: new_timeout,
                                max_request_size_mb: 10,
+                               public_url: None,
                            },
                            tls: None,
                            admin: AdminConfig::default(),
