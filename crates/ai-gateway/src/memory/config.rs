@@ -1670,7 +1670,7 @@ consolidation_model_group: consolidation
             "fake-debug-cipher",
             "fake-qdrant-env-literal-key",
         ] {
-            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+            assert!(!debug.contains(secret), "Debug leaked key material: {debug}");
         }
         assert!(debug.contains("[redacted]"));
 

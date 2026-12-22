@@ -1143,7 +1143,7 @@ mod tests {
         assert!(text.contains("without TLS"), "{text}");
         assert!(text.contains("could not be resolved"), "{text}");
         for secret in ["fake-qdrant-log-key-6", "fake-qdrant-log-cipher-7", "qdrant-log-key-8"] {
-            assert!(!text.contains(secret), "log leaked {secret}: {text}");
+            assert!(!text.contains(secret), "log leaked key material: {text}");
         }
     }
 
