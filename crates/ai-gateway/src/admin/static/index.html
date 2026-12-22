@@ -13205,8 +13205,12 @@ else { sessionStorage.removeItem('ac-mfa-ticket'); }
 /** Boot-time probe: a 401 from the self-service session list means no
  * session exists, so the login gate replaces the panel. The 401 body
  * carries the authentication_required redirect for API clients; the SPA
- * shows the gate in place instead of navigating. */
+ * shows the gate in place instead of navigating.
+ * Open (credential-free) modes never have sessions: the security-mode
+ * probe below short-circuits the gate so the panel stays usable. */
 function acInit() {
+return acSecurityMode().then(function (mode) {
+if (mode && mode !== 'authenticated') { return null; }
 return fetch(apiUrl('auth/sessions'))
 .then(function (r) {
 if (r.status === 401) { acRememberUsername(''); acRememberTicket(''); acShowGate(); return null; }
@@ -13237,6 +13241,15 @@ document.getElementById('ac-mfa-username-group').hidden = !!acState.username;
 			});
 		})
 		.catch(function () { /* network failure: leave the panel as-is */ });
+}
+
+/** Resolved admin security mode from `security-status` (open modes are
+ * credential-free), or null when the probe fails. Never rejects. */
+function acSecurityMode() {
+return fetch(apiUrl('security-status'), { signal: AbortSignal.timeout(10000) })
+.then(function (r) { return r.ok ? r.json() : null; })
+.then(function (status) { return status && status.mode ? String(status.mode) : null; })
+.catch(function () { return null; });
 }
 
 function acLoginSubmit(e) {

@@ -96,6 +96,10 @@ pub enum LoginMethod {
  Sso,
  Local,
  BreakGlass,
+ /// Synthetic marker for the credential-free open modes
+ /// (`LoopbackOpen`/`OpenWarnedLegacy`/`OpenOptIn`): a pass-through
+ /// request-extension identity, never a persisted session row.
+ OpenMode,
  /// Limited session issued between the primary-credential check and
  /// TOTP enrollment (`require_mfa` gate). Authorizes only the
  /// enrollment routes; never a fully authenticated session.
@@ -108,6 +112,7 @@ impl LoginMethod {
  LoginMethod::Sso => "sso",
  LoginMethod::Local => "local",
  LoginMethod::BreakGlass => "break-glass",
+ LoginMethod::OpenMode => "open-mode",
  LoginMethod::PreEnrollment => "pre-enrollment",
  }
  }
@@ -117,6 +122,7 @@ impl LoginMethod {
  "sso" => Some(LoginMethod::Sso),
  "local" => Some(LoginMethod::Local),
  "break-glass" => Some(LoginMethod::BreakGlass),
+ "open-mode" => Some(LoginMethod::OpenMode),
  "pre-enrollment" => Some(LoginMethod::PreEnrollment),
  _ => None,
  }

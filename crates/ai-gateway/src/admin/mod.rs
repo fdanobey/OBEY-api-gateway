@@ -519,6 +519,15 @@ pub(crate) async fn admin_auth_middleware(
     let mode = auth_policy::resolve_admin_security_mode(&config);
     if mode != AdminSecurityMode::Authenticated {
         drop(config);
+        // Open modes (loopback-open / warned-legacy / opt-in) have no session
+        // middleware, but identity-extractor routes (e.g. the SPA's
+        // `auth/sessions` boot probe) still run. Inject a synthetic admin
+        // identity so they answer instead of 401-ing the panel into the login
+        // gate — the pass-through already decided this request is authorized.
+        let mut request = request;
+        request
+            .extensions_mut()
+            .insert(crate::admin_auth::middleware::open_mode_identity());
         return next.run(request).await;
     }
 
@@ -6793,6 +6802,31 @@ updates: Default::default(),
             html.contains("OBEY-API Admin"),
             "Should contain admin panel title"
         );
+    }
+
+    /// Login-gate regression pin: `acInit` must consult `security-status`
+    /// before the session probe, or every credential-free open mode
+    /// (loopback-open, warned-legacy, opt-in) shows the login gate because
+    /// `auth/sessions` has no session to validate.
+    #[test]
+    fn admin_spa_skips_login_gate_in_open_modes() {
+    let asset = AdminAssets::get("index.html").expect("index embedded");
+    let html = std::str::from_utf8(&asset.data).unwrap();
+
+    assert!(
+    html.contains("function acSecurityMode()"),
+    "SPA must define the security-mode probe"
+    );
+    let init_start = html.find("function acInit()").expect("acInit defined");
+    let init_body = &html[init_start..init_start + 600];
+    assert!(
+    init_body.contains("acSecurityMode()"),
+    "acInit must probe the security mode first"
+    );
+    assert!(
+    init_body.contains("mode !== 'authenticated'"),
+    "acInit must short-circuit the login gate in open modes"
+    );
     }
 
     #[test]
@@ -13106,6 +13140,33 @@ fn header_masking_never_persists_sentinel_without_stored_provider() {
  assert_eq!(json["mode"], "open-opt-in");
  assert_eq!(json["unauthenticated_non_loopback"], true);
  }
+
+    /// Open-mode identity pin: the credential-free pass-through must inject a
+    /// synthetic identity, or the SPA's `auth/sessions` boot probe 401s and
+    /// the panel is trapped behind the login gate even though the mode is open.
+    #[tokio::test]
+    async fn open_mode_serves_identity_routes_without_credentials() {
+        let mut config = test_config_with_auth(false);
+        config.server.host = "192.168.1.110".to_string();
+        config.admin.security_mode = Some(AdminSecurityMode::OpenOptIn);
+        config.admin.auth_section_present = true;
+        config.admin.auth.allow_unauthenticated_non_loopback = true;
+
+        let server = crate::gateway::GatewayServer::new(config, None)
+            .await
+            .unwrap();
+        let app = server.build_router();
+
+        let request = axum::http::Request::get("/admin/auth/sessions")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "auth/sessions must answer 200 in open mode, not the 401 that trips the SPA login gate"
+        );
+    }
 
  // ------------------------------------------------------------------
  // Update-system admin routes (update-system, Task 7)

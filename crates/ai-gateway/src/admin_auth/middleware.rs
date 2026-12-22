@@ -1113,7 +1113,27 @@ where
  .cloned()
  .ok_or_else(unauthorized_response);
  std::future::ready(result)
- }}
+}}
+
+/// Synthetic identity for the credential-free open modes (`LoopbackOpen`,
+/// `OpenWarnedLegacy`, `OpenOptIn`), installed as a request extension by
+/// `admin::admin_auth_middleware` on its pass-through path. The mode
+/// resolution already decided the request is authorized; this only lets
+/// identity-extractor handlers (the SPA's `auth/sessions` boot probe and
+/// the audit actor helpers) answer instead of rejecting with 401 and
+/// trapping the panel behind the login gate. Never persisted, never
+/// issued as a session, and carries no cookie.
+pub fn open_mode_identity() -> AdminIdentity {
+ AdminIdentity {
+  // "anonymous" preserves the documented open-mode audit actor
+  // (`admin_request_actor` fallback); the identity exists only to
+  // satisfy the extractor, not to attribute a person.
+  username: "anonymous".to_string(),
+  role: Role::Admin,
+  login_method: LoginMethod::OpenMode,
+  session_hash: String::new(),
+ }
+}
 
 // ---------------------------------------------------------------------------
 // Route handlers (pre-auth, self-service, admin-only)
@@ -2294,6 +2314,12 @@ async fn sessions_handler(
  State(state): State<AppState>,
  identity: AdminIdentity,
 ) -> Response {
+ // The open-mode identity is synthetic and user-less: there are no
+ // session-store rows to list, so answer an empty list instead of a
+ // 503 (a store probe for a user that cannot exist) or a 401.
+ if identity.login_method == LoginMethod::OpenMode {
+ return Json(serde_json::json!({ "sessions": [] })).into_response();
+ }
  let Some(user_id) = resolve_self_user_id(&state, &identity).await else {
  return store_unavailable_response();
  };
