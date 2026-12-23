@@ -480,8 +480,56 @@ key.max_output_tokens.map(|v| v as i64),
         }
     }
 
-    /// Look up a key by its UUID.
-    pub fn get_key_by_id(&self, id: &str) -> Result<Option<StoredVirtualKey>, KeyStoreError> {
+/// Master-key rotation seam (master-key-kms-rotation, design Component
+/// 3): re-encrypt every row's `encrypted_key` under the CURRENT master
+/// key version, skipping rows already on it (idempotent re-runs). All
+/// updates land in ONE transaction. A row no retained version decrypts
+/// is COUNTED as failed and left untouched, never an error (Req 2.4);
+/// its still-referenced version is reported so the caller keeps that
+/// version alive for pruning. Never logs key material or ciphertext.
+pub fn re_encrypt_keys(&self) -> Result<crate::secrets::StoreReEncryptReport, KeyStoreError> {
+let current = crate::secrets::current_key_version()
+.map_err(|error| KeyStoreError::InvalidData(error.to_string()))?;
+let mut report = crate::secrets::StoreReEncryptReport::default();
+
+let mut conn = self.conn.lock().expect("keys.db mutex poisoned");
+let tx = conn.transaction()?;
+let rows: Vec<(String, String)> = {
+let mut stmt = tx.prepare("SELECT id, encrypted_key FROM virtual_keys")?;
+let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+rows.collect::<Result<Vec<_>, _>>()?
+};
+
+for (id, ciphertext) in rows {
+if crate::secrets::decrypting_version_for("provider_secret", &ciphertext) == Some(current) {
+continue;
+}
+let re_encrypted = crate::secrets::decrypt_provider_secret(&ciphertext)
+.and_then(|plaintext| crate::secrets::encrypt_provider_secret(&plaintext));
+match re_encrypted {
+Ok(new_blob) => {
+tx.execute(
+"UPDATE virtual_keys SET encrypted_key = ?1 WHERE id = ?2",
+params![new_blob, id],
+)?;
+report.re_encrypted += 1;
+}
+Err(_) => {
+report.failed += 1;
+if let Some(version) =
+crate::secrets::decrypting_version_for("provider_secret", &ciphertext)
+{
+*report.stale_versions.entry(version).or_insert(0) += 1;
+}
+}
+}
+}
+tx.commit()?;
+Ok(report)
+}
+
+/// Look up a key by its UUID.
+pub fn get_key_by_id(&self, id: &str) -> Result<Option<StoredVirtualKey>, KeyStoreError> {
         let conn = self.conn.lock().expect("keys.db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT {SELECT_COLUMNS} FROM virtual_keys WHERE id = ?1"
@@ -2639,8 +2687,56 @@ carryover_credit: 0.0,
 }
 }
 
-    #[test]
-    fn migrates_existing_virtual_keys_table_with_loop_detection_column() {
+/// Master-key rotation seam: rows sealed under the previous key version
+/// are re-encrypted (one transaction, value preserved); rows already on
+/// the current version are skipped; an undecryptable row is counted as
+/// failed without aborting the pass (master-key-kms-rotation Req 2.4).
+#[test]
+fn re_encrypt_keys_rewrites_stale_rows_and_skips_current() {
+let _scoped = crate::secrets::test_support::scoped_data_dir();
+crate::secrets::load_or_create_master_key().unwrap();
+let (store, _temp) = temp_store();
+
+let plaintext = "vk_rotation_secret_value";
+let mut stale = sample_key("stale", 1_700_000_000);
+stale.encrypted_key = crate::secrets::encrypt_provider_secret(plaintext).unwrap();
+store.create_key(&stale).unwrap();
+
+let mut garbage = sample_key("garbage", 1_700_000_001);
+garbage.encrypted_key = "enc-v2:provider_secret:AAAA:BBBB".to_string();
+store.create_key(&garbage).unwrap();
+
+crate::secrets::append_new_version().unwrap();
+
+let report = store.re_encrypt_keys().unwrap();
+assert_eq!(report.re_encrypted, 1);
+assert_eq!(report.failed, 1);
+assert!(report.stale_versions.is_empty(), "garbage references no version");
+
+let rewritten = store.get_key_by_id("stale").unwrap().unwrap();
+assert_eq!(
+crate::secrets::decrypt_provider_secret(&rewritten.encrypted_key).unwrap(),
+plaintext
+);
+let current = crate::secrets::current_key_version().unwrap();
+assert_eq!(
+crate::secrets::decrypting_version_for("provider_secret", &rewritten.encrypted_key),
+Some(current)
+);
+// The undecryptable row is left byte-identical.
+assert_eq!(
+store.get_key_by_id("garbage").unwrap().unwrap().encrypted_key,
+"enc-v2:provider_secret:AAAA:BBBB"
+);
+
+// Idempotent: the second pass rewrites nothing.
+let again = store.re_encrypt_keys().unwrap();
+assert_eq!(again.re_encrypted, 0);
+assert_eq!(again.failed, 1);
+}
+
+#[test]
+fn migrates_existing_virtual_keys_table_with_loop_detection_column() {
         let temp = NamedTempFile::new().unwrap();
         {
             let conn = Connection::open(temp.path()).unwrap();

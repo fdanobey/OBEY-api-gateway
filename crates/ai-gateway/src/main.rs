@@ -53,6 +53,12 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Rotate the master key offline: appends a new key version,
+    /// re-encrypts every stored secret (config values, OAuth/Copilot token
+    /// files, virtual keys, config-history snapshots, admin TOTP seeds)
+    /// and prunes retired versions past the retention window. Refuses to
+    /// run while a gateway is running. Prints the rotation report as JSON.
+    RotateKey,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -149,6 +155,10 @@ tracing::info!("Loading configuration from: {}", config_path.display());
         return compress_context_file(&config, &input, &output, level, force).await;
     }
 
+    if let Some(Command::RotateKey) = cli.command {
+        return rotate_key_offline(&config, &config_path).await;
+    }
+
     tracing::info!("OBEY-API Gateway starting...");
 
     // Startup hygiene (update-system spec, task 11, req 4.6): remove
@@ -199,6 +209,68 @@ tracing::info!("Loading configuration from: {}", config_path.display());
         })?;
 
         Ok(())
+    }
+}
+
+/// Offline master-key rotation (master-key-kms-rotation Req 2.5,
+/// design Component 5): runs the same pipeline as
+/// `POST /admin/secrets/rotate-key` without a live server, writing the
+/// re-encrypted config straight to the `--config` file.
+///
+/// Refuses with a non-zero exit while a gateway process holds the
+/// single-instance mutex - a live server would keep decrypting with
+/// stale in-memory state and could overwrite the file mid-rotation.
+/// On success the typed rotation report is printed to stdout as pretty
+/// JSON (version numbers and counts only; never key material).
+async fn rotate_key_offline(config: &config::Config, config_path: &Path) -> anyhow::Result<()> {
+    if let Some(message) = ai_gateway::secrets::offline_rotation_refusal(gateway_is_running()) {
+        anyhow::bail!("{message}");
+    }
+
+    let report = ai_gateway::secrets::rotate_master_key_offline(config_path, config)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let json = ai_gateway::secrets::rotation_report_json(&report)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    println!("{json}");
+    Ok(())
+}
+
+/// Whether a gateway process currently holds the single-instance
+/// mutex (Req 2.5). Both builds probe the SAME named mutex the server
+/// takes at startup, so the check holds across tray and headless
+/// modes; the probe guard is dropped immediately (a second holder of
+/// the same name is reported as already-running and never raises or
+/// disturbs the first instance). A mutex-creation failure is treated
+/// as "not running": refusing the rotation because the probe itself
+/// failed would block the recovery path an operator needs most.
+fn gateway_is_running() -> bool {
+    #[cfg(feature = "tray")]
+    {
+        match tray::SingleInstanceGuard::acquire("obey-api-gateway") {
+            Ok(guard) => guard.is_already_running(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Single-instance probe failed; proceeding with the offline rotation"
+                );
+                false
+            }
+        }
+    }
+
+    #[cfg(not(feature = "tray"))]
+    {
+        match single_instance::acquire_headless("obey-api-gateway") {
+            Ok(guard) => guard.is_already_running(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Single-instance probe failed; proceeding with the offline rotation"
+                );
+                false
+            }
+        }
     }
 }
 
@@ -613,6 +685,16 @@ mod tests {
                 force: true,
             }) if input == PathBuf::from("input.md") && output == PathBuf::from("output.md")
         ));
+    }
+
+    /// Req 2.5: `rotate-key` is a no-argument subcommand beside
+    /// `compress-context` and keeps the global `--config` flag.
+    #[test]
+    fn cli_parses_rotate_key_subcommand() {
+        let cli = Cli::try_parse_from(["ai-gateway", "--config", "custom.yaml", "rotate-key"])
+            .unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("custom.yaml")));
+        assert!(matches!(cli.command, Some(Command::RotateKey)));
     }
 
     #[tokio::test]

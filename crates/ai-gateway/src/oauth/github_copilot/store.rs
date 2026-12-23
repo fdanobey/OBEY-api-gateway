@@ -186,17 +186,59 @@ impl CopilotTokenStore {
         Ok(Some(serde_json::from_str(&plaintext)?))
     }
 
-    /// Remove the credential file at [`Self::file_path`] (logout).
-    ///
-    /// A missing file is treated as success so logout is idempotent.
-    #[tracing::instrument(skip(self), fields(path = %self.file_path.display()))]
-    pub fn delete(&self) -> Result<(), OAuthError> {
-        match fs::remove_file(&self.file_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(OAuthError::Io(e)),
-        }
-    }
+/// Remove the credential file at [`Self::file_path`] (logout).
+///
+/// A missing file is treated as success so logout is idempotent.
+#[tracing::instrument(skip(self), fields(path = %self.file_path.display()))]
+pub fn delete(&self) -> Result<(), OAuthError> {
+match fs::remove_file(&self.file_path) {
+Ok(()) => Ok(()),
+Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+Err(e) => Err(OAuthError::Io(e)),
+}
+}
+
+/// Master-key rotation seam (master-key-kms-rotation, design Component
+/// 3): load the on-disk credential blob, and unless it is already
+/// decryptable by the CURRENT key version, re-save it sealed under the
+/// new current version. A missing file is a no-op; an undecryptable
+/// blob is COUNTED as failed, never an error (Req 2.4). Idempotent: a
+/// second run after a successful one rewrites nothing.
+#[tracing::instrument(skip(self), fields(path = %self.file_path.display()))]
+pub fn re_encrypt(&self) -> Result<secrets::StoreReEncryptReport, OAuthError> {
+let mut report = secrets::StoreReEncryptReport::default();
+let ciphertext = match fs::read_to_string(&self.file_path) {
+Ok(ciphertext) => ciphertext,
+Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+Err(e) => return Err(OAuthError::Io(e)),
+};
+
+if secrets::decrypting_version_for("provider_secret", &ciphertext)
+== Some(secrets::current_key_version()?)
+{
+return Ok(report);
+}
+
+let plaintext = match secrets::decrypt_provider_secret(&ciphertext) {
+Ok(plaintext) => plaintext,
+Err(_) => {
+report.failed += 1;
+if let Some(version) = secrets::decrypting_version_for("provider_secret", &ciphertext) {
+*report.stale_versions.entry(version).or_insert(0) += 1;
+}
+return Ok(report);
+}
+};
+
+match serde_json::from_str::<CopilotStoredCredentials>(&plaintext) {
+Ok(credentials) => match self.save(&credentials) {
+Ok(()) => report.re_encrypted += 1,
+Err(_) => report.failed += 1,
+},
+Err(_) => report.failed += 1,
+}
+Ok(report)
+}
 }
 
 #[cfg(test)]
@@ -370,14 +412,59 @@ updated_at: 1762262400,
                 scopes: "copilot".into(),
                 updated_at,
             };
-            let plaintext = serde_json::to_string(&creds).unwrap();
-            let ciphertext = encrypt_provider_secret_with_key(&key, &plaintext).unwrap();
-            let decrypted = decrypt_provider_secret_with_key(&key, &ciphertext).unwrap();
-            let parsed: CopilotStoredCredentials = serde_json::from_str(&decrypted).unwrap();
-            prop_assert_eq!(parsed.github_access_token, access_token);
-            prop_assert_eq!(parsed.copilot_token, token);
-            prop_assert_eq!(parsed.copilot_expires_at, expires_at);
-            prop_assert_eq!(parsed.updated_at, updated_at);
-        }
-    }
+let plaintext = serde_json::to_string(&creds).unwrap();
+let ciphertext = encrypt_provider_secret_with_key(&key, &plaintext).unwrap();
+let decrypted = decrypt_provider_secret_with_key(&key, &ciphertext).unwrap();
+let parsed: CopilotStoredCredentials = serde_json::from_str(&decrypted).unwrap();
+prop_assert_eq!(parsed.github_access_token, access_token);
+prop_assert_eq!(parsed.copilot_token, token);
+prop_assert_eq!(parsed.copilot_expires_at, expires_at);
+prop_assert_eq!(parsed.updated_at, updated_at);
+}
+}
+
+/// Master-key rotation seam: a credential blob sealed under the previous
+/// key version is re-saved under the new current version; a second run
+/// rewrites nothing; a missing file is a no-op (master-key-kms-rotation
+/// Req 2.4).
+#[test]
+fn re_encrypt_rewrites_stale_blob_and_is_idempotent() {
+let _scoped = crate::secrets::test_support::scoped_data_dir();
+crate::secrets::load_or_create_master_key().unwrap();
+
+let store = CopilotTokenStore::new(
+crate::secrets::master_key_path()
+.unwrap()
+.parent()
+.unwrap()
+.join("copilot_tokens.enc"),
+);
+assert_eq!(
+store.re_encrypt().unwrap(),
+crate::secrets::StoreReEncryptReport::default(),
+"missing file is a no-op"
+);
+
+store.save(&sample_credentials()).unwrap();
+crate::secrets::append_new_version().unwrap();
+
+let report = store.re_encrypt().unwrap();
+assert_eq!(report.re_encrypted, 1);
+assert_eq!(report.failed, 0);
+
+let on_disk = fs::read_to_string(store.file_path()).unwrap();
+let current = crate::secrets::current_key_version().unwrap();
+assert_eq!(
+crate::secrets::decrypting_version_for("provider_secret", &on_disk),
+Some(current)
+);
+let restored = store.load().unwrap().expect("still loadable");
+assert_eq!(restored.github_access_token, sample_credentials().github_access_token);
+
+assert_eq!(
+store.re_encrypt().unwrap(),
+crate::secrets::StoreReEncryptReport::default(),
+"second run rewrites nothing"
+);
+}
 }

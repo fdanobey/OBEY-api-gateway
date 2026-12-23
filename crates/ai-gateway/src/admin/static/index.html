@@ -455,6 +455,24 @@ table.pl-table tbody tr:hover{background:rgba(13,110,253,.04)}
 .ch-badge-removed{background:rgba(220,53,69,.1);color:var(--danger);border:1px solid rgba(220,53,69,.25)}
 .ch-badge-changed{background:rgba(13,110,253,.08);color:var(--primary);border:1px solid rgba(13,110,253,.2)}
 .ch-diff-empty{padding:1rem;text-align:center;color:var(--text-muted);font-size:.85rem}
+/* Master-key management card (master-key-kms-rotation, Req 5.2) */
+.mk-status-grid{display:flex;flex-wrap:wrap;gap:1rem;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:1rem;margin-bottom:1rem}
+.mk-stat{flex:1;min-width:130px}
+.mk-stat-val{font-size:1.1rem;font-weight:700;color:var(--text)}
+.mk-stat-label{font-size:.75rem;color:var(--text-muted);margin-top:.15rem}
+.mk-badge{display:inline-block;font-size:.7rem;padding:.15rem .5rem;border-radius:999px;font-weight:600;text-transform:capitalize}
+.mk-badge-versioned{background:rgba(25,135,84,.1);color:var(--success);border:1px solid rgba(25,135,84,.25)}
+.mk-badge-legacy{background:rgba(255,193,7,.12);color:#8a6d00;border:1px solid rgba(255,193,7,.45)}
+.mk-badge-enabled{background:rgba(25,135,84,.1);color:var(--success);border:1px solid rgba(25,135,84,.25)}
+.mk-badge-disabled{background:rgba(108,117,125,.08);color:var(--text-muted);border:1px solid rgba(108,117,125,.18)}
+.mk-badge-current{background:rgba(13,110,253,.08);color:var(--primary);border:1px solid rgba(13,110,253,.2)}
+.mk-badge-retained{background:rgba(108,117,125,.08);color:var(--text-muted);border:1px solid rgba(108,117,125,.18)}
+.mk-kms-error{font-size:.75rem;color:var(--danger);margin-top:.25rem;overflow-wrap:anywhere}
+.mk-report{font-size:.85rem;border-radius:var(--radius);padding:.6rem .9rem;margin:.75rem 0;border:1px solid rgba(25,135,84,.25);background:rgba(25,135,84,.08);color:var(--success)}
+.mk-report.mk-report-partial{border-color:rgba(255,193,7,.45);background:rgba(255,193,7,.12);color:#8a6d00}
+.mk-report.mk-report-error{border-color:rgba(220,53,69,.25);background:rgba(220,53,69,.08);color:var(--danger)}
+.mk-rotate-status{font-size:.8rem;color:var(--text-muted)}
+.mk-rotate-status.mk-rotate-in-progress{color:#8a6d00;background:#fff3cd;border:1px solid #ffe69c;border-radius:var(--radius);padding:.1rem .4rem;font-weight:600}
 /* Security exposure banner (Req 1.8) */
 .sec-banner{position:fixed;top:0;left:0;right:0;z-index:9999;background:#7f1d1d;color:#fff;padding:.6rem 1rem;display:flex;align-items:center;gap:1rem;font-size:.9rem;box-shadow:var(--shadow)}
 .sec-banner .sec-banner-msg{flex:1}
@@ -2890,6 +2908,72 @@ enforces RBAC on every route. -->
 <div class="ac-empty" id="ac-sessions-empty" hidden>No active sessions.</div>
 </fieldset>
 
+<!-- Master-key management card (master-key-kms-rotation, Req 5.2).
+     Status comes from GET /admin/secrets/key-status (redacted: version
+     metadata and ciphertext counts only, never key material). Rotation
+     goes through POST /admin/secrets/rotate-key behind the shared
+     confirmation dialog; 409 keeps the button disabled until a refresh
+     shows the rotation finished. -->
+<fieldset><legend>Master Key</legend>
+<div class="hint" style="margin-bottom:.75rem">The master key encrypts every stored secret (provider keys, OAuth tokens, virtual-key credentials). Rotating creates a new key version and re-encrypts all stored secrets; the previous version stays decryptable for the retention window. Key material is never displayed or exported through this panel.</div>
+<div class="ac-gate-error" id="mk-error" role="alert"></div>
+<div class="mk-status-grid" id="mk-status" hidden>
+<div class="mk-stat">
+<div class="mk-stat-label">Key format</div>
+<div class="mk-stat-val"><span class="mk-badge" id="mk-format">—</span></div>
+</div>
+<div class="mk-stat">
+<div class="mk-stat-label">Current version</div>
+<div class="mk-stat-val" id="mk-current-version">—</div>
+</div>
+<div class="mk-stat">
+<div class="mk-stat-label">Age</div>
+<div class="mk-stat-val" id="mk-age">—</div>
+</div>
+<div class="mk-stat">
+<div class="mk-stat-label">KMS protection</div>
+<div class="mk-stat-val"><span class="mk-badge" id="mk-kms-badge">—</span></div>
+<div class="mk-kms-error" id="mk-kms-key" hidden></div>
+<div class="mk-kms-error" id="mk-kms-error" hidden></div>
+</div>
+</div>
+<div class="wh-table-wrap">
+<table class="wh-table" id="mk-versions-table">
+<caption class="sr-only">Key versions and the number of stored secrets each can still decrypt</caption>
+<thead>
+<tr><th scope="col">Version</th><th scope="col">Status</th><th scope="col">Created</th><th scope="col">Retired</th><th scope="col">Secrets on version</th></tr>
+</thead>
+<tbody id="mk-versions-tbody">
+<tr id="mk-versions-placeholder"><td colspan="5" class="wh-empty">Loading key status…</td></tr>
+</tbody>
+</table>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label for="mk-retention-days">Retention window (days)</label>
+<input type="number" id="mk-retention-days" min="1" max="3650" step="1" value="30" aria-describedby="mk-retention-days-error">
+<div class="hint">How long retired key versions stay decryptable before pruning. Default 30. Saved with the main config Save button.</div>
+<div class="error" id="mk-retention-days-error" role="alert"></div>
+</div>
+<div class="form-group">
+<label for="mk-kms-key-id">KMS key ID <span class="hint-inline">(alias, key ID, or ARN)</span></label>
+<input type="text" id="mk-kms-key-id" placeholder="alias/obey-gateway-master" autocomplete="off" spellcheck="false">
+<div class="hint">Required when KMS protection is enabled. The endpoint override is env-only (<code>AI_GATEWAY_KMS_ENDPOINT_URL</code>), never config.</div>
+</div>
+</div>
+<div class="form-check">
+<input type="checkbox" id="mk-kms-enabled">
+<label for="mk-kms-enabled">Enable AWS KMS key protection</label>
+<div class="hint">Store master-key versions KMS-wrapped; plaintext key material exists only in process memory. Saved with the main config Save button.</div>
+</div>
+<div class="ac-controls">
+<button type="button" class="btn btn-danger btn-sm" id="mk-rotate-btn">Rotate Key</button>
+<button type="button" class="btn btn-secondary btn-sm" id="mk-refresh-btn">Refresh</button>
+<span class="mk-rotate-status" id="mk-rotate-status" role="status"></span>
+</div>
+<div id="mk-report" class="mk-report" role="status" hidden></div>
+</fieldset>
+
 <!-- MFA enrollment modal: QR + secret + provisioning URI, code confirmation,
 then a one-time recovery-code reveal behind a save-confirmation checkbox. -->
 <div class="vk-modal-backdrop" id="ac-mfa-backdrop">
@@ -4198,7 +4282,7 @@ if (pageId === 'prompts') { plOnOpen(); }
  if (pageId === 'circuit-breaker') { loadCircuitBreakerStates(); }
  if (pageId === 'providers') { refreshProvBudgetsBulk(); refreshCopilotStatuses(); }
 if (pageId === 'server') { chLoad(); }
-if (pageId === 'access-control') { acOnOpen(); }
+if (pageId === 'access-control') { acOnOpen(); mkLoad(); }
 if (pageId === 'audit') { acAuditLoad(); }
 updateActiveGroupIndicator(pageId);
 expandGroupForPage(pageId);
@@ -6495,6 +6579,7 @@ document.getElementById('pa-enabled').checked=(cfg.performance_alerts||{}).enabl
 document.getElementById('uaa-enabled').checked=(cfg.usage_anomaly_alerts||{}).enabled!==false;
 document.getElementById('upd-enabled').checked=(cfg.updates||{}).enabled!==false;
 populateSecurity(cfg.security);
+populateMasterKey(cfg.secrets);
 populateReasoningAllowlists(cfg);
 populateTray(cfg.tray);
 populateConfigHistoryMax(cfg.config_history);
@@ -6752,6 +6837,7 @@ cfg.performance_alerts={enabled:document.getElementById('pa-enabled').checked};
 cfg.usage_anomaly_alerts={enabled:document.getElementById('uaa-enabled').checked};
 cfg.updates={enabled:document.getElementById('upd-enabled').checked};
 cfg.security=collectSecurity();
+cfg.secrets=collectMasterKey();
 cfg.xhigh_models_allowlist=xhighAllowlist.slice();
 cfg.reasoning_models_allowlist=reasoningAllowlist.slice();
 cfg.tray=collectTray();
@@ -9622,6 +9708,261 @@ of.caller = caller;
 sec.outbound_fetch = of;
 return sec;
 }
+
+// --- Master-key management card (master-key-kms-rotation, Req 5.2) ---
+// Config parity for secrets.master_key.{retention_days, kms.enabled,
+// kms.key_id}: populated from / loaded with the whole config and saved
+// through the main Save button (collectConfig overlays them onto the
+// deep-copied config, preserving any YAML-only siblings). The KMS endpoint
+// override is env-only by spec and deliberately has no input here.
+function populateMasterKey(secretsCfg) {
+var mk = (secretsCfg && secretsCfg.master_key) || {};
+populateNonNegativeInt('mk-retention-days', mk.retention_days, 30);
+var kms = mk.kms || {};
+document.getElementById('mk-kms-enabled').checked = !!kms.enabled;
+document.getElementById('mk-kms-key-id').value = kms.key_id || '';
+}
+
+function collectMasterKey() {
+var secretsCfg = (config && config.secrets) ? JSON.parse(JSON.stringify(config.secrets)) : {};
+var mk = (secretsCfg.master_key && typeof secretsCfg.master_key === 'object') ? secretsCfg.master_key : {};
+mk.retention_days = collectNonNegativeInt('mk-retention-days', 30);
+var kms = (mk.kms && typeof mk.kms === 'object') ? mk.kms : {};
+kms.enabled = document.getElementById('mk-kms-enabled').checked;
+kms.key_id = document.getElementById('mk-kms-key-id').value.trim();
+mk.kms = kms;
+secretsCfg.master_key = mk;
+return secretsCfg;
+}
+
+// Status + rotation logic for the card. Key-status is redacted server-side
+// (version metadata + ciphertext counts only, never key material), and the
+// card adds no fields beyond it.
+var mkState = { status: null, rotating: false };
+
+/** adminFetch + JSON envelope for /admin/secrets/*; rejects with an Error
+ * carrying .status and the parsed .body so callers can branch on 409. */
+function mkReq(path, options) {
+return adminFetch(apiUrl('secrets' + path), options || {})
+.then(function(response) {
+return response.text().then(function(text) {
+var body = null;
+try { body = text ? JSON.parse(text) : null; } catch (_) { /* non-JSON error body */ }
+if (!response.ok) {
+var message = (body && typeof body.error === 'string' && body.error) ||
+(body && body.error && ((body.error.details || []).join(' ') || body.error.message)) ||
+text || ('HTTP ' + response.status);
+var err = new Error(message);
+err.status = response.status;
+err.body = body;
+throw err;
+}
+return body;
+});
+});
+}
+
+function mkSetError(message) {
+var el = document.getElementById('mk-error');
+if (el) { el.textContent = message || ''; }
+}
+
+/** Unix seconds -> local string; '—' when no timestamp is stored. */
+function mkFmtUnix(secs) {
+if (!secs) return '—';
+var d = new Date(Number(secs) * 1000);
+if (isNaN(d.getTime())) return '—';
+return d.toLocaleString();
+}
+
+/** Humanized age of the current key version from its created_at. */
+function mkAge(secs) {
+if (!secs) return '—';
+var age = Math.max(0, Math.floor(Date.now() / 1000) - Number(secs));
+if (age < 60) return 'just now';
+if (age < 3600) return Math.floor(age / 60) + 'm';
+if (age < 86400) return Math.floor(age / 3600) + 'h';
+var days = Math.floor(age / 86400);
+if (days < 90) return days + 'd';
+if (days < 730) return Math.floor(days / 30) + 'mo';
+return Math.floor(days / 365) + 'y';
+}
+
+/** Total stored secrets a rotation would re-encrypt (secrets_on_version sums). */
+function mkTotalSecrets(status) {
+var counts = (status && status.secrets_on_version) || {};
+return Object.keys(counts).reduce(function(sum, key) {
+var n = Number(counts[key]);
+return sum + (Number.isFinite(n) ? n : 0);
+}, 0);
+}
+
+function mkBadge(text, cls, title) {
+var b = document.createElement('span');
+b.className = 'mk-badge ' + cls;
+if (title) b.title = title;
+b.textContent = text;
+return b;
+}
+
+/** Render the redacted key-status payload into the card. */
+function mkRender(status) {
+mkState.status = status || null;
+var grid = document.getElementById('mk-status');
+grid.hidden = false;
+
+var format = status && status.format === 'versioned' ? 'versioned' : 'legacy';
+var formatEl = document.getElementById('mk-format');
+formatEl.textContent = '';
+formatEl.appendChild(mkBadge(format, format === 'versioned' ? 'mk-badge-versioned' : 'mk-badge-legacy',
+format === 'versioned' ? 'Versioned key file (obey-key-v1)' : 'Legacy single-key file; the first rotation upgrades it in place'));
+
+document.getElementById('mk-current-version').textContent =
+status && status.current_version != null ? 'v' + status.current_version : '—';
+document.getElementById('mk-age').textContent = mkAge(status && status.created_at);
+
+var kms = (status && status.kms) || {};
+var kmsBadge = document.getElementById('mk-kms-badge');
+kmsBadge.textContent = '';
+kmsBadge.appendChild(mkBadge(kms.enabled ? 'Enabled' : 'Disabled',
+kms.enabled ? 'mk-badge-enabled' : 'mk-badge-disabled'));
+
+var kmsKeyEl = document.getElementById('mk-kms-key');
+var kmsErrorEl = document.getElementById('mk-kms-error');
+if (kms.enabled && kms.key_id) { kmsKeyEl.textContent = 'key: ' + kms.key_id; kmsKeyEl.hidden = false; }
+else { kmsKeyEl.textContent = ''; kmsKeyEl.hidden = true; }
+if (kms.last_error) { kmsErrorEl.textContent = 'last error: ' + kms.last_error; kmsErrorEl.hidden = false; }
+else { kmsErrorEl.textContent = ''; kmsErrorEl.hidden = true; }
+
+var tbody = document.getElementById('mk-versions-tbody');
+tbody.textContent = ''; /* xss-audit: static */
+var versions = (status && status.versions) || [];
+var counts = (status && status.secrets_on_version) || {};
+if (!versions.length) {
+var emptyTr = document.createElement('tr');
+var emptyTd = document.createElement('td');
+emptyTd.colSpan = 5;
+emptyTd.className = 'wh-empty';
+emptyTd.textContent = 'No key versions reported.';
+emptyTr.appendChild(emptyTd);
+tbody.appendChild(emptyTr);
+return;
+}
+versions.slice().sort(function(a, b) { return (b.version || 0) - (a.version || 0); }).forEach(function(v) {
+var tr = document.createElement('tr');
+var versionTd = document.createElement('td');
+versionTd.textContent = 'v' + (v.version != null ? v.version : '—');
+tr.appendChild(versionTd);
+var statusTd = document.createElement('td');
+var isCurrent = v.status === 'current';
+statusTd.appendChild(mkBadge(isCurrent ? 'Current' : 'Retained', isCurrent ? 'mk-badge-current' : 'mk-badge-retained'));
+tr.appendChild(statusTd);
+var createdTd = document.createElement('td');
+createdTd.textContent = mkFmtUnix(v.created_at);
+tr.appendChild(createdTd);
+var retiredTd = document.createElement('td');
+retiredTd.textContent = v.retired_at ? mkFmtUnix(v.retired_at) : '—';
+tr.appendChild(retiredTd);
+var countTd = document.createElement('td');
+var n = Number(counts[String(v.version != null ? v.version : '')]);
+countTd.textContent = Number.isFinite(n) ? String(n) : '0';
+tr.appendChild(countTd);
+tbody.appendChild(tr);
+});
+}
+
+/** Load key-status and refresh the card. Never rejects. */
+function mkLoad() {
+return mkReq('/key-status')
+.then(function(status) {
+mkSetError('');
+mkRender(status);
+setStatus('Master-key status loaded');
+return status;
+})
+.catch(function(err) {
+mkSetError('Failed to load key status: ' + err.message);
+setStatus('Failed to load master-key status');
+return null;
+});
+}
+
+function mkRenderReport(report) {
+var el = document.getElementById('mk-report');
+if (!el || !report) return;
+var failed = Number(report.secrets_failed) || 0;
+var pruned = Array.isArray(report.pruned_versions) ? report.pruned_versions : [];
+var text = 'Rotated to version v' + report.version_created + ' — re-encrypted ' + report.secrets_re_encrypted + ' stored secret(s)';
+if (failed) { text += ', ' + failed + ' could not be re-encrypted (left on their previous version)'; }
+text += pruned.length ? ', pruned old version(s): ' + pruned.join(', ') + '.' : ', no old versions pruned.';
+el.textContent = text;
+el.className = 'mk-report' + (failed ? ' mk-report-partial' : '');
+el.hidden = false;
+}
+
+/** Rotate Key: explicit confirmation stating the secret count, the
+ * retention window for the old version, and irreversibility (Req 2.7). */
+function mkRotate() {
+if (mkState.rotating) { return; }
+var total = mkTotalSecrets(mkState.status);
+var retention = (mkState.status && mkState.status.retention_days != null)
+? mkState.status.retention_days
+: collectNonNegativeInt('mk-retention-days', 30);
+vkConfirm({
+title: 'Rotate master key',
+message: 'Create a new master-key version and re-encrypt ' + total + ' stored secret(s)? The current version stays retained for ' + retention + ' day(s) so existing ciphertext remains decryptable; after that window it is pruned. This action cannot be undone.',
+confirmLabel: 'Rotate Key', danger: true,
+onConfirm: mkRotateExecute
+});
+}
+
+function mkRotateExecute() {
+var btn = document.getElementById('mk-rotate-btn');
+var statusEl = document.getElementById('mk-rotate-status');
+mkState.rotating = true;
+btn.disabled = true;
+statusEl.textContent = 'Rotation in progress…';
+statusEl.className = 'mk-rotate-status mk-rotate-in-progress';
+setStatus('Rotating master key…');
+mkReq('/rotate-key', { method: 'POST' })
+.then(function(report) {
+mkState.rotating = false;
+statusEl.textContent = '';
+statusEl.className = 'mk-rotate-status';
+mkRenderReport(report);
+setStatus('Master key rotated to version v' + report.version_created);
+showToast('Master key rotated to version v' + report.version_created + ' (' + report.secrets_re_encrypted + ' secret(s) re-encrypted)');
+// The card refreshes from key-status after rotation.
+return mkLoad().finally(function() { btn.disabled = false; });
+})
+.catch(function(err) {
+if (err.status === 409) {
+// Another rotation holds the lock: keep the disabled in-progress
+// state and re-enable after the follow-up status refresh.
+statusEl.textContent = 'Rotation already in progress';
+statusEl.className = 'mk-rotate-status mk-rotate-in-progress';
+setStatus('Master-key rotation already in progress');
+return mkLoad().finally(function() {
+mkState.rotating = false;
+btn.disabled = false;
+statusEl.textContent = '';
+statusEl.className = 'mk-rotate-status';
+});
+}
+mkState.rotating = false;
+btn.disabled = false;
+statusEl.textContent = '';
+statusEl.className = 'mk-rotate-status';
+mkSetError('Rotation failed: ' + err.message);
+setStatus('Master-key rotation failed');
+showToast('Master-key rotation failed: ' + err.message, true);
+});
+}
+
+(function mkWire() {
+document.getElementById('mk-rotate-btn').addEventListener('click', mkRotate);
+document.getElementById('mk-refresh-btn').addEventListener('click', mkLoad);
+})();
 
 // --- Codex reasoning allowlist parity (Req 15.2) ---
 // Mirrors the top-level xhigh_models_allowlist / reasoning_models_allowlist

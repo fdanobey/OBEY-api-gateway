@@ -20574,9 +20574,10 @@ state.metrics.write_tool_compression_prometheus(&mut out);
 state.metrics.write_structured_output_prometheus(&mut out);
 // streaming-resume Task 11 (Req 9): journal counters + live-entries gauge.
 state.metrics.write_stream_resume_prometheus(&mut out);
-    state
-        .metrics
-        .write_provider_attempt_failures_prometheus(&mut out);
+state
+.metrics
+.write_provider_attempt_failures_prometheus(&mut out);
+state.metrics.write_master_key_prometheus(&mut out);
     state
         .loop_detector
         .metrics

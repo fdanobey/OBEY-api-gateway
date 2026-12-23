@@ -6,7 +6,7 @@ pub mod telemetry_seam;
 
 use crate::telemetry::exporter::TelemetryExporter;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::{
@@ -70,6 +70,12 @@ const VK_RESERVATION_SWEEPER_INTERVAL: std::time::Duration =
 pub struct AppState {
     pub config: Arc<RwLock<Config>>,
     pub config_path: Arc<std::path::PathBuf>,
+    /// Monotonic counter bumped on every successful config publish
+    /// (startup construction and each hot-reload swap). A cheap config
+    /// generation for caches keyed on "the served config changed"
+    /// (remediation R2b, finding 5) — replaces O(config) hashing of the
+    /// serialized config on the key-status read path.
+    pub config_generation: Arc<AtomicU64>,
     pub router: Arc<RequestRouter>,
     pub logger: Arc<RequestLogger>,
     pub assistants_store: Arc<AssistantsStore>,
@@ -341,11 +347,24 @@ fn load_settlement_permit(
 }
 
 impl GatewayServer {
-/// Build a new GatewayServer from a validated Config.
-pub async fn new(
- mut config: Config,
- config_path: Option<std::path::PathBuf>,
-) -> Result<Self, GatewayError> {
+    /// Build a new GatewayServer from a validated Config.
+    pub async fn new(
+        mut config: Config,
+        config_path: Option<std::path::PathBuf>,
+    ) -> Result<Self, GatewayError> {
+        // Master-key KMS wiring (master-key-kms-rotation, Req 4.4): arm the
+        // process-wide KMS factory from config BEFORE the first master-key
+        // load so `kms.enabled` actually drives the unwrap path. Fail fast:
+        // a wrapped key file that cannot be unwrapped (or a wrapped file
+        // with KMS disabled) aborts startup instead of silently falling
+        // back to an unprotected key. The load itself is the first unwrap.
+        crate::secrets::configure_from_config(&config.secrets.master_key.kms);
+        crate::secrets::load_or_create_master_key().map_err(|error| {
+            GatewayError::Configuration(format!(
+                "master key unavailable: {error}"
+            ))
+        })?;
+
         let logger = RequestLogger::new(config.logging.clone())
             .map_err(|e| GatewayError::Database(e.to_string()))?;
         let assistants_path = AssistantsStore::sibling_database_path(&config.logging.database_path);
@@ -1285,6 +1304,7 @@ anchor,
             config_path: Arc::new(
                 config_path.unwrap_or_else(|| std::path::PathBuf::from("./config.yaml")),
             ),
+            config_generation: Arc::new(AtomicU64::new(1)),
         router: Arc::new(router),
         logger: logger_arc,
             assistants_store: Arc::new(assistants_store),
@@ -2847,11 +2867,14 @@ let previous_logging = Some(state.config.read().await.logging.clone());
 // is dropped — no config lock is ever held across the await; failures
 // log and never fail the reload. `0` keeps rows: disabling stops new
 // captures but preserves existing rollback points.
-let new_max_snapshots = {
- let mut cfg = state.config.write().await;
- *cfg = new_config;
- cfg.config_history.max_snapshots
-};
+    let new_max_snapshots = {
+        let mut cfg = state.config.write().await;
+        *cfg = new_config;
+        // Publish bump (R2b finding 5): the served config changed, so
+        // config-generation-keyed caches (key-status) go stale.
+        state.config_generation.fetch_add(1, Ordering::AcqRel);
+        cfg.config_history.max_snapshots
+    };
 if new_max_snapshots > 0 && new_max_snapshots < previous_max_snapshots {
  let store = state.config_history.clone();
  let prune = tokio::task::spawn_blocking(move || {
@@ -3470,6 +3493,7 @@ mod tests {
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
 updates: Default::default(),
+secrets: Default::default(),
         }
     }
 
@@ -4800,6 +4824,7 @@ let _ = std::fs::remove_dir_all(&storage_dir);
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
 updates: Default::default(),
+secrets: Default::default(),
     };
 
     let server = GatewayServer::new(cfg, None).await.unwrap();
@@ -5419,6 +5444,7 @@ updates: Default::default(),
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
 updates: Default::default(),
+secrets: Default::default(),
     };
 
     // Write new config to disk

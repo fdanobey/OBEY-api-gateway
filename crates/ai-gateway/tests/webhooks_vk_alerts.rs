@@ -86,6 +86,7 @@ fn base_config() -> Config {
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
 updates: Default::default(),
+secrets: Default::default(),
     }
 }
 

@@ -242,28 +242,75 @@ return Ok(None);
         Ok(Some(tokens))
     }
 
-    /// Remove the on-disk token file, if present.
-    ///
-    /// Idempotent: returns `Ok(())` when [`Self::file_path`] does not exist so
-    /// logout flows can be invoked repeatedly (Req 6.x) without surfacing
-    /// `NotFound` errors to the caller. When the file is present it is
-    /// deleted via [`fs::remove_file`]; any I/O error propagates through the
-    /// `#[from] std::io::Error` conversion on [`OAuthError`].
-    ///
-    /// # Logging
-    ///
-    /// `self` is skipped from the tracing span so only the target path is
-    /// recorded; no token material is ever in scope here, but the skip keeps
-    /// the instrumentation shape consistent with `save` / `load` (Req 8.4).
-    #[tracing::instrument(skip(self), fields(path = %self.file_path.display()))]
-    pub(crate) fn delete(&self) -> Result<(), OAuthError> {
-        if !self.file_path.exists() {
-            return Ok(());
-        }
+/// Remove the on-disk token file, if present.
+///
+/// Idempotent: returns `Ok(())` when [`Self::file_path`] does not exist so
+/// logout flows can be invoked repeatedly (Req 6.x) without surfacing
+/// `NotFound` errors to the caller. When the file is present it is
+/// deleted via [`fs::remove_file`]; any I/O error propagates through
+/// the `#[from] std::io::Error` conversion on [`OAuthError`].
+///
+/// # Logging
+///
+/// `self` is skipped from the tracing span so only the target path is
+/// recorded; no token material is ever in scope here, but the skip keeps
+/// the instrumentation shape consistent with `save` / `load` (Req 8.4).
+#[tracing::instrument(skip(self), fields(path = %self.file_path.display()))]
+pub(crate) fn delete(&self) -> Result<(), OAuthError> {
+if !self.file_path.exists() {
+return Ok(());
+}
 
-        fs::remove_file(&self.file_path)?;
-        Ok(())
-    }
+fs::remove_file(&self.file_path)?;
+Ok(())
+}
+
+/// Master-key rotation seam (master-key-kms-rotation, design Component
+/// 3): load the on-disk blob, and unless it is already decryptable by
+/// the CURRENT key version, re-save it so it is sealed under the new
+/// current version. A missing file is a no-op; a blob no retained
+/// version decrypts is COUNTED as failed, never an error (Req 2.4) —
+/// the caller keeps the still-referenced old version alive for pruning.
+/// Idempotent: a second run after a successful one rewrites nothing.
+#[tracing::instrument(skip(self), fields(path = %self.file_path.display()))]
+pub(crate) fn re_encrypt(&self) -> Result<secrets::StoreReEncryptReport, OAuthError> {
+let mut report = secrets::StoreReEncryptReport::default();
+if !self.file_path.exists() {
+return Ok(report);
+}
+
+let ciphertext = fs::read_to_string(&self.file_path)?;
+let decrypt = |blob: &str| match self.key {
+Some(key) => secrets::decrypt_provider_secret_with_key(&key, blob),
+None => secrets::decrypt_provider_secret(blob),
+};
+if self.key.is_none()
+&& secrets::decrypting_version_for("provider_secret", &ciphertext)
+== Some(secrets::current_key_version()?)
+{
+return Ok(report);
+}
+
+let plaintext = match decrypt(&ciphertext) {
+Ok(plaintext) => plaintext,
+Err(_) => {
+report.failed += 1;
+if let Some(version) = secrets::decrypting_version_for("provider_secret", &ciphertext) {
+*report.stale_versions.entry(version).or_insert(0) += 1;
+}
+return Ok(report);
+}
+};
+
+match serde_json::from_str::<StoredTokens>(&plaintext) {
+Ok(tokens) => match self.save(&tokens) {
+Ok(()) => report.re_encrypted += 1,
+Err(_) => report.failed += 1,
+},
+Err(_) => report.failed += 1,
+}
+Ok(report)
+}
 }
 
 #[cfg(test)]
@@ -349,42 +396,105 @@ mod tests {
         }
     }
 
-    // Feature: openai-oauth-login, Property 5: Refresh Trigger Timing
-    // **Validates: Requirement 5.2**
-    //
-    // For all `(expires_at, now)` pairs where `expires_at > 0` and `now > 0`,
-    // `StoredTokens::needs_refresh(now, 300)` SHALL return `true` if and
-    // only if `expires_at - now <= 300` (saturating subtraction, so an
-    // already-expired token always triggers refresh regardless of the
-    // window). This pins the 5-minute pre-expiry refresh window used by
-    // the background Token_Manager task (Req 5.2).
-    //
-    // The token string fields are irrelevant to the timing predicate, so
-    // they are held at empty strings to keep the generator small and the
-    // failure output readable. `expires_at` and `now` span `1..=u64::MAX`
-    // to exercise boundary arithmetic around `u64::MAX - 300`, zero, and
-    // all interior values.
-    proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: 64,
-            .. ProptestConfig::default()
-        })]
+// Feature: openai-oauth-login, Property 5: Refresh Trigger Timing
+// **Validates: Requirement 5.2**
+//
+// For all `(expires_at, now)` pairs where `expires_at > 0` and `now > 0`,
+// `StoredTokens::needs_refresh(now, 300)` SHALL return `true` if
+// and only if `expires_at - now <= 300` (saturating subtraction, so an
+// already-expired token always triggers refresh regardless of the
+// window). This pins the 5-minute pre-expiry refresh window used by
+// the background Token_Manager task (Req 5.2).
+//
+// The token string fields are irrelevant to the timing predicate, so
+// they are held at empty strings to keep the generator small and the
+// failure output readable. `expires_at` and `now` span `1..=u64::MAX`
+// to exercise boundary arithmetic around `u64::MAX - 300`, zero, and
+// all interior values.
+proptest! {
+#![proptest_config(ProptestConfig {
+cases: 64,
+.. ProptestConfig::default()
+})]
 
-        #[test]
-        fn prop_refresh_trigger_timing(
-            expires_at in 1u64..=u64::MAX,
-            now in 1u64..=u64::MAX,
-        ) {
-            const WINDOW: u64 = 300;
-            let tokens = StoredTokens {
-                access_token: String::new(),
-                refresh_token: String::new(),
-                expires_at,
-                scopes: String::new(),
-            };
-            let triggered = tokens.needs_refresh(now, WINDOW);
-            let expected = expires_at.saturating_sub(now) <= WINDOW;
-            prop_assert_eq!(triggered, expected);
-        }
-    }
+#[test]
+fn prop_refresh_trigger_timing(
+expires_at in 1u64..=u64::MAX,
+now in 1u64..=u64::MAX,
+) {
+const WINDOW: u64 = 300;
+let tokens = StoredTokens {
+access_token: String::new(),
+refresh_token: String::new(),
+expires_at,
+scopes: String::new(),
+};
+let triggered = tokens.needs_refresh(now, WINDOW);
+let expected = expires_at.saturating_sub(now) <= WINDOW;
+prop_assert_eq!(triggered, expected);
+}
+}
+
+/// Master-key rotation seam: a blob sealed under the previous key
+/// version is re-saved under the new current version; a second run is a
+/// no-op; a missing file is a no-op; an undecryptable blob is counted
+/// as failed without error (master-key-kms-rotation Req 2.4).
+#[test]
+fn re_encrypt_rewrites_stale_blob_and_is_idempotent() {
+let _scoped = secrets::test_support::scoped_data_dir();
+secrets::load_or_create_master_key().unwrap();
+
+let store = OAuthTokenStore::new(secrets::master_key_path().unwrap().parent().unwrap().join("oauth_tokens.enc"));
+assert_eq!(store.re_encrypt().unwrap(), secrets::StoreReEncryptReport::default());
+
+let tokens = StoredTokens {
+access_token: "access-1".to_string(),
+refresh_token: "refresh-1".to_string(),
+expires_at: 1_800_000_000,
+scopes: "scope".to_string(),
+};
+store.save(&tokens).unwrap();
+secrets::append_new_version().unwrap();
+
+let report = store.re_encrypt().unwrap();
+assert_eq!(report.re_encrypted, 1);
+assert_eq!(report.failed, 0);
+
+let on_disk = std::fs::read_to_string(store.file_path()).unwrap();
+let current = secrets::current_key_version().unwrap();
+assert_eq!(
+secrets::decrypting_version_for("provider_secret", &on_disk),
+Some(current)
+);
+let restored = store.load().unwrap().expect("still loadable");
+assert_eq!(restored.access_token, "access-1");
+
+// Idempotent: everything is already on the current version.
+assert_eq!(store.re_encrypt().unwrap(), secrets::StoreReEncryptReport::default());
+}
+
+/// An undecryptable token blob is counted as failed, never an error,
+/// and its still-referenced version (when one decrypts it) is reported
+/// for prune protection.
+#[test]
+fn re_encrypt_counts_undecryptable_blob_as_failed() {
+let _scoped = secrets::test_support::scoped_data_dir();
+secrets::load_or_create_master_key().unwrap();
+
+let store = OAuthTokenStore::new(secrets::master_key_path().unwrap().parent().unwrap().join("oauth_tokens.enc"));
+store.save(&StoredTokens {
+access_token: "access-1".to_string(),
+refresh_token: "refresh-1".to_string(),
+expires_at: 1_800_000_000,
+scopes: String::new(),
+})
+.unwrap();
+secrets::append_new_version().unwrap();
+
+std::fs::write(store.file_path(), "enc-v2:provider_secret:AAAA:BBBB").unwrap();
+let report = store.re_encrypt().unwrap();
+assert_eq!(report.re_encrypted, 0);
+assert_eq!(report.failed, 1);
+assert!(report.stale_versions.is_empty());
+}
 }

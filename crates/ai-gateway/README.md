@@ -196,6 +196,7 @@ Full config reference, role matrix, session limits, and troubleshooting: [Admin 
 |---|---|
 | `CONFIG_PATH` | Override config file location |
 | `AI_GATEWAY_DATA_DIR` | Override the secrets/master-key directory (recommended for Docker; mount a volume so encrypted keys persist) |
+| `AI_GATEWAY_KMS_ENDPOINT_URL` | Test-only KMS endpoint override (localstack); env-only, never in YAML |
 | `OPENAI_API_KEY` | OpenAI provider API key (name matches `api_key_env` in config) |
 | `ADMIN_USERNAME` | Admin panel username (when `admin.auth.enabled: true`) |
 | `ADMIN_PASSWORD` | Admin panel password (when `admin.auth.enabled: true`) |
@@ -265,6 +266,32 @@ web_search:
   backend: "tavily"
   api_key_encrypted: "enc-v2:web_search_key:<nonce>:<ciphertext>"
 ```
+
+### Master-key rotation & KMS envelope protection
+
+The master key (`master.key` under `AI_GATEWAY_DATA_DIR`) supports versioned retention and one-action rotation:
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/admin/secrets/rotate-key` | Rotate the master key: appends a new key version, re-encrypts every stored secret (config provider keys/secrets, web-search + guardrail keys, OAuth/Copilot token blobs, virtual keys, config-history snapshots, admin TOTP seeds), prunes retired versions past the retention window |
+| `GET` | `/admin/secrets/key-status` | Redacted key status: format, `current_version`, per-version metadata and ciphertext counts, KMS status (never key material) |
+
+Both actions are also in the admin panel (Security view → Master Key card). Offline rotation without a running gateway:
+
+```bash
+ai-gateway rotate-key --config ./config.yaml # refuses while a gateway is running; prints the rotation report as JSON
+```
+
+```yaml
+secrets:
+  master_key:
+    retention_days: 30 # how long retired key versions stay decryptable before pruning (default 30)
+    kms:
+      enabled: false # optional AWS KMS envelope protection
+      key_id: "" # required when enabled: alias, key ID, key ARN, or alias ARN
+```
+
+Retired versions are retained for `retention_days`; a version still referenced by undecryptable ciphertext is never pruned and surfaces in key-status. Legacy single-key `master.key` files keep working (read as version 1, never rewritten on startup; the first rotation converts in place). In KMS mode the key file stores only per-version KMS-wrapped blobs — plaintext lives only in process memory, with one bounded KMS Decrypt per version at startup (fail-fast on error) and zero KMS calls on the request path. The gateway's AWS identity needs `kms:Encrypt` + `kms:Decrypt` on the key; each wrapped blob is bound to the install identity via the encryption context, so it cannot be replayed into another install. AWS backing-key rotation is transparent (old backing versions still decrypt) and is distinct from gateway key-version rotation — the gateway never rotates the KMS key itself. Back up `master.key` before each rotation; it is self-contained (install identity travels inside), and KMS-mode backups contain no plaintext material. `AI_GATEWAY_KMS_ENDPOINT_URL` is a test-only endpoint override (localstack), env-only.
 
 ## GitHub Copilot Provider
 

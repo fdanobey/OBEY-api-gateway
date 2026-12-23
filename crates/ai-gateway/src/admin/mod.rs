@@ -176,8 +176,13 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/oauth/github-copilot/status", get(copilot_oauth_status))
         .route("/oauth/github-copilot/usage", get(copilot_oauth_usage))
  .route("/metrics/reset-active", post(reset_active_requests))
- .route("/circuit-breaker/states", get(get_circuit_breaker_states))
- .route("/circuit-breaker/reset", post(reset_circuit_breakers))
+        .route("/circuit-breaker/states", get(get_circuit_breaker_states))
+        .route("/circuit-breaker/reset", post(reset_circuit_breakers))
+        .route(
+            "/secrets/rotate-key",
+            post(rotate_master_key_handler),
+        )
+        .route("/secrets/key-status", get(get_key_status_handler))
  .route("/web-search/status", get(get_web_search_status))
         .route("/cost-reports", get(get_cost_report))
         .route("/cost-reports/reconcile", get(get_cost_reconciliation))
@@ -3190,6 +3195,23 @@ let (prior_file_bytes, normalized_config) = match saved_config {
  }
 };
 
+// KMS migration hook (master-key-kms-rotation, Req 4.7): when the
+// incoming `secrets.master_key.kms` block differs from the live one,
+// converge the key FILE on the new mode without a restart. Ordering
+// (remediation R2b, finding 1): the migration runs AFTER the config
+// was applied, so the key file, the on-disk YAML and the live config
+// never diverge on an apply rejection — a rejected update touches
+// neither the key file nor the factory. The factory is converged on
+// the NEW config first (idempotent when unchanged); disabling unwraps
+// while a factory is still armed (the old or the new one — either can
+// decrypt the file), then the disabled config clears it. A migration
+// failure AFTER the apply restores the prior on-disk YAML, re-applies
+// the previous config and re-arms the previous factory so all three
+// stay consistent.
+let kms_mode_changed =
+    normalized_config.secrets.master_key.kms != current_config.secrets.master_key.kms;
+let prior_kms_config = current_config.secrets.master_key.kms.clone();
+
 // Apply to live state. Req 5.1/5.3 (F-05): a rejection here means the
 // apply refused the new config — the live state still runs the previous
 // config while the file already holds the rejected one, so restore the
@@ -3210,11 +3232,91 @@ rejection.message
 );
             return atomic_apply_partial_response(&state, &rejection.message).await;
         }
-        return atomic_apply_rejected_response(
-            &state,
-            prior_file_bytes.as_deref(),
-            &rejection,
-        );
+ return atomic_apply_rejected_response(
+ &state,
+ prior_file_bytes.as_deref(),
+ &rejection,
+ );
+}
+// KMS migration hook (post-apply; see the comment above): the config,
+// the YAML and the live state now all hold the NEW kms block — converge
+// the key file and the factory on it. Failure rolls all three back.
+if kms_mode_changed {
+let kms_migration = tokio::task::spawn_blocking({
+let enabling = normalized_config.secrets.master_key.kms.enabled;
+let kms_config = normalized_config.secrets.master_key.kms.clone();
+move || -> Result<&'static str, secrets::SecretError> {
+// Arm the NEW mode's factory first (a no-op when it is
+// already armed): wrapping needs it, and unwrapping only
+// needs SOME armed factory — the old one is still armed
+// because nothing has cleared it yet, and re-arming the
+// disabled config would clear it before the unwrap.
+if enabling {
+secrets::configure_from_config(&kms_config);
+}
+secrets::migrate_key_file_mode(enabling)?;
+if !enabling {
+// Unwrap done; now clear the factory so local mode
+// takes effect, exactly as the published config says.
+secrets::configure_from_config(&kms_config);
+}
+Ok(if enabling { "wrap" } else { "unwrap" })
+}
+})
+.await
+.unwrap_or_else(|error| Err(secrets::SecretError::WriteMasterKey(error.to_string())));
+if let Err(error) = kms_migration {
+tracing::error!(
+error = %error,
+"KMS mode migration failed after apply; rolling back the configuration, key file and factory"
+);
+emit_admin_audit_as(&actor, peer_ip.clone(), "config.update", "config", "failure");
+// Rollback, in reverse order of the apply: (1) converge the key
+// file and factory back on the PREVIOUS mode (best-effort —
+// the previous factory is re-armed first so an unwrap of a
+// half-migrated file can succeed), (2) restore the prior
+// on-disk bytes, (3) restore the prior live config.
+let previous_kms = prior_kms_config.clone();
+let key_file_rollback = tokio::task::spawn_blocking(move || {
+if previous_kms.enabled {
+secrets::configure_from_config(&previous_kms);
+}
+let migration = secrets::migrate_key_file_mode(previous_kms.enabled);
+secrets::configure_from_config(&previous_kms);
+migration
+})
+.await
+.unwrap_or_else(|error| Err(secrets::SecretError::WriteMasterKey(error.to_string())));
+if let Err(rollback_error) = key_file_rollback {
+tracing::error!(
+error = %rollback_error,
+"KMS migration rollback FAILED; the key file may not match the restored configuration"
+);
+}
+if let Some(prior) = prior_file_bytes.as_deref() {
+let _ = std::fs::write(state.config_path.as_ref(), prior);
+}
+if let Err(revert_error) =
+apply_runtime_config_update(&state, current_config.clone()).await
+{
+tracing::error!(
+error = %revert_error,
+"KMS migration rollback could not restore the previous live configuration"
+);
+}
+return (
+StatusCode::INTERNAL_SERVER_ERROR,
+Json(json!({
+"error": {
+"message": format!(
+"KMS mode migration failed; the configuration change was rolled back: {error}"
+),
+"type": "kms_migration_failed"
+}
+})),
+)
+.into_response();
+}
 }
 crate::config_history::record_applied_hash_for_current(&state).await;
 emit_admin_audit_as(&actor, peer_ip, "config.update", "config", "success");
@@ -4688,6 +4790,131 @@ async fn reset_circuit_breakers(
     }
     }
 }
+
+/// POST /admin/secrets/rotate-key — rotate the master key
+/// (master-key-kms-rotation, Req 2.1/5.1). Delegates the whole pipeline
+/// to `secrets::rotation::rotate_master_key`; the handler holds no crypto
+/// and only maps outcomes:
+///
+/// * 200 + `RotationReport` JSON on success (and on a partial run — the
+/// report's `secrets_failed` discloses blobs no retained version could
+/// decrypt).
+/// * 409 `{error, started_at, requested_via}` while another rotation
+/// holds the per-path rotation lock. `started_at` is the REAL time the
+/// in-progress rotation claimed the lock (remediation R2b, finding 4);
+/// `null` only when no start time is on record.
+/// * 500 with the error's Display message for every other failure.
+/// * 504 when the inline pipeline exceeds `ROTATION_TIMEOUT` (finding 7):
+/// the future is dropped, which releases the rotation lock and clears
+/// the recorded start time through the pipeline's drop guards.
+async fn rotate_master_key_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    identity: Option<Extension<crate::admin_auth::session::AdminIdentity>>,
+) -> Response {
+    let actor = audit_actor(&headers, identity.as_deref());
+    let peer_ip = admin_request_peer_ip(&headers);
+    let rotation = tokio::time::timeout(ROTATION_TIMEOUT, crate::secrets::rotate_master_key(&state)).await;
+    match rotation {
+        Ok(Ok(report)) => {
+            emit_admin_audit_as(&actor, peer_ip, "secrets.rotate-key", "master-key", "success");
+            tracing::info!(
+                action = "secrets.rotate-key",
+                outcome = report.outcome(),
+                version_created = report.version_created,
+                secrets_re_encrypted = report.secrets_re_encrypted,
+                secrets_failed = report.secrets_failed,
+                "Admin triggered a master-key rotation"
+            );
+            (StatusCode::OK, Json(json!(report))).into_response()
+        }
+        Ok(Err(secrets::SecretError::RotationInProgress)) => {
+            emit_admin_audit_as(&actor, peer_ip, "secrets.rotate-key", "master-key", "failure");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "rotation in progress",
+                    // Real lock-acquisition time recorded by the rotation
+                    // pipeline (R2b finding 4); null when unknown.
+                    "started_at": crate::secrets::rotation_started_at_secs(),
+                    "requested_via": "admin",
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(error)) => {
+            emit_admin_audit_as(&actor, peer_ip, "secrets.rotate-key", "master-key", "failure");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response()
+        }
+        Err(_elapsed) => {
+            emit_admin_audit_as(&actor, peer_ip, "secrets.rotate-key", "master-key", "failure");
+            tracing::error!(
+                "Admin master-key rotation exceeded the {:?} handler timeout; the in-flight pipeline was dropped",
+                ROTATION_TIMEOUT
+            );
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({
+                    "error": {
+                        "message": "master-key rotation exceeded the handler timeout; the rotation was aborted mid-flight — re-run it after checking the key status",
+                        "type": "rotation_timeout"
+                    }
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Wall-clock bound on the inline rotate-key pipeline (R2b finding 7):
+/// generous enough for large stores, finite so a stuck re-encrypt can
+/// never hang the admin request forever.
+const ROTATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// GET /admin/secrets/key-status — redacted master-key status
+/// (master-key-kms-rotation, Req 5.1). Served through the config-layer
+/// cache keyed on the config generation, so repeated reads never
+/// re-enumerate the config (R2b finding 5: the generation is a cheap
+/// monotonically bumped counter on [`AppState`], not an O(config) hash
+/// of the serialized config). Never includes key material or wrapped
+/// blobs. `kms.key_id` is infrastructure metadata: it is blanked for
+/// viewer sessions (R2b finding 6) and kept for operator/admin roles.
+async fn get_key_status_handler(
+    State(state): State<AppState>,
+    identity: Option<Extension<crate::admin_auth::session::AdminIdentity>>,
+) -> Response {
+    let (config, generation) = {
+        let config = state.config.read().await;
+        (config.clone(), state.config_generation.load(Ordering::Acquire))
+    };
+
+    match crate::config::validation::key_status_cached(&config, generation) {
+        Ok(mut status) => {
+            // Role-aware redaction (finding 6): viewers must not see the
+            // KMS key reference. A missing identity (Basic-mode calls)
+            // keeps the field — Basic mode has no role hierarchy.
+        let is_viewer = identity
+            .as_deref()
+            .is_some_and(|identity| {
+                identity.role == crate::admin_auth::store::Role::Viewer
+            });
+            if is_viewer {
+                status.kms.key_id.clear();
+            }
+            (StatusCode::OK, Json(json!(status))).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 
 /// POST /admin/logs/cleanup — run one request-log retention pass
 /// (secrets-request-ledger-remediation, Req 9.1). Returns
@@ -6735,6 +6962,7 @@ mod tests {
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
 updates: Default::default(),
+secrets: Default::default(),
                 })
             })
         })
@@ -8970,6 +9198,7 @@ fn test_config_with_auth_env(enabled: bool, user_env: &str, pass_env: &str) -> C
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
 updates: Default::default(),
+secrets: Default::default(),
             reasoning_compat: Default::default(),
         };
         config.logging.database_path = storage_dir.join("logs.db").to_string_lossy().into_owned();
@@ -14590,6 +14819,273 @@ async fn cleanup_logs_single_flight_gate_rejects_overlap_then_releases() {
     assert!(
         !gate.load(Ordering::SeqCst),
         "completed pass must release the gate"
+    );
+}
+
+// --- Master-key rotation + key-status admin endpoints
+// (master-key-kms-rotation, Req 2.1/2.6/5.1) ---
+
+/// Serializes the lib tests that trigger a real rotation: the rotation
+/// pipeline takes the per-path rotation lock, so two concurrent rotate
+/// tests in one process would race on the shared test master key.
+static ROTATION_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn admin_json_request(method: &str, uri: &str, body: serde_json::Value) -> axum::http::Request<axum::body::Body> {
+    smart_routing_json_request(method, uri, body)
+}
+
+/// Both new endpoints sit behind the admin auth middleware: with auth
+/// enabled and no credentials the mutation answers 401 (and the read
+/// does too — the `route_layer` covers every route registered on the
+/// admin router, including the new ones).
+#[tokio::test]
+async fn secrets_endpoints_require_admin_auth() {
+    let user_env = "SECRETS_AUTH_TEST_USER";
+    let pass_env = "SECRETS_AUTH_TEST_PASS";
+    let _env = TestEnvGuard::set_all(&[(user_env, "admin"), (pass_env, "secret")]);
+    let config = test_config_with_auth_env(true, user_env, pass_env);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    let app = server.build_router();
+
+    let rotate = tower::ServiceExt::oneshot(
+        app.clone(),
+        admin_json_request("POST", "/admin/secrets/rotate-key", json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rotate.status(), StatusCode::UNAUTHORIZED);
+
+    let status = tower::ServiceExt::oneshot(
+        app,
+        axum::http::Request::get("/admin/secrets/key-status")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Happy path: POST /admin/secrets/rotate-key answers 200 with the
+/// `RotationReport` shape — a new key version strictly greater than the
+/// previous current one, numeric re-encrypt counters, and the pruned
+/// version list (Req 2.1/5.1). Never carries key material.
+#[tokio::test]
+async fn rotate_key_returns_rotation_report() {
+    let _rotation = ROTATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    // Private thread-local secrets dir: the rotation rewrites the key
+    // file in place, which must never hit the shared test master key.
+    let _scoped = crate::secrets::test_support::scoped_data_dir();
+    let config = test_config_with_auth(false);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    let previous = secrets::current_key_version().unwrap();
+    let app = server.build_router();
+
+    let response = tower::ServiceExt::oneshot(
+        app,
+        admin_json_request("POST", "/admin/secrets/rotate-key", json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "rotation must succeed");
+    let body = smart_routing_response_json(response).await;
+
+    let version_created = body["version_created"].as_u64().expect("version_created");
+    assert!(
+        version_created > u64::from(previous),
+        "rotation must create a newer version: {body}"
+    );
+    assert!(body["secrets_re_encrypted"].is_u64(), "{body}");
+    assert!(body["secrets_failed"].is_u64(), "{body}");
+    assert!(body["pruned_versions"].is_array(), "{body}");
+    for field in ["key", "wrapped", "plaintext"] {
+        assert!(body.get(field).is_none(), "report must not carry {field}");
+    }
+}
+
+/// Concurrent rotation: a second trigger while the per-path rotation
+/// lock is held answers 409 with the design's conflict payload (Req
+/// 2.1) — `error: "rotation in progress"`, a unix `started_at`, and
+/// `requested_via: "admin"`.
+#[tokio::test]
+async fn rotate_key_answers_409_while_rotation_in_progress() {
+    let _rotation = ROTATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let _scoped = crate::secrets::test_support::scoped_data_dir();
+    let config = test_config_with_auth(false);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    // Hold the rotation lock the same way a live rotation would —
+    // including the recorded start time the pipeline sets after the
+    // lock is claimed (R2b finding 4).
+    secrets::load_or_create_master_key().unwrap();
+    let key_path = secrets::master_key_path().unwrap();
+    let lock = secrets::rotation_lock(&key_path).expect("rotation lock");
+    let _held = lock.lock().await;
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    secrets::set_rotation_started_at(&key_path, Some(started_at));
+    let app = server.build_router();
+
+    let response = tower::ServiceExt::oneshot(
+        app,
+        admin_json_request("POST", "/admin/secrets/rotate-key", json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT, "must refuse overlap");
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(body["error"], "rotation in progress", "{body}");
+    assert_eq!(body["requested_via"], "admin", "{body}");
+    assert!(
+        body["started_at"].as_i64().is_some_and(|started_at| started_at > 0),
+        "started_at must be a unix timestamp: {body}"
+    );
+}
+
+/// GET /admin/secrets/key-status answers the redacted `KeyStatus` shape
+/// (Req 5.1): format, current version, version metadata, KMS state and
+/// retention — and never key material.
+#[tokio::test]
+async fn key_status_returns_redacted_status() {
+    let config = test_config_with_auth(false);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    let app = server.build_router();
+
+    let response = tower::ServiceExt::oneshot(
+        app,
+        axum::http::Request::get("/admin/secrets/key-status")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = smart_routing_response_json(response).await;
+
+    assert!(
+        matches!(body["format"].as_str(), Some("legacy" | "versioned")),
+        "format must be a known key-file format: {body}"
+    );
+    assert!(body["current_version"].is_u64(), "{body}");
+    assert!(body["created_at"].is_u64(), "{body}");
+    assert!(body["versions"].is_array(), "{body}");
+    assert!(body["kms"]["enabled"].is_boolean(), "{body}");
+    assert!(body["kms"]["key_id"].is_string(), "{body}");
+    assert!(body["secrets_on_version"].is_object(), "{body}");
+    assert!(body["retention_days"].is_u64(), "{body}");
+    let serialized = body.to_string();
+    assert!(!serialized.contains("\"key\":"), "no key material: {body}");
+    assert!(!serialized.contains("\"wrapped\":"), "no wrapped blobs: {body}");
+}
+
+/// Config save-apply KMS migration hook (Req 4.7), end-to-end through
+/// PUT /admin/config: changing the `secrets.master_key.kms` block runs
+/// the key-file migration BEFORE the config publishes and answers 200.
+///
+/// Coverage note: the handler runs the migration on the blocking pool,
+/// which resolves the SHARED test secrets dir (the scoped dir is
+/// thread-local), so this test drives only the already-in-target-mode
+/// (no-op) branch — the real wrap/unwrap file rewrite is covered by the
+/// `migrate_key_file_mode` unit tests under a private scoped dir. The
+/// enable direction additionally arms the real AWS factory and cannot
+/// run offline.
+#[tokio::test]
+async fn config_save_runs_kms_migration_hook() {
+    let _factory_lock = crate::secrets::test_support::kms_factory_test_lock();
+    let _rotation = ROTATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let mut config = test_config_with_auth(false);
+    config.secrets.master_key.kms.enabled = true;
+    config.secrets.master_key.kms.key_id = "alias/obey-test-master".to_string();
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+
+    // Disable KMS through the config save: the kms block differs, so the
+    // migration hook must run (no-op on the already-plaintext file), then
+    // the factory is cleared and the new config goes live.
+    let mut disabled = test_config_with_auth(false);
+    disabled.server.port = 8080;
+    let app = server.build_router();
+    let response = tower::ServiceExt::oneshot(
+        app,
+        smart_routing_json_request(
+            "PUT",
+            "/admin/config",
+            serde_json::to_value(&disabled).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "KMS-changing save must apply: {body}");
+    assert!(
+        body.get("error").is_none(),
+        "no kms_migration_failed envelope: {body}"
+    );
+    let live = server.state.config.read().await;
+    assert!(
+        !live.secrets.master_key.kms.enabled,
+        "live config must reflect the KMS change"
+    );
+    drop(live);
+    crate::secrets::configure_from_config(&crate::config::KmsConfig::default());
+}
+
+/// The /metrics renderer exposes the master-key rotation counters
+/// (master-key-kms-rotation, Req 5.3): both outcome series plus the
+/// conflict counter, even before any rotation ran (counters render
+/// always, at zero).
+#[tokio::test]
+async fn metrics_endpoint_exposes_master_key_rotation_counters() {
+    let mut config = test_config_with_auth(false);
+    config.prometheus = Some(crate::config::PrometheusConfig {
+        enabled: true,
+        path: "/metrics".to_string(),
+    });
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    let app = server.build_router();
+
+    let response = tower::ServiceExt::oneshot(
+        app,
+        axum::http::Request::get("/metrics")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body =
+        String::from_utf8(to_bytes(response.into_body(), 1024 * 1024).await.unwrap().to_vec())
+            .unwrap();
+    assert!(
+        body.contains("obey_api_master_key_rotations_total{outcome=\"success\"}"),
+        "success counter missing: {body}"
+    );
+    assert!(
+        body.contains("obey_api_master_key_rotations_total{outcome=\"partial\"}"),
+        "partial counter missing: {body}"
+    );
+    assert!(
+        body.contains("obey_api_master_key_rotation_conflicts_total"),
+        "conflict counter missing: {body}"
     );
 }
 }

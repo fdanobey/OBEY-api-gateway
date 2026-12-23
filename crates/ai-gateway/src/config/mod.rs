@@ -158,6 +158,12 @@ pub struct Config {
     /// tier). See [`crate::security`].
     #[serde(default)]
     pub security: SecurityConfig,
+    /// Master-key rotation and optional AWS KMS protection settings. Absent
+    /// section applies [`SecretsConfig::default`] (fully local key, 30-day
+    /// retired-version retention, KMS disabled). See the
+    /// `master-key-kms-rotation` spec.
+    #[serde(default)]
+    pub secrets: SecretsConfig,
     /// Budget-alert webhook delivery. Absent section applies
     /// [`WebhooksConfig::default`] (empty endpoints = fully dormant —
     /// there is no enabled flag). See the `budget-alerts-unified-webhooks`
@@ -316,6 +322,74 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             outbound_fetch: OutboundFetchConfig::default(),
+        }
+    }
+}
+
+/// Whether AWS KMS master-key protection is compiled into this build.
+/// KMS is an optional component; validation rejects `kms.enabled = true`
+/// with "KMS support not compiled in" when this is `false`.
+pub const KMS_SUPPORT_COMPILED: bool = true;
+
+/// `secrets:` configuration section root (master-key-kms-rotation,
+/// Req 3.1, 4.1). Absent section applies defaults; the master key stays
+/// a fully local, unversioned-compatible file and no AWS SDK calls occur.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsConfig {
+    /// Master-key rotation settings. See [`MasterKeyConfig`].
+    pub master_key: MasterKeyConfig,
+}
+
+impl Default for SecretsConfig {
+    fn default() -> Self {
+        Self {
+            master_key: MasterKeyConfig::default(),
+        }
+    }
+}
+
+/// `secrets.master_key:` settings (master-key-kms-rotation, Req 3.1,
+/// 4.1): how long retired key versions stay decryptable and whether the
+/// key file is KMS-wrapped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MasterKeyConfig {
+    /// Days a retired key version is retained for decrypt fallback
+    /// before pruning. Default 30.
+    pub retention_days: u32,
+    /// Optional AWS KMS envelope protection of the master key. See
+    /// [`KmsConfig`].
+    pub kms: KmsConfig,
+}
+
+impl Default for MasterKeyConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: 30,
+            kms: KmsConfig::default(),
+        }
+    }
+}
+
+/// `secrets.master_key.kms:` settings (master-key-kms-rotation,
+/// Req 4.1, 4.3). Disabled by default; enabling requires a non-blank
+/// `key_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KmsConfig {
+    /// Master switch for KMS envelope protection of the master key.
+    pub enabled: bool,
+    /// KMS key reference (alias, key ID, key ARN, or alias ARN) passed
+    /// through to the KMS client. Required when `enabled` is true.
+    pub key_id: String,
+}
+
+impl Default for KmsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            key_id: String::new(),
         }
     }
 }

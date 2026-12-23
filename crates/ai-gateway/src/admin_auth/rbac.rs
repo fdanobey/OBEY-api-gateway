@@ -289,10 +289,18 @@ const ADMIN_ONLY: &[RouteRow] = &[
         path: "/auth/settings",
         class: RouteClass::AdminOnly,
     },
-    RouteRow {
-        path: "/auth/audit",
-        class: RouteClass::AdminOnly,
-    },
+RouteRow {
+path: "/auth/audit",
+class: RouteClass::AdminOnly,
+},
+// Master-key rotation (master-key-kms-rotation, Req 5.1): rewrites
+// every stored ciphertext and the config file, so it is a destructive
+// secrets-administration mutation — admin only, like the config save it
+// reuses (NOT operator-level breaker/cache ops).
+RouteRow {
+path: "/secrets/rotate-key",
+class: RouteClass::AdminOnly,
+},
 ];
 
 /// Operational class: keys, guardrails, prompts, webhooks, deprecations,
@@ -581,10 +589,16 @@ const OPERATIONAL: &[RouteRow] = &[
 
 /// Read-only views: GET/HEAD only in the router; viewer and above.
 const READ_ONLY: &[RouteRow] = &[
-    RouteRow {
-        path: "/circuit-breaker/states",
-        class: RouteClass::ReadOnly,
-    },
+RouteRow {
+path: "/circuit-breaker/states",
+class: RouteClass::ReadOnly,
+},
+// Redacted key-status read (master-key-kms-rotation, Req 5.1): no key
+// material, viewer.
+RouteRow {
+path: "/secrets/key-status",
+class: RouteClass::ReadOnly,
+},
     RouteRow {
         path: "/web-search/status",
         class: RouteClass::ReadOnly,
@@ -882,28 +896,56 @@ fn role_serde_roundtrip_lowercase() {
                     "route {} must resolve to its declared class",
                     row.path
                 );
-                assert_eq!(
-                    classify(&format!("/admin{}", row.path)),
-                    Some(row.class),
-                    "route {} must resolve identically with the /admin prefix",
-                    row.path
-                );
-            }
-        }
+        assert_eq!(
+            classify(&format!("/admin{}", row.path)),
+            Some(row.class),
+            "route {} must resolve identically with the /admin prefix",
+            row.path
+        );
     }
+}
+}
 
-    /// The enumeration covers the actual admin router: every route
-    /// registered in `admin/mod.rs` and its nested routers appears in the
-    /// table (count guard — 49 registrations in admin/mod.rs itself plus
-    /// the nested config-history, virtual-keys, loop-detection, memory,
-    /// prompt-library, tool-compression and webhook routers).
-    #[test]
-    fn admin_router_routes_are_all_enumerated() {
-        let registered: &[&str] = &[
-            // admin/mod.rs Router root (49 .route() registrations in the
-            // file, including nested-router leaves).
-            "/config",
-            "/config/memory",
+/// Master-key rotation is admin-only (master-key-kms-rotation, Req 5.1):
+/// it rewrites every stored ciphertext, so neither operator nor viewer
+/// may trigger it. The redacted key-status read stays viewer-reachable.
+#[test]
+fn master_key_rotation_is_admin_only_and_key_status_is_viewer_readable() {
+    for role in [Role::Operator, Role::Viewer] {
+        assert!(
+            !permits(role, &Method::POST, "/secrets/rotate-key"),
+            "{role} must not rotate the master key"
+        );
+    }
+    assert!(permits(Role::Admin, &Method::POST, "/secrets/rotate-key"));
+    assert!(permits(Role::Admin, &Method::POST, "/admin/secrets/rotate-key"));
+    for role in ALL_ROLES {
+        assert!(
+            permits(role, &Method::GET, "/secrets/key-status"),
+            "{role} must read the redacted key status"
+        );
+        assert!(
+            permits(role, &Method::GET, "/admin/secrets/key-status"),
+            "{role} must read the redacted key status with the /admin prefix"
+        );
+    }
+    // A mutation on the read-only key-status path fails closed to admin.
+    assert!(!permits(Role::Operator, &Method::POST, "/secrets/key-status"));
+    assert!(permits(Role::Admin, &Method::POST, "/secrets/key-status"));
+}
+
+/// The enumeration covers the actual admin router: every route
+/// registered in `admin/mod.rs` and its nested routers appears in the
+/// table (count guard — 49 registrations in admin/mod.rs itself plus
+/// the nested config-history, virtual-keys, loop-detection, memory,
+/// prompt-library, tool-compression and webhook routers).
+#[test]
+fn admin_router_routes_are_all_enumerated() {
+    let registered: &[&str] = &[
+        // admin/mod.rs Router root (49 .route() registrations in the
+        // file, including nested-router leaves).
+        "/config",
+        "/config/memory",
             "/config/validate",
             "/config/reload",
             "/config/export",
@@ -947,6 +989,8 @@ fn role_serde_roundtrip_lowercase() {
             "/metrics/reset-active",
             "/circuit-breaker/states",
             "/circuit-breaker/reset",
+            "/secrets/rotate-key",
+            "/secrets/key-status",
             "/web-search/status",
             "/cost-reports",
             "/cost-reports/reconcile",

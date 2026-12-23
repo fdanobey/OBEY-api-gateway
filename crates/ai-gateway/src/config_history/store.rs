@@ -397,29 +397,50 @@ peer_ip,
 }))
  }
 
-    pub fn fetch_decrypted(&self, id: i64) -> Result<Option<Vec<u8>>, HistoryStoreError> {
-        let conn = self.conn.lock().expect("config history mutex poisoned");
-        let row = conn.query_row(
-            "SELECT payload_encrypted, redacted_at_rest FROM config_snapshots WHERE id = ?1",
-            params![id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        );
-        let (payload, redacted) = match row {
-            Ok(row) => row,
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-    if redacted != 0 {
-        return Err(HistoryStoreError::RedactedAtRest {
-            id,
-            keys: redacted_key_paths(&payload).join(", "),
-        });
-    }
-        match crate::secrets::decrypt_provider_secret(&payload) {
-            Ok(text) => Ok(Some(text.into_bytes())),
-            Err(e) => Err(HistoryStoreError::Corrupt(format!("snapshot {id}: {e}"))),
-        }
-    }
+pub fn fetch_decrypted(&self, id: i64) -> Result<Option<Vec<u8>>, HistoryStoreError> {
+ let conn = self.conn.lock().expect("config history mutex poisoned");
+ let row = conn.query_row(
+ "SELECT payload_encrypted, redacted_at_rest FROM config_snapshots WHERE id = ?1",
+ params![id],
+ |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+ );
+ let (payload, redacted) = match row {
+ Ok(row) => row,
+ Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+ Err(e) => return Err(e.into()),
+ };
+ if redacted != 0 {
+ return Err(HistoryStoreError::RedactedAtRest {
+ id,
+ keys: redacted_key_paths(&payload).join(", "),
+ });
+ }
+ match crate::secrets::decrypt_provider_secret(&payload) {
+ Ok(text) => Ok(Some(text.into_bytes())),
+ Err(e) => Err(HistoryStoreError::Corrupt(format!("snapshot {id}: {e}"))),
+ }
+}
+
+/// Raw `payload_encrypted` envelope of one snapshot, WITHOUT decrypting
+/// it — the master-key version-reference enumeration
+/// (`secrets::rotation::collect_store_version_references`) only needs
+/// the envelope's version prefix. `Ok(None)` when the row does not
+/// exist or is redacted at rest (those rows carry no ciphertext). Never
+/// logs payload material or ciphertext.
+pub fn fetch_payload_ciphertext(&self, id: i64) -> Result<Option<String>, HistoryStoreError> {
+ let conn = self.conn.lock().expect("config history mutex poisoned");
+ let row = conn.query_row(
+ "SELECT payload_encrypted, redacted_at_rest FROM config_snapshots WHERE id = ?1",
+ params![id],
+ |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+ );
+ match row {
+ Ok((payload, redacted)) if redacted == 0 => Ok(Some(payload)),
+ Ok(_) => Ok(None),
+ Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+ Err(e) => Err(e.into()),
+ }
+}
 
     pub fn record_applied_hash(&self, yaml_sha256: &str) -> Result<(), HistoryStoreError> {
         let conn = self.conn.lock().expect("config history mutex poisoned");
@@ -451,18 +472,71 @@ peer_ip,
     /// keeps every row — disabling history stops new captures but never
     /// destroys already-snapshotted rollback points. Best-effort
     /// callers log failures; errors never fail the reload.
-    pub fn prune_to(&self, max: u32) -> Result<(), HistoryStoreError> {
-        if max == 0 {
-            return Ok(());
-        }
-        let conn = self.conn.lock().expect("config history mutex poisoned");
-        conn.execute(
-            "DELETE FROM config_snapshots WHERE id NOT IN (
-                SELECT id FROM config_snapshots ORDER BY id DESC LIMIT ?1)",
-            params![i64::from(max)],
-        )?;
-        Ok(())
-    }
+pub fn prune_to(&self, max: u32) -> Result<(), HistoryStoreError> {
+if max == 0 {
+return Ok(());
+}
+let conn = self.conn.lock().expect("config history mutex poisoned");
+conn.execute(
+"DELETE FROM config_snapshots WHERE id NOT IN (
+SELECT id FROM config_snapshots ORDER BY id DESC LIMIT ?1)",
+params![i64::from(max)],
+)?;
+Ok(())
+}
+
+/// Master-key rotation seam (master-key-kms-rotation, design Component
+/// 3): re-encrypt every non-redacted snapshot payload under the CURRENT
+/// master-key version, skipping rows already on it (idempotent re-runs).
+/// All updates land in ONE transaction. Redacted-at-rest rows carry no
+/// ciphertext and are ignored. A payload no retained version decrypts
+/// is COUNTED as failed and left untouched, never an error (Req 2.4);
+/// its still-referenced version is reported for prune protection. Never
+/// logs payload material or ciphertext.
+pub fn re_encrypt_snapshots(
+&self,
+) -> Result<crate::secrets::StoreReEncryptReport, HistoryStoreError> {
+let current = crate::secrets::current_key_version()
+.map_err(|error| HistoryStoreError::Decrypt(error.to_string()))?;
+let mut report = crate::secrets::StoreReEncryptReport::default();
+
+let mut conn = self.conn.lock().expect("config history mutex poisoned");
+let tx = conn.transaction()?;
+let rows: Vec<(i64, String)> = {
+let mut stmt = tx.prepare(
+"SELECT id, payload_encrypted FROM config_snapshots WHERE redacted_at_rest = 0",
+)?;
+let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+rows.collect::<Result<Vec<_>, _>>()?
+};
+
+for (id, ciphertext) in rows {
+if crate::secrets::decrypting_version_for("provider_secret", &ciphertext) == Some(current) {
+continue;
+}
+let re_encrypted = crate::secrets::decrypt_provider_secret(&ciphertext)
+.and_then(|plaintext| crate::secrets::encrypt_provider_secret(&plaintext));
+match re_encrypted {
+Ok(new_blob) => {
+tx.execute(
+"UPDATE config_snapshots SET payload_encrypted = ?1 WHERE id = ?2",
+params![new_blob, id],
+)?;
+report.re_encrypted += 1;
+}
+Err(_) => {
+report.failed += 1;
+if let Some(version) =
+crate::secrets::decrypting_version_for("provider_secret", &ciphertext)
+{
+*report.stale_versions.entry(version).or_insert(0) += 1;
+}
+}
+}
+}
+tx.commit()?;
+Ok(report)
+}
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -594,18 +668,63 @@ fn should_redact_by_value_rule(lower_key: &str, value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::config_history::diff::{ChangeKind, RedactedValue};
-    use serde_json::json;
-    use tempfile::NamedTempFile;
+use super::*;
+use crate::config_history::diff::{ChangeKind, RedactedValue};
+use serde_json::json;
+use tempfile::NamedTempFile;
 
-    fn temp_store() -> (HistoryStore, NamedTempFile) {
-        let temp = NamedTempFile::new().unwrap();
-        let store = HistoryStore::new(temp.path()).unwrap();
-        (store, temp)
-    }
+fn temp_store() -> (HistoryStore, NamedTempFile) {
+let temp = NamedTempFile::new().unwrap();
+let store = HistoryStore::new(temp.path()).unwrap();
+(store, temp)
+}
 
-    fn inserted_id(out: CaptureOutcome) -> i64 {
+/// Master-key rotation seam: a snapshot payload sealed under the
+/// previous key version is re-encrypted under the new current version
+/// and stays restorable; a second pass rewrites nothing
+/// (master-key-kms-rotation Req 2.4).
+#[test]
+fn re_encrypt_snapshots_rewrites_stale_payload_and_is_idempotent() {
+let _scoped = crate::secrets::test_support::scoped_data_dir();
+crate::secrets::load_or_create_master_key().unwrap();
+let (store, _tmp) = temp_store();
+
+let bytes = b"server:\n port: 8080\n";
+let id = inserted_id(
+store
+.capture(bytes, SnapshotSource::Reload, vec![], None, 10, "")
+.unwrap(),
+);
+crate::secrets::append_new_version().unwrap();
+
+let report = store.re_encrypt_snapshots().unwrap();
+assert_eq!(report.re_encrypted, 1);
+assert_eq!(report.failed, 0);
+
+let payload: String = store
+.conn
+.lock()
+.unwrap()
+.query_row(
+"SELECT payload_encrypted FROM config_snapshots WHERE id = ?1",
+params![id],
+|row| row.get(0),
+)
+.unwrap();
+let current = crate::secrets::current_key_version().unwrap();
+assert_eq!(
+crate::secrets::decrypting_version_for("provider_secret", &payload),
+Some(current)
+);
+let restored = store.fetch_decrypted(id).unwrap().expect("still restorable");
+assert_eq!(restored, bytes);
+
+let again = store.re_encrypt_snapshots().unwrap();
+assert_eq!(again.re_encrypted, 0);
+assert_eq!(again.failed, 0);
+}
+
+fn inserted_id(out: CaptureOutcome) -> i64 {
         match out {
             CaptureOutcome::Inserted { id } => id,
             CaptureOutcome::SkippedDuplicate => panic!("expected insert, got duplicate skip"),

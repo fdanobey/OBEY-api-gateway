@@ -44,6 +44,10 @@ path = "tests/github_copilot_dispatch.rs"
 name = "github_copilot_oauth_login"
 path = "tests/github_copilot_oauth_login.rs"
 
+[[test]]
+name = "secrets_key_rotation"
+path = "tests/secrets_key_rotation.rs"
+
 [dependencies]
 tokio = { workspace = true }
 axum = { workspace = true }
@@ -58,6 +62,7 @@ reqwest = { workspace = true }
 aws-sdk-bedrockruntime = { workspace = true }
 aws-sdk-bedrock = { workspace = true }
 aws-config = { workspace = true }
+aws-sdk-kms = { workspace = true }
 qdrant-client = { workspace = true }
 rust-embed = { workspace = true }
 tracing = { workspace = true }

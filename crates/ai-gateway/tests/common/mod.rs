@@ -214,6 +214,7 @@ pub fn budget_test_config(
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
 updates: Default::default(),
+secrets: Default::default(),
     };
     if let Some(dir) = db_dir {
         config.logging.database_path = dir.join("logs.db").to_string_lossy().into_owned();

@@ -37,6 +37,47 @@ A lost or rotated `master.key` is a visible condition, not a silent failure:
 
 To recover, either restore the `master.key` backup into the data directory, or re-enter the affected keys through the admin UI (which re-encrypts them under the current master key). Until then, requests to an affected provider fail with an auth-class error and never send an empty credential upstream.
 
+### Master-key rotation
+
+The master key supports versioned retention and one-action rotation. A rotation creates a new key version, re-encrypts every stored secret under it, and retires the previous version — which stays on disk (decryptable) for a retention window instead of being deleted.
+
+**Rotating:**
+
+- Admin panel: Security view → Master Key card → **Rotate Key**
+- Admin API: `POST /admin/secrets/rotate-key` (admin role only under RBAC)
+- Offline CLI (no running gateway): `ai-gateway rotate-key --config <path>` — refuses to run while a gateway process is live and prints the rotation report as JSON. Use the admin endpoint instead when the gateway is running.
+
+**What one rotation does, in order:**
+
+1. Appends the new key version first and atomically republishes `master.key` with the old version **retained**. A crash at any later point leaves every ciphertext decryptable by either the new or a retained old version
+2. Re-encrypts all stored secrets: provider keys/secrets in `config.yaml`, web-search and guardrail keys, OAuth/Copilot token blobs, virtual keys, config-history snapshots, and admin TOTP seeds. Individual decrypt failures are counted in the report (`secrets_failed`) and never abort the run; only infrastructure errors (cannot write the key version, cannot save the config) abort it
+3. Prunes retired versions older than `secrets.master_key.retention_days` (default `30`)
+
+**Retention and the stale-ciphertext guard:** a retired version is kept for `retention_days` so decryption fallback keeps working for anything not yet re-encrypted. A version still referenced by ciphertext that no retained version can decrypt is **never pruned**, even past the retention window — that way a temporarily undecryptable blob (for example a store that was offline during rotation) cannot become permanently unreadable. Such versions surface in `GET /admin/secrets/key-status`, which reports the key-file format (`legacy` or `versioned`), the current version, per-version metadata and ciphertext counts, and the KMS status. The payload is redacted: version numbers and counts only, never key material.
+
+**Backup and restore:** backup is file-level. `master.key` is self-contained — the install identity travels inside the file — so back it up before each rotation. To restore, copy the backup back into the data directory (`AI_GATEWAY_DATA_DIR`). In KMS mode the backup contains only KMS-wrapped blobs, no plaintext key material; restoring it requires the same KMS key and the same install identity.
+
+**Legacy files:** a legacy single-key `master.key` keeps working unchanged — it is read as version 1 and never rewritten on startup. The first rotation converts it in place: the legacy material is retained as version 1, no sidecar file is created. Upgrading requires zero action.
+
+### AWS KMS envelope protection
+
+Optional. When enabled, `master.key` stores only per-version KMS-wrapped blobs; plaintext key material exists only in process memory.
+
+```yaml
+secrets:
+  master_key:
+    retention_days: 30
+    kms:
+      enabled: true
+      key_id: "alias/obey-master-key" # alias, key ID, key ARN, or alias ARN
+```
+
+- **IAM:** the gateway's AWS identity needs `kms:Encrypt` and `kms:Decrypt` on the key. Anything else fails fast at startup with an access-denied error naming the key
+- **Encryption context:** every wrap binds `{purpose: "obey-master-key", install_id: <id>}`, so a wrapped blob cannot be replayed into another install — a context mismatch is rejected by KMS
+- **Startup cost:** one bounded `Decrypt` call per key version, then zero KMS calls on the request path. A KMS error (network, credentials, access denied) fails startup fast rather than serving undecryptable config
+- **Two different "rotations":** rotating the AWS backing key (AWS-side, automatic or on demand) is transparent — old backing versions still decrypt, and the gateway never rotates the KMS key itself. Gateway key-version rotation (above) is the separate action that re-encrypts stored secrets
+- **Test-only override:** `AI_GATEWAY_KMS_ENDPOINT_URL` points the KMS client at a local endpoint (for example localstack). It is env-only by design — never in YAML or the admin UI
+
 ### Overriding the Data Directory
 
 ```yaml
@@ -234,7 +275,7 @@ Per-key rate limits via [Virtual Keys](Virtual-Keys):
 | Provider API keys | Encrypted in config (`api_key_encrypted` / `api_secret_encrypted`, or env vars) | Decrypted eagerly at config load into memory |
 | Web-search API keys | Encrypted in config (`web_search.api_key_encrypted`, or env vars) | Decrypted in memory at runtime |
 | Guardrail API keys (Lakera, OpenAI Moderation) | Encrypted in config (provider `api_key_encrypted`, or env vars) | Decrypted in memory at runtime |
-| Master encryption key | Platform-specific secure directory, owner-only permissions | Read once per process, then cached |
+| Master encryption key | Platform-specific secure directory, owner-only permissions (versioned file, optional AWS KMS envelope protection) | Read once per process, then cached; rotated via `POST /admin/secrets/rotate-key` or `ai-gateway rotate-key` |
 | Admin credentials | Environment variables | Resolved at request time |
 | OAuth tokens | Encrypted on disk (`enc-v2:provider_secret:` envelope) | Decrypted for provider requests |
 | Virtual keys | Encrypted in SQLite | Shown once at creation |

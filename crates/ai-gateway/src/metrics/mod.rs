@@ -142,8 +142,18 @@ pub struct Metrics {
     stream_resume_events_journaled_total: AtomicU64,
     stream_resume_replays_served_total: AtomicU64,
     stream_resume_replays_expired_total: AtomicU64,
-    stream_resume_live_entries: AtomicU64,
-    stream_resume_ceiling_reached_total: AtomicU64,
+stream_resume_live_entries: AtomicU64,
+stream_resume_ceiling_reached_total: AtomicU64,
+/// Master-key rotation observability (master-key-kms-rotation, Req
+/// 5.3): completed rotations by outcome (`success` = every blob
+/// re-encrypted, `partial` = some blobs were undecryptable) and
+/// rotations refused because another one held the per-path rotation
+/// lock. Rendered as `obey_api_master_key_rotations_total{
+/// outcome=...}` and `..._rotation_conflicts_total`. Failed KMS
+/// unwraps are counted process-wide (`KMS_UNWRAP_FAILURES_TOTAL`).
+    master_key_rotations_success_total: AtomicU64,
+master_key_rotations_partial_total: AtomicU64,
+master_key_rotation_conflicts_total: AtomicU64,
     /// Guardrail stage execution counter, keyed by
     /// (pipeline, stage, provider_type, action). `action` is one of
     /// `pass`, `block`, `redact`, `mask`, `replace_with_policy_message`, `error`
@@ -1105,6 +1115,21 @@ pub enum HealthStatus {
     Unhealthy,
 }
 
+/// Process-wide counter of failed master-key KMS unwrap attempts
+/// (master-key-kms-rotation, Req 5.3). Lives in a process-global atomic
+/// instead of a `Metrics` field because the recording site — the sync
+/// key-file load path in `secrets/kms.rs` — has no `AppState`/`Metrics`
+/// instance. Rendered by [`Metrics::write_master_key_prometheus`].
+static KMS_UNWRAP_FAILURES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Record one failed KMS unwrap of a wrapped master-key version. Called
+/// from `secrets/kms.rs` on every unwrap failure path (the
+/// `master_key_kms_unwrap_failed` tracing event remains the structured-log
+/// channel; this is the aggregate channel).
+pub fn record_kms_unwrap_failure() {
+    KMS_UNWRAP_FAILURES_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
 impl Metrics {
     pub fn new() -> Self {
         Self {
@@ -1131,8 +1156,11 @@ impl Metrics {
             stream_resume_events_journaled_total: AtomicU64::new(0),
             stream_resume_replays_served_total: AtomicU64::new(0),
             stream_resume_replays_expired_total: AtomicU64::new(0),
-            stream_resume_live_entries: AtomicU64::new(0),
-            stream_resume_ceiling_reached_total: AtomicU64::new(0),
+stream_resume_live_entries: AtomicU64::new(0),
+stream_resume_ceiling_reached_total: AtomicU64::new(0),
+master_key_rotations_success_total: AtomicU64::new(0),
+master_key_rotations_partial_total: AtomicU64::new(0),
+master_key_rotation_conflicts_total: AtomicU64::new(0),
             guardrail_stage_executions: Arc::new(DashMap::new()),
             guardrail_stage_latency: Arc::new(DashMap::new()),
             guardrail_refusal_detected: Arc::new(DashMap::new()),
@@ -3108,16 +3136,66 @@ pub fn record_output_cap_applied(&self, trace_id: &str) {
             "obey_api_stream_resume_live_entries {}\n",
             self.stream_resume_live_entries.load(Ordering::Relaxed)
         ));
-        out.push_str("# HELP obey_api_stream_resume_ceiling_reached_total Journal opens rejected by the aggregate byte ceiling\n");
-        out.push_str("# TYPE obey_api_stream_resume_ceiling_reached_total counter\n");
+out.push_str("# HELP obey_api_stream_resume_ceiling_reached_total Journal opens rejected by the aggregate byte ceiling\n");
+out.push_str("# TYPE obey_api_stream_resume_ceiling_reached_total counter\n");
+out.push_str(&format!(
+"obey_api_stream_resume_ceiling_reached_total {}\n",
+self.stream_resume_ceiling_reached_total.load(Ordering::Relaxed)
+));
+}
+
+/// Record a completed master-key rotation (master-key-kms-rotation,
+/// Req 5.3). `outcome` is `"success"` (every stored blob re-encrypted)
+/// or `"partial"` (some blobs were undecryptable and only counted).
+#[inline]
+pub fn record_master_key_rotation(&self, outcome: &str) {
+if outcome == "partial" {
+self.master_key_rotations_partial_total
+.fetch_add(1, Ordering::Relaxed);
+} else {
+self.master_key_rotations_success_total
+.fetch_add(1, Ordering::Relaxed);
+}
+}
+
+/// Record a rotation refused because another rotation already held the
+/// per-path rotation lock (`SecretError::RotationInProgress`, HTTP 409).
+#[inline]
+pub fn record_master_key_rotation_conflict(&self) {
+self.master_key_rotation_conflicts_total
+.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Append the master-key rotation counters in Prometheus text format
+/// (master-key-kms-rotation, Req 5.3). Always rendered — the counters
+/// exist for the process lifetime.
+pub fn write_master_key_prometheus(&self, out: &mut String) {
+out.push_str("# HELP obey_api_master_key_rotations_total Completed master-key rotations by outcome\n");
+out.push_str("# TYPE obey_api_master_key_rotations_total counter\n");
+out.push_str(&format!(
+"obey_api_master_key_rotations_total{{outcome=\"success\"}} {}\n",
+self.master_key_rotations_success_total.load(Ordering::Relaxed)
+));
+out.push_str(&format!(
+"obey_api_master_key_rotations_total{{outcome=\"partial\"}} {}\n",
+self.master_key_rotations_partial_total.load(Ordering::Relaxed)
+));
+        out.push_str("# HELP obey_api_master_key_rotation_conflicts_total Rotations refused because another rotation was in progress\n");
+        out.push_str("# TYPE obey_api_master_key_rotation_conflicts_total counter\n");
         out.push_str(&format!(
-            "obey_api_stream_resume_ceiling_reached_total {}\n",
-            self.stream_resume_ceiling_reached_total.load(Ordering::Relaxed)
+            "obey_api_master_key_rotation_conflicts_total {}\n",
+            self.master_key_rotation_conflicts_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP obey_api_master_key_kms_unwrap_failures_total Failed KMS unwraps of wrapped master-key versions\n");
+        out.push_str("# TYPE obey_api_master_key_kms_unwrap_failures_total counter\n");
+        out.push_str(&format!(
+            "obey_api_master_key_kms_unwrap_failures_total {}\n",
+            KMS_UNWRAP_FAILURES_TOTAL.load(Ordering::Relaxed)
         ));
     }
 
-    /// Get current metrics snapshot
-    pub fn snapshot(&self) -> MetricsSnapshot {
+/// Get current metrics snapshot
+pub fn snapshot(&self) -> MetricsSnapshot {
         let completed = self.completed_requests.load(Ordering::Relaxed);
         let avg_response_time_ms = if completed > 0 {
             self.total_response_time_ms.load(Ordering::Relaxed) as f64 / completed as f64
@@ -4862,5 +4940,35 @@ fn stream_resume_prometheus_renders_zeroed_when_unused() {
         );
         assert!(out.contains(&format!("{name} 0\n")));
     }
+}
+
+#[test]
+fn kms_unwrap_failures_counter_renders_in_master_key_block() {
+    let metrics = Metrics::new();
+
+    let mut out = String::new();
+    metrics.write_master_key_prometheus(&mut out);
+    assert!(out.contains("# TYPE obey_api_master_key_kms_unwrap_failures_total counter"));
+    let baseline = out
+        .lines()
+        .find_map(|line| line.strip_prefix("obey_api_master_key_kms_unwrap_failures_total "))
+        .expect("counter line rendered")
+        .trim()
+        .parse::<u64>()
+        .expect("counter value parses");
+
+    record_kms_unwrap_failure();
+    record_kms_unwrap_failure();
+
+    let mut out = String::new();
+    metrics.write_master_key_prometheus(&mut out);
+    let after = out
+        .lines()
+        .find_map(|line| line.strip_prefix("obey_api_master_key_kms_unwrap_failures_total "))
+        .expect("counter line rendered")
+        .trim()
+        .parse::<u64>()
+        .expect("counter value parses");
+    assert_eq!(after, baseline + 2, "counter increments per unwrap failure");
 }
 }

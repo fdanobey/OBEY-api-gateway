@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -370,6 +371,55 @@ pub fn resolve_config_path(cli_path: Option<PathBuf>) -> PathBuf {
     local_path
             }
 
+/// Validate `secrets.master_key.kms` (master-key-kms-rotation, Req 4.1,
+/// 4.3). Pure helper: `kms_compiled` is passed in so the compiled-out
+/// message path is unit-testable even though KMS is always compiled in
+/// this build.
+fn validate_master_key_kms(kms: &KmsConfig, kms_compiled: bool) -> Result<(), ValidationError> {
+    if !kms.enabled {
+        return Ok(());
+    }
+
+    if !kms_compiled {
+        return Err(ValidationError::InvalidValue {
+            field: "secrets.master_key.kms.enabled".to_string(),
+            value: "true".to_string(),
+            expected: "KMS support not compiled in".to_string(),
+        });
+    }
+
+    if kms.key_id.trim().is_empty() {
+        return Err(ValidationError::InvalidValue {
+            field: "secrets.master_key.kms.key_id".to_string(),
+            value: kms.key_id.clone(),
+            expected: "secrets.master_key.kms.key_id is required when secrets.master_key.kms.enabled is true"
+                .to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Validate `secrets.master_key.retention_days` (master-key-kms-rotation,
+/// Req 3.1): 0 would retire-and-prune a version in the same rotation
+/// (destroying the decrypt fallback for any blob the re-encrypt missed),
+/// and anything beyond 10 years defeats the key-hygiene point of
+/// rotation.
+const MAX_RETENTION_DAYS: u32 = 3650;
+
+fn validate_master_key_retention_days(retention_days: u32) -> Result<(), ValidationError> {
+    if retention_days == 0 || retention_days > MAX_RETENTION_DAYS {
+        return Err(ValidationError::InvalidValue {
+            field: "secrets.master_key.retention_days".to_string(),
+            value: retention_days.to_string(),
+            expected: format!(
+                "secrets.master_key.retention_days must be between 1 and {MAX_RETENTION_DAYS} days"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn validate(&self) -> ValidationResult<()> {
         let mut errors = Vec::new();
@@ -408,6 +458,20 @@ impl Config {
                         expected: "a valid loop detection configuration".to_string(),
                     }),
             );
+        }
+
+        // Validate master-key rotation settings (master-key-kms-rotation,
+        // Req 3.1, 4.1, 4.3): enabling KMS requires a non-blank key
+        // reference and is rejected outright when KMS support is compiled
+        // out of this build.
+        if let Err(error) =
+            validate_master_key_kms(&self.secrets.master_key.kms, KMS_SUPPORT_COMPILED)
+        {
+            errors.push(error);
+        }
+        if let Err(error) = validate_master_key_retention_days(self.secrets.master_key.retention_days)
+        {
+            errors.push(error);
         }
 
         // Validate CORS (black-october-security-hardening, Req 4.2): wildcard
@@ -1988,25 +2052,136 @@ pending_database_path: pending.to_string(),
 /// provider keys (all share the one master key). OAuth/Copilot token blobs
 /// live in separate stores and are deliberately out of scope.
 fn config_has_encrypted_payloads(config: &Config) -> bool {
- config
- .providers
- .iter()
- .any(|provider| provider.has_encrypted_api_key() || provider.has_encrypted_api_secret())
- || config.web_search.as_ref().is_some_and(|web_search| {
- web_search
- .api_key_encrypted
- .as_deref()
- .is_some_and(secrets::is_encrypted_secret)
- })
- || config.guardrails.as_ref().is_some_and(|guardrails| {
- guardrails.providers.iter().any(|provider| {
- provider
- .settings
- .api_key_encrypted
- .as_deref()
- .is_some_and(secrets::is_encrypted_secret)
- })
- })
+    config
+        .providers
+        .iter()
+        .any(|provider| provider.has_encrypted_api_key() || provider.has_encrypted_api_secret())
+        || config.web_search.as_ref().is_some_and(|web_search| {
+            web_search
+                .api_key_encrypted
+                .as_deref()
+                .is_some_and(secrets::is_encrypted_secret)
+        })
+        || config.guardrails.as_ref().is_some_and(|guardrails| {
+            guardrails.providers.iter().any(|provider| {
+                provider
+                    .settings
+                    .api_key_encrypted
+                    .as_deref()
+                    .is_some_and(secrets::is_encrypted_secret)
+            })
+        })
+}
+
+/// Count stored ciphertexts per master-key version (master-key-kms-rotation
+/// Req 5.1). Walks the same encrypted-payload surface as
+/// [`config_has_encrypted_payloads`] — provider `api_key_encrypted` /
+/// `api_secret_encrypted`, the web-search key, guardrail provider keys,
+/// the memory Qdrant key and the smart-routing Jev key — and, for each
+/// blob, determines which retained key version decrypts it (current
+/// first, then retained newest-first). Ciphertexts no version decrypts
+/// (corrupt or foreign-key blobs) are not counted; they are already
+/// surfaced separately as `undecryptable`. Never returns key material,
+/// only version → count.
+pub fn compute_version_counts(config: &Config) -> BTreeMap<u32, u64> {
+    let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut record = |purpose: &str, ciphertext: &str| {
+        if !secrets::is_encrypted_secret(ciphertext) {
+            return;
+        }
+        if let Some(version) = secrets::decrypting_version_for(purpose, ciphertext) {
+            *counts.entry(version).or_insert(0) += 1;
+        }
+    };
+
+    for provider in &config.providers {
+        // Both provider fields are sealed under the `provider_secret`
+        // purpose (see `encrypt_provider_secret` and the decrypt loop in
+        // `load_and_validate_config`).
+        if let Some(ciphertext) = provider.api_key_encrypted.as_deref() {
+            record("provider_secret", ciphertext);
+        }
+        if let Some(ciphertext) = provider.api_secret_encrypted.as_deref() {
+            record("provider_secret", ciphertext);
+        }
+    }
+    if let Some(ciphertext) = config
+        .web_search
+        .as_ref()
+        .and_then(|web_search| web_search.api_key_encrypted.as_deref())
+    {
+        record("web_search_key", ciphertext);
+    }
+    if let Some(guardrails) = config.guardrails.as_ref() {
+        for ciphertext in guardrails
+            .providers
+            .iter()
+            .filter_map(|provider| provider.settings.api_key_encrypted.as_deref())
+        {
+            record("guardrail_key", ciphertext);
+        }
+    }
+    // The memory Qdrant key and the smart-routing Jev key are sealed
+    // under the `provider_secret` envelope purpose (the admin save path
+    // encrypts them via `normalize_memory_qdrant_credentials` /
+    // `normalize_smart_routing_credentials`; the decrypt sites are
+    // `memory::config::MemoryQdrantConfig::resolve_api_key` and
+    // `smart_routing::config::JevConfig::resolve_api_key`).
+    if let Some(ciphertext) = config
+        .memory
+        .as_ref()
+        .and_then(|memory| memory.qdrant.as_ref())
+        .and_then(|qdrant| qdrant.api_key_encrypted.as_deref())
+    {
+        record("provider_secret", ciphertext);
+    }
+    if let Some(ciphertext) = config
+        .smart_routing
+        .jev
+        .as_ref()
+        .and_then(|jev| jev.api_key_encrypted.as_deref())
+    {
+        record("provider_secret", ciphertext);
+    }
+    counts
+}
+
+/// Count-aware prune over the CONFIG-held ciphertexts only (Req 3.3).
+/// The startup path in `load_and_validate_config` deliberately does NOT
+/// use this: it merges the out-of-config store references first (see
+/// `secrets::collect_store_version_references`) because a config-only
+/// count would prune versions whose only ciphertexts live in the token
+/// files or the SQLite stores. Kept for tests and config-only callers.
+pub fn prune_expired_versions_with_counts(
+    config: &Config,
+    retention_days: u32,
+) -> Result<Vec<u32>, secrets::SecretError> {
+    let counts = compute_version_counts(config);
+    secrets::prune_expired_versions(retention_days, &counts)
+}
+
+/// Key-status snapshot for the resolved master key, served from the
+/// secrets-module cache keyed on key-file generation plus the caller's
+/// config generation so repeated reads never re-enumerate the config
+/// (Req 5.1). KMS state mirrors `secrets.master_key.kms` — no key
+/// material is ever included.
+pub fn key_status_cached(
+    config: &Config,
+    config_generation: u64,
+) -> Result<secrets::KeyStatus, secrets::SecretError> {
+    let kms = secrets::KmsStatus {
+        enabled: config.secrets.master_key.kms.enabled,
+        key_id: config.secrets.master_key.kms.key_id.clone(),
+        // Most recent KMS unwrap failure (error class only, never key
+        // material) from the secrets module's per-path cache.
+        last_error: secrets::last_kms_error(),
+    };
+    secrets::key_status_cached(
+        config_generation,
+        kms,
+        config.secrets.master_key.retention_days,
+        || compute_version_counts(config),
+    )
 }
 
 pub fn load_and_validate_config(path: &Path) -> Result<Config, String> {
@@ -2099,10 +2274,48 @@ pub fn load_and_validate_config(path: &Path) -> Result<Config, String> {
     config.validate().map_err(|errors| {
         let error_messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
         format!(
-            "Configuration validation failed:\n  - {}",
-            error_messages.join("\n  - ")
+            "Configuration validation failed:\n - {}",
+            error_messages.join("\n - ")
         )
     })?;
+
+    // Count-aware retention prune (Req 3.3): retired versions past the
+    // configured window are pruned unless the just-loaded config still
+    // stores ciphertext only they can decrypt. CONSERVATIVE by design: a
+    // config-only count would see 0 references for versions whose only
+    // ciphertexts live in the OAuth/Copilot token files, the virtual-key
+    // store, config-history snapshots or TOTP seeds — pruning those at
+    // startup would destroy them permanently. The out-of-config store
+    // references are therefore gathered too, and when ANY store scan
+    // fails or is unavailable the whole prune is skipped. Best-effort —
+    // a prune failure never blocks startup or hot-reload.
+    let retention_days = config.secrets.master_key.retention_days;
+    match secrets::collect_store_version_references(&config) {
+        Some(store_counts) => {
+            let mut counts = compute_version_counts(&config);
+            for (version, count) in store_counts {
+                *counts.entry(version).or_insert(0) += count;
+            }
+            match secrets::prune_expired_versions(retention_days, &counts) {
+                Ok(pruned_versions) => {
+                    for version in &pruned_versions {
+                        tracing::info!(
+                            event = "master_key_version_pruned",
+                            version = *version,
+                            "Startup prune removed an expired retired master-key version"
+                        );
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "Could not prune expired master-key versions while loading configuration"
+                ),
+            }
+        }
+        None => tracing::debug!(
+            "Startup master-key prune skipped: an out-of-config secret store could not be scanned"
+        ),
+    }
 
     Ok(config)
 }
@@ -2397,6 +2610,7 @@ mod property_tests {
             usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
 updates: Default::default(),
+secrets: Default::default(),
         }
 }
 
@@ -2899,6 +3113,111 @@ fn provider_ttfb_above_non_default_legacy_total_is_rejected() {
     config.providers[0].ttfb_timeout_seconds = Some(45);
     config.providers[0].total_timeout_seconds = None;
     config.providers[0].timeout_seconds = 45;
+    assert!(config.validate().is_ok());
+}
+
+// --- Master-key rotation config validation (master-key-kms-rotation,
+// Req 3.1, 4.1, 4.3) ---
+
+#[test]
+fn secrets_master_key_defaults_retention_30_kms_disabled() {
+    let config = minimal_valid_config();
+    assert_eq!(config.secrets.master_key.retention_days, 30);
+    assert!(!config.secrets.master_key.kms.enabled);
+    assert_eq!(config.secrets.master_key.kms.key_id, "");
+    assert!(config.validate().is_ok());
+}
+
+#[test]
+fn secrets_master_key_section_serde_defaults_when_partial() {
+    let yaml = r#"
+master_key:
+  retention_days: 7
+"#;
+    let secrets: SecretsConfig = serde_yaml::from_str(yaml).unwrap();
+    assert_eq!(secrets.master_key.retention_days, 7);
+    assert!(!secrets.master_key.kms.enabled);
+    assert_eq!(secrets.master_key.kms.key_id, "");
+}
+
+#[test]
+fn secrets_master_key_kms_enabled_requires_key_id() {
+    let mut config = minimal_valid_config();
+    config.secrets.master_key.kms.enabled = true;
+    config.secrets.master_key.kms.key_id = "   ".to_string();
+    let errors = config.validate().unwrap_err();
+    assert!(
+        errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, expected, .. }
+                if field == "secrets.master_key.kms.key_id"
+                    && expected == "secrets.master_key.kms.key_id is required when secrets.master_key.kms.enabled is true"
+        )),
+        "expected the key_id-required error naming the knob, got: {errors:?}"
+    );
+}
+
+#[test]
+fn secrets_master_key_kms_enabled_with_key_id_is_valid() {
+    let mut config = minimal_valid_config();
+    config.secrets.master_key.kms.enabled = true;
+    config.secrets.master_key.kms.key_id = "alias/obey-master".to_string();
+    assert!(config.validate().is_ok());
+}
+
+#[test]
+fn secrets_master_key_kms_compiled_out_is_rejected() {
+    let mut kms = KmsConfig::default();
+    kms.enabled = true;
+    kms.key_id = "alias/obey-master".to_string();
+    let error = validate_master_key_kms(&kms, false).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ValidationError::InvalidValue { expected, .. }
+                if expected == "KMS support not compiled in"
+        ),
+        "expected the compiled-out error, got: {error:?}"
+    );
+    assert!(validate_master_key_kms(&kms, true).is_ok());
+}
+
+#[test]
+fn secrets_master_kms_disabled_ignores_key_id() {
+    let mut kms = KmsConfig::default();
+    kms.key_id = " ".to_string();
+    assert!(validate_master_key_kms(&kms, false).is_ok());
+}
+
+/// R1b finding 7: `retention_days` must be 1..=3650; 0 would prune a
+/// retired version in the same rotation and anything beyond 10 years
+/// defeats rotation hygiene. The error names the knob and the range.
+#[test]
+fn secrets_master_key_retention_days_range_is_enforced() {
+    let mut config = minimal_valid_config();
+    config.secrets.master_key.retention_days = 0;
+    let errors = config.validate().unwrap_err();
+    assert!(
+        errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, expected, .. }
+            if field == "secrets.master_key.retention_days"
+            && expected == "secrets.master_key.retention_days must be between 1 and 3650 days"
+        )),
+        "expected the retention-range error naming the knob, got: {errors:?}"
+    );
+
+    let mut config = minimal_valid_config();
+    config.secrets.master_key.retention_days = 3651;
+    assert!(
+        config.validate().is_err(),
+        "retention beyond 10 years must be rejected"
+    );
+
+    let mut config = minimal_valid_config();
+    config.secrets.master_key.retention_days = 3650;
+    assert!(config.validate().is_ok());
+    config.secrets.master_key.retention_days = 1;
     assert!(config.validate().is_ok());
 }
 
@@ -3665,6 +3984,146 @@ fn test_fresh_master_key_with_only_web_search_key_is_detected() {
  );
 
  drop(scoped);
+}
+
+/// master-key-kms-rotation Req 5.1: version counts aggregate every
+/// encrypted payload surface (provider key/secret, web-search, guardrail)
+/// per decrypting key version, across mixed versions.
+#[test]
+fn test_compute_version_counts_across_mixed_versions() {
+ let scoped = crate::secrets::test_support::scoped_data_dir();
+
+ // Two ciphertexts sealed under v1 (provider key + api secret).
+ let mut config = minimal_valid_config();
+ config.providers[0].api_key_encrypted = Some(secrets::encrypt_provider_secret("sk-v1-key-1").unwrap());
+ config.providers[0].api_secret_encrypted =
+ Some(secrets::encrypt_provider_secret("v1-secret-1").unwrap());
+
+ // Rotate: one more provider ciphertext sealed under v2.
+ let (v2, _) = crate::secrets::append_new_version().unwrap();
+ let mut v2_provider = config.providers[0].clone();
+ v2_provider.name = "v2-provider".to_string();
+ v2_provider.api_key_encrypted = Some(secrets::encrypt_provider_secret("sk-v2-key-1").unwrap());
+ v2_provider.api_secret_encrypted = None;
+ config.providers.push(v2_provider);
+
+ let counts = compute_version_counts(&config);
+ assert_eq!(counts.get(&1), Some(&2), "two v1 ciphertexts expected");
+ assert_eq!(counts.get(&v2), Some(&1), "one v2 ciphertext expected");
+ assert_eq!(counts.values().sum::<u64>(), 3);
+
+ // Web-search and guardrail blobs join the count of their sealing
+ // version (still v2 — the current version after rotation).
+ config.web_search = Some(crate::web_search::config::WebSearchConfig {
+ backend: Some("tavily".to_string()),
+ api_key_encrypted: Some(secrets::encrypt_for_purpose("web_search_key", "tavily-key").unwrap()),
+ ..Default::default()
+ });
+ config.guardrails = Some(GuardrailConfig {
+ providers: vec![crate::guardrail::config::GuardrailProviderConfig {
+ name: "moderation".to_string(),
+ provider_type: crate::guardrail::config::GuardrailProviderType::OpenaiModeration,
+ failure_policy: crate::guardrail::config::FailurePolicy::FailClose,
+ timeout_seconds: 5,
+ settings: crate::guardrail::config::ProviderSettings {
+ api_key_encrypted: Some(
+ secrets::encrypt_for_purpose("guardrail_key", "guardrail-key").unwrap(),
+ ),
+ ..Default::default()
+ },
+ }],
+ ..Default::default()
+ });
+
+ let counts = compute_version_counts(&config);
+ assert_eq!(counts.get(&v2), Some(&3), "web-search + guardrail blobs count on v2");
+
+ // An undecryptable blob (fresh foreign ciphertext) is not counted
+ // anywhere; it is surfaced separately as `undecryptable`.
+ config.providers[0].api_key_encrypted = Some("enc-v2:provider_secret:AAAA:BBBB".to_string());
+ let counts = compute_version_counts(&config);
+ assert_eq!(counts.get(&1), Some(&1), "only the decryptable v1 blob remains counted");
+
+ // R1b finding 1: the memory Qdrant key and the smart-routing Jev key
+ // (sealed under `provider_secret`) join the count of their sealing
+ // version — a rotation must not leave them on a retired version.
+ config.memory = Some(crate::memory::MemoryConfig {
+ qdrant: Some(crate::memory::MemoryQdrantConfig {
+ api_key_encrypted: Some(secrets::encrypt_provider_secret("qdrant-count-key").unwrap()),
+ ..Default::default()
+ }),
+ ..Default::default()
+ });
+ config.smart_routing.jev = Some(crate::smart_routing::config::JevConfig {
+ api_key_encrypted: Some(secrets::encrypt_provider_secret("jev-count-key").unwrap()),
+ ..Default::default()
+ });
+ let counts = compute_version_counts(&config);
+ let current = crate::secrets::current_key_version().unwrap();
+ assert_eq!(
+ counts.get(&current),
+ Some(&5),
+ "v2 provider key + web-search + guardrail + qdrant + jev blobs all count on the current version: {counts:?}"
+ );
+ drop(scoped);
+}
+
+/// Req 5.1: the cached status wrapper reuses the enumeration for the same
+/// config generation and re-enumerates when the generation moves.
+#[test]
+fn test_key_status_cached_by_config_generation() {
+ let scoped = crate::secrets::test_support::scoped_data_dir();
+ let config = minimal_valid_config();
+
+ let first = key_status_cached(&config, 3).unwrap();
+ let second = key_status_cached(&config, 3).unwrap();
+ assert_eq!(first, second);
+ assert_eq!(first.retention_days, 30);
+ assert_eq!(first.current_version, crate::secrets::current_key_version().unwrap());
+
+ let rotated = key_status_cached(&config, 4).unwrap();
+ assert_eq!(rotated.current_version, first.current_version);
+ drop(scoped);
+}
+
+/// Req 3.3 via key-status counts: the count-aware prune keeps a retired
+/// version that still protects a stored ciphertext and prunes the stale
+/// one (the time-only startup hook would have removed both).
+#[test]
+fn test_prune_with_counts_keeps_versions_protecting_configured_secrets() {
+    let scoped = crate::secrets::test_support::scoped_data_dir();
+    let key_path = secrets::master_key_path().unwrap();
+    secrets::load_or_create_master_key().unwrap();
+
+    // v1 seals a config blob that stays configured.
+    let mut config = minimal_valid_config();
+    config.providers[0].api_key_encrypted = Some(secrets::encrypt_provider_secret("sk-keep-v1").unwrap());
+
+    // v2 seals nothing; v3 is current.
+    crate::secrets::append_new_version().unwrap();
+    crate::secrets::append_new_version().unwrap();
+
+    // Age out both retired versions (retired_at = 1s past the epoch).
+    let body = std::fs::read_to_string(&key_path)
+        .map(|contents| contents.strip_prefix("obey-key-v1:").unwrap().to_string())
+        .map(|json| {
+            let mut body: serde_json::Value = serde_json::from_str(&json).unwrap();
+            for version in body["versions"].as_array_mut().unwrap() {
+                if version["retired_at"].is_null() {
+                    continue;
+                }
+                version["retired_at"] = serde_json::json!(1);
+            }
+            serde_json::to_string(&body).unwrap()
+        })
+        .unwrap();
+    std::fs::write(&key_path, format!("obey-key-v1:{body}")).unwrap();
+    crate::secrets::test_support::reset_master_key_cache();
+
+    let pruned = prune_expired_versions_with_counts(&config, 30).unwrap();
+    assert_eq!(pruned, vec![2], "only the ciphertext-free version is pruned");
+    assert_eq!(compute_version_counts(&config).get(&1), Some(&1));
+    drop(scoped);
 }
 
 // Feature: ai-gateway, Property 11: API Key Storage

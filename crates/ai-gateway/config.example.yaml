@@ -249,6 +249,27 @@ logging:
   retention_days: 30
   cleanup_schedule_hours: 24
 
+# Master-key rotation (optional; defaults shown). The master key (master.key
+# under AI_GATEWAY_DATA_DIR) is versioned: POST /admin/secrets/rotate-key (or
+# `ai-gateway rotate-key --config <path>` offline, gateway stopped) appends a
+# new key version, re-encrypts every stored secret under it, and retains the
+# previous version for retention_days so decryption fallback keeps working.
+# A version still referenced by undecryptable ciphertext is never pruned;
+# GET /admin/secrets/key-status shows format, current_version, and
+# per-version counts. Back up master.key before each rotation.
+secrets:
+  master_key:
+    retention_days: 30 # days retired key versions stay decryptable before pruning
+    # AWS KMS envelope protection (optional). When enabled, master.key stores
+    # only per-version KMS-wrapped blobs; plaintext lives only in process
+    # memory. The gateway identity needs kms:Encrypt + kms:Decrypt on the key.
+    # key_id accepts an alias, key ID, key ARN, or alias ARN. The KMS endpoint
+    # is NOT configurable here: AI_GATEWAY_KMS_ENDPOINT_URL is a test-only
+    # (localstack) env override.
+    kms:
+        enabled: false
+        key_id: "" # e.g. "alias/obey-master-key" — required when enabled
+
 admin:
   enabled: true
   path: "/admin"

@@ -707,16 +707,87 @@ pub fn record_totp_step(&self, user_id: &str, step: i64) -> Result<bool, AdminAu
 /// `UPDATE`, so exactly one wins the step and the loser observes
 /// `Ok(false)` and must reject the code as a replay.
 pub fn record_totp_step_if_greater(&self, user_id: &str, step: i64) -> Result<bool, AdminAuthStoreError> {
- let mut conn = self.lock()?;
- let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
- let changed = tx.execute(
- "UPDATE users
- SET last_totp_step = ?1
- WHERE id = ?2 AND (last_totp_step IS NULL OR last_totp_step < ?1)",
- params![step, user_id],
- )?;
- tx.commit()?;
- Ok(changed > 0)
+let mut conn = self.lock()?;
+let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+let changed = tx.execute(
+"UPDATE users
+SET last_totp_step = ?1
+WHERE id = ?2 AND (last_totp_step IS NULL OR last_totp_step < ?1)",
+params![step, user_id],
+)?;
+tx.commit()?;
+Ok(changed > 0)
+}
+
+/// Master-key rotation seam (master-key-kms-rotation, design Component
+/// 3): re-encrypt every enrolled user's sealed TOTP seed (`totp_enc`,
+/// `admin-totp` purpose) under the CURRENT master-key version, skipping
+/// rows already on it (idempotent re-runs). All updates land in ONE
+/// transaction. An envelope no retained version decrypts is COUNTED as
+/// failed and left untouched, never an error (Req 2.4); its
+/// still-referenced version is reported for prune protection. Never
+/// logs seed material or ciphertext.
+pub fn re_encrypt_totp_seeds(
+&self,
+) -> Result<crate::secrets::StoreReEncryptReport, AdminAuthStoreError> {
+let current = crate::secrets::current_key_version()
+.map_err(|error| AdminAuthStoreError::InvalidData(error.to_string()))?;
+let mut report = crate::secrets::StoreReEncryptReport::default();
+
+let mut conn = self.lock()?;
+let tx = conn.transaction()?;
+let rows: Vec<(String, String)> = {
+let mut stmt = tx.prepare("SELECT id, totp_enc FROM users WHERE totp_enc IS NOT NULL")?;
+let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+rows.collect::<Result<Vec<_>, _>>()?
+};
+
+for (id, ciphertext) in rows {
+if self.key.is_none()
+&& crate::secrets::decrypting_version_for(super::totp::TOTP_PURPOSE, &ciphertext)
+== Some(current)
+{
+continue;
+}
+let re_encrypted = match self.key {
+Some(key) => crate::secrets::decrypt_for_purpose_with_key(
+&key,
+super::totp::TOTP_PURPOSE,
+&ciphertext,
+)
+.and_then(|plaintext| {
+crate::secrets::encrypt_for_purpose_with_key(
+&key,
+super::totp::TOTP_PURPOSE,
+&plaintext,
+)
+}),
+None => crate::secrets::decrypt_for_purpose(super::totp::TOTP_PURPOSE, &ciphertext)
+.and_then(|plaintext| {
+crate::secrets::encrypt_for_purpose(super::totp::TOTP_PURPOSE, &plaintext)
+}),
+};
+match re_encrypted {
+Ok(new_blob) => {
+tx.execute(
+"UPDATE users SET totp_enc = ?1 WHERE id = ?2",
+params![new_blob, id],
+)?;
+report.re_encrypted += 1;
+}
+Err(_) => {
+report.failed += 1;
+if let Some(version) = crate::secrets::decrypting_version_for(
+super::totp::TOTP_PURPOSE,
+&ciphertext,
+) {
+*report.stale_versions.entry(version).or_insert(0) += 1;
+}
+}
+}
+}
+tx.commit()?;
+Ok(report)
 }
 
     // ------------------------------------------------------------------
@@ -1481,19 +1552,64 @@ fn recovery_code_single_use_under_concurrency() {
         drop(dir);
     }
 
-    #[tokio::test]
-    async fn spawn_blocking_task_runs_store_work() {
-        let (dir, path) = temp_db_path("admin-auth.db");
-        let store = AdminAuthStore::open(&path).expect("open");
-        let user = sample_user("alice", Role::Viewer);
-        store.create_user(&user).expect("create user");
-        let store = Arc::new(store);
-        let worker = Arc::clone(&store);
-        let count = spawn_store_task(move || worker.list_users().map(|users| users.len()))
-            .await
-            .expect("spawned task");
-        assert_eq!(count, 1);
-        drop(store);
-        drop(dir);
-    }
+#[tokio::test]
+async fn spawn_blocking_task_runs_store_work() {
+let (dir, path) = temp_db_path("admin-auth.db");
+let store = AdminAuthStore::open(&path).expect("open");
+let user = sample_user("alice", Role::Viewer);
+store.create_user(&user).expect("create user");
+let store = Arc::new(store);
+let worker = Arc::clone(&store);
+let count = spawn_store_task(move || worker.list_users().map(|users| users.len()))
+.await
+.expect("spawned task");
+assert_eq!(count, 1);
+drop(store);
+drop(dir);
+}
+
+/// Master-key rotation seam: a TOTP seed envelope sealed under the
+/// previous key version is re-encrypted under the new current version
+/// and still verifies; a second pass rewrites nothing
+/// (master-key-kms-rotation Req 2.4).
+#[test]
+fn re_encrypt_totp_seeds_rewrites_stale_envelope_and_is_idempotent() {
+let _scoped = crate::secrets::test_support::scoped_data_dir();
+crate::secrets::load_or_create_master_key().unwrap();
+let (dir, path) = temp_db_path("admin-auth.db");
+let store = AdminAuthStore::open(&path).expect("open");
+
+let mut user = sample_user("alice", Role::Admin);
+user.totp_enc = Some(
+crate::secrets::encrypt_for_purpose(super::super::totp::TOTP_PURPOSE, "JBSWY3DPEHPK3PXP")
+.unwrap(),
+);
+user.totp_enabled = true;
+store.create_user(&user).expect("create user");
+
+crate::secrets::append_new_version().unwrap();
+let report = store.re_encrypt_totp_seeds().unwrap();
+assert_eq!(report.re_encrypted, 1);
+assert_eq!(report.failed, 0);
+
+let (envelope, enabled) = store.get_totp(&user.id).unwrap().unwrap();
+assert!(enabled);
+let envelope = envelope.expect("envelope still present");
+let current = crate::secrets::current_key_version().unwrap();
+assert_eq!(
+crate::secrets::decrypting_version_for(super::super::totp::TOTP_PURPOSE, &envelope),
+Some(current)
+);
+let seed = super::super::totp::decrypt_seed(&store, &envelope).unwrap();
+assert_eq!(
+super::super::totp::base32_encode(&seed),
+"JBSWY3DPEHPK3PXP"
+);
+
+let again = store.re_encrypt_totp_seeds().unwrap();
+assert_eq!(again.re_encrypted, 0);
+assert_eq!(again.failed, 0);
+drop(store);
+drop(dir);
+}
 }

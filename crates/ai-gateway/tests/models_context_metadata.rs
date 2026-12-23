@@ -190,6 +190,7 @@ fn base_config(enforcement: EnforcementMode) -> Config {
         usage_anomaly_alerts: Default::default(),
 config_history: Default::default(),
 updates: Default::default(),
+secrets: Default::default(),
     };
     common::isolate_databases(&mut config);
     config
