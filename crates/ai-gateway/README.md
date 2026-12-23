@@ -423,6 +423,25 @@ curl -X POST http://localhost:8080/admin/config/history/{id}/restore # validated
 
 Behavioral guarantees: no-op saves dedup by content hash; external disk edits surface as a drift indicator until the next applied write; restore captures the pre-restore state first (so undoing a restore is itself one action) and reuses the standard validate → save → apply pipeline — the response discloses that applying resets runtime state (circuit breakers, rate limiters, retry budgets, sticky cache, HTTP clients) like any reload; snapshots never expose secret material through any read path (structural redaction, presence-only diffs); history failures never block a save, reload, or startup.
 
+## Persistent Memory
+
+Cross-session memory for Chat Completions, Responses, Anthropic and Gemini requests: four memory types (preference, fact, context, decision), per-virtual-key namespaces with project/agent scopes, explicit trigger phrases plus optional routed LLM extraction, sensitive-content screening, lexical retrieval with optional Qdrant vector search, inactivity decay and capacity eviction. The full reference is the [Persistent Memory wiki page](https://github.com/fdanobey/OBEY-api-gateway/wiki/Persistent-Memory).
+
+### Automatic extraction fields
+
+Every key lives under `memory:` and hot-reloads without a restart (only `database_path` requires one). The extraction-related fields:
+
+| Field | Default | Purpose |
+|---|---|---|
+| `auto_extract_enabled` | `false` | Queue an LLM extraction job after eligible responses |
+| `auto_extract_provider` / `auto_extract_model` | `""` | Pinned extraction target; required when no model group is set |
+| `auto_extract_model_group` | `""` | Route extraction through this model group instead of the provider/model pair |
+| `auto_extract_min_turns` | `4` | Minimum conversation messages before automatic extraction runs (1-100) |
+| `auto_extract_timeout_seconds` | `30` | Ceiling for one extraction call (1-600). A timed-out job is discarded; the client response is unaffected |
+| `auto_extract_min_interval_seconds` | `0` | Minimum seconds between automatic extractions per caller namespace (0-86400). `0` turns the throttle off. A job arriving inside the interval is dropped before any provider call and counted as `throttled` in `obey_memory_extraction_jobs_total{outcome="throttled"}`. The interval starts when a job is accepted, so a failed, timed-out or stale extraction still counts. Stamps are in-memory only: a restart resets them, so at most one extra extraction per namespace can run after a restart |
+| `auto_extract_queue_capacity` | `64` | Jobs that may wait for a worker (1-1024) |
+| `auto_extract_max_concurrent` | `1` | Extraction calls running at once (1-8) |
+
 ## Update System
 
 Manifest-driven, GitHub-Releases-backed, variant-aware in-place updater. The gateway fetches the published `latest.json`, shows available updates in the admin panel, and applies them with sha256 verification, graceful request draining, an automatic restart, and a one-file rollback — using the right mechanism per deployment (portable binary swap, silent installer hand-off, or Docker check-only). One config knob: `updates.enabled` (default `true`). See the [Update System](https://github.com/fdanobey/OBEY-api-gateway.wiki/blob/main/Update-System.md) wiki page.

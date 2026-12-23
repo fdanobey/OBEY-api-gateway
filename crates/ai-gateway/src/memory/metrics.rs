@@ -74,8 +74,8 @@ impl StoreMethod {
 
 /// Automatic extraction job outcomes, the `outcome` label of
 /// `obey_memory_extraction_jobs_total`: enqueue results (`queued`,
-/// `duplicate`, `namespace_limit`, `queue_full`) and terminal states of
-/// dequeued jobs.
+/// `duplicate`, `namespace_limit`, `queue_full`), throttled drops
+/// (`throttled`), and terminal states of dequeued jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExtractionJobOutcome {
     Queued,
@@ -86,10 +86,11 @@ pub(crate) enum ExtractionJobOutcome {
     ProviderFailed,
     TimedOut,
     Stale,
+    Throttled,
 }
 
 impl ExtractionJobOutcome {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Queued,
         Self::Duplicate,
         Self::NamespaceLimit,
@@ -98,6 +99,7 @@ impl ExtractionJobOutcome {
         Self::ProviderFailed,
         Self::TimedOut,
         Self::Stale,
+        Self::Throttled,
     ];
 
     fn label(self) -> &'static str {
@@ -110,6 +112,7 @@ impl ExtractionJobOutcome {
             Self::ProviderFailed => "provider_failed",
             Self::TimedOut => "timed_out",
             Self::Stale => "stale",
+            Self::Throttled => "throttled",
         }
     }
 
@@ -123,6 +126,7 @@ impl ExtractionJobOutcome {
             Self::ProviderFailed => 5,
             Self::TimedOut => 6,
             Self::Stale => 7,
+            Self::Throttled => 8,
         }
     }
 }
@@ -153,7 +157,7 @@ pub struct MemoryMetrics {
     /// Requests that got no memory because the caller has no namespace.
     requests_skipped_no_trusted_identity: AtomicU64,
     /// Automatic extraction jobs by [`ExtractionJobOutcome`].
-    extraction_jobs: [AtomicU64; 8],
+    extraction_jobs: [AtomicU64; 9],
     /// Automatic extraction jobs waiting for a worker (gauge).
     extraction_queue_depth: AtomicU64,
     last_consolidation_pass: Mutex<Option<ConsolidationLastPass>>,
@@ -522,6 +526,7 @@ mod tests {
         "provider_failed",
         "timed_out",
         "stale",
+        "throttled",
     ] {
         assert!(
             output.contains(&format!(
@@ -530,15 +535,18 @@ mod tests {
             "{label}"
         );
     }
+    assert!(output.contains("obey_memory_extraction_jobs_total{outcome=\"throttled\"} 0\n"));
     assert!(output.contains("# TYPE obey_memory_extraction_queue_depth gauge\n"));
     assert!(output.contains("obey_memory_extraction_queue_depth 0\n"));
     metrics.record_extraction_job(ExtractionJobOutcome::QueueFull);
     metrics.record_extraction_job(ExtractionJobOutcome::QueueFull);
+    metrics.record_extraction_job(ExtractionJobOutcome::Throttled);
     metrics.set_extraction_queue_depth(3);
     let updated = metrics.gather();
     assert!(updated.contains("obey_memory_extraction_jobs_total{outcome=\"queue_full\"} 2\n"));
+    assert!(updated.contains("obey_memory_extraction_jobs_total{outcome=\"throttled\"} 1\n"));
     assert!(updated.contains("obey_memory_extraction_queue_depth 3\n"));
-    assert_eq!(output.matches("outcome=").count(), 8);
+    assert_eq!(output.matches("outcome=").count(), 9);
     assert_eq!(output.matches("namespace_type=").count(), 3);
     assert_eq!(output.matches("extraction_method=").count(), 3);
     assert_eq!(output.matches("context_type=").count(), 3);

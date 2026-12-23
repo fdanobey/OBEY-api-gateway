@@ -249,6 +249,28 @@ logging:
   retention_days: 30
   cleanup_schedule_hours: 24
 
+# Persistent memory (optional; disabled by default). Every key below lives
+# under memory:. All fields hot-reload without a restart except database_path.
+# Full reference: https://github.com/fdanobey/OBEY-api-gateway/wiki/Persistent-Memory
+# memory:
+# enabled: false
+# database_path: "./memory.db"
+# auto_extract_enabled: false # queue an LLM extraction job after eligible responses
+# # auto_extract_provider: "openai" # required when enabled and no model group is set
+# # auto_extract_model: "gpt-4.1-mini"
+# auto_extract_min_turns: 4 # 1..=100
+# auto_extract_timeout_seconds: 30 # 1..=600; a timed-out job is discarded
+# # Minimum seconds between automatic extractions per caller namespace.
+# # 0..=86400; 0 = throttle off (default). A job arriving inside the interval
+# # is dropped before any provider call and counted as `throttled` in
+# # obey_memory_extraction_jobs_total. The interval starts when a job is
+# # accepted, so failed/timed-out/stale extractions still count. Stamps are
+# # in-memory only and reset on restart (at most one extra extraction per
+# # namespace after a restart).
+# auto_extract_min_interval_seconds: 0
+# auto_extract_queue_capacity: 64 # 1..=1024; further jobs are dropped and counted
+# auto_extract_max_concurrent: 1 # 1..=8 extraction calls at once
+
 # Master-key rotation (optional; defaults shown). The master key (master.key
 # under AI_GATEWAY_DATA_DIR) is versioned: POST /admin/secrets/rotate-key (or
 # `ai-gateway rotate-key --config <path>` offline, gateway stopped) appends a

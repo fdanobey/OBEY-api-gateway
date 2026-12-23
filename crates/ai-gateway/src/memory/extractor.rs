@@ -48,6 +48,16 @@ pub const EXTRACTION_CONTEXT_MAX_CHARS: usize = 2_000;
 /// extract from.
 pub const EXTRACTION_CONTEXT_PREFIX: &str = "[Context only — do not extract]";
 
+/// Hard cap of the per-namespace throttle map; when inserting a new key
+/// would exceed it, the entry with the oldest stamp is evicted first.
+pub const MAX_THROTTLE_ENTRIES: usize = 1_024;
+
+/// Prune the throttle map of entries not accepted for this long.
+pub const THROTTLE_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// At most one prune sweep per this many accepted enqueues (amortized).
+const THROTTLE_PRUNE_INTERVAL: u64 = 64;
+
 /// Patterns that indicate image or binary content which must never be
 /// persisted as text memories. These match both raw image data URIs and
 /// JSON-encoded image part shapes that clients send.
@@ -331,6 +341,9 @@ pub struct AsyncExtractionRequest {
     /// Caller user and assistant messages of the full conversation plus one
     /// for the response (`auto_extract_min_turns` semantics).
     pub total_turns: u32,
+    /// Per-namespace minimum time between accepted extraction jobs; zero
+    /// disables throttling.
+    pub min_interval: Duration,
     /// Prior assistant message, origin `Injected`, for interpretation only.
     pub context: Option<ExtractionMessage>,
     /// Caller user messages of the current turn.
@@ -393,6 +406,8 @@ pub enum EnqueueOutcome {
     NamespaceLimit,
     /// `auto_extract_queue_capacity` jobs are waiting.
     Full,
+    /// The caller namespace accepted a job less than `min_interval` ago.
+    Throttled,
     /// Memory or automatic extraction is off, or no runtime is available.
     Disabled,
     /// The conversation is shorter than `auto_extract_min_turns`.
@@ -652,14 +667,25 @@ struct QueueControl {
     workers: Vec<JoinHandle<()>>,
 }
 
+/// Per-caller bookkeeping: queued (not yet started) jobs and the time the
+/// last job was accepted (the throttle stamp).
+#[derive(Debug, Clone, Copy, Default)]
+struct NamespaceStamps {
+    queued: usize,
+    /// When the last job of this namespace was accepted; `None` until then.
+    last_accepted: Option<tokio::time::Instant>,
+}
+
 #[derive(Default)]
 struct QueueState {
     /// Dedupe keys of queued and running jobs.
     pending: HashSet<[u8; 32]>,
-    /// Queued (not yet started) jobs per caller namespace.
-    queued_per_namespace: HashMap<String, usize>,
+    /// Queued (not yet started) jobs and throttle stamps per caller namespace.
+    queued_per_namespace: HashMap<String, NamespaceStamps>,
     queued: usize,
     running: usize,
+    /// Accepted enqueues since the last throttle-map prune sweep.
+    prune_tick: u64,
 }
 
 struct QueueShared {
@@ -730,6 +756,7 @@ impl ExtractionQueue {
 
         let key = job.dedupe_key();
         let caller = job.namespace.user_scope.clone();
+        let min_interval = job.min_interval;
         let metrics = &self.shared.metrics;
         // The state lock is held across `try_send`, so a worker cannot
         // dequeue the job before it is counted.
@@ -738,7 +765,35 @@ impl ExtractionQueue {
             metrics.record_extraction_job(ExtractionJobOutcome::Duplicate);
             return EnqueueOutcome::Duplicate;
         }
-        if state.queued_per_namespace.get(&caller).copied().unwrap_or(0)
+        if min_interval > Duration::ZERO {
+            // Throttle checks also amortize the prune sweep: an
+            // all-throttled workload never accepts an enqueue, so the
+            // accepted-only tick would leave stale stamps behind.
+            state.prune_tick = state.prune_tick.wrapping_add(1);
+            if state.prune_tick % THROTTLE_PRUNE_INTERVAL == 0 {
+                Self::prune_stale_stamps(&mut state);
+            }
+            let since_accepted = state
+                .queued_per_namespace
+                .get(&caller)
+                .and_then(|stamps| stamps.last_accepted)
+                .map(|last| last.elapsed());
+            if let Some(since) = since_accepted.filter(|since| *since < min_interval) {
+                // Metadata only: a hashed scope, never the caller identity.
+                metrics.record_extraction_job(ExtractionJobOutcome::Throttled);
+                tracing::debug!(
+                    scope = scope_hash_prefix(&caller),
+                    retry_in_secs = min_interval.saturating_sub(since).as_secs(),
+                    "memory extraction job dropped: per-namespace minimum interval not elapsed"
+                );
+                return EnqueueOutcome::Throttled;
+            }
+        }
+        if state
+            .queued_per_namespace
+            .get(&caller)
+            .map(|stamps| stamps.queued)
+            .unwrap_or(0)
             >= MAX_QUEUED_JOBS_PER_NAMESPACE
         {
             metrics.record_extraction_job(ExtractionJobOutcome::NamespaceLimit);
@@ -759,7 +814,7 @@ impl ExtractionQueue {
         }) {
             Ok(()) => {
                 state.pending.insert(key);
-                *state.queued_per_namespace.entry(caller).or_default() += 1;
+                Self::record_accepted(&mut state, &caller);
                 state.queued += 1;
                 metrics.record_extraction_job(ExtractionJobOutcome::Queued);
                 metrics.set_extraction_queue_depth(state.queued);
@@ -770,11 +825,64 @@ impl ExtractionQueue {
         }
     }
 
-    #[cfg(test)]
-    fn is_idle(&self) -> bool {
-        let state = lock(&self.shared.state);
-        state.queued == 0 && state.running == 0
+/// Count and stamp one accepted enqueue, enforcing the map cap and the
+/// amortized stale sweep.
+fn record_accepted(state: &mut QueueState, caller: &str) {
+    if let Some(stamps) = state.queued_per_namespace.get_mut(caller) {
+        stamps.queued += 1;
+        stamps.last_accepted = Some(tokio::time::Instant::now());
+    } else {
+        if state.queued_per_namespace.len() >= MAX_THROTTLE_ENTRIES {
+            // Oldest stamp among callers without waiting jobs first; a
+            // caller with queued jobs only loses its share count (the
+            // global `queued` bound still holds), so it is the fallback.
+            let evict = state
+                .queued_per_namespace
+                .iter()
+                .filter(|(_, stamps)| stamps.queued == 0)
+                .min_by_key(|(_, stamps)| stamps.last_accepted)
+                .or_else(|| {
+                    state
+                        .queued_per_namespace
+                        .iter()
+                        .min_by_key(|(_, stamps)| stamps.last_accepted)
+                })
+                .map(|(namespace, _)| namespace.clone());
+            if let Some(oldest) = evict {
+                state.queued_per_namespace.remove(&oldest);
+            }
+        }
+        state.queued_per_namespace.insert(
+            caller.to_owned(),
+            NamespaceStamps {
+                queued: 1,
+                last_accepted: Some(tokio::time::Instant::now()),
+            },
+        );
     }
+    state.prune_tick = state.prune_tick.wrapping_add(1);
+    if state.prune_tick % THROTTLE_PRUNE_INTERVAL == 0 {
+        Self::prune_stale_stamps(state);
+    }
+}
+
+/// Remove throttle stamps that can no longer throttle anything: the
+/// configured interval is capped at 24 h, so older stamps are pure
+/// memory. Entries with waiting jobs keep their share count.
+fn prune_stale_stamps(state: &mut QueueState) {
+    state.queued_per_namespace.retain(|_, stamps| {
+        stamps.queued > 0
+            || stamps
+                .last_accepted
+                .is_none_or(|last| last.elapsed() < THROTTLE_STALE_AFTER)
+    });
+}
+
+#[cfg(test)]
+fn is_idle(&self) -> bool {
+    let state = lock(&self.shared.state);
+    state.queued == 0 && state.running == 0
+}
 }
 
 impl Drop for ExtractionQueue {
@@ -804,15 +912,28 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// First 8 bytes of SHA-256 as 16 lowercase hex characters: a loggable
+/// scope tag that matches the dashboard's `hashed_namespace` without
+/// revealing the caller namespace.
+fn scope_hash_prefix(namespace: &str) -> String {
+    let digest = Sha256::digest(namespace.as_bytes());
+    let mut hash = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write;
+        write!(&mut hash, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hash
+}
+
 impl QueueShared {
     fn started(&self, caller: &str) {
         let mut state = lock(&self.state);
         state.queued = state.queued.saturating_sub(1);
-        if let Some(count) = state.queued_per_namespace.get_mut(caller) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                state.queued_per_namespace.remove(caller);
-            }
+        if let Some(stamps) = state.queued_per_namespace.get_mut(caller) {
+            stamps.queued = stamps.queued.saturating_sub(1);
+            // The throttle stamp outlives the queued count: a caller with
+            // no waiting jobs stays throttled until `min_interval`
+            // elapses, so the entry is only dropped by the prune sweep.
         }
         state.running += 1;
         self.metrics.set_extraction_queue_depth(state.queued);
@@ -1432,6 +1553,7 @@ mod tests {
             },
             minimum_turns: 2,
             total_turns: conversation_turns(messages) + 1,
+            min_interval: Duration::ZERO,
             context: extraction_context(messages, start),
             new_messages: new_user_messages(messages, start),
             response: response.to_owned(),
@@ -2155,6 +2277,234 @@ fn empty_batches_emit_no_word_count_warning() {
         // Finished jobs release their dedupe key.
         assert_eq!(extractor.try_enqueue(job("a", "running")), EnqueueOutcome::Queued);
         release_until_idle(&extractor, &provider).await;
+    }
+
+    /// Automatic job for one caller namespace with the given throttle.
+    fn throttled_job(
+        caller: &str,
+        question: &str,
+        min_interval: Duration,
+    ) -> AsyncExtractionRequest {
+        let mut job = job_for(
+            &[ExtractionMessage::caller(ExtractionRole::User, question)],
+            "answer",
+            ResolvedNamespace {
+                user_scope: format!("user::{caller}"),
+                context_scope: None,
+            },
+        );
+        job.min_interval = min_interval;
+        job
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttle_drops_jobs_inside_the_interval_and_keeps_the_stamp() {
+        let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+        let (extractor, _) = test_extractor(provider.clone(), 1, Duration::from_secs(1));
+        let interval = Duration::from_secs(60);
+
+        assert_eq!(
+            extractor.try_enqueue(throttled_job("a", "first", interval)),
+            EnqueueOutcome::Queued
+        );
+        extractor.wait_for_idle().await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        // Inside the interval: dropped before any provider call.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(
+            extractor.try_enqueue(throttled_job("a", "second", interval)),
+            EnqueueOutcome::Throttled
+        );
+        assert_eq!(queue_depth(&extractor), 0);
+        assert_eq!(job_count(&extractor, "throttled"), 1);
+        extractor.wait_for_idle().await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        // The throttled drop must not restamp: one full interval after
+        // the ACCEPTED job (only 30 s after the drop) the next job is
+        // queued; a restamp would still throttle it here.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(
+            extractor.try_enqueue(throttled_job("a", "third", interval)),
+            EnqueueOutcome::Queued
+        );
+        extractor.wait_for_idle().await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(job_count(&extractor, "queued"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttle_zero_interval_never_drops() {
+        let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+        let (extractor, _) = test_extractor(provider, 1, Duration::from_secs(1));
+        assert_eq!(
+            extractor.try_enqueue(throttled_job("a", "first", Duration::ZERO)),
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            extractor.try_enqueue(throttled_job("a", "second", Duration::ZERO)),
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            extractor.try_enqueue(throttled_job("a", "third", Duration::ZERO)),
+            EnqueueOutcome::Queued
+        );
+        extractor.wait_for_idle().await;
+        assert_eq!(job_count(&extractor, "throttled"), 0);
+    }
+
+    /// A failed, timed-out or stale job still counts as accepted: the
+    /// stamp is not reset, so the caller stays throttled.
+    #[tokio::test(start_paused = true)]
+    async fn failed_timed_out_and_stale_jobs_keep_the_throttle_stamp() {
+        let interval = Duration::from_secs(60);
+
+        let failing = Arc::new(MockProvider::new(MockResponse::Failure));
+        let (failure_extractor, _) = test_extractor(failing, 1, Duration::from_secs(1));
+        assert_eq!(
+            failure_extractor.try_enqueue(throttled_job("a", "first", interval)),
+            EnqueueOutcome::Queued
+        );
+        failure_extractor.wait_for_idle().await;
+        assert_eq!(job_count(&failure_extractor, "provider_failed"), 1);
+        assert_eq!(
+            failure_extractor.try_enqueue(throttled_job("a", "second", interval)),
+            EnqueueOutcome::Throttled
+        );
+
+        let blocked = Arc::new(MockProvider::new(MockResponse::Block));
+        let (timeout_extractor, _) = test_extractor(blocked, 1, Duration::from_millis(20));
+        assert_eq!(
+            timeout_extractor.try_enqueue(throttled_job("a", "first", interval)),
+            EnqueueOutcome::Queued
+        );
+        timeout_extractor.wait_for_idle().await;
+        assert_eq!(job_count(&timeout_extractor, "timed_out"), 1);
+        assert_eq!(
+            timeout_extractor.try_enqueue(throttled_job("a", "second", interval)),
+            EnqueueOutcome::Throttled
+        );
+
+        let stale_store = Arc::new(MemoryStore::new(Path::new(":memory:")).unwrap());
+        let scanner = Arc::new(SensitiveContentScanner::new(&[], None).unwrap());
+        let stale_extractor = MemoryExtractor::new(
+            stale_store.clone(),
+            scanner,
+            Arc::new(MockProvider::new(MockResponse::Candidates(vec![
+                StructuredMemoryCandidate {
+                    content: "The team ships releases on Tuesdays".to_owned(),
+                    memory_type: MemoryType::Fact,
+                },
+            ]))),
+            1,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let captured = NamespaceGenerations {
+            user: stale_store.namespace_generation("user::a").unwrap(),
+            context: None,
+        };
+        // A lifecycle change after the capture makes the job's write stale.
+        let doomed = stale_store
+            .store_entry(
+                NewMemoryEntry {
+                    namespace: "user::a".to_owned(),
+                    content: "The team ships releases on Tuesdays".to_owned(),
+                    memory_type: MemoryType::Fact,
+                    source_request_id: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(stale_store.delete_entry(doomed.id).unwrap());
+        let mut stale_job = throttled_job("a", "first", interval);
+        stale_job.generations = captured;
+        assert_eq!(stale_extractor.try_enqueue(stale_job), EnqueueOutcome::Queued);
+        stale_extractor.wait_for_idle().await;
+        assert_eq!(job_count(&stale_extractor, "stale"), 1);
+        assert_eq!(
+            stale_extractor.try_enqueue(throttled_job("a", "second", interval)),
+            EnqueueOutcome::Throttled
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prune_sweep_removes_entries_stale_for_a_day() {
+        let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+        let (extractor, _) = test_extractor(provider, 1, Duration::from_secs(1));
+        let interval = Duration::from_secs(60);
+
+        assert_eq!(
+            extractor.try_enqueue(throttled_job("old", "first", interval)),
+            EnqueueOutcome::Queued
+        );
+        extractor.wait_for_idle().await;
+        // Age the stamp past the 24 h prune horizon.
+        tokio::time::advance(THROTTLE_STALE_AFTER + Duration::from_secs(1)).await;
+        // A never-accepted entry (queued count only) must survive sweeps.
+        lock(&extractor.queue.shared.state).queued_per_namespace.insert(
+            "user::pending-only".to_owned(),
+            NamespaceStamps {
+                queued: 1,
+                last_accepted: None,
+            },
+        );
+        // 64 accepted enqueues run exactly one prune sweep.
+        for index in 0..64 {
+            let caller = format!("fresh-{index}");
+            assert_eq!(
+                extractor.try_enqueue(throttled_job(&caller, "first", interval)),
+                EnqueueOutcome::Queued,
+                "job {index}"
+            );
+            extractor.wait_for_idle().await;
+        }
+        assert_eq!(
+            job_count(&extractor, "queued"),
+            65,
+            "the sweep must not drop accepted jobs"
+        );
+        let state = lock(&extractor.queue.shared.state);
+        assert!(
+            !state.queued_per_namespace.contains_key("user::old"),
+            "a day-old stamp must be pruned"
+        );
+        assert!(
+            state.queued_per_namespace.contains_key("user::pending-only"),
+            "entries with queued jobs must survive the prune sweep"
+        );
+        assert!(state.queued_per_namespace.contains_key("user::fresh-0"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn throttle_map_cap_evicts_the_oldest_entry_first() {
+        let provider = Arc::new(MockProvider::new(MockResponse::Candidates(Vec::new())));
+        let (extractor, _) = test_extractor(provider, 1, Duration::from_secs(1));
+        let interval = Duration::from_secs(60);
+
+        // 1_025 distinct namespaces; clock advanced between each so stamps
+        // are strictly ordered.
+        for index in 0..=MAX_THROTTLE_ENTRIES {
+            let caller = format!("cap-{index}");
+            assert_eq!(
+                extractor.try_enqueue(throttled_job(&caller, "first", interval)),
+                EnqueueOutcome::Queued,
+                "job {index}"
+            );
+            extractor.wait_for_idle().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let state = lock(&extractor.queue.shared.state);
+        assert_eq!(state.queued_per_namespace.len(), MAX_THROTTLE_ENTRIES);
+        assert!(
+            !state.queued_per_namespace.contains_key("user::cap-0"),
+            "the oldest entry must be evicted"
+        );
+        assert!(state.queued_per_namespace.contains_key("user::cap-1"));
+        assert!(state
+            .queued_per_namespace
+            .contains_key(&format!("user::cap-{MAX_THROTTLE_ENTRIES}")));
     }
 
     /// F3.2/F6.4: the provider payload is the same size for 2 and 200

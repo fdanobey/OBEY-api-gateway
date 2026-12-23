@@ -41,7 +41,8 @@ pub use extractor::{
     ExtractionMessageOrigin, ExtractionPolicy, ExtractionRole, MemoryExtractionProvider,
     MemoryExtractionProviderError, MemoryExtractionProviderRequest, MemoryExtractor,
     StructuredMemoryCandidate, DEFAULT_EXTRACTION_QUEUE_CAPACITY, EXTRACTION_CONTEXT_MAX_CHARS,
-    EXTRACTION_CONTEXT_PREFIX, MAX_QUEUED_JOBS_PER_NAMESPACE, MEMORY_EXTRACTION_INTERNAL_TAG,
+    EXTRACTION_CONTEXT_PREFIX, MAX_QUEUED_JOBS_PER_NAMESPACE, MAX_THROTTLE_ENTRIES,
+    MEMORY_EXTRACTION_INTERNAL_TAG, THROTTLE_STALE_AFTER,
 };
 pub use injector::{
     available_budget, extract_injected_block, format_memories, merge_retrieval_scores,
@@ -1345,6 +1346,7 @@ impl MemorySystem {
             route,
             minimum_turns: config.auto_extract_min_turns,
             total_turns: conversation_turns(messages).saturating_add(1),
+            min_interval: Duration::from_secs(config.auto_extract_min_interval_seconds),
             context: extraction_context(messages, new_turn_start),
             new_messages: new_user_messages(messages, new_turn_start),
             response: response_content.to_owned(),
@@ -3417,6 +3419,104 @@ async fn aborted_mid_pass_job_leaves_store_transactionally_consistent() {
         let metrics = system.metrics.gather();
         assert!(metrics.contains("obey_memory_extraction_jobs_total{outcome=\"queue_full\"} 2\n"), "{metrics}");
         assert!(metrics.contains("obey_memory_extraction_queue_depth 0\n"), "{metrics}");
+    }
+
+    /// Hot reload swaps the per-namespace minimum interval without a
+    /// restart: a positive interval throttles the next job of a namespace,
+    /// and reloading back to 0 lets the following job queue again.
+    #[tokio::test]
+    async fn reload_applies_the_auto_extract_minimum_interval_without_restart() {
+        let provider = Arc::new(TestExtractionProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let mut config = MemoryConfig {
+            enabled: true,
+            database_path: ":memory:".to_owned(),
+            auto_extract_enabled: true,
+            auto_extract_provider: "provider".to_owned(),
+            auto_extract_model: "model".to_owned(),
+            auto_extract_min_turns: 1,
+            ..MemoryConfig::default()
+        };
+        let system = MemorySystem::new(config.clone(), None, Some(provider.clone()))
+            .await
+            .unwrap();
+        let enqueue = |content: String| {
+            let system = &system;
+            async move {
+                system
+                    .schedule_automatic_extraction(
+                        &[ExtractionMessage::caller(
+                            ExtractionRole::User,
+                            content.as_str(),
+                        )],
+                        0,
+                        "answer",
+                        &ResolvedNamespace::resolve(Some("interval"), &ContextType::User),
+                        NamespaceGenerations::default(),
+                        None,
+                    )
+                    .await
+            }
+        };
+        let enqueue_as = |caller: &'static str, content: String| {
+            let system = &system;
+            async move {
+                system
+                    .schedule_automatic_extraction(
+                        &[ExtractionMessage::caller(
+                            ExtractionRole::User,
+                            content.as_str(),
+                        )],
+                        0,
+                        "answer",
+                        &ResolvedNamespace::resolve(Some(caller), &ContextType::User),
+                        NamespaceGenerations::default(),
+                        None,
+                    )
+                    .await
+            }
+        };
+
+        // Interval 0 (default): consecutive jobs of a namespace are accepted.
+        assert_eq!(
+            enqueue("first question".to_owned()).await,
+            EnqueueOutcome::Queued
+        );
+        system.extractor.wait_for_idle().await;
+
+        // The throttle stamp survives a reload, so a namespace that already
+        // ran a job starts throttled; a fresh namespace accepts one job.
+        config.auto_extract_min_interval_seconds = 3600;
+        system.reload(config.clone()).await.unwrap();
+        assert_eq!(
+            enqueue("second question".to_owned()).await,
+            EnqueueOutcome::Throttled,
+            "the reload applies the interval to the already-stamped namespace"
+        );
+        assert_eq!(
+            enqueue_as("interval-fresh", "third question".to_owned()).await,
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            enqueue_as("interval-fresh", "fourth question".to_owned()).await,
+            EnqueueOutcome::Throttled,
+            "a second job of the same namespace within the interval is dropped"
+        );
+        let metrics = system.metrics.gather();
+        assert!(metrics
+            .contains("obey_memory_extraction_jobs_total{outcome=\"throttled\"} 2\n"), "{metrics}");
+        system.extractor.wait_for_idle().await;
+
+        config.auto_extract_min_interval_seconds = 0;
+        system.reload(config).await.unwrap();
+        assert_eq!(
+            enqueue("fifth question".to_owned()).await,
+            EnqueueOutcome::Queued,
+            "reloading back to 0 clears the throttle"
+        );
+        system.extractor.wait_for_idle().await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
     }
 
     fn sample_entry() -> MemoryEntry {

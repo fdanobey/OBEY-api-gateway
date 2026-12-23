@@ -12,6 +12,7 @@ const MAX_DATABASE_PATH_CHARS: usize = 4_096;
 const MAX_INJECTION_TOKENS: u32 = 10_000;
 const MAX_AUTO_EXTRACT_MIN_TURNS: u32 = 100;
 const MAX_AUTO_EXTRACT_TIMEOUT_SECONDS: u64 = 600;
+const MAX_AUTO_EXTRACT_MIN_INTERVAL_SECONDS: u64 = 86_400;
 const MAX_DECAY_SCHEDULE_HOURS: u32 = 8_760;
 const MAX_CONSOLIDATION_CONCURRENT_BATCHES: u32 = 8;
 const MAX_AUTO_EXTRACT_QUEUE_CAPACITY: u32 = 1_024;
@@ -43,6 +44,9 @@ pub struct MemoryConfig {
     /// timeout the extraction is discarded and logged; the request itself
     /// already completed. Range 1..=600s.
     pub auto_extract_timeout_seconds: u64,
+    /// Minimum seconds between automatic extractions per caller namespace
+    /// (`user_scope`). 0 disables the throttle. Range 0..=86400s.
+    pub auto_extract_min_interval_seconds: u64,
     /// When non-empty, automatic extraction routes through this model group
     /// (failover, rate limits) and `auto_extract_provider`/`auto_extract_model`
     /// are ignored.
@@ -228,6 +232,7 @@ impl Default for MemoryConfig {
             auto_extract_model: String::new(),
             auto_extract_min_turns: 4,
             auto_extract_timeout_seconds: 30,
+            auto_extract_min_interval_seconds: 0,
             auto_extract_model_group: String::new(),
             auto_extract_queue_capacity: 64,
             auto_extract_max_concurrent: 1,
@@ -316,6 +321,13 @@ impl MemoryConfig {
             self.auto_extract_timeout_seconds,
             1,
             MAX_AUTO_EXTRACT_TIMEOUT_SECONDS,
+            &mut errors,
+        );
+        validate_u64_range(
+            "auto_extract_min_interval_seconds",
+            self.auto_extract_min_interval_seconds,
+            0,
+            MAX_AUTO_EXTRACT_MIN_INTERVAL_SECONDS,
             &mut errors,
         );
         validate_u32_range(
@@ -1343,6 +1355,33 @@ mod tests {
     }
 
     #[test]
+    fn auto_extract_min_interval_defaults_to_zero_and_is_range_checked() {
+        assert_eq!(MemoryConfig::default().auto_extract_min_interval_seconds, 0);
+
+        for value in [0, 86_400] {
+            let config = MemoryConfig {
+                auto_extract_min_interval_seconds: value,
+                ..MemoryConfig::default()
+            };
+            config.validate().unwrap();
+        }
+
+        let config = MemoryConfig {
+            auto_extract_min_interval_seconds: 86_401,
+            ..MemoryConfig::default()
+        };
+        let errors = config.validate().unwrap_err();
+        assert!(
+            has_error(
+                &errors,
+                "auto_extract_min_interval_seconds",
+                "expected a value in 0..=86400"
+            ),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn lexical_retrieval_query_limit_defaults_and_is_range_checked() {
         let defaults = MemoryConfig::default();
         assert_eq!(defaults.retrieval_query_max_chars, 4_096);
@@ -1362,9 +1401,9 @@ mod tests {
         .unwrap_err();
         assert!(has_error(&errors, "retrieval_query_max_chars", "1..=65536"));
         let yaml: MemoryConfig = serde_yaml::from_str(
-            "retrieval_query_max_chars: 1200\nqdrant:\n  qdrant_url: http://127.0.0.1:6334\n  embedding_provider: openai\n  embedding_model: text-embedding-3-small\n  retrieval_query_max_chars: 300\n",
-        )
-        .unwrap();
+        "retrieval_query_max_chars: 1200\nqdrant:\n qdrant_url: http://127.0.0.1:6334\n embedding_provider: openai\n embedding_model: text-embedding-3-small\n retrieval_query_max_chars: 300\n",
+    )
+    .unwrap();
         assert_eq!(yaml.retrieval_query_max_chars, 1_200);
         assert_eq!(yaml.qdrant.unwrap().retrieval_query_max_chars, 300);
     }
