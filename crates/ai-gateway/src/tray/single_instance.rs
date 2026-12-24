@@ -5,6 +5,9 @@ use std::os::windows::ffi::OsStrExt;
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstanceError {
+    // Constructed only on Windows (CreateMutexW failure); the non-Windows
+    // acquire path is infallible, so the variant is dead there by design.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     #[error("failed to create application mutex")]
     MutexCreationFailed,
 }
