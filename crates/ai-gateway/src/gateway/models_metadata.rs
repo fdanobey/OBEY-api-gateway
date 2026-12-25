@@ -9,15 +9,17 @@ use crate::virtual_keys::models::AuthenticatedKey;
 
 /// Build the aggregated `/v1/models` entry list: model-group names, per-group
 /// configured models, provider manual models, the NVIDIA NIM built-in
-/// fallback, then Copilot catalog models (passed in pre-fetched by the caller
-/// because the catalog read is async) — all in the existing emission order
-/// with the existing first-seen dedup. Capacity metadata is attached from
-/// config, then the virtual-key `model_access` filter is applied exactly as
-/// the list endpoint has always done.
+/// fallback, Copilot catalog models, then gemini catalog models (both
+/// catalogs passed in pre-fetched by the caller because the catalog reads
+/// are async) — all in the existing emission order with the existing
+/// first-seen dedup. Capacity metadata is attached from config, then the
+/// virtual-key `model_access` filter is applied exactly as the list
+/// endpoint has always done.
 pub(super) fn build_models_entries(
     authenticated_key: Option<&AuthenticatedKey>,
     config: &Config,
     copilot_models: &[Model],
+    gemini_models: &[Model],
 ) -> Vec<Model> {
     let mut all_models: Vec<Model> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
@@ -87,6 +89,17 @@ pub(super) fn build_models_entries(
     // pre-fetched by the caller (empty until the first successful
     // fetch; never blocks, never errors).
     for model in copilot_models {
+        if seen_ids.insert(model.id.clone()) {
+            all_models.push(model.clone());
+        }
+    }
+
+    // Gemini catalog models (spec gemini-model-catalog-discovery):
+    // last-known-good `GET {base_url}/v1beta/models` snapshot,
+    // pre-fetched by the caller (empty until the first successful
+    // fetch; never blocks, never errors). Manual/group/Copilot entries
+    // win on id collision via the same first-seen dedup.
+    for model in gemini_models {
         if seen_ids.insert(model.id.clone()) {
             all_models.push(model.clone());
         }
@@ -248,7 +261,7 @@ model_groups:
         context_window: 128000
 "#,
         );
-        let entries = build_models_entries(None, &config, &[]);
+        let entries = build_models_entries(None, &config, &[], &[]);
         assert_eq!(find(&entries, "gpt-4o").context_window, Some(128_000));
     }
 
@@ -265,7 +278,7 @@ model_groups:
         context_window: 0
 "#,
         );
-        let entries = build_models_entries(None, &config, &[]);
+        let entries = build_models_entries(None, &config, &[], &[]);
         assert_eq!(find(&entries, "mystery").context_window, None);
     }
 
@@ -289,7 +302,7 @@ model_groups:
         context_window: 0
 "#,
         );
-        let entries = build_models_entries(None, &config, &[]);
+        let entries = build_models_entries(None, &config, &[], &[]);
         assert_eq!(find(&entries, "mixed").context_window, Some(200_000));
     }
 
@@ -308,7 +321,7 @@ model_groups:
         model: "b"
 "#,
         );
-        let entries = build_models_entries(None, &config, &[]);
+        let entries = build_models_entries(None, &config, &[], &[]);
         assert_eq!(find(&entries, "opaque").context_window, None);
     }
 
@@ -331,7 +344,7 @@ model_groups:
         context_window: 200000
 "#,
         );
-        let entries = build_models_entries(None, &config, &[]);
+        let entries = build_models_entries(None, &config, &[], &[]);
         assert_eq!(find(&entries, "shared").context_window, Some(100_000));
     }
 
@@ -386,7 +399,7 @@ model_groups:
             max_completion_tokens: Some(16_384),
             supports_vision: true,
         }];
-        let entries = build_models_entries(None, &config, &copilot);
+        let entries = build_models_entries(None, &config, &copilot, &[]);
         let entry = find(&entries, "claude-sonnet-copilot");
         assert_eq!(entry.context_window, Some(200_000));
         assert_eq!(entry.max_completion_tokens, Some(16_384));
@@ -414,7 +427,7 @@ model_groups:
             // Already emitted via group "alpha" — dedup must skip it.
             "m1".to_string(),
         ];
-        let entries = build_models_entries(None, &config, &[]);
+        let entries = build_models_entries(None, &config, &[], &[]);
         let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["alpha", "beta", "m1", "m2", "manual-x"]);
     }
@@ -462,13 +475,13 @@ model_groups:
 "#,
         );
         let key = restricted_key(vec!["allowed"]);
-        let entries = build_models_entries(Some(&key), &config, &[]);
+        let entries = build_models_entries(Some(&key), &config, &[], &[]);
         let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["allowed", "a1", "a2"]);
 
     // A bare model id in the allowed set grants only that model.
     let key = restricted_key(vec!["h1"]);
-    let entries = build_models_entries(Some(&key), &config, &[]);
+    let entries = build_models_entries(Some(&key), &config, &[], &[]);
     let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, vec!["h1"]);
 }
@@ -496,7 +509,7 @@ model_groups:
     context_window: 999
 "#,
     );
-    let entries = build_models_entries(None, &config, &[]);
+    let entries = build_models_entries(None, &config, &[], &[]);
 
     // Dedup collapses the collision to exactly one entry per id; "shared"
     // is the group entry (emitted first).
@@ -518,10 +531,75 @@ model_groups:
 
     // Retrieve selection (same pipeline + find, as the endpoint does) picks
     // the same group-aggregate entry.
-    let selected = build_models_entries(None, &config, &[])
+    let selected = build_models_entries(None, &config, &[], &[])
         .into_iter()
         .find(|m| m.id == "shared");
     assert!(selected.is_some());
     assert_eq!(selected.map(|m| m.context_window), Some(Some(100)));
 }
+
+    fn catalog_entry(id: &str, owned_by: &str) -> Model {
+        Model {
+            id: id.to_string(),
+            object: "model".to_string(),
+            owned_by: owned_by.to_string(),
+            created: None,
+            context_window: None,
+            max_completion_tokens: None,
+            supports_vision: false,
+        }
+    }
+
+    // Emission order: gemini catalog entries land after the Copilot
+    // catalog block, at the end of the pipeline.
+    #[test]
+    fn gemini_entries_append_after_copilot_entries() {
+        let config = config_from_yaml(
+            r#"
+model_groups:
+  - name: "alpha"
+    models:
+      - provider: "test"
+        model: "m1"
+"#,
+        );
+        let copilot = vec![catalog_entry("copilot-x", "github-copilot")];
+        let gemini = vec![catalog_entry("gemini-x", "gemini")];
+        let entries = build_models_entries(None, &config, &copilot, &gemini);
+        let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "m1", "copilot-x", "gemini-x"]);
+    }
+
+    // First-seen dedup: a manual_models entry colliding with a gemini
+    // catalog id wins; the gemini entry is skipped.
+    #[test]
+    fn manual_models_entry_wins_over_gemini_catalog_on_collision() {
+        let mut config = config_from_yaml(
+            r#"
+model_groups: []
+"#,
+        );
+        config.providers[0].manual_models = vec!["shared-id".to_string()];
+        let gemini = vec![catalog_entry("shared-id", "gemini")];
+        let entries = build_models_entries(None, &config, &[], &gemini);
+        let matching: Vec<&Model> = entries.iter().filter(|m| m.id == "shared-id").collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].owned_by, "test");
+    }
+
+    // Virtual-key model_access filter applies to gemini catalog entries:
+    // an allowed gemini catalog id stays visible, the rest is hidden.
+    #[test]
+    fn vk_model_access_filter_applies_to_gemini_entries() {
+        let config = config_from_yaml(
+            r#"
+model_groups: []
+"#,
+        );
+        let gemini = vec![catalog_entry("gemini-allowed", "gemini"), catalog_entry("gemini-hidden", "gemini")];
+        let key = restricted_key(vec!["gemini-allowed"]);
+        let entries = build_models_entries(Some(&key), &config, &[], &gemini);
+        let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gemini-allowed"]);
+    }
 }

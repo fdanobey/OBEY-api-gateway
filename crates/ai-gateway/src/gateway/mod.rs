@@ -1,4 +1,5 @@
 pub mod decisions;
+pub mod gemini_catalog;
 pub mod handlers;
 pub mod memory_dispatch;
 pub mod models_metadata;
@@ -23,7 +24,7 @@ use tower_http::trace::TraceLayer;
 use crate::admin;
 use crate::assistants::AssistantsStore;
 use crate::cache::{ExactCache, SemanticCache};
-use crate::config::{AdminSecurityMode, Config};
+use crate::config::{AdminSecurityMode, Config, Provider};
 use crate::error::GatewayError;
 use crate::guardrail::GuardrailEngine;
 use crate::logger::RequestLogger;
@@ -101,6 +102,22 @@ pub struct AppState {
     /// `github-copilot` provider exists. `None` under the same
     /// master-key gate as the router's Copilot token manager.
     pub copilot_catalog: Option<Arc<crate::oauth::github_copilot::catalog::CopilotCatalogSync>>,
+    /// Gemini model-catalog sync (gemini-model-catalog-discovery,
+    /// task 4): serves the last known good catalog for the FIRST
+    /// configured `gemini` provider to `/v1/models` and the Gemini
+    /// native models doors; `None` (inner) without a gemini provider.
+    /// Behind a lock — unlike `copilot_catalog` — because
+    /// `apply_runtime_config_update` rebuilds the sync when the
+    /// gemini provider identity changes while the gateway runs.
+    pub gemini_catalog: Arc<
+        RwLock<Option<Arc<crate::gateway::gemini_catalog::GeminiCatalogSync>>>,
+    >,
+    /// Handle of the live `gemini_catalog` background sync task, kept
+    /// so a provider-identity reload can abort the superseded task
+    /// before spawning its replacement (the Copilot catalog discards
+    /// its handle; here abort-on-rebuild requires it). `None` while no
+    /// gemini provider exists.
+    pub gemini_catalog_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub codex_models_discovery: Arc<crate::codex::models_discovery::ModelsDiscovery>,
     /// Virtual key manager: caller authentication and usage governance.
     /// Always present; enforcement is gated by `config.virtual_keys.enforcement`
@@ -729,6 +746,23 @@ true,
             (None, _) | (_, None) => None,
         };
 
+        // --- Gemini catalog wiring (gemini-model-catalog-discovery, task 4) ---
+        // Built from the FIRST configured `gemini` provider; the background
+        // sync task is spawned (never awaited) so startup does not block on
+        // the first fetch. The task handle is kept on AppState so a
+        // provider-identity hot-reload can abort the superseded task.
+        let (gemini_catalog, gemini_catalog_task) = {
+            let outbound_fetch_config = config.security.outbound_fetch.clone();
+            match gemini_catalog_from_config(&config, outbound_fetch_config) {
+                Some(sync) => {
+                    let handle = sync.clone().spawn_background_sync();
+                    (Some(sync), Some(handle))
+                }
+                None => (None, None),
+            }
+        };
+        let gemini_catalog_task = Arc::new(tokio::sync::Mutex::new(gemini_catalog_task));
+
         // --- Budget-alert webhooks activation (budget-alerts-unified-webhooks,
         // Task 5) ---
         // Attach the provider hook to the router (reset events come from the
@@ -1317,6 +1351,8 @@ anchor,
             copilot_manager,
             copilot_usage_tracker,
             copilot_catalog,
+    gemini_catalog: Arc::new(RwLock::new(gemini_catalog)),
+    gemini_catalog_task,
     codex_models_discovery: Arc::new(crate::codex::models_discovery::ModelsDiscovery::new()),
     virtual_key_manager,
     virtual_key_admission,
@@ -2612,6 +2648,85 @@ fn copilot_catalog_owner(config: &Config) -> String {
         .unwrap_or_else(|| "github-copilot".to_string())
 }
 
+/// Default Gemini API base when the provider leaves `base_url` empty.
+const GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
+/// Normalized Gemini catalog base URL for `provider`: trimmed, empty
+/// falls back to the public API default, trailing `/` stripped (the
+/// fetch appends `/v1beta/models`).
+fn gemini_provider_base_url(provider: &Provider) -> String {
+    provider
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(GEMINI_DEFAULT_BASE_URL)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Gemini provider identity for catalog-rebuild decisions: present,
+/// name, normalized base URL, resolved API key, and custom headers (a
+/// header-credential rotation must rebuild the sync). A reload that
+/// changes any component rebuilds the catalog sync; an unrelated
+/// change keeps the existing `Arc` (cache survives).
+fn gemini_catalog_identity(
+    config: &Config,
+) -> Option<(
+    String,
+    String,
+    String,
+    std::collections::HashMap<String, String>,
+)> {
+    let provider = config
+        .providers
+        .iter()
+        .find(|p| p.provider_type == "gemini")?;
+    let base_url = gemini_provider_base_url(provider);
+    let api_key = provider.resolve_api_key().unwrap_or_default();
+    Some((
+        provider.name.clone(),
+        base_url,
+        api_key,
+        provider.custom_headers.clone(),
+    ))
+}
+
+/// Build the Gemini catalog sync for the FIRST configured `gemini`
+/// provider; `None` when none exists. The resolved key may be empty
+/// (unresolvable env var) — the sync then skips fetches until a later
+/// key fix + reload activates it. The outbound client carries the
+/// guarded redirect policy (same discipline as the router's clients).
+fn gemini_catalog_from_config(
+    config: &Config,
+    outbound_fetch_config: crate::security::outbound_fetch::OutboundFetchConfig,
+) -> Option<Arc<crate::gateway::gemini_catalog::GeminiCatalogSync>> {
+    let provider = config
+        .providers
+        .iter()
+        .find(|p| p.provider_type == "gemini")?;
+    let base_url = gemini_provider_base_url(provider);
+    let api_key = provider.resolve_api_key().unwrap_or_default();
+    let http = reqwest::Client::builder()
+        .connect_timeout(COPILOT_HTTP_CONNECT_TIMEOUT)
+        .timeout(COPILOT_HTTP_TOTAL_TIMEOUT)
+        .redirect(crate::security::outbound_fetch::guarded_redirect_policy(
+            outbound_fetch_config,
+            Arc::new(crate::security::outbound_fetch::std_resolve_host),
+        ))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    Some(Arc::new(
+        crate::gateway::gemini_catalog::GeminiCatalogSync::new(
+            provider.name.clone(),
+            base_url,
+            api_key,
+            provider.custom_headers.clone(),
+            http,
+        ),
+    ))
+}
+
 /// Log a prompt-library hot-reload failure with the message the
 /// situation deserves: a same-path rebuild failure, a failed open at a
 /// new path, or an enable failure from a previously dormant library.
@@ -2799,6 +2914,11 @@ let updates_enabled_before = state.config.read().await.updates.enabled;
 // of the sanitizer config, so a logging change must be pushed to it
 // explicitly — comparing against the pre-swap value detects the change.
 let previous_logging = Some(state.config.read().await.logging.clone());
+    // Gemini catalog (gemini-model-catalog-discovery, task 4): read
+    // the OLD provider identity before the publish swap so the
+    // post-publish comparison can tell a gemini-identity change from
+    // an unrelated reload.
+    let gemini_identity_before = gemini_catalog_identity(&*state.config.read().await);
     let current_memory_snapshot = state.memory_system.read().await.clone();
     let current_memory_config = match &current_memory_snapshot {
         Some(system) => Some(system.config.read().await.clone()),
@@ -2894,6 +3014,29 @@ if new_max_snapshots > 0 && new_max_snapshots < previous_max_snapshots {
         } else {
             state.update_checker.stop().await;
         }
+    }
+    // Gemini catalog (gemini-model-catalog-discovery, task 4): rebuild the
+    // sync only when the gemini provider identity (present, name, base
+    // URL, resolved key) changed; an unrelated reload keeps the existing
+    // Arc so the fetched catalog cache survives. On change: abort the
+    // superseded background task, build + spawn the replacement, and
+    // swap it in. The NEW config is already published above, so the
+    // post-swap identity and outbound rules are read from `state.config`.
+    let gemini_identity_after = gemini_catalog_identity(&*state.config.read().await);
+    if gemini_identity_before != gemini_identity_after {
+        let outbound_fetch_config = state.config.read().await.security.outbound_fetch.clone();
+        if let Some(old_task) = state.gemini_catalog_task.lock().await.take() {
+            old_task.abort();
+        }
+        let replacement = gemini_catalog_from_config(
+            &*state.config.read().await,
+            outbound_fetch_config,
+        );
+        let handle = replacement
+            .as_ref()
+            .map(|sync| sync.clone().spawn_background_sync());
+        *state.gemini_catalog_task.lock().await = handle;
+        *state.gemini_catalog.write().await = replacement;
     }
     // Republish the lock-free per-request limits so the body ceiling and the
     // global deadline track the new config without any request needing to take
@@ -5896,6 +6039,218 @@ assert!(text.contains("# TYPE request_log_cleanup_runs_total counter"));
         assert!(
             !ids.contains(&"gpt-4o-copilot-disabled"),
             "disabled copilot model filtered: {ids:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    // ---- gemini-model-catalog-discovery, task 4 gateway wiring ----------
+
+    /// Gemini test provider fixture: config-only key, explicit base URL.
+    fn gemini_catalog_test_provider(name: &str, base_url: &str) -> Provider {
+        Provider {
+            name: name.to_string(),
+            provider_type: "gemini".to_string(),
+            base_url: Some(base_url.to_string()),
+            api_key_env: None,
+            api_key_encrypted: None,
+            api_secret_env: None,
+            api_secret_encrypted: None,
+            auth_method: None,
+            resolved_api_key: Some("test-gemini-key".to_string()),
+            resolved_api_secret: None,
+            region: None,
+            timeout_seconds: 30,
+            ttfb_timeout_seconds: None,
+            total_timeout_seconds: None,
+            buffered_upstream_streaming: None,
+            disable_parallel_tool_calls: false,
+            rate_limit_max_wait_ms: None,
+            max_connections: 10,
+            rate_limit_per_minute: 0,
+            custom_headers: Default::default(),
+            user_agent: None,
+            connection_pool: ProviderConnectionPoolConfig::default(),
+            memory: None,
+            budget: None,
+            manual_models: vec![],
+            global_inference_profile: false,
+            cross_region_inference: false,
+            custom_vpc_endpoint: false,
+            prompt_caching: false,
+            compression: None,
+            reasoning: true,
+            codex_base_url_override: None,
+            codex_model_override: None,
+            instructions_override: None,
+            max_rate_limit_cooldown_seconds: None,
+        }
+    }
+
+    /// Isolated per-test SQLite paths (temp dir), mirroring the Copilot
+    /// catalog wiring tests.
+    fn gemini_catalog_test_config(base_dir: &std::path::Path) -> Config {
+        let mut config = minimal_config();
+        config.logging.database_path = base_dir.join("logs.db").to_string_lossy().into_owned();
+        config.virtual_keys.database_path =
+            base_dir.join("keys.db").to_string_lossy().into_owned();
+        config
+    }
+
+    /// Catalog sync attached when a `gemini` provider is configured.
+    #[tokio::test]
+    async fn gemini_catalog_attached_when_provider_configured() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "obey-gw-gemini-catalog-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let mut config = gemini_catalog_test_config(&storage_dir);
+        config.providers.push(gemini_catalog_test_provider(
+            "gemini-test",
+            "http://127.0.0.1:9",
+        ));
+
+        let server = GatewayServer::new(config, None).await.unwrap();
+        let catalog = server.state.gemini_catalog.read().await;
+        assert!(
+            catalog.is_some(),
+            "catalog attached when a gemini provider exists"
+        );
+        assert!(
+            server.state.gemini_catalog_task.lock().await.is_some(),
+            "background sync task handle retained for abort-on-rebuild"
+        );
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    /// No `gemini` provider → no catalog (nothing to sync).
+    #[tokio::test]
+    async fn gemini_catalog_absent_without_gemini_provider() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "obey-gw-gemini-none-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let config = gemini_catalog_test_config(&storage_dir);
+
+        let server = GatewayServer::new(config, None).await.unwrap();
+        assert!(server.state.gemini_catalog.read().await.is_none());
+        assert!(server.state.gemini_catalog_task.lock().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    /// Reload that changes the gemini provider's base URL rebuilds the
+    /// sync (a different `Arc`) with the new base URL.
+    #[tokio::test]
+    async fn gemini_catalog_rebuilds_when_provider_identity_changes() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "obey-gw-gemini-reload-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let mut config = gemini_catalog_test_config(&storage_dir);
+        config.providers.push(gemini_catalog_test_provider(
+            "gemini-test",
+            "http://127.0.0.1:9",
+        ));
+
+        let server = GatewayServer::new(config, None).await.unwrap();
+        let before = server.state.gemini_catalog.read().await.clone().unwrap();
+
+        let mut reloaded = server.state.config.read().await.clone();
+        let gemini = reloaded
+            .providers
+            .iter_mut()
+            .find(|p| p.provider_type == "gemini")
+            .unwrap();
+        gemini.base_url = Some("http://127.0.0.1:10".to_string());
+        apply_runtime_config_update(&server.state, reloaded)
+            .await
+            .expect("gemini base_url change applies");
+
+        let after = server.state.gemini_catalog.read().await.clone().unwrap();
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "provider identity change must rebuild the catalog sync"
+        );
+        let status = after.status().await;
+        assert_eq!(status.model_count, 0, "fresh sync starts with an empty cache");
+        let task = server.state.gemini_catalog_task.lock().await;
+        assert!(task.is_some(), "replacement background task spawned");
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    /// Unrelated reload (server timeout) keeps the SAME sync `Arc` so the
+    /// fetched catalog cache survives.
+    #[tokio::test]
+    async fn gemini_catalog_kept_on_unrelated_reload() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "obey-gw-gemini-keep-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let mut config = gemini_catalog_test_config(&storage_dir);
+        config.providers.push(gemini_catalog_test_provider(
+            "gemini-test",
+            "http://127.0.0.1:9",
+        ));
+
+        let server = GatewayServer::new(config, None).await.unwrap();
+        let before = server.state.gemini_catalog.read().await.clone().unwrap();
+
+        let mut reloaded = server.state.config.read().await.clone();
+        reloaded.server.request_timeout_seconds += 5;
+        apply_runtime_config_update(&server.state, reloaded)
+            .await
+            .expect("unrelated change applies");
+
+        let after = server.state.gemini_catalog.read().await.clone().unwrap();
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "unrelated reload must keep the existing catalog sync"
+        );
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    /// Req 3.3: a reload that ADDS a `gemini` provider (previously
+    /// none) attaches the catalog sync and spawns its background task.
+    #[tokio::test]
+    async fn gemini_catalog_added_by_reload() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "obey-gw-gemini-added-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let config = gemini_catalog_test_config(&storage_dir);
+
+        let server = GatewayServer::new(config, None).await.unwrap();
+        assert!(
+            server.state.gemini_catalog.read().await.is_none(),
+            "no catalog before the provider exists"
+        );
+        assert!(server.state.gemini_catalog_task.lock().await.is_none());
+
+        let mut reloaded = server.state.config.read().await.clone();
+        reloaded
+            .providers
+            .push(gemini_catalog_test_provider("gemini-test", "http://127.0.0.1:9"));
+        apply_runtime_config_update(&server.state, reloaded)
+            .await
+            .expect("adding a gemini provider applies");
+
+        let catalog = server.state.gemini_catalog.read().await;
+        assert!(
+            catalog.is_some(),
+            "adding a gemini provider attaches the catalog sync"
+        );
+        assert!(
+            server.state.gemini_catalog_task.lock().await.is_some(),
+            "background sync task spawned for the added provider"
         );
 
         let _ = std::fs::remove_dir_all(&storage_dir);

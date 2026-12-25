@@ -2512,9 +2512,14 @@ async fn stop_smart_routing_ab_test() -> Response {
 /// Returns the live config as JSON with API key env var names only (never
 /// resolved values).
 async fn get_config(State(state): State<AppState>) -> Response {
-	let body = redacted_config_response_body(&state).await;
-	let revision = config_revision(&body);
-	let mut response = (StatusCode::OK, Json(body)).into_response();
+    let mut body = redacted_config_response_body(&state).await;
+    let revision = config_revision(&body);
+    // The volatile Gemini catalog status is merged AFTER the revision is
+    // computed: it mutates on every background catalog fetch and must not
+    // participate in the lost-update guard's hash, or every catalog
+    // refresh would spuriously 409 the next config save.
+    insert_gemini_catalog_status_into(&mut body, &state).await;
+    let mut response = (StatusCode::OK, Json(body)).into_response();
 	if let Ok(value) = revision.parse() {
 		response
 			.headers_mut()
@@ -2526,7 +2531,9 @@ async fn get_config(State(state): State<AppState>) -> Response {
 /// The exact `GET /admin/config` JSON body: redacted config plus the
 /// path-status and reload-error disclosures. The whole-config revision
 /// is computed over the serialized form of this value, so it matches
-/// the bytes the client sees (Req 6.1).
+/// the bytes the client sees (Req 6.1). The volatile `gemini_catalog`
+/// status is deliberately NOT part of this body — `get_config` merges
+/// it in after computing the revision.
 async fn redacted_config_response_body(state: &AppState) -> serde_json::Value {
  // Lock discipline (Req 17.3): clone out only what the response needs
  // under the read lock, then drop it BEFORE redaction/serialization.
@@ -2715,6 +2722,27 @@ pending_database_path: &str,
 if let serde_json::Value::Object(map) = body {
 insert_logging_path_status(map, state, pending_database_path);
 }
+}
+
+/// Merge the Gemini catalog sync status into an admin config response
+/// body (gemini-model-catalog-discovery, Req 5.1/5.3): mirrors the
+/// Copilot `catalog` status object — `{last_success_at, model_count,
+/// fetch_failed, last_error}`, no key material. `null` when no gemini
+/// provider is wired.
+///
+/// Volatile by design: the status flips on every background catalog
+/// fetch, so it is merged only into the SERVED `GET /admin/config` body
+/// after the whole-config revision has been computed — never into a
+/// revision-hashed body (a hash over it would 409 every config save
+/// that follows a catalog refresh).
+async fn insert_gemini_catalog_status_into(body: &mut serde_json::Value, state: &AppState) {
+    let status = match state.gemini_catalog.read().await.as_ref() {
+        Some(sync) => serde_json::to_value(sync.status().await).unwrap_or(serde_json::Value::Null),
+        None => serde_json::Value::Null,
+    };
+    if let serde_json::Value::Object(map) = body {
+        map.insert("gemini_catalog".to_string(), status);
+    }
 }
 
 /// Header carrying the `memory_revision` a full-config PUT was based on.
@@ -6514,6 +6542,44 @@ fn normalize_provider_base_url(raw: &str) -> (String, Option<String>) {
     (base, origin)
 }
 
+/// Documented default Gemini API endpoint, used when a `gemini` provider
+/// is configured without an explicit `base_url`.
+const GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
+/// `POST /admin/providers/models` response for a gemini provider's
+/// catalog entries (gemini-model-catalog-discovery, Req 4.1/4.2): the
+/// aggregated `{object: "list", data}` shape, plus `stale: true` when the
+/// last catalog refresh failed and the last known good list is served.
+fn gemini_models_list_response(models: &[crate::providers::Model], fetch_failed: bool) -> Response {
+    let mut body = json!({ "object": "list", "data": models });
+    if fetch_failed {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("stale".to_string(), serde_json::json!(true));
+            obj.insert(
+                "stale_reason".to_string(),
+                serde_json::json!("Could not fetch latest models from Gemini. List may be outdated."),
+            );
+        }
+    }
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+/// 502 body for a failed gemini catalog fetch: the embedded `error` is
+/// scrubbed of the supplied key material and capped before it reaches the
+/// operator (Req 4.3: no key material in error surfaces).
+fn gemini_catalog_unavailable_response(error: &str, redactions: &[&str]) -> Response {
+    let mut message = error.to_string();
+    for key in redactions.iter().filter(|key| !key.is_empty()) {
+        message = message.replace(key, "[redacted]");
+    }
+    let message: String = message.chars().take(200).collect();
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({ "error": format!("Failed to reach provider: {}", message) })),
+    )
+        .into_response()
+}
+
 /// JSON body for `POST /admin/providers/models` (spec
 /// black-october-security-hardening, Req 2.3/3.1). Unknown fields ignored.
 #[derive(serde::Deserialize)]
@@ -6594,12 +6660,28 @@ async fn proxy_provider_models(
         .and_then(|name| config.providers.iter().find(|p| &p.name == name));
     let provider_oauth = provider.is_some_and(|p| p.auth_method.as_deref() == Some("oauth"));
     let provider_key = provider.map(|p| p.resolve_api_key().unwrap_or_default());
+    // Gemini providers take the catalog-sync branch below instead of the
+    // OpenAI-compatible `{base_url}/models` probe.
+    let provider_is_gemini = provider.is_some_and(|p| p.provider_type == "gemini");
     let provider_origin = provider
         .and_then(|p| p.base_url.as_deref())
-        .and_then(|url| normalize_provider_base_url(url).1);
+        .and_then(|url| normalize_provider_base_url(url).1)
+        .or_else(|| {
+            // A gemini provider without an explicit `base_url` uses the
+            // documented default endpoint, so that host is the one the
+            // credential-host gate compares against.
+            provider_is_gemini.then(|| normalize_provider_base_url(GEMINI_DEFAULT_BASE_URL).1)?
+        });
+    let gemini_base_url = provider
+        .and_then(|p| p.base_url.as_deref())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/').to_string())
+        .or_else(|| provider_is_gemini.then(|| GEMINI_DEFAULT_BASE_URL.to_string()));
     let effective_custom_headers = provider
         .map(|p| p.effective_custom_headers())
         .unwrap_or_default();
+    let requested_provider_name = provider.map(|p| p.name.clone());
     drop(config);
 
     // OAuth providers never take the outbound path: the Codex OAuth token is
@@ -6650,9 +6732,115 @@ async fn proxy_provider_models(
         .is_some_and(|origin| Some(origin) == request_origin.as_ref());
     let effective_api_key = match (&params.api_key, credential_matches_host) {
         (Some(key), true) if !key.is_empty() => key.clone(),
-        (None, true) => provider_key.unwrap_or_default(),
+        (None, true) => provider_key.clone().unwrap_or_default(),
         _ => String::new(),
     };
+
+    // Gemini catalog discovery (gemini-model-catalog-discovery, Req 4.1/4.2):
+    // the catalog lives at `{base_url}/v1beta/models` with `x-goog-api-key`
+    // auth, not the OpenAI-compatible `{base_url}/models` + Bearer shape the
+    // generic path below proxies. Serve cache-first from the sync (stale flag
+    // when the last refresh failed), and on a cold cache run a bounded
+    // foreground fetch that also populates the sync cache. Runs only behind
+    // the same credential-host gate (Req 4.3): cross-host targets never see
+    // the key.
+    if provider_is_gemini && credential_matches_host {
+        // Only a sync belonging to the REQUESTED provider may serve its
+        // cache; a sync wired for another gemini provider is skipped
+        // entirely (fall back to the direct fetch below).
+        let sync = state
+            .gemini_catalog
+            .read()
+            .await
+            .clone()
+            .filter(|sync| {
+                requested_provider_name
+                    .as_deref()
+                    .is_some_and(|name| sync.provider_name() == name)
+            });
+        if let Some(sync) = sync.as_ref() {
+            let cached = sync.enabled_models().await;
+            if !cached.is_empty() {
+                return gemini_models_list_response(&cached, sync.status().await.fetch_failed);
+            }
+        }
+        // Cold cache: bounded foreground fetch. Fall back order:
+        // sync refresh → direct fetch with the request key → 502. An
+        // empty catalog is a valid state (provider with zero models),
+        // never an error; only a FAILED fetch is.
+        let fetch_base_url = gemini_base_url.clone().unwrap_or_default();
+        if fetch_base_url.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid base_url" })),
+            )
+                .into_response();
+        }
+        let fetch_key = if effective_api_key.is_empty() {
+            provider_key.clone().unwrap_or_default()
+        } else {
+            effective_api_key.clone()
+        };
+        let foreground_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(crate::security::outbound_fetch::guarded_redirect_policy(
+                outbound_fetch_config.clone(),
+                std::sync::Arc::new(crate::security::outbound_fetch::std_resolve_host),
+            ))
+            .build()
+            .unwrap_or_default();
+        let provider_display_name = params
+            .provider_name
+            .clone()
+            .unwrap_or_else(|| "gemini".to_string());
+        let mut fetch_error: Option<String> = None;
+        if let Some(sync) = sync.as_ref() {
+            sync.refresh_now().await;
+            let models = sync.enabled_models().await;
+            if !models.is_empty() {
+                return gemini_models_list_response(&models, false);
+            }
+            let status = sync.status().await;
+            if status.fetch_failed {
+                // The sync's own key failed; fall through to the direct
+                // fetch only when the caller supplied a different key.
+                fetch_error = Some(status.last_error.unwrap_or_else(|| "catalog fetch failed".to_string()));
+                if fetch_key.is_empty() {
+                    return gemini_catalog_unavailable_response(
+                        fetch_error.as_deref().unwrap_or("catalog fetch failed"),
+                        &[&fetch_key, &effective_api_key, provider_key.as_deref().unwrap_or("")],
+                    );
+                }
+            } else if status.last_success_at.is_some() {
+                // A successful refresh that returned an EMPTY catalog is a
+                // valid state (provider with zero models), not an error.
+                return gemini_models_list_response(&[], false);
+            }
+            // `last_success_at == None` and not failed: the sync skipped
+            // (empty construction-time key). Fall through to the direct
+            // fetch with the request-supplied key.
+        }
+        // No sync, or the sync skipped/failed with a different request key:
+        // fetch directly with the request-supplied key.
+        if fetch_error.is_none() {
+            match crate::providers::gemini::fetch_gemini_models(
+                &foreground_client,
+                &fetch_base_url,
+                &fetch_key,
+                &effective_custom_headers,
+                &provider_display_name,
+            )
+            .await
+            {
+                Ok(models) => return gemini_models_list_response(&models, false),
+                Err(error) => fetch_error = Some(error),
+            }
+        }
+        return gemini_catalog_unavailable_response(
+            fetch_error.as_deref().unwrap_or("catalog fetch failed"),
+            &[&fetch_key, &effective_api_key, provider_key.as_deref().unwrap_or("")],
+        );
+    }
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -12777,10 +12965,455 @@ Json(smart_routing),
                 .all(|r| !r.headers.contains_key("x-custom-secret")),
             "no custom credential header may reach a cross-host target"
         );
-        assert!(host_a.received_requests().await.unwrap().is_empty());
+    assert!(host_a.received_requests().await.unwrap().is_empty());
+}
+
+/// Config with one `gemini` provider pointing at `server`, for the admin
+/// gemini discovery tests. Caller-tier guard allows the wiremock host.
+/// The resolved key stays EMPTY so the startup background sync skips its
+/// fetches (empty key = skip); each test swaps in its own sync when it
+/// needs catalog traffic, keeping the mock's request count deterministic.
+fn gemini_admin_test_config(server: &wiremock::MockServer) -> Config {
+    let mut config = outbound_fetch_test_config(true);
+    let provider = &mut config.providers[0];
+    provider.name = "gemini".to_string();
+    provider.provider_type = "gemini".to_string();
+    provider.base_url = Some(server.uri());
+    provider.resolved_api_key = None;
+    config
+}
+
+/// A catalog sync for the gemini tests, keyed with `api_key`.
+fn gemini_admin_test_sync(
+    server: &wiremock::MockServer,
+    api_key: &str,
+) -> std::sync::Arc<crate::gateway::gemini_catalog::GeminiCatalogSync> {
+    std::sync::Arc::new(crate::gateway::gemini_catalog::GeminiCatalogSync::new(
+        "gemini".to_string(),
+        server.uri(),
+        api_key.to_string(),
+        std::collections::HashMap::new(),
+        reqwest::Client::new(),
+    ))
+}
+
+/// Swap `sync` in as the server's gemini catalog, aborting the startup
+/// background task so the swapped cache is the only catalog source.
+async fn gemini_admin_install_sync(
+    server: &crate::gateway::GatewayServer,
+    sync: std::sync::Arc<crate::gateway::gemini_catalog::GeminiCatalogSync>,
+) {
+    if let Some(task) = server.state.gemini_catalog_task.lock().await.take() {
+        task.abort();
+    }
+    *server.state.gemini_catalog.write().await = Some(sync);
+}
+
+/// One-page v1beta catalog body with a single model.
+fn gemini_admin_page_body(model: &str) -> serde_json::Value {
+    json!({
+        "models": [
+            {"name": format!("models/{model}"), "inputTokenLimit": 1000000, "outputTokenLimit": 8192}
+        ]
+    })
+}
+
+/// POST /admin/providers/models for the gemini provider.
+fn gemini_admin_models_request(base_url: &str) -> axum::http::Request<axum::body::Body> {
+    smart_routing_json_request(
+        "POST",
+        "/admin/providers/models",
+        json!({
+            "base_url": base_url,
+            "provider_name": "gemini",
+            "provider_type": "gemini"
+        }),
+    )
+}
+
+/// Cache-hit (gemini-model-catalog-discovery, Task 5): a seeded sync serves
+/// the catalog with NO new upstream request.
+#[tokio::test]
+async fn proxy_provider_models_gemini_serves_cached_catalog() {
+    let upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1beta/models"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(gemini_admin_page_body("gemini-2.0-flash")),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let sync = gemini_admin_test_sync(&upstream, "test-key");
+    sync.refresh_now().await;
+    assert_eq!(sync.enabled_models().await.len(), 1, "seed must land");
+
+    let config = gemini_admin_test_config(&upstream);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    gemini_admin_install_sync(&server, sync).await;
+
+    let app = server.build_router();
+    let response = tower::ServiceExt::oneshot(app, gemini_admin_models_request(&upstream.uri()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["object"], "list");
+    assert_eq!(json["data"][0]["id"], "gemini-2.0-flash");
+    assert_eq!(json["data"][0]["owned_by"], "gemini");
+    assert!(
+        json.get("stale").is_none(),
+        "fresh cache must not be flagged stale"
+    );
+    // Only the seed request hit the mock; the admin request was cache-hit.
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+}
+
+/// Stale flag (Task 5): the sync has a warm cache but its last refresh
+/// failed → response is served from cache with `stale: true`.
+#[tokio::test]
+async fn proxy_provider_models_gemini_flags_stale_after_failed_refresh() {
+    let upstream = wiremock::MockServer::start().await;
+    // First request populates the cache; subsequent ones fail.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1beta/models"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(gemini_admin_page_body("gemini-1.5-pro")),
+        )
+        .up_to_n_times(1)
+        .mount(&upstream)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1beta/models"))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .mount(&upstream)
+        .await;
+
+    let sync = gemini_admin_test_sync(&upstream, "test-key");
+    sync.refresh_now().await;
+    // Force the failure: refresh_now bypasses the TTL by design.
+    sync.refresh_now().await;
+    let status = sync.status().await;
+    assert!(status.fetch_failed, "seed must have recorded a failure");
+    assert_eq!(sync.enabled_models().await.len(), 1, "last known catalog kept");
+
+    let config = gemini_admin_test_config(&upstream);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    gemini_admin_install_sync(&server, sync).await;
+
+    let app = server.build_router();
+    let response = tower::ServiceExt::oneshot(app, gemini_admin_models_request(&upstream.uri()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["data"][0]["id"], "gemini-1.5-pro");
+    assert_eq!(json["stale"], json!(true));
+    // Served from cache: no additional upstream traffic beyond the seed
+    // (1 success + 1 failure).
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
+}
+
+/// Cold-fetch (Task 5): the sync exists but has never fetched — the admin
+/// request runs the bounded foreground fetch, populates the cache, and
+/// returns the models. The request-supplied body key (`body-key`, not
+/// the sync's `test-key`) must be the credential the direct fetch uses.
+#[tokio::test]
+async fn proxy_provider_models_gemini_cold_cache_fetches_foreground() {
+    let upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1beta/models"))
+        .and(wiremock::matchers::header("x-goog-api-key", "body-key"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(gemini_admin_page_body("gemini-2.5-pro")),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let config = gemini_admin_test_config(&upstream);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    // A sync whose construction-time key is EMPTY (unresolvable at
+    // construction): `refresh_now` skips without touching the status,
+    // so the request falls back to the direct fetch with the body key.
+    gemini_admin_install_sync(&server, gemini_admin_test_sync(&upstream, "")).await;
+    {
+        let sync = server.state.gemini_catalog.read().await;
+        assert!(sync.is_some(), "gemini provider must wire a catalog sync");
+        assert!(
+            sync.as_ref().unwrap().enabled_models().await.is_empty(),
+            "cache must start cold"
+        );
     }
 
-    /// Req 1.10 (R2): every config save path stamps `admin.security_mode` with
+    let app = server.build_router();
+    let request = smart_routing_json_request(
+        "POST",
+        "/admin/providers/models",
+        json!({
+            "base_url": upstream.uri(),
+            "api_key": "body-key",
+            "provider_name": "gemini",
+            "provider_type": "gemini"
+        }),
+    );
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["data"][0]["id"], "gemini-2.5-pro");
+    assert!(json.get("stale").is_none());
+    // The mock saw exactly the body key: proves the direct path honors
+    // the request-supplied credential over the sync's (empty) key.
+    let requests = upstream.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]
+            .headers
+            .get("x-goog-api-key")
+            .and_then(|value| value.to_str().ok()),
+        Some("body-key"),
+        "direct fetch must use the request body key"
+    );
+}
+
+/// Cross-host gate (Task 5, Req 4.3): a gemini-named provider whose
+/// configured base_url is host A, requested against host B, must not take
+/// the credential-bearing gemini branch — no `x-goog-api-key` reaches B.
+#[tokio::test]
+async fn proxy_provider_models_gemini_cross_host_forwards_no_credential() {
+    let host_a = wiremock::MockServer::start().await;
+    let host_b = wiremock::MockServer::start().await;
+    // Generic probe shape for host B (the gemini branch is NOT taken).
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1/models"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": []
+        })))
+        .mount(&host_b)
+        .await;
+
+    let mut config = outbound_fetch_test_config(true);
+    let provider = &mut config.providers[0];
+    provider.name = "gemini".to_string();
+    provider.provider_type = "gemini".to_string();
+    provider.base_url = Some(host_a.uri());
+    // Empty resolved key keeps the startup background sync idle (empty
+    // key = skip); the credential under test travels in the body below.
+    provider.resolved_api_key = None;
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    gemini_admin_install_sync(&server, gemini_admin_test_sync(&host_a, "")).await;
+    let app = server.build_router();
+
+    let request = smart_routing_json_request(
+        "POST",
+        "/admin/providers/models",
+        json!({
+            "base_url": host_b.uri(),
+            "api_key": "sk-body-cross-host",
+            "provider_name": "gemini",
+            "provider_type": "gemini"
+        }),
+    );
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = host_b.received_requests().await.unwrap();
+    assert!(!requests.is_empty(), "request reached host B");
+    // The gemini branch must not run for a cross-host target: host B sees
+    // the generic `/v1/models` probe shape, never `/v1beta/models`.
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.url.path() == "/v1/models"),
+        "cross-host request must take the generic probe path"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.headers.contains_key("x-goog-api-key")),
+        "no x-goog-api-key header may reach a cross-host target"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.headers.contains_key("authorization")),
+        "no Authorization header may reach a cross-host target"
+    );
+    // The provider's own host received nothing: the body key never
+    // triggered a gemini-shaped fetch against the configured base_url.
+    assert!(host_a.received_requests().await.unwrap().is_empty());
+}
+
+/// Empty catalog (gemini-model-catalog-discovery): a provider whose
+/// catalog fetch succeeds with zero models is a VALID state — 200 with
+/// an empty `data` list, never a 502.
+#[tokio::test]
+async fn proxy_provider_models_gemini_empty_catalog_is_not_an_error() {
+    let upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1beta/models"))
+        .and(wiremock::matchers::header("x-goog-api-key", "test-key"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({ "models": [] })),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let sync = gemini_admin_test_sync(&upstream, "test-key");
+    let config = gemini_admin_test_config(&upstream);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    gemini_admin_install_sync(&server, sync).await;
+
+    let app = server.build_router();
+    let response = tower::ServiceExt::oneshot(app, gemini_admin_models_request(&upstream.uri()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["object"], "list");
+    assert_eq!(json["data"], json!([]), "empty catalog, not an error");
+    assert!(json.get("stale").is_none(), "a successful fetch is not stale");
+}
+
+/// Provider-name gate (gemini-model-catalog-discovery): a sync wired for
+/// provider `other-gemini` must not serve its cache for a request naming
+/// `gemini` — the direct fetch path runs instead, with the body key.
+#[tokio::test]
+async fn proxy_provider_models_gemini_sync_provider_mismatch_falls_back_to_direct_fetch() {
+    let upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1beta/models"))
+        .and(wiremock::matchers::header("x-goog-api-key", "body-key"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(gemini_admin_page_body("gemini-2.5-pro")),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let config = gemini_admin_test_config(&upstream);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    // The installed sync belongs to a DIFFERENT provider and has a warm
+    // cache: it must be skipped entirely.
+    let other_sync = std::sync::Arc::new(crate::gateway::gemini_catalog::GeminiCatalogSync::new(
+        "other-gemini".to_string(),
+        upstream.uri(),
+        "other-key".to_string(),
+        std::collections::HashMap::new(),
+        reqwest::Client::new(),
+    ));
+    gemini_admin_install_sync(&server, other_sync).await;
+
+    let app = server.build_router();
+    let request = smart_routing_json_request(
+        "POST",
+        "/admin/providers/models",
+        json!({
+            "base_url": upstream.uri(),
+            "api_key": "body-key",
+            "provider_name": "gemini",
+            "provider_type": "gemini"
+        }),
+    );
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["data"][0]["id"], "gemini-2.5-pro");
+    // The mismatched sync's cache was bypassed and the direct fetch ran
+    // with the request-supplied key.
+    let requests = upstream.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "exactly the direct fetch, nothing else");
+    assert_eq!(
+        requests[0]
+            .headers
+            .get("x-goog-api-key")
+            .and_then(|value| value.to_str().ok()),
+        Some("body-key"),
+        "direct fetch must carry the request body key"
+    );
+}
+
+/// `gemini_catalog` status exposure (Req 5.1/5.3): `GET /admin/config`
+/// carries the status object when a sync exists and `null` without, and
+/// the volatile status never moves the whole-config revision.
+#[tokio::test]
+async fn get_config_exposes_gemini_catalog_without_moving_config_revision() {
+    let upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1beta/models"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(gemini_admin_page_body("gemini-2.5-pro")),
+        )
+        .mount(&upstream)
+        .await;
+
+    // Without a gemini provider the key is `null`.
+    let plain_server = config_revision_guard_server().await;
+    let (status, revision, body) = config_revision_guard_get(&plain_server).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["gemini_catalog"], serde_json::Value::Null);
+    assert!(revision.is_some(), "revision header present");
+    drop(plain_server);
+
+    // With a sync installed, the status object is exposed and the
+    // revision stays stable across a catalog refresh.
+    let sync = gemini_admin_test_sync(&upstream, "test-key");
+    let config = gemini_admin_test_config(&upstream);
+    let server = crate::gateway::GatewayServer::new(config, None)
+        .await
+        .unwrap();
+    gemini_admin_install_sync(&server, sync.clone()).await;
+
+    let (status, revision_before, body) = config_revision_guard_get(&server).await;
+    assert_eq!(status, StatusCode::OK);
+    let revision_before = revision_before.expect("revision header present");
+    assert_eq!(body["gemini_catalog"]["model_count"], json!(0));
+    assert_eq!(body["gemini_catalog"]["fetch_failed"], json!(false));
+    assert!(body["gemini_catalog"]["last_success_at"].is_null());
+    assert!(body["gemini_catalog"]["last_error"].is_null());
+
+    // Mutate only the volatile catalog status.
+    sync.refresh_now().await;
+    let (status, revision_after, body) = config_revision_guard_get(&server).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        revision_after.as_deref(),
+        Some(revision_before.as_str()),
+        "a catalog status change must not move the config revision"
+    );
+    assert_eq!(body["gemini_catalog"]["model_count"], json!(1));
+    assert_eq!(
+        body["gemini_catalog"]["last_success_at"].as_u64().is_some(),
+        true,
+        "status object reflects the refreshed catalog"
+    );
+}
+
+/// Req 1.10 (R2): every config save path stamps `admin.security_mode` with
     /// the resolved posture. GET → PUT (round trip, unchanged) → GET. NOTE (R1
     /// flip): the PUT body always carries an explicit `auth` section (Serialize
     /// never skips it), so the deserialized candidate has
@@ -14179,19 +14812,24 @@ async fn config_revision_guard_send(
 }
 
 /// Req 6.1: GET /admin/config carries X-Obey-Config-Revision, a hash of
-/// the exact redacted body served.
+/// the exact redacted body served — excluding the volatile
+/// `gemini_catalog` status, which is merged after the hash is computed.
 #[tokio::test]
 async fn config_revision_guard_get_exposes_revision_of_served_body() {
-	let server = config_revision_guard_server().await;
-	let (status, revision, body) = config_revision_guard_get(&server).await;
-	assert_eq!(status, StatusCode::OK);
-	let revision = revision.expect("GET /admin/config must carry X-Obey-Config-Revision");
-	assert_eq!(revision, config_revision(&body), "revision must hash the served body");
-	assert_eq!(revision.len(), 64, "SHA-256 hex");
+    let server = config_revision_guard_server().await;
+    let (status, revision, body) = config_revision_guard_get(&server).await;
+    assert_eq!(status, StatusCode::OK);
+    let revision = revision.expect("GET /admin/config must carry X-Obey-Config-Revision");
+    // The served body carries the volatile `gemini_catalog` key; the
+    // revision is computed over the same body WITHOUT it.
+    let mut hashed = body.clone();
+    hashed.as_object_mut().unwrap().remove("gemini_catalog");
+    assert_eq!(revision, config_revision(&hashed), "revision must hash the served body");
+    assert_eq!(revision.len(), 64, "SHA-256 hex");
 
-	// Stable while the config is unchanged.
-	let (_, again, _) = config_revision_guard_get(&server).await;
-	assert_eq!(again.as_deref(), Some(revision.as_str()));
+    // Stable while the config is unchanged.
+    let (_, again, _) = config_revision_guard_get(&server).await;
+    assert_eq!(again.as_deref(), Some(revision.as_str()));
 }
 
 /// Req 6.2: a stale whole-config revision on PUT → 409 revision_conflict
@@ -14561,7 +15199,10 @@ async fn nonblocking_admin_get_config_drops_lock_before_redaction_and_keeps_revi
         .unwrap()
         .to_string();
     assert!(!revision.is_empty());
-    let body = smart_routing_response_json(response).await;
+    let mut body = smart_routing_response_json(response).await;
+    // The volatile `gemini_catalog` status is merged after the revision
+    // is computed, so it is excluded from the hashed body.
+    body.as_object_mut().unwrap().remove("gemini_catalog");
     assert_eq!(
         config_revision(&body),
         revision,

@@ -168,6 +168,10 @@ padding:.4rem 1rem;font-size:.75rem;color:var(--text-muted);display:flex;justify
 .copilot-token-expiry{font-size:.75rem;color:var(--text-muted);margin-left:.5rem}
 .copilot-error-msg{display:none;font-size:.75rem;padding:.4rem .6rem;border-radius:var(--radius);border:1px solid rgba(220,53,69,.2);background:rgba(220,53,69,.05);color:var(--danger);margin:.5rem 0}
 .copilot-catalog{display:none;font-size:.75rem;padding:.4rem .6rem;border-radius:var(--radius);border:1px solid #ffeeba;background:#fff3cd;color:#856404;margin:.5rem 0}
+/* Gemini catalog status line (gemini-model-catalog-discovery, Req 5.1/5.3):
+   mirrors the Copilot catalog warning styling. */
+.gemini-catalog{display:none;font-size:.75rem;padding:.4rem .6rem;border-radius:var(--radius);border:1px solid #ffeeba;background:#fff3cd;color:#856404;margin:.5rem 0}
+.gemini-catalog.gemini-catalog-ok{border-color:var(--border);background:var(--surface);color:var(--text-muted)}
 .copilot-usage-bar{height:6px;background:var(--surface);border:1px solid var(--border);border-radius:999px;overflow:hidden;margin-top:.25rem}
 .copilot-usage-bar-fill{height:100%;width:0;background:var(--primary)}
 .copilot-device-intro{font-size:.9rem;margin-bottom:1rem}
@@ -1295,12 +1299,13 @@ IdP when SSO is enabled. -->
 </div>
 </div>
 </details>
-        <div style="margin-top:.5rem">
-          <button class="btn btn-secondary btn-sm test-connection">Test Connection</button>
-          <span class="test-result" style="font-size:.8rem;margin-left:.5rem"></span>
-        </div>
-      </div>
-    </template>
+<div style="margin-top:.5rem">
+<button class="btn btn-secondary btn-sm test-connection">Test Connection</button>
+<span class="test-result" style="font-size:.8rem;margin-left:.5rem"></span>
+</div>
+<div class="gemini-catalog" role="status"></div>
+</div>
+</template>
     <!-- GitHub Copilot device-code login modal (spec github-copilot-oauth-provider, task 11) -->
       <div class="vk-modal-backdrop" id="copilot-device-backdrop">
         <div class="vk-modal" role="dialog" aria-modal="true" aria-labelledby="copilot-device-title" id="copilot-device-modal">
@@ -5393,8 +5398,36 @@ function renderProviderKeyStatus(card) {
       return;
     }
 
- statusEl.classList.add('status-missing');
- statusEl.textContent = 'No API key configured.';
+statusEl.classList.add('status-missing');
+statusEl.textContent = 'No API key configured.';
+}
+
+/** Render the Gemini catalog status line on a gemini provider card
+ * (gemini-model-catalog-discovery, Req 5.1/5.3). Mirrors the Copilot
+ * catalog line: model count normally, warning styling when the last
+ * catalog fetch failed. All server text lands via textContent. */
+function renderGeminiCatalogStatus(card, catalog) {
+var el = card.querySelector('.gemini-catalog');
+if (!el) return;
+var typeSel = card.querySelector('.prov-type');
+if (!typeSel || typeSel.value !== 'gemini' || !catalog) {
+el.textContent = '';
+el.style.display = 'none';
+return;
+}
+var lastSuccess = catalog.last_success_at ? new Date(catalog.last_success_at * 1000).toLocaleString() : '';
+if (catalog.fetch_failed) {
+el.textContent = 'Model catalog fetch failed' + (catalog.last_error ? (': ' + catalog.last_error) : '') + (lastSuccess ? (' (last success ' + lastSuccess + ')') : '');
+el.className = 'gemini-catalog';
+el.style.display = 'block';
+} else if (catalog.model_count != null) {
+el.textContent = 'Catalog: ' + catalog.model_count + ' models' + (lastSuccess ? (' · updated ' + lastSuccess) : '');
+el.className = 'gemini-catalog gemini-catalog-ok';
+el.style.display = 'block';
+} else {
+el.textContent = '';
+el.style.display = 'none';
+}
 }
 
 /**
@@ -5466,8 +5499,12 @@ function addProviderCard(data) {
     var nameInput = card.querySelector('.prov-name');
     var titleEl = card.querySelector('.provider-title');
     var keyInput = card.querySelector('.prov-key-env');
-    card.dataset.apiKeyStatus = (data && data.api_key_status) || 'missing';
-    card.dataset.apiKeyConfigured = (data && data.api_key_configured) ? 'true' : 'false';
+card.dataset.apiKeyStatus = (data && data.api_key_status) || 'missing';
+card.dataset.apiKeyConfigured = (data && data.api_key_configured) ? 'true' : 'false';
+// Gemini catalog status rides the provider-scoped status JSON
+// (gemini-model-catalog-discovery, Task 6); kept on the card so a type
+// change to/from gemini can re-render without a config re-fetch.
+card.geminiCatalogStatus = (data && data.gemini_catalog) || null;
     setupCompressionOverrideIds(card, 'prov');
 wireCardLabelIds(card, 'prov');
     if (data) {
@@ -5542,9 +5579,9 @@ function syncBedrockVisibility() {
  var isCopilot = typeSelect.value === 'github-copilot';
  bedrockFields.style.display = isBedrock ? 'block' : 'none';
  oauthFields.style.display = isOAuth ? 'block' : 'none';
- var copilotFields = card.querySelector('.copilot-fields');
- if (copilotFields) copilotFields.style.display = isCopilot ? 'block' : 'none';
- if (isBedrock) {
+var copilotFields = card.querySelector('.copilot-fields');
+if (copilotFields) copilotFields.style.display = isCopilot ? 'block' : 'none';
+if (isBedrock) {
  if (!regionSelect.value) {
  regionSelect.value = 'us-east-1';
  }
@@ -5575,11 +5612,13 @@ function syncBedrockVisibility() {
  }
  // Fetch Copilot status + usage for this card (Req 6.1, 7.3)
  fetchCopilotStatusForCard(card);
- } else {
- urlInput.readOnly = false;
- urlInput.closest('.form-group').style.display = '';
- keyGroup.style.display = '';
- }
+} else {
+urlInput.readOnly = false;
+urlInput.closest('.form-group').style.display = '';
+keyGroup.style.display = '';
+}
+// Gemini catalog line follows the card's current type (Task 6).
+renderGeminiCatalogStatus(card, card.geminiCatalogStatus);
 }
 
     typeSelect.addEventListener('change', syncBedrockVisibility);
@@ -5675,8 +5714,9 @@ if (copilotAuthSelect) {
           .finally(function() { testBtn.disabled = false; });
       }
     });
- renderProviderKeyStatus(card);
- wireOAuthButtons(card);
+renderProviderKeyStatus(card);
+renderGeminiCatalogStatus(card, card.geminiCatalogStatus);
+wireOAuthButtons(card);
  wireCopilotButtons(card);
 var provBudgetResetBtn = card.querySelector('.prov-budget-reset-btn');
  if (provBudgetResetBtn) provBudgetResetBtn.addEventListener('click', function() { provResetBudget(card); });
@@ -5808,16 +5848,21 @@ var provBudgetResetBtn = card.querySelector('.prov-budget-reset-btn');
       });
     }
 
- // Proxy through backend to avoid CORS issues with external provider APIs
- return postProviderModelsRequest(baseUrl, apiKey, providerName, provType)
- .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-      .then(function(data) {
-        var models = (data.data || []).map(function(m) { return m.id || m.name || ''; }).filter(Boolean);
-        return { models: models, failed: false, noBaseUrl: false };
-      })
-      .catch(function() {
-        return { models: [], failed: true, noBaseUrl: false };
-      });
+// Proxy through backend to avoid CORS issues with external provider APIs
+return postProviderModelsRequest(baseUrl, apiKey, providerName, provType)
+.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+.then(function(data) {
+var models = (data.data || []).map(function(m) { return m.id || m.name || ''; }).filter(Boolean);
+// Gemini providers flag a stale cached catalog (gemini-model-catalog-
+// discovery, Req 4.2): the list is still usable, so surface the note
+// alongside it instead of treating the response as a failure.
+var stale = provType === 'gemini' && data.stale === true;
+var staleReason = stale ? String(data.stale_reason || 'Cached model list may be outdated.') : '';
+return { models: models, failed: false, noBaseUrl: false, stale: stale, staleReason: staleReason };
+})
+.catch(function() {
+return { models: [], failed: true, noBaseUrl: false };
+});
   }
 
   /**
@@ -5889,8 +5934,9 @@ if (res.noBaseUrl) {
 	selectEl.innerHTML = '<option value="">-- no base URL --</option>'; /* xss-audit: static */
 	return;
 }
-      if (res.failed) {
-        if (manualModels.length) { populateSelect([]); return; }
+if (res.failed) {
+clearProviderModelsStaleNote(selectEl);
+if (manualModels.length) { populateSelect([]); return; }
 		// Fallback: replace select with text input for manual model entry
 		var textInput = document.createElement('input');
 		textInput.type = 'text';
@@ -5915,10 +5961,37 @@ if (res.noBaseUrl) {
 }
         return;
       }
-      // Copy: populateSelect mutates the array, and the cached list is shared.
-      populateSelect(res.models.slice());
-    });
-  }
+// Copy: populateSelect mutates the array, and the cached list is shared.
+populateSelect(res.models.slice());
+// Gemini stale-catalog note (gemini-model-catalog-discovery, Task 6):
+// the list rendered fine but came from the last known good fetch.
+if (res.stale) { renderProviderModelsStaleNote(selectEl, res.staleReason); }
+else { clearProviderModelsStaleNote(selectEl); }
+});
+}
+
+/** Remove a previously rendered stale-catalog note (fresh fetch). */
+function clearProviderModelsStaleNote(selectEl) {
+var group = selectEl.closest('.form-group');
+if (!group) return;
+var note = group.querySelector('.gemini-catalog-stale-note');
+if (note) note.remove();
+}
+
+/** Attach (or refresh) the stale-catalog note under a model dropdown.
+ * Text lands via textContent only; repeated refreshes reuse the node. */
+function renderProviderModelsStaleNote(selectEl, reason) {
+var group = selectEl.closest('.form-group');
+if (!group) return;
+var note = group.querySelector('.gemini-catalog-stale-note');
+if (!note) {
+note = document.createElement('div');
+note.className = 'hint gemini-catalog-stale-note md-stale';
+note.setAttribute('role', 'status');
+group.appendChild(note);
+}
+note.textContent = reason || 'Cached model list may be outdated.';
+}
 
   // --- Bedrock Region Group Prefix (Req 4.3, 4.4) ---
   function getBedrockRegionPrefix(region) {
@@ -6556,6 +6629,10 @@ if (badge) { badge.className = 'oauth-state-badge state-unauthenticated'; badge.
  var ws=cfg.web_search||{}; document.getElementById('web-search-enabled').checked=ws.enabled!==false&&!!ws.backend; document.getElementById('web-search-backend').value=ws.backend||''; document.getElementById('web-search-api-key-env').value=ws.api_key_env||''; document.getElementById('web-search-base-url').value=ws.base_url||''; document.getElementById('web-search-timeout').value=ws.timeout_seconds||15; document.getElementById('web-search-iterations').value=ws.max_iterations||5; document.getElementById('web-search-output-chat').checked=ws.output_to_chat!==false;
     var ec=cfg.exact_cache||{}; document.getElementById('ecache-enabled').checked=ec.enabled!==false; document.getElementById('ecache-max-entries').value=ec.max_entries||5000; document.getElementById('ecache-ttl').value=ec.ttl_seconds!=null?ec.ttl_seconds:3600; document.getElementById('ecache-temp-threshold').value=ec.temperature_threshold!=null?ec.temperature_threshold:0.15;
     provList.innerHTML=''; /* xss-audit: static */ if(cfg.providers){cfg.providers.forEach(function(p){addProviderCard(p);});}
+// Top-level gemini_catalog (the backend serves the sync for the FIRST
+// gemini provider) backs the card status when no per-provider value
+// rode in with the provider entry (gemini-model-catalog-discovery, Task 6).
+if(cfg.gemini_catalog){var firstGemini=Array.from(document.querySelectorAll('#providers-list .item-card')).find(function(c){return c.querySelector('.prov-type').value==='gemini' && !c.geminiCatalogStatus;});if(firstGemini){firstGemini.geminiCatalogStatus=cfg.gemini_catalog;renderGeminiCatalogStatus(firstGemini,cfg.gemini_catalog);}}
     grpList.innerHTML=''; /* xss-audit: static */ if(cfg.model_groups){cfg.model_groups.forEach(function(g){addGroupCard(g);});}
     if(cfg.retry){document.getElementById('retry-max').value=cfg.retry.max_retries_per_provider||1; document.getElementById('retry-backoff').value=(cfg.retry.backoff_sequence_seconds&&cfg.retry.backoff_sequence_seconds[0])||1; if(cfg.retry.backoff_sequence_seconds&&cfg.retry.backoff_sequence_seconds.length>1&&cfg.retry.backoff_sequence_seconds[0]){document.getElementById('retry-multiplier').value=(cfg.retry.backoff_sequence_seconds[1]/cfg.retry.backoff_sequence_seconds[0]).toFixed(2).replace(/\.00$/,'');}else{document.getElementById('retry-multiplier').value=2;} document.getElementById('retry-backoff').dataset.derivedFrom=document.getElementById('retry-backoff').value; document.getElementById('retry-multiplier').dataset.derivedFrom=document.getElementById('retry-multiplier').value; document.getElementById('retry-jitter-enabled').value=cfg.retry.jitter_enabled===false?'false':'true'; document.getElementById('retry-jitter-ratio').value=cfg.retry.jitter_ratio!=null?cfg.retry.jitter_ratio:0.2; populateNonNegativeInt('retry-after-max-wait',cfg.retry.upstream_retry_after_max_wait_ms,0); populateNonNegativeInt('retry-max-cooldown',cfg.retry.max_rate_limit_cooldown_seconds,86400); populateNonNegativeInt('retry-default-cooldown',cfg.retry.default_rate_limit_cooldown_seconds,30);}
     var car=cfg.cache_aware_routing||{};document.getElementById('car-enabled').checked=!!car.enabled;document.getElementById('car-ttl').value=car.stickiness_ttl_seconds!=null?car.stickiness_ttl_seconds:300;document.getElementById('car-default-min-tokens').value=car.default_cache_min_tokens!=null?car.default_cache_min_tokens:1024;document.getElementById('car-hit-rate').value=car.cost_sort_hit_rate!=null?car.cost_sort_hit_rate:0;

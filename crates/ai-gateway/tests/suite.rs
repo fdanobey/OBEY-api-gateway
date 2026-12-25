@@ -31,6 +31,7 @@ mod anthropic_front_door_roundtrip;
 mod anthropic_front_door_streaming;
 mod anthropic_translation_property;
 mod auth_header;
+mod gemini_catalog_discovery;
 mod gemini_front_door_roundtrip;
 mod gemini_front_door_streaming;
 mod gemini_translation_property;

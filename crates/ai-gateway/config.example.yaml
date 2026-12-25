@@ -117,13 +117,18 @@ providers:
 # api_key_env: "NVIDIA_API_KEY"
 # timeout_seconds: 60
 
-  # Gemini CLI connects to the gateway with GOOGLE_GEMINI_BASE_URL set to
-  # http://localhost:8080/v1beta and GEMINI_API_KEY set to a gateway virtual key.
-  # - name: "gemini"
-  #   type: "gemini"
-  #   base_url: "https://generativelanguage.googleapis.com" # Default
-  #   api_key_env: "GEMINI_API_KEY" # Upstream key in the gateway process environment
-  #   timeout_seconds: 60
+# Gemini CLI connects to the gateway with GOOGLE_GEMINI_BASE_URL set to
+# http://localhost:8080/v1beta and GEMINI_API_KEY set to a gateway virtual key.
+# The model catalog is auto-discovered: the gateway fetches
+# GET {base_url}/v1beta/models (paged) shortly after startup and refreshes
+# it on a 24h TTL background sync, so /v1/models and /v1beta/models always
+# include the provider's live catalog. manual_models is optional; values
+# configured there are merged first and win over duplicate catalog ids.
+# - name: "gemini"
+# type: "gemini"
+# base_url: "https://generativelanguage.googleapis.com" # Default
+# api_key_env: "GEMINI_API_KEY" # Upstream key in the gateway process environment
+# timeout_seconds: 60
 
 # Decision providers (System One wire protocol) — served via POST /v1/decisions
 # (see the Decisions API wiki page). Two kinds:

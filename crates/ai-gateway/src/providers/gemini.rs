@@ -260,68 +260,118 @@ impl ProviderClient for GeminiProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<Model>, GatewayError> {
-        let mut all_models = Vec::new();
-        let mut page_token: Option<String> = None;
+        fetch_gemini_models(
+            &self.http_client,
+            &self.base_url,
+            &self.api_key,
+            &self.custom_headers,
+            &self.name,
+        )
+        .await
+        .map_err(|message| {
+            // HTTP-status failures arrive as `HTTP <code>: <body>`; anything else
+            // is a transport or parse failure.
+            let status_code = message
+                .strip_prefix("HTTP ")
+                .and_then(|rest| rest.split_once(':'))
+                .and_then(|(code, _)| code.parse::<u16>().ok());
+            match status_code {
+                Some(status_code) => GatewayError::Provider {
+                    provider: self.name.clone(),
+                    message,
+                    status_code: Some(status_code),
+                },
+                None => GatewayError::Network(message),
+            }
+        })
+    }
 
-for _ in 0..50 {
-let mut request = self.http_client.get(format!("{}/v1beta/models", self.base_url));
-request = request.query(&[("pageSize", "50")]);
-if let Some(ref token) = page_token {
-request = request.query(&[("pageToken", token)]);
+    fn provider_name(&self) -> &str {
+        &self.name
+    }
 }
 
-let response = self
-.apply_headers(request)
-.send()
-.await
-.map_err(|e| GatewayError::Network(format!("Request failed: {}", e)))?;
+/// Fetch the Gemini model catalog via paged `GET {base_url}/v1beta/models`.
+///
+/// Free function so callers without a `GeminiProvider` instance can reuse the
+/// same paging and normalization logic. Returned models carry `owned_by = owner`.
+/// Error strings carry HTTP status / transport descriptions only, never the
+/// API key or a full URL that could embed credentials.
+///
+/// Display names are not carried: the shared `Model` shape has no
+/// display-name field, so the native models door derives `displayName`
+/// from the model id.
+pub(crate) async fn fetch_gemini_models(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+    custom_headers: &HashMap<String, String>,
+    owner: &str,
+) -> Result<Vec<Model>, String> {
+    let mut all_models = Vec::new();
+    let mut page_token: Option<String> = None;
 
-let status = response.status();
-            if !status.is_success() {
-                let error_text = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| "Unknown error".to_string());
-                return Err(GatewayError::Provider {
-                    provider: self.name.clone(),
-                    message: format!("HTTP {}: {}", status.as_u16(), error_text),
-                    status_code: Some(status.as_u16()),
-                });
-            }
+    for _ in 0..50 {
+        let mut request = http.get(format!("{}/v1beta/models", base_url));
+        request = request.query(&[("pageSize", "50")]);
+        if let Some(ref token) = page_token {
+            request = request.query(&[("pageToken", token)]);
+        }
 
-            let body_text = response.text().await.map_err(|e| {
-                GatewayError::Network(format!("Failed to read models response: {}", e))
-            })?;
+        let mut request = request
+            .header("x-goog-api-key", api_key)
+            .header("Content-Type", "application/json");
+        for (key, value) in custom_headers {
+            let resolved = resolve_header_value(value);
+            request = request.header(key.as_str(), resolved);
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e.without_url()))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(format!("HTTP {}: {}", status.as_u16(), error_text));
+        }
+
+            let body_text = response
+                .text()
+                .await
+                .map_err(|e| format!("Failed to read models response: {}", e.without_url()))?;
             let list_response: GeminiModelListResponse = serde_json::from_str(&body_text)
-                .map_err(|e| {
-                    GatewayError::Network(format!("Failed to parse models response: {}", e))
-                })?;
+                .map_err(|e| format!("Failed to parse models response: {}", e))?;
 
-            for gemini_model in list_response.models {
-                let id = gemini_model
-                    .name
-                    .as_deref()
-                    .map(|n| n.strip_prefix("models/").unwrap_or(n).to_string())
-                    .unwrap_or_default();
+        for gemini_model in list_response.models {
+            let id = gemini_model
+                .name
+                .as_deref()
+                .map(|n| n.strip_prefix("models/").unwrap_or(n).to_string())
+                .unwrap_or_default();
 
-                if id.is_empty() {
-                    continue;
-                }
-
-                all_models.push(Model {
-                    id,
-                    object: "model".to_string(),
-                    owned_by: self.name.clone(),
-                    created: None,
-                    context_window: gemini_model
-                        .input_token_limit
-                        .map(|v| v as u32),
-                    max_completion_tokens: gemini_model
-                        .output_token_limit
-                        .map(|v| v as u32),
-                    supports_vision: false,
-                });
+            if id.is_empty() {
+                continue;
             }
+
+            all_models.push(Model {
+                id,
+                object: "model".to_string(),
+                owned_by: owner.to_string(),
+                created: None,
+                context_window: gemini_model
+                    .input_token_limit
+                    .map(|v| v as u32),
+                max_completion_tokens: gemini_model
+                    .output_token_limit
+                    .map(|v| v as u32),
+                supports_vision: false,
+            });
+        }
 
             page_token = list_response.next_page_token;
             if page_token.is_none() {
@@ -329,13 +379,16 @@ let status = response.status();
             }
         }
 
+        if page_token.is_some() {
+            tracing::warn!(
+                provider = owner,
+                "gemini model catalog listing hit the 50-page cap; \
+                 returning the pages fetched so far"
+            );
+        }
+
         Ok(all_models)
     }
-
-    fn provider_name(&self) -> &str {
-        &self.name
-    }
-}
 
 /// Extract the JSON payload from one SSE line, accepting `data:` with or
 /// without the optional single space, per the SSE spec.
@@ -531,7 +584,7 @@ fn build_chat_chunk(value: &serde_json::Value, model_fallback: &str) -> serde_js
 
 /// Wire type for `GET /v1beta/models` response.
 #[derive(Debug, Deserialize, Serialize)]
-struct GeminiModelListResponse {
+pub(crate) struct GeminiModelListResponse {
     #[serde(default)]
     models: Vec<GeminiModelEntry>,
     #[serde(rename = "nextPageToken", default, skip_serializing_if = "Option::is_none")]
@@ -540,7 +593,7 @@ struct GeminiModelListResponse {
 
 /// Wire type for one entry of `models[]` in a model listing.
 #[derive(Debug, Deserialize, Serialize)]
-struct GeminiModelEntry {
+pub(crate) struct GeminiModelEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(

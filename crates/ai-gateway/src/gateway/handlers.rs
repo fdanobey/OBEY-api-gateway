@@ -14959,33 +14959,37 @@ yield Ok(Event::default().data(frame_data_payload(&frame)));
 /// model pickers work against gateway model groups.
 ///
 /// Pipeline reuse is total: groups → group models → manual models → NIM
-/// fallback → Copilot catalog, capacity attached from config, then the
-/// virtual-key `model_access` visibility filter — the same
-/// [`build_models_entries`] call the OpenAI `/v1/models` door makes. The
-/// `gemini` provider's own upstream catalog lands here through the existing
-/// per-provider aggregation; no new listing code exists on this path.
+/// fallback → Copilot catalog → gemini catalog, capacity attached from
+/// config, then the virtual-key `model_access` visibility filter — the
+/// same [`build_models_entries`] call the OpenAI `/v1/models` door makes.
+/// Gemini catalog entries arrive via the pre-fetched `gemini_models`
+/// snapshot from the [`GeminiCatalogSync`] background sync (last known
+/// good catalog; empty until the first successful fetch).
 pub async fn gemini_list_models(
- State(state): State<AppState>,
- request: axum::extract::Request,
+    State(state): State<AppState>,
+    request: axum::extract::Request,
 ) -> Response {
- let authenticated_key = request.extensions().get::<AuthenticatedKey>().cloned();
+    let authenticated_key = request.extensions().get::<AuthenticatedKey>().cloned();
 
- let config = state.config.read().await;
- let copilot_models = gemini_visible_copilot_models(&state, &config).await;
- let all_models = crate::gateway::models_metadata::build_models_entries(
- authenticated_key.as_ref(),
- &config,
- &copilot_models,
- );
+    let config = state.config.read().await;
+    let copilot_models = gemini_visible_copilot_models(&state, &config).await;
+    let gemini_catalog = state.gemini_catalog.read().await;
+    let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
+    let all_models = crate::gateway::models_metadata::build_models_entries(
+        authenticated_key.as_ref(),
+        &config,
+        &copilot_models,
+        &gemini_models,
+    );
 
- let models: Vec<crate::gemini::GeminiModel> =
- all_models.iter().map(gemini_model_from_entry).collect();
- let response = crate::gemini::GeminiModelList {
- models,
- next_page_token: None,
- extra: serde_json::Map::new(),
- };
- Json(response).into_response()
+    let models: Vec<crate::gemini::GeminiModel> =
+        all_models.iter().map(gemini_model_from_entry).collect();
+    let response = crate::gemini::GeminiModelList {
+        models,
+        next_page_token: None,
+        extra: serde_json::Map::new(),
+    };
+    Json(response).into_response()
 }
 
 /// GET /v1beta/models/{model} (spec Req 6.3): one entry from the same
@@ -14995,46 +14999,72 @@ pub async fn gemini_list_models(
 /// Accepts both `{model}` and `models/{model}` path forms (Gemini SDKs
 /// send both).
 pub async fn gemini_get_model(
- State(state): State<AppState>,
- Path(model): Path<String>,
- request: axum::extract::Request,
+    State(state): State<AppState>,
+    Path(model): Path<String>,
+    request: axum::extract::Request,
 ) -> Response {
- let model_id = model.strip_prefix("models/").unwrap_or(&model);
- let authenticated_key = request.extensions().get::<AuthenticatedKey>().cloned();
+    let model_id = model.strip_prefix("models/").unwrap_or(&model);
+    let authenticated_key = request.extensions().get::<AuthenticatedKey>().cloned();
 
- let config = state.config.read().await;
- let copilot_models = gemini_visible_copilot_models(&state, &config).await;
- let all_models = crate::gateway::models_metadata::build_models_entries(
- authenticated_key.as_ref(),
- &config,
- &copilot_models,
- );
+    let config = state.config.read().await;
+    let copilot_models = gemini_visible_copilot_models(&state, &config).await;
+    let gemini_catalog = state.gemini_catalog.read().await;
+    let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
+    let all_models = crate::gateway::models_metadata::build_models_entries(
+        authenticated_key.as_ref(),
+        &config,
+        &copilot_models,
+        &gemini_models,
+    );
 
- match all_models.into_iter().find(|m| m.id == model_id) {
- Some(model) => Json(gemini_model_from_entry(&model)).into_response(),
+    match all_models.into_iter().find(|m| m.id == model_id) {
+        Some(model) => Json(gemini_model_from_entry(&model)).into_response(),
         None => gemini_not_found(format!("model not found: {model_id}")),
- }
+    }
 }
 
 /// Copilot catalog pre-fetch shared by both Gemini listing handlers
 /// (async read kept out of the pure sync entry builder, mirroring
 /// `list_models` / `get_model`).
 async fn gemini_visible_copilot_models(
- state: &AppState,
- config: &crate::config::Config,
+    state: &AppState,
+    config: &crate::config::Config,
 ) -> Vec<Model> {
- if config
- .providers
- .iter()
- .any(|p| p.provider_type == "github-copilot")
- {
- match &state.copilot_catalog {
- Some(catalog) => catalog.enabled_models().await,
- None => Vec::new(),
- }
- } else {
- Vec::new()
- }
+    if config
+        .providers
+        .iter()
+        .any(|p| p.provider_type == "github-copilot")
+    {
+        match &state.copilot_catalog {
+            Some(catalog) => catalog.enabled_models().await,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+/// Gemini catalog pre-fetch shared by the model-listing handlers (async
+/// read kept out of the pure sync entry builder, mirroring the Copilot
+/// pre-fetch above): serves the last known good catalog snapshot when a
+/// `gemini` provider is configured; empty otherwise. The catalog handle
+/// is passed in so the pipeline stays decoupled from `AppState` wiring.
+async fn gemini_catalog_models(
+    config: &crate::config::Config,
+    catalog: Option<&Arc<crate::gateway::gemini_catalog::GeminiCatalogSync>>,
+) -> Vec<Model> {
+    if config
+        .providers
+        .iter()
+        .any(|p| p.provider_type == "gemini")
+    {
+        match catalog {
+            Some(catalog) => catalog.enabled_models().await,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    }
 }
 
 /// Render one pipeline entry as a Gemini `Model` object: `name` is the
@@ -19390,15 +19420,20 @@ pub async fn list_models(
         Vec::new()
     };
 
+    // Gemini catalog pre-fetch (async read of the hot-reloadable sync).
+    let gemini_catalog = state.gemini_catalog.read().await;
+    let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
+
     // Shared entry pipeline (spec models-list-context-metadata):
     // groups → group models → manual models → NIM fallback → Copilot
-    // catalog, capacity attached from config, then the virtual-key
-    // model_access visibility filter — one pipeline for the list and
-    // retrieve endpoints.
+    // catalog → gemini catalog, capacity attached from config, then the
+    // virtual-key model_access visibility filter — one pipeline for the
+    // list and retrieve endpoints.
     let all_models = crate::gateway::models_metadata::build_models_entries(
         authenticated_key.as_ref(),
         &config,
         &copilot_models,
+        &gemini_models,
     );
 
     if anthropic_shape {
@@ -19428,10 +19463,11 @@ pub async fn list_models(
 /// models-list-context-metadata).
 ///
 /// Runs the same shared pipeline as `list_models` (groups → group models →
-/// manual models → NIM fallback → Copilot catalog, capacity attached, then
-/// the virtual-key `model_access` visibility filter) and selects the first
-/// entry whose id equals the path param. Group entries are emitted before
-/// per-model entries, so a group id resolves to the group aggregate entry.
+/// manual models → NIM fallback → Copilot catalog → gemini catalog, capacity
+/// attached, then the virtual-key `model_access` visibility filter) and
+/// selects the first entry whose id equals the path param. Group entries are
+/// emitted before per-model entries, so a group id resolves to the group
+/// aggregate entry.
 ///
 /// OpenAI-shape only (the bare model object, no `data` wrapper): no
 /// `anthropic-version` branch here. Unknown ids and ids hidden by the
@@ -19463,15 +19499,20 @@ pub async fn get_model(
         Vec::new()
     };
 
+    // Gemini catalog pre-fetch (async read of the hot-reloadable sync).
+    let gemini_catalog = state.gemini_catalog.read().await;
+    let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
+
     // Shared entry pipeline (spec models-list-context-metadata):
     // groups → group models → manual models → NIM fallback → Copilot
-    // catalog, capacity attached from config, then the virtual-key
-    // model_access visibility filter — one pipeline for the list and
-    // retrieve endpoints.
+    // catalog → gemini catalog, capacity attached from config, then the
+    // virtual-key model_access visibility filter — one pipeline for the
+    // list and retrieve endpoints.
     let all_models = crate::gateway::models_metadata::build_models_entries(
         authenticated_key.as_ref(),
         &config,
         &copilot_models,
+        &gemini_models,
     );
 
     match all_models.into_iter().find(|m| m.id == model_id) {
