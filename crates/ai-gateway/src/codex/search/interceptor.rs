@@ -106,11 +106,12 @@ impl ToolInterceptor {
  && iterations < self.max_iterations
  && start.elapsed() < self.budget
  {
+ let pre_nudge_response = current_response.clone();
  append_continuation_nudge(&mut request, &current_response);
  nudged = true;
  iterations += 1;
  let next_response = self.resubmit(provider, &request).await?;
- current_response = next_response;
+ current_response = resolve_nudged_turn(pre_nudge_response, next_response);
  continue;
  }
  if self.output_to_chat {
@@ -387,6 +388,80 @@ fn append_continuation_nudge(request: &mut OpenAIRequest, response: &OpenAIRespo
  extra: serde_json::Map::new(),
  });
 }
+
+/// True when the response's first choice ended with a `length` finish
+/// reason, i.e. the turn was cut short mid-answer by a token limit.
+fn response_truncated(response: &OpenAIResponse) -> bool {
+    response
+        .choices
+        .first()
+        .and_then(|c| c.finish_reason.as_deref())
+        == Some("length")
+}
+
+/// Decide which turn the client receives after the one-shot continuation
+/// nudge round-trip.
+///
+/// The nudge exists solely to revive a client tool call, so a reply that
+/// carries one always supersedes the pre-nudge turn. For a text-only reply
+/// the risk is inverted: models frequently answer the nudge with
+/// meta-commentary *about* the task ("the task is complete, my previous
+/// response answered it") instead of the answer itself. Returning that
+/// reply verbatim is how users ended up with no answer while the model
+/// believed it had given one.
+///
+/// Resolution, in order:
+/// 1. A reply with tool calls supersedes the pre-nudge turn.
+/// 2. A truncated pre-nudge turn was cut short mid-answer, so the
+///    (completed) reply supersedes it.
+/// 3. An empty reply carries nothing: keep the pre-nudge turn.
+/// 4. A reply that is task-state commentary about work already done is
+///    dropped in favor of the pre-nudge answer.
+/// 5. Otherwise the reply is a genuine continuation (the pre-nudge turn
+///    was a stall such as "Let me check the docs.") and supersedes it —
+///    the behavior the nudge was added for.
+fn resolve_nudged_turn(pre_nudge: OpenAIResponse, nudged: OpenAIResponse) -> OpenAIResponse {
+    if !extract_tool_calls(&nudged).is_empty() || response_truncated(&pre_nudge) {
+        return nudged;
+    }
+    let reply = nudged
+        .choices
+        .first()
+        .map(|c| c.message.content_as_text())
+        .unwrap_or_default();
+    let trimmed = reply.trim();
+    if trimmed.is_empty() || is_task_commentary(trimmed) {
+        return pre_nudge;
+    }
+    nudged
+}
+
+/// True when a nudge reply talks about the task/conversation state rather
+/// than the subject matter — an acknowledgment of work already done.
+fn is_task_commentary(reply: &str) -> bool {
+    let lower = reply.to_lowercase();
+    TASK_COMMENTARY_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Lowercase substrings that mark a nudge reply as commentary about the
+/// task/conversation state rather than a substantive answer.
+const TASK_COMMENTARY_MARKERS: &[&str] = &[
+    "task is complete",
+    "task complete",
+    "task is now complete",
+    "no further work",
+    "nothing further",
+    "no remaining work",
+    "nothing more to do",
+    "already answered",
+    "already addressed",
+    "already provided",
+    "already given",
+    "fully addressed",
+    "my previous response",
+];
 
 /// Append executed results to `all_results`, skipping call IDs already seen.
 fn extend_results_deduped(
@@ -887,11 +962,12 @@ async fn single_tool_call_then_final_answer() {
  let executor = make_executor();
  let interceptor = test_interceptor(executor, 5, false);
  let search_call = make_tool_call("call_1", "codex_search", r#"{"q":"test"}"#);
- // First resubmit returns an interim text-only answer, which triggers
- // the one-shot continuation nudge; the second resubmit completes.
+ // First resubmit returns the final text answer, which triggers the
+ // one-shot continuation nudge; the nudge reply is task-state
+ // commentary, so the pre-nudge answer is the one returned.
  let provider = MockProvider::new(vec![
- make_final_response("interim answer"),
  make_final_response("task complete"),
+ make_final_response("The task is complete; no further work remains."),
  ]);
 
  let initial = make_response_with_tool_calls(vec![search_call]);
@@ -923,7 +999,7 @@ async fn single_tool_call_then_final_answer() {
  .map(|c| c.message.content_as_text())
  .unwrap_or_default();
  assert_eq!(content, "task complete");
- // The nudge resubmission carried the interim assistant answer
+ // The nudge resubmission carried the answered assistant message
  // followed by a user-role continuation instruction.
  let requests = provider.requests();
  let nudged_request = &requests[1];
@@ -935,7 +1011,7 @@ async fn single_tool_call_then_final_answer() {
  assert!(nudge.content_as_text().contains("server-side"));
  let interim = &nudged_request.messages[nudged_request.messages.len() - 2];
  assert_eq!(interim.role, "assistant");
- assert_eq!(interim.content_as_text(), "interim answer");
+ assert_eq!(interim.content_as_text(), "task complete");
 }
 
 #[tokio::test]
@@ -1037,27 +1113,28 @@ async fn continuation_nudge_fires_once_after_text_stop() {
     let executor = make_executor();
     let interceptor = test_interceptor(executor, 5, false);
     let search_call = make_tool_call("call_1", "codex_search", r#"{"q":"test"}"#);
-    // The model keeps answering with text after the nudge: the stop is
-    // accepted on the second text-only response (nudge is one-shot).
-    let provider = MockProvider::new(vec![
-        make_final_response("stop one"),
-        make_final_response("stop two"),
-    ]);
+ // The model replies to the nudge with a genuine continuation (no
+ // markers of task-state commentary): the reply supersedes the
+ // pre-nudge turn, and the nudge fires only once.
+ let provider = MockProvider::new(vec![
+ make_final_response("stop one"),
+ make_final_response("stop two"),
+ ]);
 
-    let initial = make_response_with_tool_calls(vec![search_call]);
-    let result = interceptor
-        .intercept(&provider, make_request(), initial)
-        .await
-        .unwrap();
+ let initial = make_response_with_tool_calls(vec![search_call]);
+ let result = interceptor
+ .intercept(&provider, make_request(), initial)
+ .await
+ .unwrap();
 
-    assert_eq!(provider.calls(), 2);
-    let content = result
-        .response
-        .choices
-        .first()
-        .map(|c| c.message.content_as_text())
-        .unwrap_or_default();
-    assert_eq!(content, "stop two");
+ assert_eq!(provider.calls(), 2);
+ let content = result
+ .response
+ .choices
+ .first()
+ .map(|c| c.message.content_as_text())
+ .unwrap_or_default();
+ assert_eq!(content, "stop two");
     // Exactly one nudge message was appended across all resubmits.
     let nudges = provider
         .requests()
@@ -1066,6 +1143,73 @@ async fn continuation_nudge_fires_once_after_text_stop() {
         .filter(|m| m.role == "user" && m.content_as_text().contains("server-side"))
         .count();
     assert_eq!(nudges, 1);
+}
+
+/// Regression: a text-only nudge reply is meta-commentary about the task
+/// ("the task is complete, my previous response answered it") far more
+/// often than a re-stated answer. The client must keep the real answer.
+#[tokio::test]
+async fn meta_commentary_nudge_reply_does_not_replace_the_answer() {
+    let executor = make_executor();
+    let interceptor = test_interceptor(executor, 5, false);
+    let search_call = make_tool_call("call_1", "codex_search", r#"{"q":"test"}"#);
+    let provider = MockProvider::new(vec![
+        make_final_response("It is an OpenCode plugin; not worth building for Gemini."),
+        make_final_response(
+            "The task is complete — my previous response fully addressed the question. \
+             No further work remains.",
+        ),
+    ]);
+
+    let initial = make_response_with_tool_calls(vec![search_call]);
+    let result = interceptor
+        .intercept(&provider, make_request(), initial)
+        .await
+        .unwrap();
+
+    let content = result
+        .response
+        .choices
+        .first()
+        .map(|c| c.message.content_as_text())
+        .unwrap_or_default();
+    assert_eq!(
+        content, "It is an OpenCode plugin; not worth building for Gemini.",
+        "the real answer must survive the nudge round-trip"
+    );
+    assert!(
+        !content.contains("task is complete"),
+        "meta-commentary must never become the client-visible answer: {content}"
+    );
+}
+
+/// A truncated (finish_reason "length") pre-nudge turn was cut short
+/// mid-answer, so a longer nudge reply is allowed to replace it.
+#[tokio::test]
+async fn nudge_reply_supersedes_a_truncated_answer() {
+    let executor = make_executor();
+    let interceptor = test_interceptor(executor, 5, false);
+    let search_call = make_tool_call("call_1", "codex_search", r#"{"q":"test"}"#);
+    let mut truncated = make_final_response("cut off mid ans");
+    truncated.choices[0].finish_reason = Some("length".to_string());
+    let provider = MockProvider::new(vec![
+        truncated,
+        make_final_response("the completed answer"),
+    ]);
+
+    let initial = make_response_with_tool_calls(vec![search_call]);
+    let result = interceptor
+        .intercept(&provider, make_request(), initial)
+        .await
+        .unwrap();
+
+    let content = result
+        .response
+        .choices
+        .first()
+        .map(|c| c.message.content_as_text())
+        .unwrap_or_default();
+    assert_eq!(content, "the completed answer");
 }
 
 #[tokio::test]
