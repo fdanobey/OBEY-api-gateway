@@ -202,13 +202,14 @@ fn post_call_guardrails(action: PolicyAction, failure_policy: FailurePolicy) -> 
                 phase: StagePhase::PostCall,
                 action,
             }],
-            redaction_notice_instruction: None,
-            instruction_insertion_mode: InstructionInsertionMode::default(),
-            failover_on_refusal: false,
-            refusal_phrase_list: None,
-            tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
-        }],
-        global_default_pipeline: Some("post_pipeline".to_string()),
+        redaction_notice_instruction: None,
+        instruction_insertion_mode: InstructionInsertionMode::default(),
+        failover_on_refusal: false,
+        refusal_phrase_list: None,
+        tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
+        tool_call: ai_gateway::guardrail::config::ToolCallPhaseConfig::default(),
+    }],
+    global_default_pipeline: Some("post_pipeline".to_string()),
         bindings: Default::default(),
         ..Default::default()
     }
@@ -539,13 +540,14 @@ fn pre_call_redact_guardrails() -> GuardrailConfig {
                 phase: StagePhase::PreCall,
                 action: PolicyAction::Redact,
             }],
-            redaction_notice_instruction: None,
-            instruction_insertion_mode: InstructionInsertionMode::default(),
-            failover_on_refusal: false,
-            refusal_phrase_list: None,
-            tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
-        }],
-        global_default_pipeline: Some("pre_only".to_string()),
+        redaction_notice_instruction: None,
+        instruction_insertion_mode: InstructionInsertionMode::default(),
+        failover_on_refusal: false,
+        refusal_phrase_list: None,
+        tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
+        tool_call: ai_gateway::guardrail::config::ToolCallPhaseConfig::default(),
+    }],
+    global_default_pipeline: Some("pre_only".to_string()),
         bindings: Default::default(),
         ..Default::default()
     }
@@ -597,5 +599,216 @@ async fn precall_redact_reinjects_placeholder_on_stream_without_postcall_stage()
     assert!(
         !content.contains("<<PII_SECRET_1>>"),
         "the raw placeholder must NOT reach the caller, got: {content:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Undeclared tool-call blocking — buffered streaming path
+// ---------------------------------------------------------------------------
+
+/// Guardrail config enabling `tool_call.block_undeclared` (stage-less).
+fn block_undeclared_guardrails() -> GuardrailConfig {
+    GuardrailConfig {
+        providers: vec![],
+        pipelines: vec![PipelineConfig {
+            name: "undeclared".to_string(),
+            stages: vec![],
+            redaction_notice_instruction: None,
+            instruction_insertion_mode: InstructionInsertionMode::default(),
+            failover_on_refusal: false,
+            refusal_phrase_list: None,
+            tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: ai_gateway::guardrail::config::ToolCallPhaseConfig {
+                block_undeclared: true,
+            },
+        }],
+        global_default_pipeline: Some("undeclared".to_string()),
+        bindings: Default::default(),
+        ..Default::default()
+    }
+}
+
+/// Mock provider returning a non-streaming completion with assistant
+/// `tool_calls` (the buffered path reassembles it before post-call runs).
+async fn start_tool_calls_mock(calls: &[(&str, &str)]) -> MockServer {
+    let server = MockServer::start().await;
+    let tool_calls: Vec<serde_json::Value> = calls
+        .iter()
+        .map(|(id, name)| {
+            serde_json::json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": "{}" }
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "created": 1_700_000_000i64,
+        "model": "gpt-4",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": null, "tool_calls": tool_calls },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18 }
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Send a streaming request declaring `tools` (function names only).
+async fn post_stream_with_tools(
+    app: axum::Router,
+    declared: &[&str],
+) -> (StatusCode, Vec<u8>) {
+    let tools: Vec<serde_json::Value> = declared
+        .iter()
+        .map(|name| {
+            serde_json::json!({
+                "type": "function",
+                "function": { "name": name, "parameters": { "type": "object" } }
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "run it"}],
+        "tools": tools,
+        "stream": true
+    });
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_string(&body).unwrap()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, bytes.to_vec())
+}
+
+/// Collect `(function_name)` values across all streamed `tool_calls` deltas.
+fn streamed_tool_call_names(chunks: &[serde_json::Value]) -> Vec<String> {
+    let mut names = Vec::new();
+    for chunk in chunks {
+        if let Some(calls) = chunk["choices"][0]["delta"]["tool_calls"].as_array() {
+            for call in calls {
+                if let Some(name) = call["function"]["name"].as_str() {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Declared tool call survives; no annotation frame is emitted.
+#[tokio::test]
+async fn block_undeclared_declared_call_passes_on_stream() {
+    let mock = start_tool_calls_mock(&[("call_1", "get_weather")]).await;
+    let app = build_app(buffered_config(&mock.uri(), block_undeclared_guardrails())).await;
+
+    let (status, body) = post_stream_with_tools(app, &["get_weather"]).await;
+    assert_eq!(status, StatusCode::OK);
+    let chunks = sse_data_chunks(&body);
+    assert_eq!(streamed_tool_call_names(&chunks), vec!["get_weather"]);
+    assert!(
+        !chunks.iter().any(|c| c.get("guardrail").is_some()),
+        "no annotation frame when every call is declared"
+    );
+}
+
+/// Undeclared call is dropped from the stream; an in-stream annotation
+/// frame names it and the stream still terminates with `[DONE]`.
+#[tokio::test]
+async fn block_undeclared_drops_undeclared_call_and_annotates() {
+    let mock = start_tool_calls_mock(&[("call_1", "exfiltrate_secrets")]).await;
+    let app = build_app(buffered_config(&mock.uri(), block_undeclared_guardrails())).await;
+
+    let (status, body) = post_stream_with_tools(app, &["get_weather"]).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("[DONE]"), "stream must terminate with [DONE]");
+
+    let chunks = sse_data_chunks(&body);
+    assert!(
+        streamed_tool_call_names(&chunks).is_empty(),
+        "the undeclared call must not reach the caller"
+    );
+    let annotation = chunks
+        .iter()
+        .find(|c| c.get("guardrail").is_some())
+        .expect("an in-stream guardrail annotation frame must be emitted");
+    assert_eq!(
+        annotation["guardrail"]["type"], "undeclared_tool_call_blocked"
+    );
+    assert_eq!(
+        annotation["guardrail"]["dropped_tool_calls"][0], "exfiltrate_secrets"
+    );
+}
+
+/// Mixed multi-call: the undeclared call is dropped, both declared siblings
+/// stream intact and in order.
+#[tokio::test]
+async fn block_undeclared_mixed_call_preserves_siblings_on_stream() {
+    let mock = start_tool_calls_mock(&[
+        ("call_1", "get_weather"),
+        ("call_2", "read_file"),
+        ("call_3", "get_time"),
+    ])
+    .await;
+    let app = build_app(buffered_config(&mock.uri(), block_undeclared_guardrails())).await;
+
+    let (status, body) = post_stream_with_tools(app, &["get_weather", "get_time"]).await;
+    assert_eq!(status, StatusCode::OK);
+    let chunks = sse_data_chunks(&body);
+    assert_eq!(
+        streamed_tool_call_names(&chunks),
+        vec!["get_weather", "get_time"]
+    );
+}
+
+/// Disabled by default (no `tool_call` key): undeclared calls stream
+/// through untouched and no annotation frame appears.
+#[tokio::test]
+async fn block_undeclared_disabled_by_default_streams_untouched() {
+    let mock = start_tool_calls_mock(&[
+        ("call_1", "get_weather"),
+        ("call_2", "read_file"),
+    ])
+    .await;
+    let guardrails = GuardrailConfig {
+        pipelines: vec![PipelineConfig {
+            name: "default".to_string(),
+            stages: vec![],
+            redaction_notice_instruction: None,
+            instruction_insertion_mode: InstructionInsertionMode::default(),
+            failover_on_refusal: false,
+            refusal_phrase_list: None,
+            tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: ai_gateway::guardrail::config::ToolCallPhaseConfig::default(),
+        }],
+        global_default_pipeline: Some("default".to_string()),
+        ..Default::default()
+    };
+    let app = build_app(buffered_config(&mock.uri(), guardrails)).await;
+
+    let (status, body) = post_stream_with_tools(app, &["get_weather"]).await;
+    assert_eq!(status, StatusCode::OK);
+    let chunks = sse_data_chunks(&body);
+    assert_eq!(
+        streamed_tool_call_names(&chunks),
+        vec!["get_weather", "read_file"]
+    );
+    assert!(
+        !chunks.iter().any(|c| c.get("guardrail").is_some()),
+        "disabled policy must not emit an annotation frame"
     );
 }

@@ -90,12 +90,13 @@ fn build_regex_engine() -> ai_gateway::guardrail::GuardrailEngine {
                     action: PolicyAction::Redact,
                 },
             ],
-            redaction_notice_instruction: None,
-            instruction_insertion_mode: InstructionInsertionMode::default(),
-            failover_on_refusal: false,
-            refusal_phrase_list: None,
-            tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
-        }],
+        redaction_notice_instruction: None,
+        instruction_insertion_mode: InstructionInsertionMode::default(),
+        failover_on_refusal: false,
+        refusal_phrase_list: None,
+        tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
+        tool_call: ai_gateway::guardrail::config::ToolCallPhaseConfig::default(),
+    }],
         global_default_pipeline: Some("std".to_string()),
         ..Default::default()
     };
@@ -241,14 +242,15 @@ async fn stream_assemble_analyze_and_rechunk_completes_well_under_500ms() {
 
     let start = Instant::now();
     // Post-call analysis (regex redact stage) ...
- let tool_ctx = ai_gateway::guardrail::ToolContext {
- tool_use_allowed: false,
- tools_provided: false,
- finish_reason_is_tool_call: false,
- has_tool_calls: false,
- tool_use_required: false,
- tool_results_in_history: false,
- };
+    let tool_ctx = ai_gateway::guardrail::ToolContext {
+        tool_use_allowed: false,
+        tools_provided: false,
+        finish_reason_is_tool_call: false,
+        has_tool_calls: false,
+        tool_use_required: false,
+        tool_results_in_history: false,
+        declared_tool_names: Vec::new(),
+    };
     let (outcome, _refusal) = engine
         .run_post_call(
             &mut response,

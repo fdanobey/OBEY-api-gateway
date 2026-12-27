@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use crate::guardrail::config::{
     FailoverCategory, FailurePolicy, GuardrailBindings, GuardrailConfig, InstructionInsertionMode,
-    PolicyAction, StagePhase, ToolResultPhaseConfig,
+    PolicyAction, StagePhase, ToolCallPhaseConfig, ToolResultPhaseConfig,
 };
 use crate::guardrail::provider::{GuardrailProvider, ProviderRegistry};
 use crate::guardrail::refusal::{RefusalBuildError, RefusalDetector};
@@ -118,6 +118,10 @@ pub struct ResolvedPipeline {
     /// Per-pipeline `tool_result` phase tuning (indirect-injection defense):
     /// whether JSON-object tool-result content is serialized and scanned.
     pub tool_result: ToolResultPhaseConfig,
+    /// Per-pipeline `tool_call` phase tuning: whether tool calls whose
+    /// function name is not in the request's declared `tools` list are
+    /// dropped.
+    pub tool_call: ToolCallPhaseConfig,
     /// Per-pipeline refusal phrase override compiled once at resolver build;
     /// `None` uses the engine-wide default detector.
     pub refusal_detector: Option<Arc<RefusalDetector>>,
@@ -266,8 +270,9 @@ impl PipelineResolver {
                 stages,
                 redaction_notice_instruction: pipeline.redaction_notice_instruction.clone(),
                 instruction_insertion_mode: pipeline.instruction_insertion_mode,
-                failover_on_refusal: pipeline.failover_on_refusal,
-                tool_result: pipeline.tool_result.clone(),
+                    failover_on_refusal: pipeline.failover_on_refusal,
+                    tool_result: pipeline.tool_result.clone(),
+                    tool_call: pipeline.tool_call.clone(),
                 refusal_detector: match &pipeline.refusal_phrase_list {
                     Some(phrases) => Some(Arc::new(
                         RefusalDetector::from_strings(phrases).map_err(|source| {
@@ -338,11 +343,51 @@ impl PipelineResolver {
         }
     }
 
-    /// Look up a compiled pipeline by name (used by tests and diagnostics).
-    #[allow(dead_code)] // used by tests/diagnostics; unused in the binary build
-    pub fn pipeline(&self, name: &str) -> Option<&ResolvedPipeline> {
-        self.pipelines.get(name)
+    /// Whether any pipeline applicable to `selector` enables undeclared
+    /// tool-call blocking (`tool_call.block_undeclared`). Used by the
+    /// streaming handler to force the buffered path even when no tool_call
+    /// check stage is declared: streamed tool calls must be assembled
+    /// before the policy can drop undeclared ones.
+    pub fn block_undeclared_enabled(&self, selector: &BindingSelector) -> bool {
+        self.resolve_pipeline_names(selector).into_iter().any(|name| {
+            self.pipelines
+                .get(name)
+                .is_some_and(|p| p.tool_call.block_undeclared)
+        })
     }
+
+    /// Pipeline names that apply to `selector`, in the same precedence order
+    /// as [`Self::resolve`] (global default → virtual key → model group →
+    /// route). Unlike `resolve`, stage-less pipelines are included, so
+    /// phase-level policies that need no check stage (e.g. undeclared
+    /// tool-call blocking) still apply.
+    pub fn resolve_pipeline_names(&self, selector: &BindingSelector) -> Vec<&str> {
+        let mut names = Vec::new();
+        if let Some(name) = &self.global_default {
+            names.push(name.as_str());
+        }
+        if let Some(vkey) = &selector.virtual_key_id {
+            if let Some(name) = self.virtual_keys.get(vkey) {
+                names.push(name.as_str());
+            }
+        }
+        if let Some(group) = &selector.model_group {
+            if let Some(name) = self.model_groups.get(group) {
+                names.push(name.as_str());
+            }
+        }
+        if let Some(route) = &selector.route_path {
+            if let Some(name) = self.routes.get(route) {
+                names.push(name.as_str());
+            }
+        }
+        names
+    }
+
+/// Look up a compiled pipeline by name (engine enforcement and diagnostics).
+pub fn pipeline(&self, name: &str) -> Option<&ResolvedPipeline> {
+    self.pipelines.get(name)
+}
 
     /// Resolve the redaction-notice instruction config for a request.
     ///
@@ -412,11 +457,42 @@ impl PipelineResolver {
             })
             .or(self.global_default.as_ref());
 
-        pipeline_name
-            .and_then(|n| self.pipelines.get(n))
-            .map(|p| p.tool_result.clone())
-            .unwrap_or_default()
-    }
+    pipeline_name
+        .and_then(|n| self.pipelines.get(n))
+        .map(|p| p.tool_result.clone())
+        .unwrap_or_default()
+}
+
+/// Resolve the effective `tool_call` phase config for a request
+/// (undeclared tool-call blocking).
+///
+/// Mirrors [`Self::resolve_instruction_config`]: the most-specific bound
+/// pipeline (route > model-group > vkey > global) provides the config;
+/// when no pipeline applies, the default (`block_undeclared: false`) is used.
+pub fn resolve_tool_call_config(&self, selector: &BindingSelector) -> ToolCallPhaseConfig {
+    let pipeline_name = selector
+        .route_path
+        .as_ref()
+        .and_then(|r| self.routes.get(r))
+        .or_else(|| {
+            selector
+                .model_group
+                .as_ref()
+                .and_then(|g| self.model_groups.get(g))
+        })
+        .or_else(|| {
+            selector
+                .virtual_key_id
+                .as_ref()
+                .and_then(|v| self.virtual_keys.get(v))
+        })
+        .or(self.global_default.as_ref());
+
+    pipeline_name
+        .and_then(|n| self.pipelines.get(n))
+        .map(|p| p.tool_call.clone())
+        .unwrap_or_default()
+}
 
     /// Resolve the effective `failover_on_refusal` toggle for a request (Req 12.4).
     ///
@@ -558,6 +634,7 @@ mod tests {
             failover_on_refusal: false,
             refusal_phrase_list: None,
             tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
         }
     }
 
@@ -1184,15 +1261,16 @@ mod tests {
 
             let detector = crate::guardrail::refusal::RefusalDetector::default_detector();
 
-            // No-tools context: no tool-omission signal, rely on phrase matching.
-            let no_tools = crate::guardrail::refusal::ToolContext {
-                tool_use_allowed: false,
-                tools_provided: false,
-                finish_reason_is_tool_call: false,
-                has_tool_calls: false,
-                tool_use_required: false,
-                tool_results_in_history: false,
-            };
+    // No-tools context: no tool-omission signal, rely on phrase matching.
+    let no_tools = crate::guardrail::refusal::ToolContext {
+        tool_use_allowed: false,
+        tools_provided: false,
+        finish_reason_is_tool_call: false,
+        has_tool_calls: false,
+        tool_use_required: false,
+        tool_results_in_history: false,
+        declared_tool_names: Vec::new(),
+    };
 
             // Simulate the first response (from the original dispatch) is also a
             // refusal with a distinguishable content marker.
@@ -1373,6 +1451,7 @@ fn refusal_pipeline(name: &str, phrases: Option<Vec<String>>) -> PipelineConfig 
         failover_on_refusal: false,
         refusal_phrase_list: phrases,
         tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+        tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
     }
 }
 
@@ -1487,6 +1566,7 @@ fn failover_pipeline_config(name: &str) -> PipelineConfig {
         failover_on_refusal: false,
         refusal_phrase_list: None,
         tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+        tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
     }
 }
 

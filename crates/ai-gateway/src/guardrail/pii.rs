@@ -234,6 +234,10 @@ pub struct GuardrailContext {
     /// identical text is analyzed once per request per stage. Lives only for
     /// the request scope; never shared across requests.
     scan_cache: HashMap<(String, String, String), Vec<crate::guardrail::provider::Finding>>,
+    /// Function names of tool calls dropped by the `tool_call` phase's
+    /// `block_undeclared` policy, in drop order. Read by the handler to emit
+    /// an in-stream annotation; lives only for the request scope.
+    dropped_tool_calls: Vec<String>,
 }
 
 impl Default for GuardrailContext {
@@ -303,7 +307,19 @@ impl GuardrailContext {
             ),
             overflow_count: 0,
             scan_cache: HashMap::new(),
+            dropped_tool_calls: Vec::new(),
         }
+    }
+
+    /// Function names of tool calls dropped by the `tool_call` phase's
+    /// `block_undeclared` policy, in drop order.
+    pub fn dropped_tool_calls(&self) -> &[String] {
+        &self.dropped_tool_calls
+    }
+
+    /// Record a dropped tool-call function name (undeclared-call policy).
+    pub fn record_dropped_tool_call(&mut self, name: String) {
+        self.dropped_tool_calls.push(name);
     }
 
     /// Look up previously computed findings for `(pipeline, stage, text)` in

@@ -1420,16 +1420,38 @@ fn tool_context(request: &OpenAIRequest, response: &OpenAIResponse) -> ToolConte
             .and_then(|value| value.as_array())
             .is_some_and(|tool_calls| !tool_calls.is_empty())
     }),
-    tool_use_required: request
-        .extra
-        .get("tool_choice")
-        .map(|tool_choice| {
-            tool_choice.as_str() == Some("required")
-                || tool_choice.get("type").and_then(|t| t.as_str()) == Some("function")
-        })
-        .unwrap_or(false),
-    tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+        tool_use_required: request
+            .extra
+            .get("tool_choice")
+            .map(|tool_choice| {
+                tool_choice.as_str() == Some("required")
+                    || tool_choice.get("type").and_then(|t| t.as_str()) == Some("function")
+            })
+            .unwrap_or(false),
+        tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+        declared_tool_names: declared_tool_names(request),
     }
+}
+
+/// Function names declared in the request's `tools` list, used by the
+/// `tool_call` phase's `block_undeclared` policy.
+fn declared_tool_names(request: &OpenAIRequest) -> Vec<String> {
+    request
+        .extra
+        .get("tools")
+        .and_then(|value| value.as_array())
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    tool.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn consume_provider_error_attempts(error: &GatewayError) -> usize {
@@ -2137,7 +2159,46 @@ return None;
             serde_json::to_string(&stage.action).unwrap_or_default()
         ));
     }
-Some(parts.join(","))
+    Some(parts.join(","))
+}
+
+/// Serialized in-stream annotation frame for tool calls dropped by the
+/// `tool_call` phase's `block_undeclared` policy, or `None` when nothing
+/// was dropped for this request.
+fn emit_dropped_tool_calls_frame(guardrail_ctx: &GuardrailContext) -> Option<String> {
+    let dropped = guardrail_ctx.dropped_tool_calls();
+    if dropped.is_empty() {
+        return None;
+    }
+    Some(
+        guardrail_stream::dropped_tool_calls_frame_payload(dropped).to_string(),
+    )
+}
+
+/// Non-streaming counterpart of [`emit_dropped_tool_calls_frame`]: a
+/// response header naming the tool calls dropped by the `block_undeclared`
+/// policy. Header-safe: names are joined with commas after control
+/// characters are stripped; an oversize join is omitted rather than
+/// truncated mid-name.
+const DROPPED_TOOL_CALLS_HEADER: &str = "x-obey-guardrail-dropped-tool-calls";
+const MAX_DROPPED_TOOL_CALLS_HEADER_LEN: usize = 1024;
+
+fn attach_dropped_tool_calls_header(http_response: &mut Response, guardrail_ctx: &GuardrailContext) {
+    let dropped = guardrail_ctx.dropped_tool_calls();
+    if dropped.is_empty() {
+        return;
+    }
+    let joined = dropped
+        .iter()
+        .map(|name| name.chars().filter(|c| !c.is_control()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(",");
+    if joined.is_empty() || joined.len() > MAX_DROPPED_TOOL_CALLS_HEADER_LEN || !joined.is_ascii() {
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_str(&joined) {
+        http_response.headers_mut().insert(DROPPED_TOOL_CALLS_HEADER, value);
+    }
 }
 
 /// Run the post-call pipeline (plus re-injection) on a cache-hit
@@ -4886,14 +4947,15 @@ return response;
                     })
                     .unwrap_or(false),
                 tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+                declared_tool_names: declared_tool_names(&request),
             };
             let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
                 Some(&active_handle),
                 crate::active_requests::StallReason::GuardrailReview,
-);
-match engine
-    .run_post_call(
-        &mut response,
+            );
+            match engine
+                .run_post_call(
+                    &mut response,
                     &selector,
                     &mut guardrail_ctx,
                     &trace_id,
@@ -4960,6 +5022,7 @@ match engine
         log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
         let mut http_response = openai_json_response(&response);
         attach_trace_id_header(&mut http_response, &trace_id);
+        attach_dropped_tool_calls_header(&mut http_response, &guardrail_ctx);
         return http_response;
                             }
                         };
@@ -5043,18 +5106,19 @@ match engine
  .map_or(false, |a| !a.is_empty())
  },
  ),
- tool_use_required: request
- .extra
- .get("tool_choice")
- .map(|tc| {
- tc.as_str() == Some("required")
- || tc.get("type").and_then(|t| t.as_str()) == Some("function")
- })
- .unwrap_or(false),
- tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
- };
- let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
- Some(&active_handle),
+                    tool_use_required: request
+                        .extra
+                        .get("tool_choice")
+                        .map(|tc| {
+                            tc.as_str() == Some("required")
+                                || tc.get("type").and_then(|t| t.as_str()) == Some("function")
+                        })
+                        .unwrap_or(false),
+                    tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+                    declared_tool_names: declared_tool_names(&request),
+                };
+                let _post_call_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+                    Some(&active_handle),
  crate::active_requests::StallReason::GuardrailReview,
  );
  let (post_outcome, refusal_decision) = engine
@@ -5558,6 +5622,7 @@ Some(memory_extraction),
         requests_json_schema(&request),
     );
     attach_trace_id_header(&mut http_response, &trace_id);
+    attach_dropped_tool_calls_header(&mut http_response, &guardrail_ctx);
     // Buffered success: attempt count = ledger rows + 1 (the terminal
     // successful send never occupies a ledger row; no-failover = 1,
     // Req 5.2). log_outcome above drained the live slice, so the
@@ -5964,12 +6029,16 @@ if let Some(engine) = guardrail_engine.as_ref() {
         // The tool_call phase (indirect-injection defense) also executes inside
         // `run_post_call`, so a bound tool_call stage forces buffering too —
         // streamed tool_calls must be assembled before they can be inspected.
+        // Undeclared tool-call blocking is stage-less: when enabled, streamed
+        // tool calls must likewise be assembled before the policy can drop
+        // undeclared ones.
         let post_call_bound = engine
             .resolver()
             .resolve(&selector)
             .iter()
-            .any(|s| matches!(s.phase, StagePhase::PostCall | StagePhase::ToolCall));
-let needs_buffering = post_call_bound || !guardrail_ctx.is_empty();
+            .any(|s| matches!(s.phase, StagePhase::PostCall | StagePhase::ToolCall))
+            || engine.resolver().block_undeclared_enabled(&selector);
+        let needs_buffering = post_call_bound || !guardrail_ctx.is_empty();
 if needs_buffering && !force_eager_structured_stream(&request) {
 // Buffered post-call path: routing events settle the permit.
 admission_guard.settle_dispatch();
@@ -8705,16 +8774,17 @@ assembled = Some(a.response);
 has_tool_calls: response.choices.first().map_or(false, |c| {
 c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty())
 }),
-tool_use_required: request
-.extra
-.get("tool_choice")
-.map(|tc| {
-tc.as_str() == Some("required")
-|| tc.get("type").and_then(|t| t.as_str()) == Some("function")
-})
-.unwrap_or(false),
-tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
-};
+            tool_use_required: request
+                .extra
+                .get("tool_choice")
+                .map(|tc| {
+                    tc.as_str() == Some("required")
+                        || tc.get("type").and_then(|t| t.as_str()) == Some("function")
+                })
+                .unwrap_or(false),
+            tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+            declared_tool_names: declared_tool_names(&request),
+        };
         let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
             _guard.active_handle(),
             crate::active_requests::StallReason::GuardrailReview,
@@ -8754,17 +8824,20 @@ tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
             serde_json::json!(relayed_frames),
         );
     }
-    let duration_ms = start.elapsed().as_millis() as u64;
-    let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
-.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-.with_client_tool(client_tool.clone());
-    log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-    for chunk in chunks {
-        yield Ok(Event::default().data(chunk.to_string()));
-    }
-    yield Ok(Event::default().data("[DONE]"));
-    }
-                // Refusal detected with failover enabled (Req 12.5, 12.9, 12.14):
+            let duration_ms = start.elapsed().as_millis() as u64;
+            let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
+                .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
+                .with_client_tool(client_tool.clone());
+            log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+            if let Some(frame) = emit_dropped_tool_calls_frame(&guardrail_ctx) {
+                yield Ok(Event::default().data(frame));
+            }
+            for chunk in chunks {
+                yield Ok(Event::default().data(chunk.to_string()));
+            }
+            yield Ok(Event::default().data("[DONE]"));
+        }
+        // Refusal detected with failover enabled (Req 12.5, 12.9, 12.14):
                 // run the bounded re-dispatch loop, buffering each re-dispatched
                 // target before detection (same pattern as the non-streaming 17.2).
                 (PostCallOutcome::Proceed, RefusalDecision::Refusal(_signal)) => {
@@ -8790,19 +8863,22 @@ tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
                     serde_json::json!(relayed_frames),
                 );
             }
-            let duration_ms = start.elapsed().as_millis() as u64;
-            let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
-.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-.with_client_tool(client_tool.clone());
-            log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-            for chunk in chunks {
-                yield Ok(Event::default().data(chunk.to_string()));
+                let duration_ms = start.elapsed().as_millis() as u64;
+                let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
+                    .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
+                    .with_client_tool(client_tool.clone());
+                log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+                if let Some(frame) = emit_dropped_tool_calls_frame(&guardrail_ctx) {
+                    yield Ok(Event::default().data(frame));
+                }
+                for chunk in chunks {
+                    yield Ok(Event::default().data(chunk.to_string()));
+                }
+                yield Ok(Event::default().data("[DONE]"));
+                _guard.complete();
+                return;
             }
-            yield Ok(Event::default().data("[DONE]"));
-            _guard.complete();
-            return;
-        }
-                    };
+        };
                     let fallback_order = state.router.select_provider_order(&model_group).await;
 
                     // Identify the provider that produced the current (refused) response.
@@ -8864,16 +8940,17 @@ tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
 has_tool_calls: new_response.choices.first().map_or(false, |c| {
 c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty())
 }),
-tool_use_required: request
-.extra
-.get("tool_choice")
-.map(|tc| {
-tc.as_str() == Some("required")
-|| tc.get("type").and_then(|t| t.as_str()) == Some("function")
-})
-.unwrap_or(false),
-tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
-};
+                tool_use_required: request
+                    .extra
+                    .get("tool_choice")
+                    .map(|tc| {
+                        tc.as_str() == Some("required")
+                            || tc.get("type").and_then(|t| t.as_str()) == Some("function")
+                    })
+                    .unwrap_or(false),
+                tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
+                declared_tool_names: declared_tool_names(&request),
+            };
             let _review_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
                 _guard.active_handle(),
                 crate::active_requests::StallReason::GuardrailReview,
@@ -8976,6 +9053,9 @@ tool_results_in_history: request.messages.iter().any(|m| m.role == "tool"),
 .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &last_response))
 .with_client_tool(client_tool.clone());
                     log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+                    if let Some(frame) = emit_dropped_tool_calls_frame(&guardrail_ctx) {
+                        yield Ok(Event::default().data(frame));
+                    }
                     for chunk in chunks {
                         yield Ok(Event::default().data(chunk.to_string()));
                     }
@@ -22705,6 +22785,7 @@ async fn responses_create_stream(
                 .resolve(&selector)
                 .iter()
                 .any(|stage| matches!(stage.phase, StagePhase::PostCall | StagePhase::ToolCall))
+                || engine.resolver().block_undeclared_enabled(&selector)
         })
         || !guardrail_ctx.is_empty();
 

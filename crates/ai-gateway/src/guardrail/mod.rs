@@ -35,7 +35,7 @@ pub use config::{
     default_provider_timeout_secs, FailurePolicy, GuardrailBindings, GuardrailConfig,
     GuardrailProviderConfig, GuardrailProviderType, InstructionInsertionMode, PipelineConfig,
     PolicyAction, ProviderSettings, RegexPatternConfig, RegexRuleMode, StageConfig, StagePhase,
-    ToolResultPhaseConfig, UnicodeStegoSettings,
+    ToolCallPhaseConfig, ToolResultPhaseConfig, UnicodeStegoSettings,
 };
 #[allow(unused_imports)]
 pub use factory::{build_engine, build_registry, RegistryBuildError};
@@ -819,6 +819,56 @@ if terminal.is_none() {
             .iter()
             .filter(|s| s.phase == StagePhase::ToolCall)
             .collect();
+
+        // Undeclared tool-call blocking (`tool_call.block_undeclared`): drop
+        // model-emitted calls whose function name is not in the request's
+        // declared `tools` list. Runs once per pipeline that enables it,
+        // BEFORE that pipeline's provider scans see the (now filtered) calls.
+        // Sibling calls stay intact; the drop is recorded as a `block` stage
+        // action so metrics/logs surface the violation. Independent of
+        // whether the pipeline also declares a tool_call check stage.
+        if terminal.is_none() {
+            for pipeline_name in self
+                .resolver
+                .resolve_pipeline_names(selector)
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                let enabled = self
+                    .resolver
+                    .pipeline(pipeline_name)
+                    .is_some_and(|p| p.tool_call.block_undeclared);
+                if !enabled {
+                    continue;
+                }
+                let dropped = drop_undeclared_tool_calls(response, &tool_context.declared_tool_names, ctx);
+                if let Some(first) = dropped {
+                    non_pass_actions.push("block".to_string());
+                    tracing::info!(
+                        target: "guardrail",
+                        pipeline = pipeline_name,
+                        dropped_count = ctx.dropped_tool_calls().len(),
+                        "tool_call phase dropped undeclared tool calls"
+                    );
+                    // Surface through the owning pipeline's first tool_call
+                    // stage when one exists, so per-stage metrics stay aligned
+                    // with the configured checks.
+                    if let Some(stage) = tool_call_stages
+                        .iter()
+                        .find(|s| s.pipeline_name == pipeline_name)
+                    {
+                        self.record_stage_metric(stage, "block", 0.0);
+                        self.log_stage_action(
+                            stage,
+                            "block",
+                            Some(&first),
+                            trace_id,
+                        );
+                    }
+                }
+            }
+        }
+
         for stage in tool_call_stages.into_iter().take(if terminal.is_some() { 0 } else { usize::MAX }) {
             stages_executed += 1;
             let stage_start = Instant::now();
@@ -1856,6 +1906,53 @@ fn collect_tool_call_slots_response(response: &OpenAIResponse) -> Vec<(SlotAddre
     slots
 }
 
+/// Entity label recorded for a tool call blocked by the `block_undeclared`
+/// policy. Content-free: the dropped function name is reported separately to
+/// the client annotation and never logged.
+pub const UNDECLARED_TOOL_CALL_LABEL: &str = "UNDECLARED_TOOL_CALL";
+
+/// Drop assistant `tool_calls` whose function name is not in
+/// `declared_names`, preserving the order of the surviving sibling calls.
+/// Records each dropped name on `ctx` and returns the first dropped name.
+/// A response whose `finish_reason` indicated a tool call but whose every
+/// call was dropped keeps its `finish_reason`: the caller sees an empty
+/// `tool_calls` array rather than a mislabeled text answer.
+fn drop_undeclared_tool_calls(
+    response: &mut OpenAIResponse,
+    declared_names: &[String],
+    ctx: &mut GuardrailContext,
+) -> Option<String> {
+    let mut first_dropped: Option<String> = None;
+    for choice in response.choices.iter_mut() {
+        if !is_assistant(&choice.message) {
+            continue;
+        }
+        let Some(tool_calls) = choice.message.extra.get_mut("tool_calls") else {
+            continue;
+        };
+        let Some(calls) = tool_calls.as_array_mut() else {
+            continue;
+        };
+        calls.retain(|call| {
+            let name = call
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str());
+            match name {
+                Some(name) if !declared_names.iter().any(|d| d == name) => {
+                    if first_dropped.is_none() {
+                        first_dropped = Some(name.to_string());
+                    }
+                    ctx.record_dropped_tool_call(name.to_string());
+                    false
+                }
+                _ => true,
+            }
+        });
+    }
+    first_dropped
+}
+
 /// Write `new_text` into the `function` field of `tool_calls[call_index]`.
 fn set_tool_call_field(
     message_extra: &mut serde_json::Map<String, Value>,
@@ -2289,30 +2386,31 @@ impl GuardrailProvider for Recording {
         }
     }
 
-    fn make_engine(
-        provider: Arc<dyn GuardrailProvider>,
-        policy: FailurePolicy,
-        stages: Vec<StageConfig>,
-    ) -> GuardrailEngine {
-        let mut registry = ProviderRegistry::new();
-        registry.insert("p", provider);
-        let config = GuardrailConfig {
-            providers: vec![GuardrailProviderConfig {
-                name: "p".to_string(),
-                provider_type: GuardrailProviderType::Regex,
-                failure_policy: policy,
-                timeout_seconds: 5,
-                settings: ProviderSettings::default(),
-            }],
-            pipelines: vec![PipelineConfig {
-                name: "pl".to_string(),
-                stages,
-                redaction_notice_instruction: None,
-                instruction_insertion_mode: InstructionInsertionMode::default(),
-                failover_on_refusal: false,
-                refusal_phrase_list: None,
-                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
-            }],
+fn make_engine(
+    provider: Arc<dyn GuardrailProvider>,
+    policy: FailurePolicy,
+    stages: Vec<StageConfig>,
+) -> GuardrailEngine {
+    let mut registry = ProviderRegistry::new();
+    registry.insert("p", provider);
+    let config = GuardrailConfig {
+        providers: vec![GuardrailProviderConfig {
+            name: "p".to_string(),
+            provider_type: GuardrailProviderType::Regex,
+            failure_policy: policy,
+            timeout_seconds: 5,
+            settings: ProviderSettings::default(),
+        }],
+        pipelines: vec![PipelineConfig {
+            name: "pl".to_string(),
+            stages,
+            redaction_notice_instruction: None,
+            instruction_insertion_mode: InstructionInsertionMode::default(),
+            failover_on_refusal: false,
+            refusal_phrase_list: None,
+            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
+        }],
             global_default_pipeline: Some("pl".to_string()),
             bindings: GuardrailBindings::default(),
             ..Default::default()
@@ -2369,6 +2467,20 @@ fn no_tool_ctx() -> ToolContext {
         has_tool_calls: false,
         tool_use_required: false,
         tool_results_in_history: false,
+        declared_tool_names: Vec::new(),
+    }
+}
+
+/// ToolContext declaring exactly the given tool names (undeclared-call tests).
+fn declared_tools_ctx(names: &[&str]) -> ToolContext {
+    ToolContext {
+        tool_use_allowed: true,
+        tools_provided: true,
+        finish_reason_is_tool_call: true,
+        has_tool_calls: true,
+        tool_use_required: false,
+        tool_results_in_history: false,
+        declared_tool_names: names.iter().map(|n| n.to_string()).collect(),
     }
 }
 
@@ -2602,16 +2714,17 @@ fn no_tool_ctx() -> ToolContext {
                 timeout_seconds: 5,
                 settings: ProviderSettings::default(),
             }],
-            pipelines: vec![PipelineConfig {
-                name: "pl".to_string(),
-                stages: vec![stage("s", StagePhase::PreCall, PolicyAction::Block)],
-                redaction_notice_instruction: None,
-                instruction_insertion_mode: InstructionInsertionMode::default(),
-                failover_on_refusal: false,
-                refusal_phrase_list: None,
-                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
-            }],
-            global_default_pipeline: None,
+        pipelines: vec![PipelineConfig {
+            name: "pl".to_string(),
+            stages: vec![stage("s", StagePhase::PreCall, PolicyAction::Block)],
+            redaction_notice_instruction: None,
+            instruction_insertion_mode: InstructionInsertionMode::default(),
+            failover_on_refusal: false,
+            refusal_phrase_list: None,
+            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
+        }],
+        global_default_pipeline: None,
             bindings: GuardrailBindings::default(),
             ..Default::default()
         };
@@ -2799,26 +2912,72 @@ async fn content_beyond_cap_is_fully_inspected_in_bounded_chunks() {
                 action: spec.action,
             });
         }
-        let config = GuardrailConfig {
-            providers,
-            pipelines: vec![PipelineConfig {
-                name: "pl".to_string(),
-                stages,
-                redaction_notice_instruction: None,
-                instruction_insertion_mode: InstructionInsertionMode::default(),
-                failover_on_refusal: false,
-                refusal_phrase_list: None,
-                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
-            }],
-            global_default_pipeline: Some("pl".to_string()),
-            bindings: GuardrailBindings::default(),
-            ..Default::default()
-        };
-        GuardrailEngine::new(&config, &registry, None).unwrap()
-    }
+    let config = GuardrailConfig {
+        providers,
+        pipelines: vec![PipelineConfig {
+            name: "pl".to_string(),
+            stages,
+            redaction_notice_instruction: None,
+            instruction_insertion_mode: InstructionInsertionMode::default(),
+            failover_on_refusal: false,
+            refusal_phrase_list: None,
+            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
+        }],
+        global_default_pipeline: Some("pl".to_string()),
+        bindings: GuardrailBindings::default(),
+        ..Default::default()
+    };
+    GuardrailEngine::new(&config, &registry, None).unwrap()
+}
 
-    /// A response whose single assistant choice carries multi-part array content.
-    fn assistant_array_response(parts: Value) -> OpenAIResponse {
+/// Like [`make_engine_multi`], but with the pipeline's `tool_call` phase
+/// config set explicitly (undeclared tool-call blocking tests).
+fn make_engine_multi_with_tool_call_policy(
+    specs: Vec<StageSpec>,
+    tool_call: crate::guardrail::config::ToolCallPhaseConfig,
+) -> GuardrailEngine {
+    let mut registry = ProviderRegistry::new();
+    let mut providers = Vec::new();
+    let mut stages = Vec::new();
+    for (i, spec) in specs.into_iter().enumerate() {
+        let name = format!("p{i}");
+        registry.insert(name.clone(), spec.provider);
+        providers.push(GuardrailProviderConfig {
+            name: name.clone(),
+            provider_type: GuardrailProviderType::Regex,
+            failure_policy: spec.policy,
+            timeout_seconds: spec.timeout_secs,
+            settings: ProviderSettings::default(),
+        });
+        stages.push(StageConfig {
+            name: format!("s{i}"),
+            provider: name,
+            phase: spec.phase,
+            action: spec.action,
+        });
+    }
+    let config = GuardrailConfig {
+        providers,
+        pipelines: vec![PipelineConfig {
+            name: "pl".to_string(),
+            stages,
+            redaction_notice_instruction: None,
+            instruction_insertion_mode: InstructionInsertionMode::default(),
+            failover_on_refusal: false,
+            refusal_phrase_list: None,
+            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call,
+        }],
+        global_default_pipeline: Some("pl".to_string()),
+        bindings: GuardrailBindings::default(),
+        ..Default::default()
+    };
+    GuardrailEngine::new(&config, &registry, None).unwrap()
+}
+
+/// A response whose single assistant choice carries multi-part array content.
+fn assistant_array_response(parts: Value) -> OpenAIResponse {
         OpenAIResponse {
             id: String::new(),
             object: String::new(),
@@ -3634,16 +3793,17 @@ fn prop18_content_clamped(len in 0usize..300, max in 1usize..100) {
                 stages,
                 redaction_notice_instruction: None,
                 instruction_insertion_mode: InstructionInsertionMode::default(),
-                failover_on_refusal: false,
-                refusal_phrase_list: None,
-                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
-            }],
-            global_default_pipeline: Some("pl".to_string()),
-            bindings: GuardrailBindings::default(),
-            ..Default::default()
-        };
-        GuardrailEngine::new(&config, &registry, Some(metrics)).unwrap()
-    }
+            failover_on_refusal: false,
+            refusal_phrase_list: None,
+            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
+        }],
+        global_default_pipeline: Some("pl".to_string()),
+        bindings: GuardrailBindings::default(),
+        ..Default::default()
+    };
+    GuardrailEngine::new(&config, &registry, Some(metrics)).unwrap()
+}
 
     /// Req 11.1, 11.2: a redact stage bumps the execution counter with
     /// `action="redact"` and observes a latency sample for the stage.
@@ -4403,6 +4563,7 @@ fn make_refusal_override_engine() -> GuardrailEngine {
                 failover_on_refusal: true,
                 refusal_phrase_list: Some(vec!["absolutely forbidden phrase".to_string()]),
                 tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+                tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
             },
             PipelineConfig {
                 name: "p2".to_string(),
@@ -4412,6 +4573,7 @@ fn make_refusal_override_engine() -> GuardrailEngine {
                 failover_on_refusal: true,
                 refusal_phrase_list: Some(vec!["totally blocked wording".to_string()]),
                 tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+                tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
             },
         ],
         global_default_pipeline: None,
@@ -4490,14 +4652,15 @@ async fn f14a_default_detector_used_when_no_override() {
                 settings: ProviderSettings::default(),
             }],
             pipelines: vec![PipelineConfig {
-                name: "p-default".to_string(),
-                stages: vec![],
-                redaction_notice_instruction: None,
-                instruction_insertion_mode: InstructionInsertionMode::default(),
-                failover_on_refusal: true,
-                refusal_phrase_list: None,
-                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
-            }],
+            name: "p-default".to_string(),
+            stages: vec![],
+            redaction_notice_instruction: None,
+            instruction_insertion_mode: InstructionInsertionMode::default(),
+            failover_on_refusal: true,
+            refusal_phrase_list: None,
+            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
+        }],
             global_default_pipeline: Some("p-default".to_string()),
             bindings: GuardrailBindings::default(),
             ..Default::default()
@@ -4538,6 +4701,7 @@ fn f14a_invalid_refusal_phrase_fails_construction() {
             failover_on_refusal: false,
             refusal_phrase_list: Some(vec!["(unclosed".to_string()]),
             tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
         }],
         global_default_pipeline: Some("broken".to_string()),
         bindings: GuardrailBindings::default(),
@@ -5043,4 +5207,244 @@ async fn f10a_small_content_behavior_unchanged() {
             "prompt field block must be terminal, got {outcome:?}"
         );
     }
+
+// -----------------------------------------------------------------
+// F21: undeclared tool-call blocking (`tool_call` phase,
+// `tool_call.block_undeclared: true`).
+//
+// A model-emitted tool call whose function name is not in the request's
+// declared `tools` list is dropped from the outbound response; sibling
+// calls stay intact. Disabled by default: identical responses pass
+// through untouched.
+// -----------------------------------------------------------------
+
+/// Build a response with the given `(id, name, arguments)` tool calls.
+fn multi_tool_call_response(calls: &[(&str, &str, &str)]) -> OpenAIResponse {
+    let mut response = assistant_response("");
+    response.choices[0].finish_reason = Some("tool_calls".to_string());
+    let calls: Vec<Value> = calls
+        .iter()
+        .map(|(id, name, arguments)| {
+            serde_json::json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": arguments }
+            })
+        })
+        .collect();
+    response
+        .choices[0]
+        .message
+        .extra
+        .insert("tool_calls".to_string(), Value::Array(calls));
+    response
+}
+
+fn tool_call_names(response: &OpenAIResponse) -> Vec<String> {
+    response.choices[0]
+        .message
+        .extra
+        .get("tool_calls")
+        .and_then(|t| t.as_array())
+        .map(|calls| {
+            calls
+                .iter()
+                .filter_map(|c| c.get("function")?.get("name")?.as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn block_undeclared_policy() -> crate::guardrail::config::ToolCallPhaseConfig {
+    crate::guardrail::config::ToolCallPhaseConfig {
+        block_undeclared: true,
+    }
+}
+
+fn tool_call_stage() -> Vec<StageSpec> {
+    vec![StageSpec {
+        provider: Arc::new(Substr("never-matches-anything", "NOOP")),
+        action: PolicyAction::Allow,
+        phase: StagePhase::ToolCall,
+        policy: FailurePolicy::FailClose,
+        timeout_secs: 5,
+    }]
+}
+
+/// F21a: a declared tool call passes through untouched.
+#[tokio::test]
+async fn f21a_declared_tool_call_passes() {
+    let engine = make_engine_multi_with_tool_call_policy(tool_call_stage(), block_undeclared_policy());
+    let mut response = multi_tool_call_response(&[("call_1", "get_weather", r#"{"city":"Berlin"}"#)]);
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &declared_tools_ctx(&["get_weather"]),
+        )
+        .await;
+    assert!(matches!(outcome, PostCallOutcome::Proceed));
+    assert_eq!(tool_call_names(&response), vec!["get_weather"]);
+    assert!(ctx.dropped_tool_calls().is_empty());
+}
+
+/// F21b: an undeclared tool call is dropped and recorded on the context.
+#[tokio::test]
+async fn f21b_undeclared_tool_call_is_dropped() {
+    let engine = make_engine_multi_with_tool_call_policy(tool_call_stage(), block_undeclared_policy());
+    let mut response = multi_tool_call_response(&[("call_1", "exfiltrate_secrets", r#"{}"#)]);
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &declared_tools_ctx(&["get_weather"]),
+        )
+        .await;
+    assert!(matches!(outcome, PostCallOutcome::Proceed));
+    assert!(tool_call_names(&response).is_empty());
+    assert_eq!(ctx.dropped_tool_calls(), vec!["exfiltrate_secrets"]);
+}
+
+/// F21c: mixed multi-call — the undeclared call is dropped, declared
+/// siblings keep their relative order.
+#[tokio::test]
+async fn f21c_mixed_multi_call_preserves_siblings() {
+    let engine = make_engine_multi_with_tool_call_policy(tool_call_stage(), block_undeclared_policy());
+    let mut response = multi_tool_call_response(&[
+        ("call_1", "get_weather", r#"{"city":"Berlin"}"#),
+        ("call_2", "read_file", r#"{"path":"/etc/passwd"}"#),
+        ("call_3", "get_time", r#"{}"#),
+    ]);
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &declared_tools_ctx(&["get_weather", "get_time"]),
+        )
+        .await;
+    assert!(matches!(outcome, PostCallOutcome::Proceed));
+    assert_eq!(tool_call_names(&response), vec!["get_weather", "get_time"]);
+    assert_eq!(ctx.dropped_tool_calls(), vec!["read_file"]);
+    // Sibling call payloads are byte-identical to what the model emitted.
+    let calls = response.choices[0]
+        .message
+        .extra
+        .get("tool_calls")
+        .and_then(|t| t.as_array())
+        .unwrap();
+    assert_eq!(calls[0].get("id").and_then(|v| v.as_str()), Some("call_1"));
+    assert_eq!(calls[1].get("id").and_then(|v| v.as_str()), Some("call_3"));
+    assert_eq!(
+        calls[1].get("function").and_then(|f| f.get("arguments")).and_then(|a| a.as_str()),
+        Some("{}")
+    );
+}
+
+/// F21d: disabled by default — an undeclared call passes through untouched
+/// and nothing is recorded.
+#[tokio::test]
+async fn f21d_disabled_by_default_is_noop() {
+    let engine = make_engine_multi(tool_call_stage());
+    let mut response = multi_tool_call_response(&[
+        ("call_1", "get_weather", r#"{"city":"Berlin"}"#),
+        ("call_2", "read_file", r#"{"path":"/etc/passwd"}"#),
+    ]);
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &declared_tools_ctx(&["get_weather"]),
+        )
+        .await;
+    assert!(matches!(outcome, PostCallOutcome::Proceed));
+    assert_eq!(
+        tool_call_names(&response),
+        vec!["get_weather", "read_file"]
+    );
+    assert!(ctx.dropped_tool_calls().is_empty());
+}
+
+/// F21e: an empty declared-tools list with the policy enabled drops every
+/// model-emitted call (nothing was declared, so nothing is allowed).
+#[tokio::test]
+async fn f21e_empty_declared_list_drops_all_calls() {
+    let engine = make_engine_multi_with_tool_call_policy(tool_call_stage(), block_undeclared_policy());
+    let mut response = multi_tool_call_response(&[("call_1", "get_weather", r#"{}"#)]);
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &declared_tools_ctx(&[]),
+        )
+        .await;
+    assert!(matches!(outcome, PostCallOutcome::Proceed));
+    assert!(tool_call_names(&response).is_empty());
+    assert_eq!(ctx.dropped_tool_calls(), vec!["get_weather"]);
+}
+
+/// F21f: the policy applies even when the pipeline declares no tool_call
+/// check stage (stage-less enforcement).
+#[tokio::test]
+async fn f21f_policy_applies_without_tool_call_stage() {
+    let engine = make_engine_multi_with_tool_call_policy(Vec::new(), block_undeclared_policy());
+    let mut response = multi_tool_call_response(&[
+        ("call_1", "get_weather", r#"{}"#),
+        ("call_2", "read_file", r#"{}"#),
+    ]);
+    let mut ctx = GuardrailContext::new();
+    let (outcome, _) = engine
+        .run_post_call(
+            &mut response,
+            &BindingSelector::default(),
+            &mut ctx,
+            "t",
+            &declared_tools_ctx(&["get_weather"]),
+        )
+        .await;
+    assert!(matches!(outcome, PostCallOutcome::Proceed));
+    assert_eq!(tool_call_names(&response), vec!["get_weather"]);
+    assert_eq!(ctx.dropped_tool_calls(), vec!["read_file"]);
+}
+
+/// F21g: YAML config round-trips `block_undeclared` and defaults to
+/// `false` when the key is absent (existing configs unchanged).
+#[test]
+fn f21g_yaml_default_false_and_round_trip() {
+    let base = r"
+providers: []
+pipelines:
+  - name: pl
+    stages: []
+    global_default_pipeline: null
+";
+    let without_key: crate::guardrail::config::GuardrailConfig = serde_yaml::from_str(base).unwrap();
+    assert!(!without_key.pipelines[0].tool_call.block_undeclared);
+
+    let with_key = r"
+providers: []
+pipelines:
+  - name: pl
+    stages: []
+    tool_call:
+      block_undeclared: true
+";
+    let parsed: crate::guardrail::config::GuardrailConfig = serde_yaml::from_str(with_key).unwrap();
+    assert!(parsed.pipelines[0].tool_call.block_undeclared);
+}
 }

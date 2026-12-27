@@ -72,6 +72,10 @@ pub struct ToolContext {
     /// The request history contains `role:"tool"` messages, i.e. a completed
     /// tool interaction, which makes a text-only final answer legitimate.
     pub tool_results_in_history: bool,
+    /// Function names declared in the request's `tools` list. Used by the
+    /// `tool_call` phase's `block_undeclared` policy to drop model-emitted
+    /// calls whose function name was never declared.
+    pub declared_tool_names: Vec<String>,
 }
 
 /// Compiled refusal detector built from the configured or default phrase list.
@@ -244,14 +248,15 @@ mod tests {
         tool_results_in_history in any::<bool>(),
     ) {
         let detector = RefusalDetector::default_detector();
-        let ctx = ToolContext {
-            tool_use_allowed,
-            tools_provided,
-            finish_reason_is_tool_call,
-            has_tool_calls,
-            tool_use_required,
-            tool_results_in_history,
-        };
+    let ctx = ToolContext {
+        tool_use_allowed,
+        tools_provided,
+        finish_reason_is_tool_call,
+        has_tool_calls,
+        tool_use_required,
+        tool_results_in_history,
+        declared_tool_names: Vec::new(),
+    };
 
         let expected = tool_use_allowed
             && tools_provided
@@ -288,6 +293,7 @@ fn no_tools_ctx() -> ToolContext {
         has_tool_calls: false,
         tool_use_required: false,
         tool_results_in_history: false,
+        declared_tool_names: Vec::new(),
     }
 }
 
@@ -300,6 +306,7 @@ fn tool_omission_ctx() -> ToolContext {
         has_tool_calls: false,
         tool_use_required: true,
         tool_results_in_history: false,
+        declared_tool_names: Vec::new(),
     }
 }
 
@@ -312,6 +319,7 @@ fn tool_called_ctx() -> ToolContext {
         has_tool_calls: true,
         tool_use_required: true,
         tool_results_in_history: false,
+        declared_tool_names: Vec::new(),
     }
 }
 
@@ -324,6 +332,7 @@ fn optional_tools_ctx() -> ToolContext {
         has_tool_calls: false,
         tool_use_required: false,
         tool_results_in_history: false,
+        declared_tool_names: Vec::new(),
     }
 }
 
@@ -336,6 +345,7 @@ fn tool_results_in_history_ctx() -> ToolContext {
         has_tool_calls: false,
         tool_use_required: true,
         tool_results_in_history: true,
+        declared_tool_names: Vec::new(),
     }
 }
 
@@ -394,6 +404,7 @@ fn tool_omission_does_not_fire_tool_use_not_allowed() {
         has_tool_calls: false,
         tool_use_required: true,
         tool_results_in_history: false,
+        declared_tool_names: Vec::new(),
     };
     assert!(!d.is_tool_omission(&ctx));
 }

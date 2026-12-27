@@ -83,6 +83,11 @@ pub struct PipelineConfig {
     /// serialized and scanned. Default: enabled.
     #[serde(default)]
     pub tool_result: ToolResultPhaseConfig,
+    /// Per-pipeline tuning for the `tool_call` phase: blocking of tool calls
+    /// whose function name is not in the request's declared `tools` list.
+    /// Default: disabled (existing behavior unchanged).
+    #[serde(default)]
+    pub tool_call: ToolCallPhaseConfig,
 }
 
 /// How the redaction-notice system instruction is inserted into the request.
@@ -331,6 +336,25 @@ impl Default for ToolResultPhaseConfig {
     fn default() -> Self {
         Self {
             scan_json_content: true,
+        }
+    }
+}
+
+/// Per-pipeline tuning for the `tool_call` phase.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallPhaseConfig {
+    /// Block tool calls whose function name is not in the request's declared
+    /// `tools` list: the offending call is dropped (sibling calls stay
+    /// intact) and a guardrail violation is recorded. Default: `false`.
+    #[serde(default)]
+    pub block_undeclared: bool,
+}
+
+impl Default for ToolCallPhaseConfig {
+    fn default() -> Self {
+        Self {
+            block_undeclared: false,
         }
     }
 }

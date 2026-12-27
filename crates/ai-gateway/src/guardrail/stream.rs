@@ -260,6 +260,22 @@ pub fn block_frame_payload(category: &str) -> Value {
     })
 }
 
+/// In-stream annotation frame for tool calls dropped by the `tool_call`
+/// phase's `block_undeclared` policy. The request itself proceeds (200):
+/// this frame only tells the caller which function calls were removed, so a
+/// client waiting on those call ids does not hang. Non-fatal by design —
+/// consistent with the block frame's shape but carried under `guardrail`
+/// instead of `error`.
+pub fn dropped_tool_calls_frame_payload(dropped_names: &[String]) -> Value {
+    serde_json::json!({
+        "guardrail": {
+            "type": "undeclared_tool_call_blocked",
+            "message": "Tool calls not present in the request's declared tools list were removed",
+            "dropped_tool_calls": dropped_names,
+        }
+    })
+}
+
 /// Re-chunk an assembled response into SSE chunk payloads *after* an early
 /// `role: assistant` event has already been emitted (Req 10.4). Reuses the
 /// handler's existing chunk synthesizer so streaming output is byte-compatible

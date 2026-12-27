@@ -286,10 +286,11 @@ fn post_call_redaction_guardrail() -> GuardrailConfig {
             redaction_notice_instruction: None,
             instruction_insertion_mode: InstructionInsertionMode::default(),
             failover_on_refusal: false,
-            refusal_phrase_list: None,
-            tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
-        }],
-        global_default_pipeline: Some("post-call-redaction".to_string()),
+        refusal_phrase_list: None,
+        tool_result: ai_gateway::guardrail::config::ToolResultPhaseConfig::default(),
+        tool_call: ai_gateway::guardrail::config::ToolCallPhaseConfig::default(),
+    }],
+    global_default_pipeline: Some("post-call-redaction".to_string()),
         bindings: Default::default(),
         ..Default::default()
     }

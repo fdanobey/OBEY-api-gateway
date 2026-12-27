@@ -9130,12 +9130,14 @@ card.innerHTML = '<div class="item-card-header"><strong class="gr-prov-title">' 
       '<details class="guardrail-advanced"><summary>Advanced refusal and privacy settings</summary>' +
       '<div class="form-check"><input type="checkbox" class="gr-pipe-failover"><label>Try another model when this one refuses</label></div><div class="hint" style="margin-top:-.5rem;margin-bottom:.75rem">Detects common refusal phrases and requested tools that were not called.</div>' +
       '<div class="form-check"><input type="checkbox" class="gr-pipe-scan-json" checked><label>Scan JSON inside tool results</label></div><div class="hint" style="margin-top:-.5rem;margin-bottom:.75rem">When a tool returns structured data, scan the serialized JSON content in addition to plain text parts.</div>' +
+      '<div class="form-check"><input type="checkbox" class="gr-pipe-block-undeclared"><label>Block tool calls that are not in the request</label></div><div class="hint" style="margin-top:-.5rem;margin-bottom:.75rem">When the model invents a tool that was never declared, remove that call and keep the rest of the response. Works with a Tool calls check or on its own.</div>' +
       '<div class="form-group"><label>Custom refusal phrases (optional)</label><textarea class="gr-pipe-refusal-phrases" rows="2" placeholder="I cannot help with that&#10;I\'m sorry, but"></textarea><div class="hint">One case-insensitive regular expression per line. Leave blank for built-in phrases.</div></div>' +
       '<div class="form-group"><label>Custom privacy notice (optional)</label><textarea class="gr-pipe-redaction-notice" rows="2"></textarea><div class="hint">Instruction sent to the model when personal information is temporarily replaced.</div></div>' +
       '<div class="form-group"><label>Where to place the privacy notice</label><select class="gr-pipe-insertion-mode"><option value="separate">Add a separate system message</option><option value="merged">Add it to the first system message</option></select><div class="hint">Merged falls back to a separate message if no system message exists.</div></div></details>';
     grPipeList.appendChild(card);
     if (d.failover_on_refusal) card.querySelector('.gr-pipe-failover').checked = true;
     card.querySelector('.gr-pipe-scan-json').checked = !(d.tool_result && d.tool_result.scan_json_content === false);
+    card.querySelector('.gr-pipe-block-undeclared').checked = !!(d.tool_call && d.tool_call.block_undeclared === true);
     if (d.refusal_phrase_list && d.refusal_phrase_list.length) card.querySelector('.gr-pipe-refusal-phrases').value = d.refusal_phrase_list.join('\n');
     if (d.redaction_notice_instruction) card.querySelector('.gr-pipe-redaction-notice').value = d.redaction_notice_instruction;
     if (d.instruction_insertion_mode) card.querySelector('.gr-pipe-insertion-mode').value = d.instruction_insertion_mode;
@@ -9362,8 +9364,8 @@ p.name = card.querySelector('.gr-prov-name').value.trim(); p.type = card.querySe
     });
 var pipelines = [];
 grPipeList.querySelectorAll('.item-card').forEach(function(card, pipelineIndex) {
-var pipe = originalPipelines[pipelineIndex] ? JSON.parse(JSON.stringify(originalPipelines[pipelineIndex])) : {};
-pipe.name = card.querySelector('.gr-pipe-name').value.trim(); pipe.failover_on_refusal = card.querySelector('.gr-pipe-failover').checked; pipe.instruction_insertion_mode = card.querySelector('.gr-pipe-insertion-mode').value; pipe.tool_result = { scan_json_content: card.querySelector('.gr-pipe-scan-json').checked }; pipe.stages = [];
+        var pipe = originalPipelines[pipelineIndex] ? JSON.parse(JSON.stringify(originalPipelines[pipelineIndex])) : {};
+        pipe.name = card.querySelector('.gr-pipe-name').value.trim(); pipe.failover_on_refusal = card.querySelector('.gr-pipe-failover').checked; pipe.instruction_insertion_mode = card.querySelector('.gr-pipe-insertion-mode').value; pipe.tool_result = { scan_json_content: card.querySelector('.gr-pipe-scan-json').checked }; pipe.tool_call = { block_undeclared: card.querySelector('.gr-pipe-block-undeclared').checked }; pipe.stages = [];
       var refusal = card.querySelector('.gr-pipe-refusal-phrases').value.trim();
       pipe.refusal_phrase_list = refusal ? refusal.split('\n').map(function(s) { return s.trim(); }).filter(Boolean) : null;
       var redaction = card.querySelector('.gr-pipe-redaction-notice').value.trim();

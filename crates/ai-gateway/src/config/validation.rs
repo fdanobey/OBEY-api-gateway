@@ -5972,14 +5972,15 @@ provider_type in proptest::sample::select(vec![
                 redaction_notice_instruction: None,
                 instruction_insertion_mode: InstructionInsertionMode::default(),
                 failover_on_refusal: false,
-                refusal_phrase_list: None,
-                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
-            }],
-            global_default_pipeline: None,
-            bindings: GuardrailBindings::default(),
-            ..Default::default()
-        }
+            refusal_phrase_list: None,
+            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
+        }],
+        global_default_pipeline: None,
+        bindings: GuardrailBindings::default(),
+        ..Default::default()
     }
+}
 
     fn config_with_guardrails(guardrails: GuardrailConfig) -> Config {
         let mut config = minimal_valid_config();
@@ -6171,14 +6172,15 @@ provider_type in proptest::sample::select(vec![
     fn test_guardrail_duplicate_pipeline_rejected() {
         let mut guardrails = minimal_guardrails();
         guardrails.pipelines.push(PipelineConfig {
-            name: "standard".to_string(),
-            stages: vec![stage("dup", "scanner")],
-            redaction_notice_instruction: None,
-            instruction_insertion_mode: InstructionInsertionMode::default(),
-            failover_on_refusal: false,
-            refusal_phrase_list: None,
-            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
-        });
+        name: "standard".to_string(),
+        stages: vec![stage("dup", "scanner")],
+        redaction_notice_instruction: None,
+        instruction_insertion_mode: InstructionInsertionMode::default(),
+        failover_on_refusal: false,
+        refusal_phrase_list: None,
+        tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+        tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
+    });
         let config = config_with_guardrails(guardrails);
 
         let errors = config.validate().unwrap_err();
@@ -6630,13 +6632,14 @@ provider_type in proptest::sample::select(vec![
                             action: s.action,
                         })
                         .collect(),
-                    redaction_notice_instruction: None,
-                    instruction_insertion_mode: InstructionInsertionMode::default(),
-                    failover_on_refusal: false,
-                    refusal_phrase_list: None,
-                    tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
-                })
-                .collect();
+        redaction_notice_instruction: None,
+        instruction_insertion_mode: InstructionInsertionMode::default(),
+        failover_on_refusal: false,
+        refusal_phrase_list: None,
+        tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+        tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
+    })
+    .collect();
 
             let mut binding_cfg = GuardrailBindings::default();
             for b in &gen_bindings {

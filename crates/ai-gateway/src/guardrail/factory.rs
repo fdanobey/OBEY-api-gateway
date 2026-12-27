@@ -465,10 +465,11 @@ mod tests {
                 }],
                 redaction_notice_instruction: None,
                 instruction_insertion_mode: InstructionInsertionMode::default(),
-                failover_on_refusal: false,
-                refusal_phrase_list: None,
-                tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
-            }],
+            failover_on_refusal: false,
+            refusal_phrase_list: None,
+            tool_result: crate::guardrail::config::ToolResultPhaseConfig::default(),
+            tool_call: crate::guardrail::config::ToolCallPhaseConfig::default(),
+        }],
             global_default_pipeline: Some("default".to_string()),
             ..Default::default()
         };
