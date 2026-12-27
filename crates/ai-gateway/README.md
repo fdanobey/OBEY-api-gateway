@@ -500,11 +500,11 @@ With at least one endpoint configured under `webhooks:`, budgets emit threshold 
 
 ```yaml
 webhooks:
-endpoints:
-- url: "https://hooks.example.com/budget-alerts"
-secret: "whsec_<placeholder>" # omit for unsigned
-events: ["budget.warning", "budget.exhausted", "budget.reset"] # omit = all
-allowed_private_hosts: [] # exact-match hosts permitting http + private/LAN addresses
+  endpoints:
+    - url: "https://hooks.example.com/budget-alerts"
+      secret: "whsec_<placeholder>" # omit for unsigned
+      events: ["budget.warning", "budget.exhausted", "budget.reset"] # omit = all
+  allowed_private_hosts: [] # exact-match hosts permitting http + private/LAN addresses
 ```
 
 Administrative endpoints:
@@ -528,6 +528,57 @@ Retention also runs automatically: an initial pass ~30 s after startup, then eve
 These controls are also exposed in the embedded admin panel and the dashboard provider table.
 
 Cost reports are read from the same durable spend data via `GET /admin/cost-reports`: `group_by` accepts `day`, `provider`, `model`, `virtual_key`, `client_tool`, and `client_tool_key`, with `provider`, `key_id`, and `client_tool` as optional conjunctive filters and `format` = `json` or `csv`. The `client_tool` and `client_tool_key` groupings attribute spend by coding tool (Claude Code, Codex, Cursor, ...) from the User-Agent header and add an `active_keys` row field (count of distinct virtual keys), emitted only for those two groupings. Tool attribution is persisted by the chat, completions, and anthropic front doors; the `/v1/responses` family writes no ledger rows, so its traffic does not appear in ledger-based tool views. Full parameter, validation, and CSV details are in the root README's Cost Reports section.
+
+## Observability Exports
+
+### OpenTelemetry Traces (OTLP)
+
+Each client request produces one distributed trace: a root span for the gateway hop plus one child span per provider attempt, following the OpenTelemetry GenAI semantic conventions. Traces export to any OTLP/HTTP backend. The exporter is disabled by default and fail-open: export can never add latency to or fail a client request.
+
+```yaml
+opentelemetry:
+  enabled: true
+  endpoint: "http://localhost:4318/v1/traces" # full OTLP/HTTP traces URL; http/https only, required when enabled
+  headers: # optional; added to every export POST; values support ${ENV_VAR} substitution
+    Authorization: "Bearer ${OTEL_AUTH_TOKEN}"
+  sampling_ratio: 1.0 # deterministic head sampling, 0.0–1.0
+  capture_content: false # privacy: when true, bounded prompt/completion content is attached to spans
+  service_name: "ai-gateway" # resource service.name
+```
+
+Every field is validated at load, hot-reload, and `POST /admin/config/validate` even while disabled, so a broken dormant config is reported. Export health is visible in `otlp_spans_exported_total` / `otlp_spans_dropped_total` / `otlp_export_failures_total` on `/metrics` and at `GET /admin/telemetry/status`. Full semantics (trace structure, sampling, fail-open delivery): the [OpenTelemetry Trace Export](https://github.com/fdanobey/OBEY-api-gateway/wiki/OpenTelemetry-Trace-Export) wiki page.
+
+### Langfuse (OTLP ingestion)
+
+Langfuse ingests OTLP directly, so configuring it means pointing `endpoint` at its `/api/public/otel/v1/traces` path and authenticating through the `headers` map. Create a project in Langfuse, then use its API keys as Basic auth (`base64(public_key:secret_key)`):
+
+```yaml
+opentelemetry:
+  enabled: true
+  endpoint: "https://cloud.langfuse.com/api/public/otel/v1/traces" # EU; us.cloud.langfuse.com for US, hipaa.cloud.langfuse.com for HIPAA
+  headers:
+    Authorization: "Basic ${LANGFUSE_BASIC_AUTH}" # base64(pk-lf-...:sk-lf-...)
+  sampling_ratio: 1.0
+  capture_content: false # set true only if you want prompt/completion content in Langfuse
+  service_name: "ai-gateway"
+```
+
+Generate the header value with `printf 'pk-lf-...:sk-lf-...' | base64` and export it as `LANGFUSE_BASIC_AUTH`. The gateway's GenAI-convention attempt spans (model, token usage, cost, error type per provider attempt) render natively in Langfuse's LLM views without custom parsing. Alternative: keep the gateway pointed at a local OpenTelemetry Collector and add Langfuse as a second `otlphttp` exporter there.
+
+### PostHog (webhooks)
+
+The Standard-Webhooks-signed webhook system delivers to any compatible receiver, including PostHog's incoming-webhook source (Data pipelines → Sources → Incoming webhook, a feature preview). Create the source to get a URL like `https://webhooks.us.posthog.com/public/webhooks/<UUID>`, then add it as an endpoint. The gateway POSTs its JSON event envelope (`{"id","type","created_at","signed","data"}`) with `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers when a secret is configured; map fields to PostHog event properties in the source's Hog template.
+
+```yaml
+webhooks:
+  endpoints:
+    - url: "https://webhooks.us.posthog.com/public/webhooks/<UUID>" # PostHog incoming-webhook source URL
+      secret: "whsec_<placeholder>" # paste the same secret into the PostHog source for signature verification; omit for unsigned
+      events: ["budget.warning", "budget.exhausted", "budget.reset", "budget.forecast.warning"] # omit = all
+  allowed_private_hosts: []
+```
+
+Verify with the admin-panel test send (`POST /admin/webhooks/test` with `{"url": "<endpoint url>"}`); deliveries and their status codes land in the delivery ledger (`GET /admin/webhooks/deliveries`). PostHog accepts POSTs of up to 500 KB and expects a prompt 2xx; the gateway's retries (4 attempts: immediate, 30 s, 2 m, 10 m) cover transient failures.
 
 ## Building for Release
 

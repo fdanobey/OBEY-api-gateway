@@ -887,18 +887,73 @@ The admin panel's **Virtual Keys** section provides a searchable/sortable key ta
 
 Provider budgets and virtual-key budgets can notify you before and when they hit their limits. With at least one webhook endpoint configured, the gateway emits `budget.warning` (default 80% of the limit, per-provider `alert_threshold_percent` override), `budget.exhausted` (fixed 100% — the enforcement line), and `budget.reset` (window rollover or admin reset) events as Standard Webhooks-signed JSON, with bounded retries (4 attempts: immediate, 30 s, 2 m, 10 m), a durable delivery ledger, and an admin-panel test send.
 
-Providers are budget-skipped at 100% (routing fails over); virtual-key callers get a `429`. Full enforcement semantics, event payloads, and the signature verification recipe: see the [Budgets & Alerts](https://github.com/fdanobey/OBEY-api-gateway/wiki) wiki page. The gateway also emits `performance.anomaly` alerts — a daily observed-vs-7-day-baseline comparison of spend, traffic, latency, and error rate per gateway/provider/model; see the [Performance Alerts](https://github.com/fdanobey/OBEY-api-gateway/wiki/Performance-Alerts) wiki page.
+Providers are budget-skipped at 100% (routing fails over); virtual-key callers get a `429`. Full enforcement semantics, event payloads, and the signature verification recipe: see the [Budgets & Alerts](https://github.com/fdanobey/OBEY-api-gateway/wiki/Budgets-and-Alerts) wiki page. The gateway also emits `performance.anomaly` alerts — a daily observed-vs-7-day-baseline comparison of spend, traffic, latency, and error rate per gateway/provider/model.
 
 ```yaml
 webhooks:
-endpoints:
-- url: "https://hooks.example.com/budget-alerts" # https-only unless allowlisted
-secret: "whsec_<placeholder>" # Standard Webhooks HMAC key; omit for unsigned
-events: ["budget.warning", "budget.exhausted", "budget.reset"] # omit = all
-allowed_private_hosts: [] # exact-match hosts permitting http + private/LAN addresses
+  endpoints:
+    - url: "https://hooks.example.com/budget-alerts" # https-only unless allowlisted
+      secret: "whsec_<placeholder>" # Standard Webhooks HMAC key; omit for unsigned
+      events: ["budget.warning", "budget.exhausted", "budget.reset"] # omit = all
+  allowed_private_hosts: [] # exact-match hosts permitting http + private/LAN addresses
 ```
 
 No endpoints configured (the default) means the subsystem is fully dormant.
+
+### Feeding PostHog hooks
+
+The webhook system delivers to any Standard-Webhooks-compatible receiver, including PostHog's incoming-webhook source (Data pipelines → Sources → Incoming webhook, a feature preview). Create the source to get a URL like `https://webhooks.us.posthog.com/public/webhooks/<UUID>`, add it as an endpoint, and paste the same signing secret into the source so PostHog can verify the `webhook-signature` header:
+
+```yaml
+webhooks:
+  endpoints:
+    - url: "https://webhooks.us.posthog.com/public/webhooks/<UUID>" # PostHog incoming-webhook source URL
+      secret: "whsec_<placeholder>" # same secret as the PostHog source; omit for unsigned
+      events: ["budget.warning", "budget.exhausted", "budget.reset", "budget.forecast.warning"] # omit = all
+  allowed_private_hosts: []
+```
+
+The gateway POSTs its event envelope (`{"id","type","created_at","signed","data"}`); map fields to PostHog event properties in the source's Hog template. Verify with the admin-panel test send (`POST /admin/webhooks/test` with `{"url": "<endpoint url>"}`) and inspect deliveries at `GET /admin/webhooks/deliveries`.
+
+## Observability Exports
+
+### OpenTelemetry Traces (OTLP)
+
+Each client request produces one distributed trace: a root span for the gateway hop plus one child span per provider attempt, following the OpenTelemetry GenAI semantic conventions. Traces export to any OTLP/HTTP backend (OpenTelemetry Collector, Jaeger, Grafana Tempo, SigNoz, Langfuse, Honeycomb, Datadog). The exporter is disabled by default and fail-open: trace export never adds latency to or fails a client request.
+
+```yaml
+opentelemetry:
+  enabled: true
+  endpoint: "http://localhost:4318/v1/traces" # full OTLP/HTTP traces URL; http/https only, required when enabled
+  headers: # optional; values support ${ENV_VAR} substitution
+    Authorization: "Bearer ${OTEL_AUTH_TOKEN}"
+  sampling_ratio: 1.0 # deterministic head sampling, 0.0–1.0
+  capture_content: false # privacy: when true, bounded prompt/completion content is captured
+  service_name: "ai-gateway" # resource service.name
+```
+
+Export health: `otlp_spans_exported_total` / `otlp_spans_dropped_total` / `otlp_export_failures_total` on `/metrics` and `GET /admin/telemetry/status`. Full semantics: the [OpenTelemetry Trace Export](https://github.com/fdanobey/OBEY-api-gateway/wiki/OpenTelemetry-Trace-Export) wiki page.
+
+#### Langfuse (OTLP ingestion)
+
+Langfuse ingests OTLP directly, so configuring it is a matter of pointing `endpoint` at `/api/public/otel/v1/traces` and authenticating through the `headers` map with Basic auth built from your Langfuse project keys (`base64(public_key:secret_key)`):
+
+```yaml
+opentelemetry:
+  enabled: true
+  endpoint: "https://cloud.langfuse.com/api/public/otel/v1/traces" # EU; us.cloud.langfuse.com for US, hipaa.cloud.langfuse.com for HIPAA
+  headers:
+    Authorization: "Basic ${LANGFUSE_BASIC_AUTH}" # printf 'pk-lf-...:sk-lf-...' | base64
+  sampling_ratio: 1.0
+  capture_content: false # set true only if you want prompt/completion content in Langfuse
+  service_name: "ai-gateway"
+```
+
+Attempt spans carry the GenAI attributes (model, token usage, cost, error type), so token and cost data render natively in Langfuse's LLM views without custom parsing.
+
+#### PostHog (webhooks)
+
+Budget and alert events can feed PostHog's incoming-webhook source through the Standard-Webhooks-signed webhook system; see [Feeding PostHog hooks](#feeding-posthog-hooks) above for the config block.
 
 ## Cost Reports
 

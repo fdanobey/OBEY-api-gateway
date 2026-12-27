@@ -57,10 +57,12 @@ opentelemetry:
 ```yaml
 opentelemetry:
   enabled: true
-  endpoint: "https://cloud.langfuse.com/api/public/otel/v1/traces"
+  endpoint: "https://cloud.langfuse.com/api/public/otel/v1/traces" # EU; us.cloud.langfuse.com for US, hipaa.cloud.langfuse.com for HIPAA
   headers:
-    Authorization: "Basic ${LANGFUSE_BASIC_AUTH}"   # base64(pk:sk)
+    Authorization: "Basic ${LANGFUSE_BASIC_AUTH}" # base64(public_key:secret_key)
 ```
+
+Langfuse authenticates with your project's key pair as Basic auth. Generate the header value with `printf 'pk-lf-...:sk-lf-...' | base64` and export it as `LANGFUSE_BASIC_AUTH`. The gateway's attempt spans already follow the GenAI semantic conventions, so model, token usage, and cost render natively in Langfuse's LLM views. To route through a collector instead, keep the gateway on the local collector endpoint above and add Langfuse as a second `otlphttp` exporter in the collector config.
 
 Any OTLP/HTTP JSON + gzip endpoint works the same way — point `endpoint` at your backend's `/v1/traces` path and add its auth header.
 
