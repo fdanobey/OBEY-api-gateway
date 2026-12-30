@@ -81,6 +81,9 @@ tbody tr:hover{background:rgba(59,130,246,.06)}
 .forecast-insufficient{color:var(--text-muted);font-style:italic}
 .forecast-exhausts{color:var(--warning);font-weight:600}
 
+/* Zero-data-retention badge (fail-closed-zdr-enforcement Req 4.4) */
+.badge-zdr{background:rgba(59,130,246,.15);color:var(--primary);margin-left:.35rem}
+
 /* Client protocol badges (anthropic-messages-front-door Req 6.3) */
 .badge-protocol-anthropic{background:rgba(217,119,6,.18);color:#d97706}
 .badge-protocol-responses{background:rgba(59,130,246,.15);color:var(--primary)}
@@ -1414,7 +1417,7 @@ function renderErrors(errors){
       html+='<tr><td>'+fmtTime(e.timestamp)+'</td><td>'+esc(kind)+'</td><td>'+esc(e.provider||'')+'</td>'
         +'<td>'+esc(e.model||'')+'</td><td>'+esc(String(e.status_code||''))+'</td>'
         +'<td class="failure-reason" title="'+esc(errorText)+'">'+esc(errorText)+'</td>'
-        +'<td title="'+esc(trace)+'"><code>'+esc(trace.slice(0,8))+'</code></td></tr>';
+        +'<td title="'+esc(trace)+'"><code>'+esc(trace.slice(0,8))+'</code>'+(e.zdr_enforced===true?'<span class="badge badge-zdr" title="Zero data retention enforced (X-Obey-ZDR: true)">ZDR</span>':'')+'</td></tr>';
     });
     tbody.innerHTML=html; /* xss-audit: escaped via esc()/escHtml() in builder */
   }
@@ -1624,7 +1627,14 @@ $('logs-empty').style.display='none';
 logs.forEach(function(log){
 var row=document.createElement('tr');
 appendTextCell(row,fmtTime(log.timestamp));
-appendTextCell(row,String(log.trace_id||''));
+var traceCell=appendTextCell(row,String(log.trace_id||''));
+if(log.zdr_enforced===true){
+var zdrBadge=document.createElement('span');
+zdrBadge.className='badge badge-zdr';
+zdrBadge.title='Zero data retention enforced (X-Obey-ZDR: true)';
+zdrBadge.textContent='ZDR';
+traceCell.appendChild(zdrBadge);
+}
 appendTextCell(row,String(log.provider||''));
 appendTextCell(row,String(log.model||''));
 appendProtocolBadge(row,log.client_protocol);

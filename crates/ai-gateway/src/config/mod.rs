@@ -930,6 +930,10 @@ pub struct Provider {
     /// if any, is forwarded unchanged).
     #[serde(default)]
     pub disable_parallel_tool_calls: bool,
+    /// Zero data retention attestation: requests carrying `X-Obey-ZDR: true`
+    /// only route to providers with this flag.
+    #[serde(default)]
+    pub zero_data_retention: bool,
     #[serde(default = "default_max_connections")]
     pub max_connections: u32,
     #[serde(default)]
@@ -2936,6 +2940,7 @@ model_groups:
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 100,
             rate_limit_per_minute: 0,
@@ -2985,6 +2990,7 @@ mod runtime_resolution_tests {
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 100,
             rate_limit_per_minute: 0,
@@ -3030,6 +3036,7 @@ mod runtime_resolution_tests {
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 100,
             rate_limit_per_minute: 0,
@@ -3079,6 +3086,7 @@ mod runtime_resolution_tests {
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 100,
             rate_limit_per_minute: 0,
@@ -3128,6 +3136,7 @@ mod runtime_resolution_tests {
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 100,
             rate_limit_per_minute: 0,
@@ -3226,6 +3235,7 @@ mod runtime_resolution_tests {
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 100,
             rate_limit_per_minute: 0,
@@ -3272,6 +3282,7 @@ mod runtime_resolution_tests {
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 100,
             rate_limit_per_minute: 0,
@@ -3591,8 +3602,48 @@ model_groups: []
         let yaml = format!("{BASE_YAML}updates: {{ check_interval: 60 }}\n");
         let error = serde_yaml::from_str::<Config>(&yaml).unwrap_err();
         assert!(error.to_string().contains("unknown field `check_interval`"));
-        }
+    }
 }
+
+// Feature: fail-closed-zdr-enforcement, Task 1: provider ZDR attestation flag
+#[cfg(test)]
+mod zero_data_retention_config_tests {
+    use super::*;
+
+    #[test]
+    fn zero_data_retention_defaults_to_false_when_absent() {
+        let yaml = r#"
+name: "zdr-less"
+type: "openai"
+api_key_env: "OPENAI_API_KEY"
+"#;
+        let provider: Provider = serde_yaml::from_str(yaml).unwrap();
+        assert!(!provider.zero_data_retention);
+    }
+
+    #[test]
+    fn zero_data_retention_true_round_trips() {
+        let yaml = r#"
+name: "zdr-provider"
+type: "openai"
+zero_data_retention: true
+"#;
+        let provider: Provider = serde_yaml::from_str(yaml).unwrap();
+        assert!(provider.zero_data_retention);
+
+        let serialized = serde_yaml::to_string(&provider).unwrap();
+        assert!(serialized.contains("zero_data_retention: true"));
+        let deserialized: Provider = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, provider);
+        assert!(deserialized.zero_data_retention);
+
+        let json = serde_json::to_string(&provider).unwrap();
+        let deserialized: Provider = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized, provider);
+        assert!(deserialized.zero_data_retention);
+    }
+}
+
 
 #[cfg(test)]
 mod admin_oidc_config_tests {
@@ -3737,5 +3788,5 @@ mod admin_oidc_config_tests {
     );
     let config: Config = serde_yaml::from_str(&yaml).unwrap();
     assert!(config.validate().is_ok());
-    }
+}
 }

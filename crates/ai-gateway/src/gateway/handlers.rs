@@ -185,6 +185,10 @@ completion_text: Option<String>,
  /// Content-free guardrail summary (stages executed + non-pass action
  /// labels, phase by phase) persisted with the request-log row.
  guardrail_summary: Option<String>,
+ /// ZDR-enforcement marker for the outcome row (spec
+ /// fail-closed-zdr-enforcement, Req 4.3): `true` only for requests
+ /// that carried the ZDR modifier.
+ zdr_enforced: bool,
 }
 
 impl RequestLogContext {
@@ -409,6 +413,7 @@ fn with_prompt_meta(mut self, meta: Option<&PromptResolutionMeta>) -> Self {
  output_cap_metadata: crate::router::router::current_request_output_cap_metadata(),
  client_tool: None,
  guardrail_summary: None,
+ zdr_enforced: false,
  }
  }
 
@@ -462,6 +467,7 @@ fn with_prompt_meta(mut self, meta: Option<&PromptResolutionMeta>) -> Self {
  output_cap_metadata: crate::router::router::current_request_output_cap_metadata(),
  client_tool: None,
  guardrail_summary: None,
+ zdr_enforced: false,
  }
  }
 
@@ -532,6 +538,7 @@ fn with_prompt_meta(mut self, meta: Option<&PromptResolutionMeta>) -> Self {
  output_cap_metadata: crate::router::router::current_request_output_cap_metadata(),
  client_tool: None,
  guardrail_summary: None,
+ zdr_enforced: false,
  }
  }
 
@@ -559,6 +566,13 @@ fn with_gemini_protocol(mut self, log_path: &'static str) -> Self {
 /// outcome row and every drained attempt row carry the same value.
 fn with_client_tool(mut self, client_tool: Option<String>) -> Self {
 self.client_tool = client_tool;
+self
+}
+
+/// Mark the outcome row as ZDR-enforced (spec
+/// fail-closed-zdr-enforcement, Req 4.3).
+fn with_zdr_enforced(mut self, enforce_zdr: bool) -> Self {
+self.zdr_enforced = enforce_zdr;
 self
 }
 
@@ -620,6 +634,7 @@ fn log_outcome_with_emission(
             &context.trace_id,
             &attempts,
             context.client_tool.as_deref(),
+            context.zdr_enforced,
         );
     }
     let relay = handle.and_then(|handle| handle.reasoning_relay());
@@ -857,11 +872,12 @@ fn write_request_log(
         prompt_id: context.prompt_id.clone(),
         prompt_version: context.prompt_version,
  prompt_label: context.prompt_label.clone(),
- output_cap_metadata: context.output_cap_metadata.clone(),
- client_tool: context.client_tool.clone(),
- guardrail_summary: context.guardrail_summary.clone(),
- };
-    logger.log_with_reasoning_relay(entry, context.reasoning_relayed_frames)
+        output_cap_metadata: context.output_cap_metadata.clone(),
+        client_tool: context.client_tool.clone(),
+        guardrail_summary: context.guardrail_summary.clone(),
+        zdr_enforced: context.zdr_enforced,
+    };
+    logger.log_with_zdr(entry, context.reasoning_relayed_frames, context.zdr_enforced)
 }
 
 /// `path` marker distinguishing per-attempt failure rows from the normal
@@ -901,6 +917,7 @@ fn log_failed_attempts(
     trace_id: &str,
     attempts: &[ProviderAttempt],
     client_tool: Option<&str>,
+    zdr_enforced: bool,
 ) {
     for attempt in attempts {
         let status_code = attempt.status_code.unwrap_or(ATTEMPT_FALLBACK_STATUS);
@@ -951,8 +968,9 @@ fn log_failed_attempts(
             output_cap_metadata: None,
             client_tool: client_tool.map(str::to_string),
             guardrail_summary: None,
+            zdr_enforced,
         };
-        if let Err(e) = logger.log(entry) {
+        if let Err(e) = logger.log_with_zdr(entry, None, zdr_enforced) {
             tracing::warn!(
                 error = %e,
                 trace_id = %trace_id,
@@ -1173,6 +1191,103 @@ fn attach_trace_id_header(response: &mut Response, trace_id: &str) {
     if let Ok(header_value) = HeaderValue::from_str(trace_id) {
         response.headers_mut().insert(header_name, header_value);
     }
+}
+
+/// ZDR request modifier (spec fail-closed-zdr-enforcement, Req 2.1):
+/// `X-Obey-ZDR: true` (case-insensitive) enables enforcement. Absent or
+/// empty disables it. Any other non-empty value fails closed with a 400
+/// naming the header — the value itself is never echoed (a malformed
+/// compliance header must not silently disable enforcement).
+///
+/// Pure parse: the rejection is untyped so every front door renders its
+/// own native 400 (Req 2.3).
+fn zdr_enforced_parse(headers: &HeaderMap) -> Result<bool, ()> {
+    let Some(value) = headers.get("x-obey-zdr") else {
+        return Ok(false);
+    };
+    // Fail-closed: a present-but-non-UTF-8 header value is malformed
+    // (rejected below), never treated as absent.
+    match value.to_str() {
+        Ok(value) if value.trim().eq_ignore_ascii_case("true") => Ok(true),
+        Ok(value) if value.trim().is_empty() => Ok(false),
+        _ => Err(()),
+    }
+}
+
+/// Malformed `X-Obey-ZDR` rejection message: names the header, never the
+/// value.
+const ZDR_HEADER_REJECTION_MESSAGE: &str = "X-Obey-ZDR must be 'true' or empty";
+
+/// OpenAI-door render of the malformed-header rejection.
+fn zdr_enforced_from_headers(headers: &HeaderMap) -> Result<bool, Response> {
+	zdr_enforced_parse(headers).map_err(|()| {
+		resume_chat_error(
+			StatusCode::BAD_REQUEST,
+			ZDR_HEADER_REJECTION_MESSAGE,
+			"invalid_request_error",
+		)
+	})
+}
+
+/// Anthropic-door render of the malformed-header rejection.
+fn zdr_enforced_anthropic(headers: &HeaderMap) -> Result<bool, Response> {
+	zdr_enforced_parse(headers)
+		.map_err(|()| anthropic_invalid_request(ZDR_HEADER_REJECTION_MESSAGE))
+}
+
+/// Gemini-door render of the malformed-header rejection.
+fn zdr_enforced_gemini(headers: &HeaderMap) -> Result<bool, Response> {
+	zdr_enforced_parse(headers)
+		.map_err(|()| gemini_invalid_request(ZDR_HEADER_REJECTION_MESSAGE))
+}
+
+/// Responses-door render of the malformed-header rejection.
+fn zdr_enforced_responses(headers: &HeaderMap) -> Result<bool, Response> {
+	zdr_enforced_parse(headers).map_err(|()| {
+		responses_error(
+			StatusCode::BAD_REQUEST,
+			ZDR_HEADER_REJECTION_MESSAGE,
+			"invalid_request_error",
+		)
+	})
+}
+
+/// Response-header name asserting the request's route resolved to a
+/// ZDR-attested provider (Req 4.1). Never set on non-ZDR responses and
+/// never carried by a response that failed before or at routing.
+const ZDR_ENFORCED_HEADER: &str = "x-obey-zdr-enforced";
+
+fn insert_zdr_enforced_header(response: &mut Response, enforce_zdr: bool) {
+    if !enforce_zdr {
+        return;
+    }
+    response.headers_mut().insert(
+        HeaderName::from_static(ZDR_ENFORCED_HEADER),
+        HeaderValue::from_static("true"),
+    );
+}
+
+/// Pre-head routing evaluation for ZDR-enforced streaming requests (Req
+/// 3.1/3.3, 4.1): the SAME `select_provider_order` walk dispatch will
+/// apply, so the reject-or-commit decision and the enforcement header
+/// cannot diverge. `None` when enforcement is off or the route resolves
+/// to an attested candidate; `Some(error)` carries the router's typed
+/// rejection (accurate `attested_count`/`transient`/`gate_status`) to
+/// return as the door-native HTTP error BEFORE any SSE head commits.
+async fn zdr_route_precheck(
+ state: &AppState,
+ model: &str,
+ enforce_zdr: bool,
+) -> Option<GatewayError> {
+ if !enforce_zdr {
+ return None;
+ }
+ let model_group = state.router.find_model_group(model).await.ok()?;
+ state
+ .router
+ .select_provider_order(&model_group, enforce_zdr)
+ .await
+ .err()
 }
 
 /// Header name for the attempt-count response header
@@ -1516,6 +1631,7 @@ async fn preprocess_memory_request(
     request: &mut OpenAIRequest,
     identity: &MemoryIdentity,
     mode: MemoryMode,
+    enforce_zdr: bool,
 ) -> Option<MemoryRequestContext> {
     // Req 8.1: mode `off` skips memory retrieval/injection entirely —
     // before any lock read, so no memory work happens at all.
@@ -1526,6 +1642,16 @@ async fn preprocess_memory_request(
         );
         return None;
     }
+    // ZDR fail-closed (spec fail-closed-zdr-enforcement): memory recall
+    // embeds the prompt and extraction re-dispatches conversation content
+    // to unattested providers, so the whole pipeline is a no-op — before
+    // any embedding/retrieval lock work.
+    if enforce_zdr {
+        tracing::info!(
+            "Memory bypassed for ZDR-enforced request (zero data retention)"
+        );
+        return None;
+    }
     let system = state.memory_system.read().await.clone()?;
     // No virtual key and no `anonymous_access: shared` opt-in: no memory,
     // decided before any request data is prepared for retrieval.
@@ -1533,7 +1659,11 @@ async fn preprocess_memory_request(
         return None;
     }
     let model_group = state.router.find_model_group(&request.model).await.ok()?;
-    let ordered = state.router.select_provider_order(&model_group).await;
+    let ordered = state
+        .router
+        .select_provider_order(&model_group, enforce_zdr)
+        .await
+        .ok()?;
     let provider_model = ordered.first().or_else(|| model_group.models.first())?;
     let (effective, default_context_window, retrieval_query_max_chars) = {
         let config = state.config.read().await;
@@ -2033,13 +2163,20 @@ async fn preprocess_responses_memory(
     headers: &HeaderMap,
     virtual_key_id: Option<&str>,
     active_handle: &crate::active_requests::ActiveRequestHandle,
+    enforce_zdr: bool,
 ) -> Option<MemoryRequestContext> {
     let options = MemoryRequestOptions::from_headers(headers);
     let _memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
         Some(active_handle),
         crate::active_requests::StallReason::MemoryRecall,
     );
-    preprocess_memory_request(state, chat_request, &options.identity(virtual_key_id), options.mode)
+    preprocess_memory_request(
+        state,
+        chat_request,
+        &options.identity(virtual_key_id),
+        options.mode,
+        enforce_zdr,
+    )
         .await
 }
 
@@ -2068,17 +2205,19 @@ use super::AppState;
 /// `chat_completions_non_stream` so guardrail rejections are observed
 /// identically to provider failures.
 fn guardrail_error_response(
-    state: &AppState,
-    request: &OpenAIRequest,
-    request_guard: &mut RequestCompleteGuard,
-    trace_id: &str,
-    client_tool: Option<String>,
-    error: GatewayError,
+state: &AppState,
+request: &OpenAIRequest,
+request_guard: &mut RequestCompleteGuard,
+trace_id: &str,
+client_tool: Option<String>,
+enforce_zdr: bool,
+error: GatewayError,
 ) -> Response {
-    let duration_ms = request_guard.complete();
-    let log_context =
-        RequestLogContext::from_error(request, trace_id.to_string(), duration_ms, &error)
-            .with_client_tool(client_tool);
+let duration_ms = request_guard.complete();
+let log_context =
+RequestLogContext::from_error(request, trace_id.to_string(), duration_ms, &error)
+.with_client_tool(client_tool)
+.with_zdr_enforced(enforce_zdr);
     log_outcome_with_emission(
         state,
         request,
@@ -2088,20 +2227,69 @@ fn guardrail_error_response(
         request_guard.entry_emission(),
         request_guard.prompt_meta(),
     );
-    let mut response = error.into_response();
-    attach_trace_id_header(&mut response, trace_id);
-    // Guardrail rejections: any pre-routing ledger rows (e.g. skips
-    // recorded before the policy verdict) make up the count; the
-    // request never completed a successful send, so no +1 (Req 5.3).
-    let attempt_rows = request_guard
-        .active_handle()
-        .map(|handle| handle.attempt_rows_total())
-        .unwrap_or(0);
- insert_attempt_count_header(
- &mut response,
- attempt_count_header_value_from_total(attempt_rows, false),
- );
- response
+let mut response = error.into_response();
+attach_trace_id_header(&mut response, trace_id);
+// Guardrail rejections: any pre-routing ledger rows (e.g. skips
+// recorded before the policy verdict) make up the count; the
+// request never completed a successful send, so no +1 (Req 5.3).
+let attempt_rows = request_guard
+.active_handle()
+.map(|handle| handle.attempt_rows_total())
+.unwrap_or(0);
+insert_attempt_count_header(
+&mut response,
+attempt_count_header_value_from_total(attempt_rows, false),
+);
+response
+}
+
+/// Pre-dispatch fail-closed ZDR rejection (Req 3.1/3.3, 3.4): the
+/// routing outcome is knowable before any streaming head commits, so
+/// the request is rejected with HTTP 422 and the door-native envelope
+/// via the SAME completion path guardrail pre-call rejections use
+/// (`request_guard.complete()` + `log_outcome` + `into_response`),
+/// writing the outcome row with error class `zdr_unsatisfiable` and
+/// the failure telemetry. Never emits `X-Obey-ZDR-Enforced` (no
+/// attested route resolved) and never commits an SSE head.
+fn zdr_precheck_error_response(
+state: &AppState,
+request: &OpenAIRequest,
+request_guard: &mut RequestCompleteGuard,
+trace_id: &str,
+client_tool: Option<String>,
+enforce_zdr: bool,
+error: GatewayError,
+) -> Response {
+let duration_ms = request_guard.complete();
+let log_context =
+RequestLogContext::from_error(request, trace_id.to_string(), duration_ms, &error)
+.with_client_tool(client_tool)
+.with_zdr_enforced(enforce_zdr);
+log_outcome_with_emission(
+state,
+request,
+&log_context,
+request_guard.active_handle(),
+request_guard.inbound_telemetry(),
+request_guard.entry_emission(),
+request_guard.prompt_meta(),
+);
+state.router.finalize_billable_request(
+request_guard.active_handle(),
+&request.model,
+crate::virtual_keys::UsageOutcome::Failed,
+);
+let mut response = error.into_response();
+attach_trace_id_header(&mut response, trace_id);
+let attempt_rows = request_guard
+.active_handle()
+.map(|handle| handle.attempt_rows_total())
+.unwrap_or(0);
+insert_attempt_count_header(
+&mut response,
+attempt_count_header_value_from_total(attempt_rows, false),
+);
+response
 }
 
 /// Stable policy-scope token mixed into cache keys when a guardrail
@@ -2711,13 +2899,28 @@ impl IntoResponse for GatewayError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 serde_json::json!({ "error": { "message": msg, "type": "guardrail_unavailable" } }),
             ),
-        // Transport failures (Req 4.2): the variant payload is reqwest
-        // Display output and embeds the upstream URL / query string, so it
-        // never reaches the client. Only the content-free class is exposed.
-        GatewayError::Network(_) | GatewayError::Http(_) => (
-            self.status_code(),
-            serde_json::json!({ "error": { "message": "Upstream request failed (network_error)", "type": "network_error" } }),
-        ),
+	// Transport failures (Req 4.2): the variant payload is reqwest
+	// Display output and embeds the upstream URL / query string, so it
+	// never reaches the client. Only the content-free class is exposed.
+	GatewayError::Network(_) | GatewayError::Http(_) => (
+		self.status_code(),
+		serde_json::json!({ "error": { "message": "Upstream request failed (network_error)", "type": "network_error" } }),
+	),
+	// Fail-closed ZDR (spec fail-closed-zdr-enforcement, Req 3.3): the
+	// Display names only the model and attested count — never provider
+	// names. Status is the variant's own (422 permanent / 503-429
+	// transient).
+	GatewayError::ZdrUnsatisfiable { .. } => (
+		self.status_code(),
+		serde_json::json!({
+			"error": {
+				"message": self.to_string(),
+				"type": "invalid_request_error",
+				"code": "zdr_unsatisfiable",
+				"param": null,
+			}
+		}),
+	),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": { "message": self.to_string(), "type": "server_error" } }),
@@ -2779,6 +2982,9 @@ struct RequestCompleteGuard {
     /// site: the abandon logger's 499/504 row and completion seams
     /// that build their own log context.
     prompt_meta: Option<PromptResolutionMeta>,
+    /// ZDR-enforcement marker read by the completion seams for the
+    /// outcome row (spec fail-closed-zdr-enforcement, Req 4.3).
+    zdr_enforced: bool,
 }
 
 /// Emission inputs the responses family (`/v1/responses`, incl. codex
@@ -2833,6 +3039,9 @@ struct AbandonLogger {
  /// drained attempt rows (per-seat-coding-tool-spend-views spec,
  /// Req 1.1/1.5).
  client_tool: Option<String>,
+ /// ZDR-enforcement marker for the 499/504 outcome row (spec
+ /// fail-closed-zdr-enforcement, Req 4.3).
+ zdr_enforced: bool,
 }
 
 impl AbandonLogger {
@@ -2866,6 +3075,7 @@ impl AbandonLogger {
             client_protocol: None,
             protocol_path: None,
             client_tool: None,
+            zdr_enforced: false,
         }
     }
 
@@ -2888,6 +3098,13 @@ impl AbandonLogger {
     /// abandoned row and its attempt rows carry the client identity.
     fn with_client_tool(mut self, client_tool: Option<String>) -> Self {
         self.client_tool = client_tool;
+        self
+    }
+
+    /// Mark the outcome row as ZDR-enforced (spec
+    /// fail-closed-zdr-enforcement, Req 4.3).
+    fn with_zdr_enforced(mut self, enforce_zdr: bool) -> Self {
+        self.zdr_enforced = enforce_zdr;
         self
     }
 
@@ -2955,14 +3172,15 @@ impl AbandonLogger {
          model.as_deref().unwrap_or("-"),
          phase.label(),
      );
-        let attempts = self.handle.take_failed_attempts();
-        log_failed_attempts(
-            &self.logger,
-            metrics,
-            &trace_id,
-            &attempts,
-            self.client_tool.as_deref(),
-        );
+    let attempts = self.handle.take_failed_attempts();
+    log_failed_attempts(
+        &self.logger,
+        metrics,
+        &trace_id,
+        &attempts,
+        self.client_tool.as_deref(),
+        self.zdr_enforced,
+    );
 let entry = LogEntry {
  trace_id: trace_id.clone(),
  timestamp: chrono::Utc::now(),
@@ -3008,11 +3226,12 @@ claude_session_id: None,
             .prompt_meta
             .as_ref()
             .and_then(|meta| meta.prompt_label.clone()),
-                error_class: Some(error_class.to_string()),
-            output_cap_metadata: None,
-            client_tool: self.client_tool.clone(),
-            guardrail_summary: None,
-        };
+        error_class: Some(error_class.to_string()),
+        output_cap_metadata: None,
+        client_tool: self.client_tool.clone(),
+        guardrail_summary: None,
+        zdr_enforced: self.zdr_enforced,
+    };
         tracing::info!(
             trace_id = %trace_id,
             status_code,
@@ -3021,7 +3240,7 @@ claude_session_id: None,
             "Request abandoned before completion"
         );
         let frames = self.handle.reasoning_relay().map(|relay| relay.forwarded());
-        if let Err(e) = self.logger.log_with_reasoning_relay(entry, frames) {
+        if let Err(e) = self.logger.log_with_zdr(entry, frames, self.zdr_enforced) {
             tracing::warn!(error = %e, trace_id = %trace_id, "Failed to write abandoned-request log entry");
         }
         // OTLP spans for the abandoned request (Req 2.4): root span
@@ -3101,6 +3320,7 @@ impl RequestCompleteGuard {
             telemetry_emission: None,
             responses_emit: None,
             prompt_meta: None,
+            zdr_enforced: false,
         }
     }
 
@@ -3118,7 +3338,15 @@ impl RequestCompleteGuard {
         self.prompt_meta.as_ref()
     }
 
-    /// Attach telemetry emission handles (request scopes only). The
+/// Mark the outcome row as ZDR-enforced (spec
+/// fail-closed-zdr-enforcement, Req 4.3); read back by the
+/// completion seams.
+fn with_zdr_enforced(mut self, enforce_zdr: bool) -> Self {
+self.zdr_enforced = enforce_zdr;
+self
+}
+
+/// Attach telemetry emission handles (request scopes only). The
     /// emission config is frozen HERE at request entry (Req 9.3) so
     /// completion-time emission follows entry-time settings.
     fn with_telemetry(
@@ -3581,12 +3809,13 @@ pub(crate) async fn dispatch_internal_chat(
             match &route {
                 ConsolidationRoute::ModelGroup(_) => {
                     router
-                        .route_request(
-                            &request,
-                            Some(handle.clone()),
-                            crate::router::router::ToolCompressionRestore::default(),
-                        )
-                        .await
+                    .route_request(
+                        &request,
+                        Some(handle.clone()),
+                        crate::router::router::ToolCompressionRestore::default(),
+                        false,
+                    )
+                    .await
                 }
                 ConsolidationRoute::Pinned { provider, model } => {
                     router
@@ -3637,6 +3866,7 @@ pub(crate) async fn dispatch_internal_chat(
         // Internal dispatches have no client headers; internal rows stay
         // unattributed in the ledger.
         None,
+        false,
     );
     if let Err(error) = write_request_log(&ctx.logger, &request, &log_context) {
         tracing::warn!(%error, trace_id = %trace_id, "Failed to write internal request log entry");
@@ -4435,6 +4665,10 @@ Err(response) => return response,
         // before any dispatch so the outcome row, attempt rows, and the
         // abandon row all share the same token.
         let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+        let enforce_zdr = match zdr_enforced_from_headers(&headers) {
+            Ok(flag) => flag,
+            Err(response) => return response,
+        };
         RequestOutputCapScope::new(output_cap_applied_value)
             .with_metadata(output_cap_metadata)
             .scope(async {
@@ -4451,10 +4685,11 @@ Err(response) => return response,
                         inbound_telemetry,
                         prompt_meta,
                         client_tool,
-                    )
-                    .await
-                } else {
-                    chat_completions_non_stream(
+                        enforce_zdr,
+                        )
+                        .await
+                        } else {
+                        chat_completions_non_stream(
                         state,
                         request,
                         trace_id,
@@ -4466,10 +4701,11 @@ Err(response) => return response,
                         inbound_telemetry,
                         prompt_meta,
                         client_tool,
+                        enforce_zdr,
                         None,
-                    )
-                    .await
-                }
+                        )
+                        .await
+                        }
             })
             .await
 }
@@ -4487,8 +4723,9 @@ async fn chat_completions_non_stream(
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
     prompt_meta: Option<PromptResolutionMeta>,
     client_tool: Option<String>,
+    enforce_zdr: bool,
     route_override: Option<&str>,
-) -> Response {
+    ) -> Response {
     state.metrics.start_request();
     let start = std::time::Instant::now();
     let active_handle = state.active_requests.register(build_active_request_info(
@@ -4525,18 +4762,20 @@ crate::active_requests::StallReason::ToolDisclosure,
         start,
         Some((state.active_requests.clone(), trace_id.clone())),
     )
-    .with_abandon_logger(
-        AbandonLogger::new(&state, &active_handle)
-            .with_prompt_meta(prompt_meta.clone())
-            .with_client_tool(client_tool.clone()),
-    )
-    .with_prompt_meta(prompt_meta.clone())
-    .with_inbound_telemetry(inbound_telemetry.clone())
-    .with_telemetry(
-        state.telemetry_exporter.clone(),
-        state.telemetry_snapshot.clone(),
-    );
-    tracing::debug!(model = %request.model, "Routing non-stream request");
+.with_abandon_logger(
+AbandonLogger::new(&state, &active_handle)
+.with_prompt_meta(prompt_meta.clone())
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr),
+)
+.with_prompt_meta(prompt_meta.clone())
+.with_inbound_telemetry(inbound_telemetry.clone())
+.with_telemetry(
+state.telemetry_exporter.clone(),
+state.telemetry_snapshot.clone(),
+)
+.with_zdr_enforced(enforce_zdr);
+tracing::debug!(model = %request.model, "Routing non-stream request");
 
     // Snapshot request-scoped engines once and release both hot-reload locks
     // before cache lookup, provider routing, validation, or corrective retries.
@@ -4594,6 +4833,7 @@ return guardrail_error_response(
 &mut request_guard,
 &trace_id,
 client_tool.clone(),
+enforce_zdr,
 err,
 );
 }
@@ -4605,6 +4845,7 @@ PreCallOutcome::InvalidAction => {
                 &mut request_guard,
                 &trace_id,
                 client_tool.clone(),
+                enforce_zdr,
                 GatewayError::GuardrailInvalidAction,
             );
         }
@@ -4617,6 +4858,7 @@ PreCallOutcome::InvalidAction => {
                 &mut request_guard,
                 &trace_id,
                 client_tool.clone(),
+                enforce_zdr,
                 err,
             );
         }
@@ -4630,21 +4872,29 @@ PreCallOutcome::InvalidAction => {
  &mut request_guard,
  &trace_id,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
  }
  }
 
- // Tier-1: exact-match in-memory cache. Lookup is always safe —
- // eligibility (deterministic temperature, n=1) is enforced
- // internally. The lookup sees the REDACTED request and is scoped to
- // the active guardrail policy; a hit re-runs the post-call pipeline
- // before serving.
- if let Some(cached_json) = state
- .exact_cache
- .get_scoped(&request, policy_scope.as_deref())
- {
+// Tier-1: exact-match in-memory cache. Lookup is always safe —
+// eligibility (deterministic temperature, n=1) is enforced
+// internally. The lookup sees the REDACTED request and is scoped to
+// the active guardrail policy; a hit re-runs the post-call pipeline
+// before serving. ZDR requests bypass the cache entirely (Req 2.6):
+// a cached response may have been produced by a non-attested
+// provider, so neither read nor write may touch the ZDR path.
+let exact_cached_json = if enforce_zdr {
+None
+} else {
+state
+.exact_cache
+.get_scoped(&request, policy_scope.as_deref())
+};
+if let Some(cached_json) = exact_cached_json
+{
  if let Ok(mut resp) =
  serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
  {
@@ -4714,15 +4964,16 @@ attach_trace_id_header(&mut http, &trace_id);
 insert_attempt_count_header(&mut http, 0);
 return http;
 }
-} else if state.exact_cache.is_eligible(&request) {
+} else if !enforce_zdr && state.exact_cache.is_eligible(&request) {
 state.metrics.record_cache_miss();
 }
 
- // Tier-2: semantic cache (paraphrase match). Skipped for tool-using
- // requests — semantic similarity across different tool surfaces is too
- // risky for code agents.
- let skip_semantic =
- request.extra.contains_key("tools") || request.extra.contains_key("tool_choice");
+// Tier-2: semantic cache (paraphrase match). Skipped for tool-using
+// requests — semantic similarity across different tool surfaces is too
+// risky for code agents.
+let skip_semantic = enforce_zdr
+|| request.extra.contains_key("tools")
+|| request.extra.contains_key("tool_choice");
  if !skip_semantic {
  if let Some(ref cache) = state.cache {
  // Embedding-backed lookup before the first attempt: mark it so the
@@ -4828,6 +5079,7 @@ return response;
  &mut request,
  &memory_options.identity(virtual_key_id.as_deref()),
  memory_options.mode,
+ enforce_zdr,
  )
  .await;
  drop(memory_stall);
@@ -4856,6 +5108,7 @@ return response;
  &mut request_guard,
  &trace_id,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -4866,6 +5119,7 @@ return response;
  &mut request_guard,
  &trace_id,
  client_tool.clone(),
+ enforce_zdr,
  GatewayError::GuardrailInvalidAction,
  );
  }
@@ -4878,6 +5132,7 @@ return response;
  &mut request_guard,
  &trace_id,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -4891,23 +5146,30 @@ return response;
  &mut request_guard,
  &trace_id,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
  }
  }
 
- // Dispatch: the router's BillableUsage events now own permit
- // settlement (buffered path finalizes its ledger internally).
- admission_guard.settle_dispatch();
- match crate::router::router::scope_memory_write(
- memory_write.clone(),
- state
- .router
- .route_request(&request, Some(active_handle.clone()), compression_restore.clone()),
- )
- .await
- {
+// Dispatch: the router's BillableUsage events now own permit
+        // settlement (buffered path finalizes its ledger internally).
+        admission_guard.settle_dispatch();
+        match crate::router::router::scope_memory_write(
+            memory_write.clone(),
+            crate::router::router::scope_request_enforce_zdr(
+                enforce_zdr,
+                state.router.route_request(
+                    &request,
+                    Some(active_handle.clone()),
+                    compression_restore.clone(),
+                    enforce_zdr,
+                ),
+            ),
+        )
+        .await
+        {
         Ok(mut response) => {
             // Post-call guardrails run on the freshly routed response BEFORE it
             // is cached or returned, using the SAME ctx so PII re-injection
@@ -4980,14 +5242,15 @@ return response;
                             Err(_) => {
                                 // Cannot resolve model group — re-inject on current response and return.
                                 engine.reinject_response(&mut response, &guardrail_ctx);
-                                // fall through to caching/return below
-                                let cacheable = cache_allowed_for_validation(
-                                    &request,
-                                    ValidationResponseStatus::NotApplicable,
-                                )
-                                    && crate::router::router::Router::should_cache_response(
-                                        &response,
-                                    );
+// fall through to caching/return below
+let cacheable = !enforce_zdr
+&& cache_allowed_for_validation(
+&request,
+ValidationResponseStatus::NotApplicable,
+)
+&& crate::router::router::Router::should_cache_response(
+&response,
+);
  if cacheable {
  let response_json =
  serde_json::to_string(&response).unwrap_or_default();
@@ -5013,20 +5276,26 @@ return response;
         )
         .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
         .with_client_tool(client_tool.clone())
-        .with_memory(
-            memory_context
-                .as_ref()
-                .map(|memory| (&memory.context, &memory.injection)),
-            None,
-        );
-        log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
-        let mut http_response = openai_json_response(&response);
-        attach_trace_id_header(&mut http_response, &trace_id);
-        attach_dropped_tool_calls_header(&mut http_response, &guardrail_ctx);
-        return http_response;
-                            }
-                        };
-                        let fallback_order = state.router.select_provider_order(&model_group).await;
+.with_memory(
+memory_context
+.as_ref()
+.map(|memory| (&memory.context, &memory.injection)),
+None,
+)
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+let mut http_response = openai_json_response(&response);
+attach_trace_id_header(&mut http_response, &trace_id);
+attach_dropped_tool_calls_header(&mut http_response, &guardrail_ctx);
+insert_zdr_enforced_header(&mut http_response, enforce_zdr);
+return http_response;
+}
+};
+                        let fallback_order = state
+                            .router
+                            .select_provider_order(&model_group, enforce_zdr)
+                            .await
+                            .unwrap_or_default();
 
                         // Identify the provider that produced the current (refused) response.
                         let already_tried_provider = response
@@ -5073,7 +5342,13 @@ return response;
  memory_write.clone(),
  state
  .router
- .route_with_failover(&request, vec![target.clone()], None, compression_restore.clone()),
+ .route_with_failover(
+ &request,
+ vec![target.clone()],
+ None,
+ compression_restore.clone(),
+ enforce_zdr,
+ ),
  )
  .await;
 
@@ -5151,6 +5426,7 @@ return response;
  &mut request_guard,
  &trace_id,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -5170,6 +5446,7 @@ return response;
  &mut request_guard,
  &trace_id,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -5226,6 +5503,7 @@ return response;
                             &mut request_guard,
                             &trace_id,
                             client_tool.clone(),
+                            enforce_zdr,
                             err,
                         );
                     }
@@ -5240,6 +5518,7 @@ return response;
                             &mut request_guard,
                             &trace_id,
                             client_tool.clone(),
+                            enforce_zdr,
                             err,
                         );
                     }
@@ -5354,10 +5633,11 @@ return response;
         let retry_result = crate::router::router::scope_memory_write(
             memory_write.clone(),
             state.router.route_with_failover(
-                &retry_request,
-                vec![target.clone()],
-                None,
-                compression_restore.clone(),
+            &retry_request,
+            vec![target.clone()],
+            None,
+            compression_restore.clone(),
+            enforce_zdr,
             ),
         )
         .await;
@@ -5395,6 +5675,7 @@ return response;
                                                                 &mut request_guard,
                                                                 &trace_id,
                                                                 client_tool.clone(),
+                                                                enforce_zdr,
                                                                 GatewayError::GuardrailPolicyViolation {
                                                                     category: block.entity_label,
                                                                 },
@@ -5407,6 +5688,7 @@ return response;
                                                                 &mut request_guard,
                                                                 &trace_id,
                                                                 client_tool.clone(),
+                                                                enforce_zdr,
                                                                 GatewayError::GuardrailUnavailable(
                                                                     "guardrail service unavailable"
                                                                         .to_owned(),
@@ -5560,9 +5842,11 @@ return response;
                 }
             }
 
-            // Cache responses that are safe to replay. Structured-output skips
-            // and failures are never written to either cache tier.
-let cacheable = cache_allowed_for_validation(&request, validation_status)
+// Cache responses that are safe to replay. Structured-output skips
+// and failures are never written to either cache tier; ZDR requests
+// bypass both tiers (Req 2.6).
+let cacheable = !enforce_zdr
+&& cache_allowed_for_validation(&request, validation_status)
 && crate::router::router::Router::should_cache_response(&response);
 if cacheable {
 let response_json = serde_json::to_string(&response).unwrap_or_default();
@@ -5611,18 +5895,20 @@ memory_context
 .as_ref()
 .map(|memory| (&memory.context, &memory.injection)),
 Some(memory_extraction),
+)
+.with_zdr_enforced(enforce_zdr);
+// Log any failed provider attempts masked by this success BEFORE
+// the response's gateway extras are stripped for the client.
+log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
+let mut http_response = openai_json_response(&response);
+attach_validation_status_header(
+&mut http_response,
+validation_status,
+requests_json_schema(&request),
 );
-    // Log any failed provider attempts masked by this success BEFORE
-    // the response's gateway extras are stripped for the client.
-    log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
-    let mut http_response = openai_json_response(&response);
-    attach_validation_status_header(
-        &mut http_response,
-        validation_status,
-        requests_json_schema(&request),
-    );
-    attach_trace_id_header(&mut http_response, &trace_id);
-    attach_dropped_tool_calls_header(&mut http_response, &guardrail_ctx);
+attach_trace_id_header(&mut http_response, &trace_id);
+attach_dropped_tool_calls_header(&mut http_response, &guardrail_ctx);
+insert_zdr_enforced_header(&mut http_response, enforce_zdr);
     // Buffered success: attempt count = ledger rows + 1 (the terminal
     // successful send never occupies a ledger row; no-failover = 1,
     // Req 5.2). log_outcome above drained the live slice, so the
@@ -5637,23 +5923,24 @@ Some(memory_extraction),
     http_response
 }
 Err(e) => {
-    let duration_ms = request_guard.complete();
-    let log_context =
+let duration_ms = request_guard.complete();
+let log_context =
 RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &e)
-.with_client_tool(client_tool.clone());
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &request, &log_context, request_guard.active_handle(), request_guard.inbound_telemetry(), request_guard.prompt_meta());
 let mut response = e.into_response();
 attach_trace_id_header(&mut response, &trace_id);
 // Error path: every failed upstream send is already a ledger row,
-    // so the count is the row total as-is (Req 5.3).
-    insert_attempt_count_header(
-        &mut response,
-        attempt_count_header_value_from_total(
-            active_handle.attempt_rows_total(),
-            false,
-        ),
-    );
-    response
+// so the count is the row total as-is (Req 5.3).
+insert_attempt_count_header(
+&mut response,
+attempt_count_header_value_from_total(
+active_handle.attempt_rows_total(),
+false,
+),
+);
+response
 }
 }
 }
@@ -5671,8 +5958,9 @@ async fn chat_completions_stream(
     inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
     prompt_meta: Option<PromptResolutionMeta>,
     client_tool: Option<String>,
-) -> Response {
-state.metrics.start_request();
+    enforce_zdr: bool,
+    ) -> Response {
+    state.metrics.start_request();
 let start = Instant::now();
 let active_handle = state.active_requests.register(build_active_request_info(
 &trace_id,
@@ -5706,22 +5994,24 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
         start,
         Some((state.active_requests.clone(), trace_id.clone())),
     )
-    .with_abandon_logger(
-        AbandonLogger::new(&state, &active_handle)
-            .with_prompt_meta(prompt_meta.clone())
-            .with_client_tool(client_tool.clone()),
-    )
-    .with_prompt_meta(prompt_meta.clone())
-    .with_inbound_telemetry(inbound_telemetry.clone())
-    .with_telemetry(
-        state.telemetry_exporter.clone(),
-        state.telemetry_snapshot.clone(),
-    );
-    tracing::debug!(
-        trace_id = %trace_id,
-        model = %request.model,
-        "Client requested streaming response; gateway currently buffers the full upstream response before synthesizing SSE"
-    );
+.with_abandon_logger(
+AbandonLogger::new(&state, &active_handle)
+.with_prompt_meta(prompt_meta.clone())
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr),
+)
+.with_prompt_meta(prompt_meta.clone())
+.with_inbound_telemetry(inbound_telemetry.clone())
+.with_telemetry(
+state.telemetry_exporter.clone(),
+state.telemetry_snapshot.clone(),
+)
+.with_zdr_enforced(enforce_zdr);
+tracing::debug!(
+trace_id = %trace_id,
+model = %request.model,
+"Client requested streaming response; gateway currently buffers the full upstream response before synthesizing SSE"
+);
 
 // Streaming Reliability (Req 2): resolve the effective streaming settings
 // up front so every SSE path below (cache replay, early event, and the
@@ -5783,6 +6073,7 @@ match engine
                     &mut request_guard,
                     &trace_id,
                     client_tool.clone(),
+                    enforce_zdr,
                     err,
                 );
             }
@@ -5793,6 +6084,7 @@ match engine
                     &mut request_guard,
                     &trace_id,
                     client_tool.clone(),
+                    enforce_zdr,
                     GatewayError::GuardrailInvalidAction,
                 );
             }
@@ -5804,6 +6096,7 @@ match engine
                     &mut request_guard,
                     &trace_id,
                     client_tool.clone(),
+                    enforce_zdr,
                     err,
                 );
             }
@@ -5816,6 +6109,7 @@ match engine
  &mut request_guard,
  &trace_id,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -5829,9 +6123,15 @@ match engine
 // The lookup only runs after pre-call (so a block can never be bypassed
 // and only the redacted request reaches the key) and is scoped to the
 // active policy; a hit re-runs the post-call pipeline before replay.
-if let Some(cached_json) = state
+// ZDR requests bypass the cache entirely (Req 2.6).
+let stream_cached_json = if enforce_zdr {
+None
+} else {
+state
 .exact_cache
 .get_scoped(&request, policy_scope.as_deref())
+};
+if let Some(cached_json) = stream_cached_json
 {
 if let Ok(mut cached_resp) = serde_json::from_str::<OpenAIResponse>(&cached_json) {
 let mut blocked: Option<Response> = None;
@@ -5883,13 +6183,17 @@ cache_adjusted_cost(&state, &request.model, &cached_resp).await,
 );
 let stream_trace_id = trace_id.clone();
 
-// streaming-resume Task 5 (Component 2, cache-hit site): journal the
-// replayed cache stream under the cached response's own id so a
-// reconnecting client can resume it like any live stream. Fail-open:
-// `open` returning None (disabled/ceiling) leaves the frames plain.
-let journal = state
-.stream_journal
-.open(&cached_resp.id, &journal_owner(virtual_key_id.as_deref()));
+        // streaming-resume Task 5 (Component 2, cache-hit site): journal the
+        // replayed cache stream under the cached response's own id so a
+        // reconnecting client can resume it like any live stream. Fail-open:
+        // `open` returning None (disabled/ceiling) leaves the frames plain.
+        let journal = if enforce_zdr {
+            None
+        } else {
+            state
+                .stream_journal
+                .open(&cached_resp.id, &journal_owner(virtual_key_id.as_deref()))
+        };
 let stream = async_stream::stream! {
 tracing::debug!(trace_id = %stream_trace_id, "Streaming cached response from exact cache");
 for chunk in streaming_chunks_from_response(&cached_resp) {
@@ -5909,7 +6213,7 @@ attach_trace_id_header(&mut sse, &trace_id);
 insert_attempt_count_header(&mut sse, 0);
 return sse;
 }
-} else if state.exact_cache.is_eligible(&request) {
+} else if !enforce_zdr && state.exact_cache.is_eligible(&request) {
 state.metrics.record_cache_miss();
 }
 
@@ -5923,6 +6227,7 @@ let memory_context = preprocess_memory_request(
 &mut request,
 &memory_options.identity(virtual_key_id.as_deref()),
 memory_options.mode,
+enforce_zdr,
 )
 .await;
 drop(memory_stall);
@@ -5953,6 +6258,7 @@ return guardrail_error_response(
 &mut request_guard,
 &trace_id,
 client_tool.clone(),
+enforce_zdr,
 err,
 );
 }
@@ -5963,6 +6269,7 @@ return guardrail_error_response(
 &mut request_guard,
 &trace_id,
 client_tool.clone(),
+enforce_zdr,
 GatewayError::GuardrailInvalidAction,
 );
 }
@@ -5974,6 +6281,7 @@ return guardrail_error_response(
 &mut request_guard,
 &trace_id,
 client_tool.clone(),
+enforce_zdr,
 err,
 );
 }
@@ -5986,6 +6294,7 @@ return guardrail_error_response(
 &mut request_guard,
 &trace_id,
 client_tool.clone(),
+enforce_zdr,
 err,
 );
 }
@@ -6056,8 +6365,9 @@ return stream_buffered_with_post_call(
                 compression_restore,
                 client_tool,
                 memory_write,
-            )
-            .await;
+                enforce_zdr,
+                )
+                .await;
         }
         // No post-call pipeline and no pending re-injection: fall through to the
         // normal SSE path unless structured output below forces eager buffering.
@@ -6084,13 +6394,14 @@ return stream_buffered_with_post_call(
                 selector,
                 guardrail_ctx,
                 request_guard,
-                Some(active_handle.clone()),
-                compression_restore,
-                client_tool,
-            ),
-        )
-        .await;
-    }
+            Some(active_handle.clone()),
+            compression_restore,
+            client_tool,
+            enforce_zdr,
+        ),
+    )
+    .await;
+}
 
     // Req 1: resolve the effective streaming settings — done above so all SSE
     // paths share it.
@@ -6115,8 +6426,28 @@ let stream_trace_id = trace_id.clone();
 let active_handle_stream = active_handle.clone();
 // Header-time attempt-count snapshot: taken before the handle moves
 // into the stream generator (headers commit before routing runs).
-let early_attempt_rows = active_handle.attempt_rows_total();
-let stream_client_tool = client_tool.clone();
+		let early_attempt_rows = active_handle.attempt_rows_total();
+		let stream_client_tool = client_tool.clone();
+		// Fail-closed ZDR (Req 3.1/3.3, 4.1): the routing outcome is
+		// knowable before the head commits, so an unsatisfiable route is
+		// rejected as a door-native HTTP 422 — never an SSE frame after a
+		// committed 200 head. The SAME evaluation feeds the header
+		// decision, so a committed `X-Obey-ZDR-Enforced` and a routing
+		// rejection can never diverge (no TOCTOU).
+		let mut early_zdr_header = false;
+		if let Some(zdr_error) = zdr_route_precheck(&state, &request.model, enforce_zdr).await {
+			return zdr_precheck_error_response(
+				&state,
+				&request,
+				&mut request_guard,
+				&trace_id,
+				stream_client_tool,
+				enforce_zdr,
+				zdr_error,
+			);
+		} else if enforce_zdr {
+			early_zdr_header = true;
+		}
 
 let streaming_config_relay = streaming_config.clone();
 // streaming-resume Task 5 (Component 2, early-event site): open the
@@ -6126,12 +6457,20 @@ let streaming_config_relay = streaming_config.clone();
 // through this same handle (Req 1.4, 10.4). Fail-open: `None` (disabled,
 // id conflict, aggregate ceiling) reduces every emit below to plain
 // frames byte-identical to today (Req 1.5).
-let journal = state
- .stream_journal
- .open(&response_id, &journal_owner(virtual_key_id.as_deref()));
-let stream = async_stream::stream! {
- // Drop guard: ensures active_requests is decremented even if the
- // client disconnects and the stream is cancelled mid-flight.
+        // Task 8 (Req 4.4): journal the stream so a disconnected client
+        // can resume. ZDR requests never persist frames to disk (spec
+        // fail-closed-zdr-enforcement); `None` leaves the frames plain
+        // (fail-open, byte-identical).
+        let journal = if enforce_zdr {
+            None
+        } else {
+            state
+                .stream_journal
+                .open(&response_id, &journal_owner(virtual_key_id.as_deref()))
+        };
+        let stream = async_stream::stream! {
+            // Drop guard: ensures active_requests is decremented even if the
+            // client disconnects and the stream is cancelled mid-flight.
  let mut _guard = request_guard;
 
  // Early synthetic event (Req 1.1, 1.2, 1.3). Journaled (a data event
@@ -6166,17 +6505,21 @@ let stream = async_stream::stream! {
         let active_for_routing = active_handle_stream.clone();
         let routing_restore = compression_restore.clone();
         let routing_memory_write = memory_write.clone();
-        let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
-            crate::router::router::scope_memory_write(
-                routing_memory_write,
-                router.route_request_streaming(
-                    &routed_request,
-                    Some(active_for_routing),
-                    routing_restore,
-                ),
-            )
-            .await
-        })));
+let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
+                crate::router::router::scope_memory_write(
+                    routing_memory_write,
+                    crate::router::router::scope_request_enforce_zdr(
+                        enforce_zdr,
+                        router.route_request_streaming(
+                            &routed_request,
+                            Some(active_for_routing),
+                            routing_restore,
+                            enforce_zdr,
+                        ),
+                    ),
+                )
+                .await
+            })));
         // Once the sender side is dropped, `recv()` resolves to `None`
         // immediately; the `if relay_open` guard disables that branch so
         // the loop then waits on the routing task only.
@@ -6296,27 +6639,35 @@ let stream = async_stream::stream! {
         let relayed_frames = relay_handle.forwarded();
         let dropped_frames = relay_handle.dropped();
         (routing_result, relayed_frames, dropped_frames)
-        } else {
-        (
-        crate::router::router::scope_memory_write(
-        memory_write.clone(),
-        state.router
-        .route_request_streaming(&request, Some(active_handle_stream.clone()), compression_restore.clone()),
-        )
-        .await,
-        0,
-        0,
-        )
+} else {
+            (
+                crate::router::router::scope_memory_write(
+                    memory_write.clone(),
+                    crate::router::router::scope_request_enforce_zdr(
+                        enforce_zdr,
+                        state.router.route_request_streaming(
+                            &request,
+                            Some(active_handle_stream.clone()),
+                            compression_restore.clone(),
+                            enforce_zdr,
+                        ),
+                    ),
+                )
+                .await,
+                0,
+                0,
+            )
         };
         match routing_result {
- Ok(StreamingResponse::Buffered(mut response)) => {
- // Buffer-and-replay: cache the assembled response so a later
- // identical request replays without hitting the provider.
- if crate::router::router::Router::should_cache_response(&response) {
- if let Ok(json) = serde_json::to_string(&response) {
- state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
- }
- }
+Ok(StreamingResponse::Buffered(mut response)) => {
+// Buffer-and-replay: cache the assembled response so a later
+// identical request replays without hitting the provider. ZDR
+// requests never write the cache (Req 2.6).
+if !enforce_zdr && crate::router::router::Router::should_cache_response(&response) {
+if let Ok(json) = serde_json::to_string(&response) {
+state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+}
+}
 
                     // Task 8 (Req 5.1): relay telemetry rides the response extras
                     // into `RequestLogContext::from_response` and the log row; the
@@ -6535,20 +6886,21 @@ break 'failover;
 				mode: memory.mode,
 			}
 		});
- let relay = relay_passthrough_stream(
- current_stream,
- streaming_config_relay.clone(),
- stream_trace_id.clone(),
- total_timeout,
- state.exact_cache.clone(),
- state.metrics.clone(),
- request.clone(),
- outcome.clone(),
- xml_detect,
- relay_memory_extraction,
- journal.clone(),
- policy_scope.clone(),
- );
+        let relay = relay_passthrough_stream(
+            current_stream,
+            streaming_config_relay.clone(),
+            stream_trace_id.clone(),
+            total_timeout,
+            state.exact_cache.clone(),
+            state.metrics.clone(),
+            request.clone(),
+            outcome.clone(),
+            xml_detect,
+            relay_memory_extraction,
+            journal.clone(),
+            policy_scope.clone(),
+            enforce_zdr,
+        );
                                         // The relay emits its own terminal `[DONE]` (or a graceful
                                         // error event that appends one, or — on pre-content
                                         // failure — nothing), so we must NOT emit another here.
@@ -6594,30 +6946,32 @@ let duration = start.elapsed();
                                     current_model.clone(),
                                     current_compression.clone(),
                                 )
-                                .with_cost(cost)
-                                .with_usage(usage.prompt_tokens, usage.completion_tokens)
-                                .with_client_tool(stream_client_tool.clone());
-                                // Streaming attempts that failed before this success are
-                                // in the ledger; log_outcome writes them as #attempt rows.
-                                log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                                break 'failover;
-                            }
+.with_cost(cost)
+.with_usage(usage.prompt_tokens, usage.completion_tokens)
+.with_client_tool(stream_client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+// Streaming attempts that failed before this success are
+// in the ledger; log_outcome writes them as #attempt rows.
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+break 'failover;
+}
                                             // Post-content failure (Req 4.2): the relay already
                                             // emitted the graceful error event + `[DONE]`. We
                                             // cannot transparently fail over mid-content, so
                                             // account the failed attempt against the circuit
                                             // breaker + metrics (Req 4.5) and stop — no retry.
-                                            RelayOutcome::FailedAfterContent(reason) => {
-                                                let duration_ms = start.elapsed().as_millis() as u64;
-                                                let log_context = RequestLogContext::from_streaming_success(
-                                                    &request,
-                                                    stream_trace_id.clone(),
-                                                    duration_ms,
-                                                    current_provider.clone(),
-                                                    current_model.clone(),
-                                                    current_compression.clone(),
-                                                )
-                                                .with_client_tool(stream_client_tool.clone());
+RelayOutcome::FailedAfterContent(reason) => {
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_streaming_success(
+&request,
+stream_trace_id.clone(),
+duration_ms,
+current_provider.clone(),
+current_model.clone(),
+current_compression.clone(),
+)
+.with_client_tool(stream_client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
                                                 active_handle_stream.record_failed_attempt(relay_failure_attempt(
                                                     &current_provider,
                                                     &current_model,
@@ -6707,13 +7061,20 @@ break 'failover;
         // the reasoning relay first: the select loop is
         // done, so a buffered attempt inside this call
         // must not tap frames into the un-drained receiver.
-        active_handle_stream.detach_reasoning_relay();
-        match crate::router::router::scope_memory_write(
-        memory_write.clone(),
-        state
-        .router
-        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone()),
-        )
+            active_handle_stream.detach_reasoning_relay();
+            match crate::router::router::scope_memory_write(
+                memory_write.clone(),
+                crate::router::router::scope_request_enforce_zdr(
+                    enforce_zdr,
+                    state.router.route_request_streaming_excluding(
+                        &request,
+                        &tried_providers,
+                        Some(active_handle.clone()),
+                        compression_restore.clone(),
+                        enforce_zdr,
+                    ),
+                ),
+            )
         .await
         {
         Ok(StreamingResponse::PassThrough { byte_stream, provider, model, compression, concurrency_permit, dispatched_at, .. }) => {
@@ -6732,21 +7093,22 @@ break 'failover;
         // Suppression rule (Task 8, Req 4.4): suppress
         // reasoning only when frames were relayed AND
         // none were dropped (full replay otherwise).
- Ok(StreamingResponse::Buffered(response)) => {
- if crate::router::router::Router::should_cache_response(&response) {
- if let Ok(json) = serde_json::to_string(&response) {
- state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
- }
- }
-                                                            let duration_ms = start.elapsed().as_millis() as u64;
-                                                            let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
+Ok(StreamingResponse::Buffered(response)) => {
+if !enforce_zdr && crate::router::router::Router::should_cache_response(&response) {
+if let Ok(json) = serde_json::to_string(&response) {
+state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+}
+}
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
 .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-.with_client_tool(client_tool.clone());
-                                                            log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                                                            if let Some(memory) = memory_context.as_ref() {
-                                                                let response_content = response
-                                                                    .choices
-                                                                    .first()
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+if let Some(memory) = memory_context.as_ref() {
+let response_content = response
+.choices
+.first()
                                                                     .map(|choice| choice.message.content_as_text())
                                                                     .unwrap_or_default();
                                                                 spawn_streaming_memory_extraction(
@@ -6776,14 +7138,17 @@ break 'failover;
  }
  break 'failover;
  }
-Err(e) => {
-let aggregated = merge_streaming_attempts(
-std::mem::take(&mut streaming_attempts),
-e,
-);
+			Err(e) => {
+				let aggregated = merge_streaming_attempts_zdr(
+					std::mem::take(&mut streaming_attempts),
+					e,
+					enforce_zdr,
+					&request.model,
+				);
 let duration_ms = start.elapsed().as_millis() as u64;
 let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
-.with_client_tool(stream_client_tool.clone());
+.with_client_tool(stream_client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
 state.router.finalize_billable_request(
 _guard.active_handle(),
@@ -6805,7 +7170,7 @@ provider = %current_provider,
 reason = %reason,
 "Streaming provider failed before any content; attempting pre-content failover"
 );
-                                                tried_providers.push(current_key);
+tried_providers.push(current_key);
                                                 // Req 4.3: record this pre-content failure for the
                                                 // aggregated error in case every provider fails.
                                                 let attempt = relay_failure_attempt(
@@ -6821,13 +7186,20 @@ reason = %reason,
         // Detach the reasoning relay before the excluding re-route: the
         // select loop above is done, so frames tapped by a buffered attempt
         // inside this call must not sit in the un-drained receiver.
-        active_handle_stream.detach_reasoning_relay();
-        match crate::router::router::scope_memory_write(
-        memory_write.clone(),
-        state
-        .router
-        .route_request_streaming_excluding(&request, &tried_providers, Some(active_handle.clone()), compression_restore.clone()),
-        )
+            active_handle_stream.detach_reasoning_relay();
+            match crate::router::router::scope_memory_write(
+                memory_write.clone(),
+                crate::router::router::scope_request_enforce_zdr(
+                    enforce_zdr,
+                    state.router.route_request_streaming_excluding(
+                        &request,
+                        &tried_providers,
+                        Some(active_handle.clone()),
+                        compression_restore.clone(),
+                        enforce_zdr,
+                    ),
+                ),
+            )
         .await
         {
         // Another eligible provider — relay it,
@@ -6846,17 +7218,18 @@ reason = %reason,
         // replay the buffered fallback after the early
         // event, then terminate. Same suppression rule as
         // the truncation-retry fallback above.
- Ok(StreamingResponse::Buffered(response)) => {
- if crate::router::router::Router::should_cache_response(&response) {
- if let Ok(json) = serde_json::to_string(&response) {
- state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
- }
- }
- let duration_ms = start.elapsed().as_millis() as u64;
- let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
- .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
- .with_client_tool(client_tool.clone());
- log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+Ok(StreamingResponse::Buffered(response)) => {
+if !enforce_zdr && crate::router::router::Router::should_cache_response(&response) {
+if let Ok(json) = serde_json::to_string(&response) {
+state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+}
+}
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
+.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
  if let Some(memory) = memory_context.as_ref() {
                                                             let response_content = response
                                                                 .choices
@@ -6896,14 +7269,17 @@ reason = %reason,
                                                     // the client sees every failed provider, then
                                                     // emit a single graceful aggregated error
                                                     // event (client is in SSE mode).
-                                                    Err(e) => {
-                                                        let aggregated = merge_streaming_attempts(
-                                                            std::mem::take(&mut streaming_attempts),
-                                                            e,
-                                                        );
-                                                        let duration_ms = start.elapsed().as_millis() as u64;
-                                                        let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
-.with_client_tool(stream_client_tool.clone());
+			Err(e) => {
+				let aggregated = merge_streaming_attempts_zdr(
+					std::mem::take(&mut streaming_attempts),
+					e,
+					enforce_zdr,
+					&request.model,
+				);
+				let duration_ms = start.elapsed().as_millis() as u64;
+				let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
+				.with_client_tool(stream_client_tool.clone())
+				.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
 state.router.finalize_billable_request(
 _guard.active_handle(),
@@ -6928,7 +7304,8 @@ Err(e) => {
 // before the stream terminates (Req 5.1, 5.2, 5.4).
 let duration_ms = start.elapsed().as_millis() as u64;
 let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &e)
-.with_client_tool(client_tool.clone());
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
 // Pre-stream routing failure: close the ledger so any started send
 // is reported failed and the permit settles now, not at lease expiry.
@@ -6960,9 +7337,10 @@ attach_trace_id_header(&mut sse, &trace_id);
 // (typically 0 — routing failures surface as SSE error events, not
 // header changes; documented timing choice).
 insert_attempt_count_header(
-    &mut sse,
-    attempt_count_header_value_from_total(early_attempt_rows, false),
+&mut sse,
+attempt_count_header_value_from_total(early_attempt_rows, false),
 );
+insert_zdr_enforced_header(&mut sse, early_zdr_header);
 return sse;
 }
 
@@ -7002,18 +7380,25 @@ return sse;
         admission_guard.settle_dispatch();
         match crate::router::router::scope_memory_write(
             memory_write.clone(),
-            state
-            .router
-            .route_request(&request, Some(active_handle.clone()), compression_restore.clone()),
+            crate::router::router::scope_request_enforce_zdr(
+                enforce_zdr,
+                state.router.route_request(
+                    &request,
+                    Some(active_handle.clone()),
+                    compression_restore.clone(),
+                    enforce_zdr,
+                ),
+            ),
         )
         .await
         {
-            Ok(resp) => resp,
-            Err(e) => {
-                let duration_ms = request_guard.complete();
+Ok(resp) => resp,
+Err(e) => {
+let duration_ms = request_guard.complete();
 let log_context =
 RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &e)
-.with_client_tool(client_tool.clone());
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(
 &state,
 &request,
@@ -7025,31 +7410,54 @@ request_guard.prompt_meta(),
 let mut response = e.into_response();
 attach_trace_id_header(&mut response, &trace_id);
 // Pre-stream routing error (relay disabled): headers emit after
-    // routing resolved, so the count is the full ledger total.
-    insert_attempt_count_header(
-        &mut response,
-        attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
-    );
-    return response;
+// routing resolved, so the count is the full ledger total.
+insert_attempt_count_header(
+&mut response,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+);
+return response;
 }
 }
 } else {
  // Pre-generate the shared envelope (same convention as the final
  // re-chunk's provider id/created override in the early-event path):
  // every relayed frame and the final replay line up on one id/created.
- let response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
- let created = chrono::Utc::now().timestamp();
- let requested_model = request.model.clone();
- let stream_trace_id = trace_id.clone();
- let active_handle_stream = active_handle.clone();
- let stream_client_tool = client_tool.clone();
- let streaming_config_relay = streaming_config.clone();
- // streaming-resume Task 5 (Component 2, relay-enabled fallback site):
- // same one-entry-per-request journal as the early-event path, keyed by
- // this branch's shared envelope id. Fail-open via `open`.
- let journal = state
- .stream_journal
- .open(&response_id, &journal_owner(virtual_key_id.as_deref()));
+let response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+let created = chrono::Utc::now().timestamp();
+let requested_model = request.model.clone();
+let stream_trace_id = trace_id.clone();
+let active_handle_stream = active_handle.clone();
+let stream_client_tool = client_tool.clone();
+			let streaming_config_relay = streaming_config.clone();
+			// Fail-closed ZDR (Req 3.1/3.3, 4.1): reject an unsatisfiable
+			// route as a door-native HTTP 422 BEFORE the SSE head commits;
+			// the same evaluation feeds the header decision (no TOCTOU).
+			let mut early_zdr_header = false;
+			if let Some(zdr_error) = zdr_route_precheck(&state, &request.model, enforce_zdr).await {
+				admission_guard.settle_dispatch();
+				return zdr_precheck_error_response(
+					&state,
+					&request,
+					&mut request_guard,
+					&trace_id,
+					stream_client_tool,
+					enforce_zdr,
+					zdr_error,
+				);
+			} else if enforce_zdr {
+				early_zdr_header = true;
+			}
+        // streaming-resume Task 5 (Component 2, relay-enabled fallback site):
+        // same one-entry-per-request journal as the early-event path, keyed by
+        // this branch's shared envelope id. Fail-open via `open`. ZDR
+        // requests never journal (spec fail-closed-zdr-enforcement).
+        let journal = if enforce_zdr {
+            None
+        } else {
+            state
+                .stream_journal
+                .open(&response_id, &journal_owner(virtual_key_id.as_deref()))
+        };
 
  enum RelayStep {
             Frame(RelayFrame),
@@ -7066,13 +7474,17 @@ attach_trace_id_header(&mut response, &trace_id);
         // in the stream below finalize on failure).
         admission_guard.settle_dispatch();
         let routing_memory_write = memory_write.clone();
-        let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
+let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
             crate::router::router::scope_memory_write(
                 routing_memory_write,
-                router.route_request(
-                    &routed_request,
-                    Some(active_for_routing),
-                    compression_restore.clone(),
+                crate::router::router::scope_request_enforce_zdr(
+                    enforce_zdr,
+                    router.route_request(
+                        &routed_request,
+                        Some(active_for_routing),
+                        compression_restore.clone(),
+                        enforce_zdr,
+                    ),
                 ),
             )
             .await
@@ -7130,11 +7542,12 @@ let first_step = loop {
             }
         };
         let first_step = match first_step {
-            RelayStep::Routing(Err(e)) => {
-                let duration_ms = request_guard.complete();
+RelayStep::Routing(Err(e)) => {
+let duration_ms = request_guard.complete();
 let log_context =
 RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &e)
-.with_client_tool(client_tool.clone());
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(
 &state,
 &request,
@@ -7146,15 +7559,15 @@ request_guard.prompt_meta(),
 let mut response = e.into_response();
 attach_trace_id_header(&mut response, &trace_id);
 // First-step routing error (relay enabled): headers emit after
-            // routing resolved, so the count is the full ledger total.
-            insert_attempt_count_header(
-                &mut response,
-                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
-            );
-            return response;
-        }
-        step => step,
-        };
+// routing resolved, so the count is the full ledger total.
+insert_attempt_count_header(
+&mut response,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+);
+return response;
+}
+step => step,
+};
 
         let mut relayed_any = false;
         let stream = async_stream::stream! {
@@ -7277,26 +7690,26 @@ attach_trace_id_header(&mut response, &trace_id);
         let relayed_frames = relay_handle.forwarded();
         let relay_dropped = relay_handle.dropped();
         match routing_result {
-            Ok(mut response) => {
-                // Buffer-and-replay: cache the assembled response so a
-                // later identical request replays without hitting the
-                // provider.
-                if crate::router::router::Router::should_cache_response(&response) {
-                    if let Ok(json) = serde_json::to_string(&response) {
-                        state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
-                    }
-                }
+Ok(mut response) => {
+// Buffer-and-replay: cache the assembled response so a
+// later identical request replays without hitting the
+// provider. ZDR requests never write the cache (Req 2.6).
+if !enforce_zdr && crate::router::router::Router::should_cache_response(&response) {
+if let Ok(json) = serde_json::to_string(&response) {
+state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+}
+}
 
-                // Task 8 (Req 5.1): relay telemetry rides the response extras
-                // into the request log row; stripped before the client emit.
-                if relayed_frames > 0 {
-                    response.extra.insert(
-                        "gateway_reasoning_relayed_frames".to_string(),
-                        serde_json::json!(relayed_frames),
-                    );
-                }
+// Task 8 (Req 5.1): relay telemetry rides the response extras
+// into the request log row; stripped before the client emit.
+if relayed_frames > 0 {
+response.extra.insert(
+"gateway_reasoning_relayed_frames".to_string(),
+serde_json::json!(relayed_frames),
+);
+}
 
-                let duration_ms = start.elapsed().as_millis() as u64;
+let duration_ms = start.elapsed().as_millis() as u64;
 let log_context = RequestLogContext::from_response(
 &request,
 stream_trace_id.clone(),
@@ -7304,7 +7717,8 @@ duration_ms,
 &response,
 )
 .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-.with_client_tool(stream_client_tool.clone());
+.with_client_tool(stream_client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
 
 // Non-blocking memory extraction now that the full
@@ -7356,56 +7770,60 @@ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbou
  // returned, so a JSON HTTP error status is no longer
  // possible; emit the graceful SSE error event (same
  // mapping as the early-event path).
- let duration_ms = start.elapsed().as_millis() as u64;
- let log_context = RequestLogContext::from_error(
- &request,
- stream_trace_id.clone(),
- duration_ms,
- &e,
- )
- .with_client_tool(stream_client_tool.clone());
- log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
- let (error_type, message) = classify_stream_error(&e);
- for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
- yield Ok(event);
- }
- }
- }
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_error(
+&request,
+stream_trace_id.clone(),
+duration_ms,
+&e,
+)
+.with_client_tool(stream_client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+let (error_type, message) = classify_stream_error(&e);
+for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
+yield Ok(event);
+}
+}
+}
 
-                _guard.complete();
-            };
-
-    let mut sse = Sse::new(stream)
-        .keep_alive(build_keepalive(&streaming_config_relay))
-        .into_response();
-    attach_trace_id_header(&mut sse, &trace_id);
-    // Relay-enabled fallback SSE: like the early-event path, headers
-    // commit before routing resolves inside the stream; emit the
-    // best-known count at header time (pre-stream routing errors were
-    // returned as HTTP errors above, so this is typically 0).
-    insert_attempt_count_header(
-        &mut sse,
-        attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
-    );
-    return sse;
+_guard.complete();
 };
 
-    // Buffer-and-replay: store the assembled response in the exact cache so
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config_relay))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
+// Relay-enabled fallback SSE: like the early-event path, headers
+// commit before routing resolves inside the stream; emit the
+// best-known count at header time (pre-stream routing errors were
+// returned as HTTP errors above, so this is typically 0).
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+);
+insert_zdr_enforced_header(&mut sse, early_zdr_header);
+return sse;
+};
+
+// Buffer-and-replay: store the assembled response in the exact cache so
     // a subsequent identical request (streaming or not) replays without
     // hitting the provider.  Gated by `should_cache_response` (no tool_calls,
-    // finish_reason == stop, etc.).
-    if crate::router::router::Router::should_cache_response(&response) {
-        if let Ok(json) = serde_json::to_string(&response) {
-            state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
-        }
-    }
+// finish_reason == stop, etc.). ZDR requests never write the
+// cache (Req 2.6).
+if !enforce_zdr && crate::router::router::Router::should_cache_response(&response) {
+if let Ok(json) = serde_json::to_string(&response) {
+state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+}
+}
 
-    // Log the successful routed request before streaming begins
-    let duration_ms = start.elapsed().as_millis() as u64;
-    let log_context =
+// Log the successful routed request before streaming begins
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context =
 RequestLogContext::from_response(&request, trace_id.clone(), duration_ms, &response)
 .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-.with_client_tool(client_tool.clone());
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(
 &state,
 &request,
@@ -7443,12 +7861,17 @@ request_guard.prompt_meta(),
     //   Final: delta:{}, finish_reason:"tool_calls", usage:{...}
 // Reasoning models: any reasoning/reasoning_content delta is replayed
 // before the first tool_calls chunk, matching provider stream order.
-// streaming-resume Task 5 (Component 2, buffered fallback site): journal
-// under the provider response's own id (the id the re-chunked envelope
-// carries, so the client already possesses it). Fail-open via `open`.
-let journal = state
- .stream_journal
- .open(&response.id, &journal_owner(virtual_key_id.as_deref()));
+        // streaming-resume Task 5 (Component 2, buffered fallback site): journal
+        // under the provider response's own id (the id the re-chunked envelope
+        // carries, so the client already possesses it). Fail-open via `open`.
+        // ZDR requests never journal (spec fail-closed-zdr-enforcement).
+        let journal = if enforce_zdr {
+            None
+        } else {
+            state
+                .stream_journal
+                .open(&response.id, &journal_owner(virtual_key_id.as_deref()))
+        };
 let stream = async_stream::stream! {
  let mut chunks = streaming_chunks_from_response(&response);
  if let Some(suffix) = memory_suffix.as_deref() {
@@ -7468,18 +7891,19 @@ let stream = async_stream::stream! {
 
     request_guard.complete();
 
-    // Buffered (relay-disabled) SSE: routing resolved before headers,
-    // and log_outcome above drained the ledger — the monotonic total
-    // plus the terminal successful send gives the accurate count.
-    let mut sse = Sse::new(stream)
-        .keep_alive(build_keepalive(&streaming_config))
-        .into_response();
-    attach_trace_id_header(&mut sse, &trace_id);
-    insert_attempt_count_header(
-        &mut sse,
-        attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-    );
-    sse
+// Buffered (relay-disabled) SSE: routing resolved before headers,
+// and log_outcome above drained the ledger — the monotonic total
+// plus the terminal successful send gives the accurate count.
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
+sse
 }
 
 #[derive(Debug)]
@@ -7563,7 +7987,8 @@ async fn finalize_eager_post_call(
     trace_id: &str,
     active: Option<&crate::active_requests::ActiveRequestHandle>,
     compression_restore: crate::router::router::ToolCompressionRestore,
-) -> EagerPostCallResult {
+    enforce_zdr: bool,
+    ) -> EagerPostCallResult {
     let Some(engine) = guardrail_engine else {
         return EagerPostCallResult::Response(response);
     };
@@ -7604,7 +8029,11 @@ async fn finalize_eager_post_call(
                     return EagerPostCallResult::Response(response);
                 }
             };
-            let fallback_order = state.router.select_provider_order(&model_group).await;
+            let fallback_order = state
+                .router
+                .select_provider_order(&model_group, enforce_zdr)
+                .await
+                .unwrap_or_default();
             let already_tried_provider = response
                 .extra
                 .get("gateway_provider")
@@ -7629,10 +8058,11 @@ async fn finalize_eager_post_call(
         let Ok(candidate) = state
             .router
             .route_with_failover(
-                request,
-                vec![target.clone()],
-                None,
-                compression_restore.clone(),
+            request,
+            vec![target.clone()],
+            None,
+            compression_restore.clone(),
+            enforce_zdr,
             )
             .await
         else {
@@ -7695,6 +8125,7 @@ async fn validate_eager_structured_response(
     trace_id: &str,
     active: Option<&crate::active_requests::ActiveRequestHandle>,
     compression_restore: crate::router::router::ToolCompressionRestore,
+    enforce_zdr: bool,
 ) -> Result<(OpenAIResponse, ValidationResponseStatus), EagerPostCallResult> {
     let Some(engine) = engine else {
         tracing::warn!(
@@ -7812,10 +8243,11 @@ async fn validate_eager_structured_response(
                     match state
                         .router
                         .route_with_failover(
-                            &retry_request,
-                            vec![target.clone()],
-                            None,
-                            compression_restore.clone(),
+                        &retry_request,
+                        vec![target.clone()],
+                        None,
+                        compression_restore.clone(),
+                        enforce_zdr,
                         )
                         .await
                     {
@@ -7977,11 +8409,18 @@ async fn stream_eager_structured_output(
     active: Option<crate::active_requests::ActiveRequestHandle>,
     compression_restore: crate::router::router::ToolCompressionRestore,
     client_tool: Option<String>,
+    enforce_zdr: bool,
 ) -> Response {
-    let mut response = match state
-        .router
-        .route_request_streaming(&request, active.clone(), compression_restore.clone())
-        .await
+    let mut response = match crate::router::router::scope_request_enforce_zdr(
+        enforce_zdr,
+        state.router.route_request_streaming(
+            &request,
+            active.clone(),
+            compression_restore.clone(),
+            enforce_zdr,
+        ),
+    )
+    .await
     {
         Ok(StreamingResponse::Buffered(response)) => response,
  Ok(StreamingResponse::PassThrough {
@@ -8011,15 +8450,16 @@ async fn stream_eager_structured_output(
                             "Buffered streaming response exceeded the {} byte structured output buffer limit",
                             guardrail_stream::MAX_STREAM_BUFFER_BYTES
                         );
-                        let error = GatewayError::GuardrailUnavailable(message);
-                        let duration_ms = request_guard.complete();
-                        let log_context = RequestLogContext::from_error(
-                            &request,
-                            trace_id.clone(),
-                            duration_ms,
-                            &error,
-                        )
-                            .with_client_tool(client_tool.clone());
+let error = GatewayError::GuardrailUnavailable(message);
+let duration_ms = request_guard.complete();
+let log_context = RequestLogContext::from_error(
+&request,
+trace_id.clone(),
+duration_ms,
+&error,
+)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
                         log_outcome(
                             &state,
                             &request,
@@ -8041,17 +8481,18 @@ async fn stream_eager_structured_output(
         );
                     }
                     Err(error) => {
-                        let gateway_error = GatewayError::GuardrailUnavailable(format!(
-                            "Upstream streaming response could not be buffered: {error}"
-                        ));
-                        let duration_ms = request_guard.complete();
-                        let log_context = RequestLogContext::from_error(
-                            &request,
-                            trace_id.clone(),
-                            duration_ms,
-                            &gateway_error,
-                        )
-                            .with_client_tool(client_tool.clone());
+let gateway_error = GatewayError::GuardrailUnavailable(format!(
+"Upstream streaming response could not be buffered: {error}"
+));
+let duration_ms = request_guard.complete();
+let log_context = RequestLogContext::from_error(
+&request,
+trace_id.clone(),
+duration_ms,
+&gateway_error,
+)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
                         log_outcome(
                             &state,
                             &request,
@@ -8080,18 +8521,19 @@ async fn stream_eager_structured_output(
     }
     drop(_buffering_stall);
 
-    let assembled = match buffer.assemble() {
-                Ok(assembled) => assembled,
-                Err(message) => {
-                    let gateway_error = GatewayError::GuardrailUnavailable(message);
-                    let duration_ms = request_guard.complete();
-                    let log_context = RequestLogContext::from_error(
-                        &request,
-                        trace_id.clone(),
-                        duration_ms,
-                        &gateway_error,
-                    )
-                        .with_client_tool(client_tool.clone());
+let assembled = match buffer.assemble() {
+Ok(assembled) => assembled,
+Err(message) => {
+let gateway_error = GatewayError::GuardrailUnavailable(message);
+let duration_ms = request_guard.complete();
+let log_context = RequestLogContext::from_error(
+&request,
+trace_id.clone(),
+duration_ms,
+&gateway_error,
+)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
                     log_outcome(
                         &state,
                         &request,
@@ -8114,16 +8556,17 @@ async fn stream_eager_structured_output(
     }
 };
 if !assembled.complete {
-                let message = "Upstream stream ended before a complete structured output response";
-                let gateway_error = GatewayError::GuardrailUnavailable(message.to_owned());
-                let duration_ms = request_guard.complete();
-                let log_context = RequestLogContext::from_error(
-                    &request,
-                    trace_id.clone(),
-                    duration_ms,
-                    &gateway_error,
-                )
-                    .with_client_tool(client_tool.clone());
+let message = "Upstream stream ended before a complete structured output response";
+let gateway_error = GatewayError::GuardrailUnavailable(message.to_owned());
+let duration_ms = request_guard.complete();
+let log_context = RequestLogContext::from_error(
+&request,
+trace_id.clone(),
+duration_ms,
+&gateway_error,
+)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
                 log_outcome(
                     &state,
                     &request,
@@ -8169,20 +8612,21 @@ if !assembled.complete {
             }
             response
         }
-        Err(error) => {
-            let duration_ms = request_guard.complete();
-            let log_context =
-                RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &error)
-.with_client_tool(client_tool.clone());
-            log_outcome(
-                &state,
-                &request,
-                &log_context,
-                request_guard.active_handle(),
-                request_guard.inbound_telemetry(),
-            request_guard.prompt_meta(),
-            );
-    let (error_type, message) = classify_stream_error(&error);
+Err(error) => {
+let duration_ms = request_guard.complete();
+let log_context =
+RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &error)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(
+&state,
+&request,
+&log_context,
+request_guard.active_handle(),
+request_guard.inbound_telemetry(),
+request_guard.prompt_meta(),
+);
+let (error_type, message) = classify_stream_error(&error);
     return eager_sse_response(
         emit_sse_error_event(error_type, &message, &trace_id),
         &streaming_config,
@@ -8198,43 +8642,45 @@ if !assembled.complete {
 };
 
         response = match finalize_eager_post_call(
-            &state,
-            &request,
-            response,
-            guardrail_engine.as_ref(),
-            &selector,
-            &mut guardrail_ctx,
-            &trace_id,
-            request_guard.active_handle(),
-            compression_restore.clone(),
+        &state,
+        &request,
+        response,
+        guardrail_engine.as_ref(),
+        &selector,
+        &mut guardrail_ctx,
+        &trace_id,
+        request_guard.active_handle(),
+        compression_restore.clone(),
+        enforce_zdr,
         )
         .await
         {
-        EagerPostCallResult::Response(response) => response,
-        EagerPostCallResult::Terminal { events, error } => {
-            let duration_ms = request_guard.complete();
-            let log_context =
-                RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &error)
-.with_client_tool(client_tool.clone());
-            log_outcome(
-                &state,
-                &request,
-                &log_context,
-                request_guard.active_handle(),
-    request_guard.inbound_telemetry(),
-    request_guard.prompt_meta(),
-    );
-    return eager_sse_response(
-        events,
-        &streaming_config,
-        &trace_id,
-        None,
-        None,
-        Some(attempt_count_header_value_from_total(
-            active.as_ref().map_or(0, |h| h.attempt_rows_total()),
-            false,
-        )),
-    );
+EagerPostCallResult::Response(response) => response,
+EagerPostCallResult::Terminal { events, error } => {
+let duration_ms = request_guard.complete();
+let log_context =
+RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &error)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(
+&state,
+&request,
+&log_context,
+request_guard.active_handle(),
+request_guard.inbound_telemetry(),
+request_guard.prompt_meta(),
+);
+return eager_sse_response(
+events,
+&streaming_config,
+&trace_id,
+None,
+None,
+Some(attempt_count_header_value_from_total(
+active.as_ref().map_or(0, |h| h.attempt_rows_total()),
+false,
+)),
+);
 }
 };
 
@@ -8247,17 +8693,19 @@ if !assembled.complete {
         &selector,
         &mut guardrail_ctx,
         &trace_id,
-        request_guard.active_handle(),
-        compression_restore,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(EagerPostCallResult::Terminal { events, error }) => {
-            let duration_ms = request_guard.complete();
-            let log_context =
-                RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &error)
-.with_client_tool(client_tool.clone());
+    request_guard.active_handle(),
+    compression_restore,
+    enforce_zdr,
+)
+.await
+{
+Ok(result) => result,
+Err(EagerPostCallResult::Terminal { events, error }) => {
+let duration_ms = request_guard.complete();
+let log_context =
+RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, &error)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
             log_outcome(
                 &state,
                 &request,
@@ -8281,51 +8729,55 @@ if !assembled.complete {
 Err(EagerPostCallResult::Response(_)) => unreachable!(),
 };
 
-    if should_cache_eager_structured(&request, Some(&response), Some(validation_status)) {
-        if let Ok(json) = serde_json::to_string(&response) {
-            state.exact_cache.set(&request, json.clone());
-            let skip_semantic =
-                request.extra.contains_key("tools") || request.extra.contains_key("tool_choice");
-            if !skip_semantic {
-                if let Some(cache) = state.cache.as_ref() {
-                    if let Err(error) = cache.set(&request, &json, 0.0).await {
-                        tracing::warn!(
-                            trace_id,
-                            category = "semantic_cache_write",
-                            "failed to cache validated structured streaming response: {error}"
-                        );
-                    }
-                }
-            }
-        }
-    }
+if !enforce_zdr && should_cache_eager_structured(&request, Some(&response), Some(validation_status))
+{
+if let Ok(json) = serde_json::to_string(&response) {
+state.exact_cache.set(&request, json.clone());
+let skip_semantic =
+request.extra.contains_key("tools") || request.extra.contains_key("tool_choice");
+if !skip_semantic {
+if let Some(cache) = state.cache.as_ref() {
+if let Err(error) = cache.set(&request, &json, 0.0).await {
+tracing::warn!(
+trace_id,
+category = "semantic_cache_write",
+"failed to cache validated structured streaming response: {error}"
+);
+}
+}
+}
+}
+}
 
-    let routing_headers = smart_routing_headers(&response);
-    let events = rechunk_structured_response(&response);
-    let duration_ms = request_guard.complete();
-    let log_context =
+let routing_headers = smart_routing_headers(&response);
+let events = rechunk_structured_response(&response);
+let duration_ms = request_guard.complete();
+let log_context =
 RequestLogContext::from_response(&request, trace_id.clone(), duration_ms, &response)
 .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-.with_client_tool(client_tool.clone());
-    log_outcome(
-        &state,
-        &request,
-        &log_context,
-        request_guard.active_handle(),
-        request_guard.inbound_telemetry(),
-    request_guard.prompt_meta(),
-    );
-    eager_sse_response(
-        events,
-        &streaming_config,
-        &trace_id,
-        Some(validation_status),
-        Some(routing_headers),
-        Some(attempt_count_header_value_from_total(
-            active.as_ref().map_or(0, |h| h.attempt_rows_total()),
-            true,
-        )),
-    )
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(
+&state,
+&request,
+&log_context,
+request_guard.active_handle(),
+request_guard.inbound_telemetry(),
+request_guard.prompt_meta(),
+);
+let mut sse = eager_sse_response(
+events,
+&streaming_config,
+&trace_id,
+Some(validation_status),
+Some(routing_headers),
+Some(attempt_count_header_value_from_total(
+active.as_ref().map_or(0, |h| h.attempt_rows_total()),
+true,
+)),
+);
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
+sse
 }
 
 /// Streaming handler variant used when a post-call guardrail pipeline is bound
@@ -8356,14 +8808,15 @@ async fn stream_buffered_with_post_call(
     streaming_config: StreamingConfig,
  engine: Arc<GuardrailEngine>,
  selector: BindingSelector,
- mut guardrail_ctx: GuardrailContext,
- request_guard: RequestCompleteGuard,
- active: Option<crate::active_requests::ActiveRequestHandle>,
- compression_restore: crate::router::router::ToolCompressionRestore,
-    client_tool: Option<String>,
-    memory_write: Option<MemoryWriteScope>,
+	mut guardrail_ctx: GuardrailContext,
+	mut request_guard: RequestCompleteGuard,
+	active: Option<crate::active_requests::ActiveRequestHandle>,
+	compression_restore: crate::router::router::ToolCompressionRestore,
+	client_tool: Option<String>,
+	memory_write: Option<MemoryWriteScope>,
+	enforce_zdr: bool,
 ) -> Response {
-    let emit_early = streaming_config.emit_early_event;
+	let emit_early = streaming_config.emit_early_event;
     // Task 7 — buffered reasoning progress relay (Component 4, site 3):
     // when enabled, the PassThrough buffering loop below scans each newly
     // completed upstream SSE line and yields reasoning-only deltas live
@@ -8382,15 +8835,32 @@ async fn stream_buffered_with_post_call(
  guardrail_stream::disconnect_discards_partial(&engine.resolver().resolve(&selector));
  let policy_scope = guardrail_policy_scope(Some(&engine), &selector);
 
-    let stream_trace_id = trace_id.clone();
-    let active_stream = active.clone();
+	let stream_trace_id = trace_id.clone();
+	let active_stream = active.clone();
+	// Fail-closed ZDR (Req 3.1/3.3, 4.1): reject an unsatisfiable route
+	// as a door-native HTTP 422 BEFORE the SSE head commits; the same
+	// evaluation feeds the header decision (no TOCTOU).
+	let mut early_zdr_header = false;
+	if let Some(zdr_error) = zdr_route_precheck(&state, &request.model, enforce_zdr).await {
+		return zdr_precheck_error_response(
+			&state,
+			&request,
+			&mut request_guard,
+			&trace_id,
+			client_tool,
+			enforce_zdr,
+			zdr_error,
+		);
+	} else if enforce_zdr {
+		early_zdr_header = true;
+	}
 
-    let stream = async_stream::stream! {
-                let mut _guard = request_guard;
+let stream = async_stream::stream! {
+let mut _guard = request_guard;
 
-                // Early synthetic role event (Req 1.1-1.3) so the client's idle timer
-                // resets while we buffer; re-chunking below reuses its id/created.
-                if emit_early {
+// Early synthetic role event (Req 1.1-1.3) so the client's idle timer
+// resets while we buffer; re-chunking below reuses its id/created.
+if emit_early {
                     let early = early_event_chunk(&response_id, created, &requested_model);
                     yield Ok::<_, Infallible>(Event::default().data(early.to_string()));
                 }
@@ -8438,13 +8908,16 @@ active.suppress_reasoning_content_relay();
         let active_for_routing = active_stream.clone();
         let routing_restore = compression_restore.clone();
         let routing_memory_write = memory_write.clone();
-        let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
-            crate::router::router::scope_memory_write(
-                routing_memory_write,
-                router.route_request_streaming(&routed_request, active_for_routing, routing_restore),
-            )
-            .await
-        })));
+let mut routing_task = AbortRoutingOnDrop(Some(tokio::spawn(async move {
+crate::router::router::scope_memory_write(
+routing_memory_write,
+crate::router::router::scope_request_enforce_zdr(
+enforce_zdr,
+router.route_request_streaming(&routed_request, active_for_routing, routing_restore, enforce_zdr),
+),
+)
+.await
+})));
     let mut relay_open = true;
     let result = loop {
     let step = tokio::select! {
@@ -8547,7 +9020,12 @@ active.suppress_reasoning_content_relay();
     } else {
     crate::router::router::scope_memory_write(
     memory_write.clone(),
-    state.router.route_request_streaming(&request, active_stream.clone(), compression_restore.clone()),
+    state.router.route_request_streaming(
+    &request,
+    active_stream.clone(),
+    compression_restore.clone(),
+    enforce_zdr,
+    ),
     )
     .await
     };
@@ -8686,17 +9164,18 @@ yield Ok(Event::default().data(chunk.to_string()));
                             "Buffered streaming response exceeded the {} byte guardrail buffer limit",
                             guardrail_stream::MAX_STREAM_BUFFER_BYTES
                         );
-                        let duration_ms = start.elapsed().as_millis() as u64;
-                        let err = GatewayError::GuardrailUnavailable(msg.clone());
-                        let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
-            .with_client_tool(client_tool.clone());
-                        log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                        for event in emit_sse_error_event("guardrail_buffer_overflow", &msg, &stream_trace_id) {
-                            yield Ok(event);
-                        }
-                        _guard.complete();
-                        return;
-                    }
+let duration_ms = start.elapsed().as_millis() as u64;
+let err = GatewayError::GuardrailUnavailable(msg.clone());
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+for event in emit_sse_error_event("guardrail_buffer_overflow", &msg, &stream_trace_id) {
+yield Ok(event);
+}
+_guard.complete();
+return;
+}
 
 match buf.assemble() {
 Ok(a) => {
@@ -8712,29 +9191,31 @@ assembled = Some(a.response);
                         }
                     }
                 }
-                Err(e) => {
-                    // Routing failed before any streaming — graceful SSE error frame.
-                    let duration_ms = start.elapsed().as_millis() as u64;
-                    let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &e)
-.with_client_tool(client_tool.clone());
-                    log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                    let (error_type, message) = classify_stream_error(&e);
-                    for event in emit_sse_error_event(error_type, &message, &stream_trace_id) {
-                        yield Ok(event);
-                    }
-                    _guard.complete();
-                    return;
-                }
-            }
+Err(e) => {
+// Routing failed before any streaming — graceful SSE error frame.
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &e)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+let (error_type, message) = classify_stream_error(&e);
+for event in emit_sse_error_event(error_type, &message, &stream_trace_id) {
+yield Ok(event);
+}
+_guard.complete();
+return;
+}
+}
 
-            // Premature disconnect handling (Req 10.5): fail_close discards, fail_open
-            // forwards the partial content through post-call.
-            if disconnected && (discard_on_disconnect || assembled.is_none()) {
-                let msg = "Upstream stream ended before a complete response; guardrail failure policy is fail-close".to_string();
-                let duration_ms = start.elapsed().as_millis() as u64;
-                let err = GatewayError::GuardrailUnavailable(msg.clone());
-                let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
-            .with_client_tool(client_tool.clone());
+// Premature disconnect handling (Req 10.5): fail_close discards, fail_open
+// forwards the partial content through post-call.
+if disconnected && (discard_on_disconnect || assembled.is_none()) {
+let msg = "Upstream stream ended before a complete response; guardrail failure policy is fail-close".to_string();
+let duration_ms = start.elapsed().as_millis() as u64;
+let err = GatewayError::GuardrailUnavailable(msg.clone());
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
                 log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
                 for event in emit_sse_error_event("guardrail_unavailable", &msg, &stream_trace_id) {
                     yield Ok(event);
@@ -8810,33 +9291,34 @@ c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !
     } else {
         guardrail_stream::rechunk_full(&response)
     };
-    if crate::router::router::Router::should_cache_response(&response) {
-        if let Ok(json) = serde_json::to_string(&response) {
-            state.exact_cache.set(&request, json);
-        }
-    }
-    // Task 8 (Req 5.1): relay telemetry rides the response extras
-    // into `RequestLogContext::from_response` and the log row; the
-    // re-chunk path strips it before emitting to the client.
-    if relayed_frames > 0 {
-        response.extra.insert(
-            "gateway_reasoning_relayed_frames".to_string(),
-            serde_json::json!(relayed_frames),
-        );
-    }
-            let duration_ms = start.elapsed().as_millis() as u64;
-            let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
-                .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-                .with_client_tool(client_tool.clone());
-            log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-            if let Some(frame) = emit_dropped_tool_calls_frame(&guardrail_ctx) {
-                yield Ok(Event::default().data(frame));
-            }
-            for chunk in chunks {
-                yield Ok(Event::default().data(chunk.to_string()));
-            }
-            yield Ok(Event::default().data("[DONE]"));
-        }
+if !enforce_zdr && crate::router::router::Router::should_cache_response(&response) {
+if let Ok(json) = serde_json::to_string(&response) {
+state.exact_cache.set(&request, json);
+}
+}
+// Task 8 (Req 5.1): relay telemetry rides the response extras
+// into `RequestLogContext::from_response` and the log row; the
+// re-chunk path strips it before emitting to the client.
+if relayed_frames > 0 {
+response.extra.insert(
+"gateway_reasoning_relayed_frames".to_string(),
+serde_json::json!(relayed_frames),
+);
+}
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
+.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+if let Some(frame) = emit_dropped_tool_calls_frame(&guardrail_ctx) {
+yield Ok(Event::default().data(frame));
+}
+for chunk in chunks {
+yield Ok(Event::default().data(chunk.to_string()));
+}
+yield Ok(Event::default().data("[DONE]"));
+}
         // Refusal detected with failover enabled (Req 12.5, 12.9, 12.14):
                 // run the bounded re-dispatch loop, buffering each re-dispatched
                 // target before detection (same pattern as the non-streaming 17.2).
@@ -8863,25 +9345,30 @@ c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !
                     serde_json::json!(relayed_frames),
                 );
             }
-                let duration_ms = start.elapsed().as_millis() as u64;
-                let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
-                    .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-                    .with_client_tool(client_tool.clone());
-                log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                if let Some(frame) = emit_dropped_tool_calls_frame(&guardrail_ctx) {
-                    yield Ok(Event::default().data(frame));
-                }
-                for chunk in chunks {
-                    yield Ok(Event::default().data(chunk.to_string()));
-                }
-                yield Ok(Event::default().data("[DONE]"));
-                _guard.complete();
-                return;
-            }
-        };
-                    let fallback_order = state.router.select_provider_order(&model_group).await;
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
+.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+if let Some(frame) = emit_dropped_tool_calls_frame(&guardrail_ctx) {
+yield Ok(Event::default().data(frame));
+}
+for chunk in chunks {
+yield Ok(Event::default().data(chunk.to_string()));
+}
+yield Ok(Event::default().data("[DONE]"));
+_guard.complete();
+return;
+}
+};
+let fallback_order = state
+.router
+.select_provider_order(&model_group, enforce_zdr)
+.await
+.unwrap_or_default();
 
-                    // Identify the provider that produced the current (refused) response.
+// Identify the provider that produced the current (refused) response.
                     let already_tried_provider = response
                         .extra
                         .get("gateway_provider")
@@ -8922,10 +9409,11 @@ c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !
                         let attempt_result = crate::router::router::scope_memory_write(
                             memory_write.clone(),
                             state.router.route_with_failover(
-                                &request,
-                                vec![target.clone()],
-                                None,
-                                compression_restore.clone(),
+                            &request,
+                            vec![target.clone()],
+                            None,
+                            compression_restore.clone(),
+                            enforce_zdr,
                             ),
                         )
                         .await;
@@ -8961,28 +9449,30 @@ c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !
             drop(_review_stall);
 
  match post_outcome {
- PostCallOutcome::Block(block) => {
- // Block from failover target → record the episode,
- // then emit the terminal SSE event (Req 10.3).
- record_refusal_failover_episode(&engine, &selector, failover_attempts, &stream_trace_id);
- let payload = guardrail_stream::block_frame_payload(&block.entity_label);
- let duration_ms = start.elapsed().as_millis() as u64;
- let err = GatewayError::GuardrailPolicyViolation { category: block.entity_label.clone() };
- let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
- .with_client_tool(client_tool.clone());
- log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
- yield Ok(Event::default().data(payload.to_string()));
- yield Ok(Event::default().data("[DONE]"));
- _guard.complete();
- return;
- }
- PostCallOutcome::ServiceFailure => {
- record_refusal_failover_episode(&engine, &selector, failover_attempts, &stream_trace_id);
- let msg = "guardrail service unavailable".to_string();
- let duration_ms = start.elapsed().as_millis() as u64;
- let err = GatewayError::GuardrailUnavailable(msg.clone());
- let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
- .with_client_tool(client_tool.clone());
+PostCallOutcome::Block(block) => {
+// Block from failover target → record the episode,
+// then emit the terminal SSE event (Req 10.3).
+record_refusal_failover_episode(&engine, &selector, failover_attempts, &stream_trace_id);
+let payload = guardrail_stream::block_frame_payload(&block.entity_label);
+let duration_ms = start.elapsed().as_millis() as u64;
+let err = GatewayError::GuardrailPolicyViolation { category: block.entity_label.clone() };
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+yield Ok(Event::default().data(payload.to_string()));
+yield Ok(Event::default().data("[DONE]"));
+_guard.complete();
+return;
+}
+PostCallOutcome::ServiceFailure => {
+record_refusal_failover_episode(&engine, &selector, failover_attempts, &stream_trace_id);
+let msg = "guardrail service unavailable".to_string();
+let duration_ms = start.elapsed().as_millis() as u64;
+let err = GatewayError::GuardrailUnavailable(msg.clone());
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
  log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
  for event in emit_sse_error_event("guardrail_unavailable", &msg, &stream_trace_id) {
  yield Ok(event);
@@ -9037,48 +9527,51 @@ c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !
         } else {
             guardrail_stream::rechunk_full(&last_response)
         };
- if crate::router::router::Router::should_cache_response(&last_response) {
- if let Ok(json) = serde_json::to_string(&last_response) {
- state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
- }
- }
- if relayed_frames > 0 {
-            last_response.extra.insert(
-                "gateway_reasoning_relayed_frames".to_string(),
-                serde_json::json!(relayed_frames),
-            );
-        }
-        let duration_ms = start.elapsed().as_millis() as u64;
-                    let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &last_response)
+if !enforce_zdr && crate::router::router::Router::should_cache_response(&last_response) {
+if let Ok(json) = serde_json::to_string(&last_response) {
+state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+}
+}
+if relayed_frames > 0 {
+last_response.extra.insert(
+"gateway_reasoning_relayed_frames".to_string(),
+serde_json::json!(relayed_frames),
+);
+}
+let duration_ms = start.elapsed().as_millis() as u64;
+let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &last_response)
 .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &last_response))
-.with_client_tool(client_tool.clone());
-                    log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-                    if let Some(frame) = emit_dropped_tool_calls_frame(&guardrail_ctx) {
-                        yield Ok(Event::default().data(frame));
-                    }
-                    for chunk in chunks {
-                        yield Ok(Event::default().data(chunk.to_string()));
-                    }
-                    yield Ok(Event::default().data("[DONE]"));
-                }
-                // Block → terminal policy-violation event + [DONE] (Req 10.3).
-                (PostCallOutcome::Block(block), _) => {
-                    let payload = guardrail_stream::block_frame_payload(&block.entity_label);
-                    let duration_ms = start.elapsed().as_millis() as u64;
-                    let err = GatewayError::GuardrailPolicyViolation { category: block.entity_label.clone() };
-                    let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
-            .with_client_tool(client_tool.clone());
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+if let Some(frame) = emit_dropped_tool_calls_frame(&guardrail_ctx) {
+yield Ok(Event::default().data(frame));
+}
+for chunk in chunks {
+yield Ok(Event::default().data(chunk.to_string()));
+}
+yield Ok(Event::default().data("[DONE]"));
+}
+// Block → terminal policy-violation event + [DONE] (Req 10.3).
+(PostCallOutcome::Block(block), _) => {
+let payload = guardrail_stream::block_frame_payload(&block.entity_label);
+let duration_ms = start.elapsed().as_millis() as u64;
+let err = GatewayError::GuardrailPolicyViolation { category: block.entity_label.clone() };
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
                     log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
                     yield Ok(Event::default().data(payload.to_string()));
                     yield Ok(Event::default().data("[DONE]"));
                 }
-                // fail_close provider error/timeout → 503-style SSE termination (Req 9.7).
-                (PostCallOutcome::ServiceFailure, _) => {
-                    let msg = "guardrail service unavailable".to_string();
-                    let duration_ms = start.elapsed().as_millis() as u64;
-                    let err = GatewayError::GuardrailUnavailable(msg.clone());
-                    let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
-            .with_client_tool(client_tool.clone());
+// fail_close provider error/timeout → 503-style SSE termination (Req 9.7).
+(PostCallOutcome::ServiceFailure, _) => {
+let msg = "guardrail service unavailable".to_string();
+let duration_ms = start.elapsed().as_millis() as u64;
+let err = GatewayError::GuardrailUnavailable(msg.clone());
+let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &err)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
                     log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
                     for event in emit_sse_error_event("guardrail_unavailable", &msg, &stream_trace_id) {
                         yield Ok(event);
@@ -9089,21 +9582,22 @@ c.message.extra.get("tool_calls").and_then(|v| v.as_array()).map_or(false, |a| !
             _guard.complete();
         };
 
-    let mut sse = Sse::new(stream)
-        .keep_alive(build_keepalive(&streaming_config))
-        .into_response();
-    attach_trace_id_header(&mut sse, &trace_id);
-    // Post-call buffered SSE: headers commit before routing resolves
-    // inside the stream (buffering under the guardrail pipeline), so
-    // emit the best-known count at header time (documented timing).
-    insert_attempt_count_header(
-        &mut sse,
-        attempt_count_header_value_from_total(
-            active.as_ref().map_or(0, |handle| handle.attempt_rows_total()),
-            false,
-        ),
-    );
-    sse
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
+// Post-call buffered SSE: headers commit before routing resolves
+// inside the stream (buffering under the guardrail pipeline), so
+// emit the best-known count at header time (documented timing).
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(
+active.as_ref().map_or(0, |handle| handle.attempt_rows_total()),
+false,
+),
+);
+insert_zdr_enforced_header(&mut sse, early_zdr_header);
+sse
 }
 
 struct AbortRoutingOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
@@ -9693,10 +10187,14 @@ fn classify_stream_error(e: &GatewayError) -> (&'static str, String) {
     GatewayError::Network(_) | GatewayError::Http(_) => {
         ("network_error", "Upstream request failed".to_string())
     }
-    GatewayError::Provider { .. } => {
-        ("provider_error", crate::error::CLIENT_ATTEMPT_MESSAGE.to_string())
-    }
-    _ => ("stream_error", "Upstream request failed".to_string()),
+	GatewayError::Provider { .. } => {
+	("provider_error", crate::error::CLIENT_ATTEMPT_MESSAGE.to_string())
+	}
+	// Fail-closed ZDR (Req 3.3): the frame type carries the
+	// machine-readable code; the Display names only the model and
+	// attested count.
+	GatewayError::ZdrUnsatisfiable { .. } => ("zdr_unsatisfiable", e.to_string()),
+	_ => ("stream_error", "Upstream request failed".to_string()),
     }
 }
 
@@ -9710,15 +10208,59 @@ fn classify_stream_error(e: &GatewayError) -> (&'static str, String) {
 /// Otherwise the error is wrapped as a synthetic attempt, preserving any
 /// provider status code. The result is always an `AllProvidersFailed` error so
 /// `classify_stream_error` can recover timeout kinds from the merged attempts.
-fn merge_streaming_attempts(
-    mut attempts: Vec<ProviderAttempt>,
-    error: GatewayError,
+///
+/// A fail-closed ZDR rejection (spec fail-closed-zdr-enforcement, Req 3.3)
+/// passes through unwrapped: the candidate list was already exhausted at
+/// selection time, so wrapping it as a synthetic attempt would erase the
+/// typed code from the SSE error frame.
+/// Merge pre-content streaming attempts into the terminal error.
+///
+/// Fail-closed ZDR (Req 3.2): under enforcement the pass-through chain
+/// was attested-only, so an exhausted aggregate means the ZDR route was
+/// unsatisfiable at dispatch time. The aggregate is converted to the
+/// typed error (transient — the attested provider(s) failed or gated)
+/// so the SSE error frame carries code `zdr_unsatisfiable` instead of
+/// the generic all-providers class. The router's own typed rejections
+/// (`ZdrUnsatisfiable`) still pass through unwrapped.
+fn merge_streaming_attempts_zdr(
+	attempts: Vec<ProviderAttempt>,
+	error: GatewayError,
+	enforce_zdr: bool,
+	model: &str,
 ) -> GatewayError {
-    match error {
-        GatewayError::AllProvidersFailed(agg) => {
-            attempts.extend(agg.attempts);
-        }
-        other => {
+	if enforce_zdr {
+		return match error {
+			GatewayError::ZdrUnsatisfiable { .. } => error,
+			GatewayError::AllProvidersFailed(agg) => {
+				let attested_count = agg
+					.attempts
+					.iter()
+					.filter(|attempt| attempt.provider != "streaming-failover")
+					.count()
+					.max(1);
+				GatewayError::ZdrUnsatisfiable {
+					model: model.to_string(),
+					attested_count,
+					transient: true,
+					gate_status: Some(503),
+				}
+			}
+			other => merge_streaming_attempts(attempts, other),
+		};
+	}
+	merge_streaming_attempts(attempts, error)
+}
+
+fn merge_streaming_attempts(
+ mut attempts: Vec<ProviderAttempt>,
+ error: GatewayError,
+) -> GatewayError {
+	match error {
+	GatewayError::AllProvidersFailed(agg) => {
+		attempts.extend(agg.attempts);
+	}
+	GatewayError::ZdrUnsatisfiable { .. } => return error,
+	other => {
             let status = match &other {
                 GatewayError::Provider { status_code, .. } => *status_code,
                 _ => None,
@@ -10175,18 +10717,19 @@ impl RelayMemoryExtraction {
 /// generator drop terminates upstream exactly as today (Req 3.5).
 #[allow(clippy::too_many_arguments)]
 fn relay_passthrough_stream(
- upstream: reqwest::Response,
- streaming_config: StreamingConfig,
- trace_id: String,
- total_timeout: Duration,
- exact_cache: Arc<ExactCache>,
- metrics: Arc<Metrics>,
- request: OpenAIRequest,
- outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
- xml_detect: Option<XmlToolDetect>,
- memory_extraction: Option<RelayMemoryExtraction>,
- journal: Option<JournalHandle>,
- policy_scope: Option<String>,
+    upstream: reqwest::Response,
+    streaming_config: StreamingConfig,
+    trace_id: String,
+    total_timeout: Duration,
+    exact_cache: Arc<ExactCache>,
+    metrics: Arc<Metrics>,
+    request: OpenAIRequest,
+    outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
+    xml_detect: Option<XmlToolDetect>,
+    memory_extraction: Option<RelayMemoryExtraction>,
+    journal: Option<JournalHandle>,
+    policy_scope: Option<String>,
+    enforce_zdr: bool,
 ) -> impl futures::Stream<Item = Result<Event, Infallible>> {
     // streaming-resume Task 6 (design Component 3, detached continuation):
     // the relay core runs as a spawned producer task that owns the upstream
@@ -10205,23 +10748,24 @@ fn relay_passthrough_stream(
     let journal_for_producer = journal.clone();
     let trace_for_producer = trace_id.clone();
     tokio::spawn(async move {
- relay_passthrough_producer(
- upstream,
- streaming_config,
- trace_for_producer,
- total_timeout,
- exact_cache,
- metrics,
- request,
- outcome,
- xml_detect,
- memory_extraction,
- journal_for_producer,
- policy_scope,
- tx,
- )
- .await;
- });
+        relay_passthrough_producer(
+            upstream,
+            streaming_config,
+            trace_for_producer,
+            total_timeout,
+            exact_cache,
+            metrics,
+            request,
+            outcome,
+            xml_detect,
+            memory_extraction,
+            journal_for_producer,
+            policy_scope,
+            enforce_zdr,
+            tx,
+        )
+        .await;
+    });
     async_stream::stream! {
         while let Some(item) = rx.recv().await {
             yield item;
@@ -10243,19 +10787,20 @@ fn relay_passthrough_stream(
 ///   completion) observes the same terminal state.
 #[allow(clippy::too_many_arguments)]
 async fn relay_passthrough_producer(
- upstream: reqwest::Response,
- streaming_config: StreamingConfig,
- trace_id: String,
- total_timeout: Duration,
- exact_cache: Arc<ExactCache>,
- metrics: Arc<Metrics>,
- request: OpenAIRequest,
- outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
- xml_detect: Option<XmlToolDetect>,
- memory_extraction: Option<RelayMemoryExtraction>,
- journal: Option<JournalHandle>,
- policy_scope: Option<String>,
- client_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    upstream: reqwest::Response,
+    streaming_config: StreamingConfig,
+    trace_id: String,
+    total_timeout: Duration,
+    exact_cache: Arc<ExactCache>,
+    metrics: Arc<Metrics>,
+    request: OpenAIRequest,
+    outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
+    xml_detect: Option<XmlToolDetect>,
+    memory_extraction: Option<RelayMemoryExtraction>,
+    journal: Option<JournalHandle>,
+    policy_scope: Option<String>,
+    enforce_zdr: bool,
+    client_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
 ) {
     // Client attachment state: `true` while events forward to the client.
     // Flipped to `false` on the first channel-send failure (receiver
@@ -10690,19 +11235,20 @@ match next {
                                    .unwrap_or_default();
                                extraction.spawn(response_content);
                            }
-                           // Req 3.10: cache only responses safe to replay (gate
-                           // identical to the buffer-and-replay path).
- if crate::router::router::Router::should_cache_response(&assembled) {
- if let Ok(json) = serde_json::to_string(&assembled) {
- if !json.is_empty() {
- exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
- tracing::debug!(
- trace_id = %trace_id,
- "Cached reassembled streaming response in exact cache"
- );
- }
- }
- }
+        // Req 3.10: cache only responses safe to replay (gate
+        // identical to the buffer-and-replay path). ZDR requests
+        // never write the response cache (spec fail-closed-zdr-enforcement).
+        if !enforce_zdr && crate::router::router::Router::should_cache_response(&assembled) {
+            if let Ok(json) = serde_json::to_string(&assembled) {
+                if !json.is_empty() {
+                    exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
+                    tracing::debug!(
+                        trace_id = %trace_id,
+                        "Cached reassembled streaming response in exact cache"
+                    );
+                }
+            }
+        }
                            // Touch metrics so the dependency is exercised even when the
                            // response is not cost-attributable here (no provider cost
                            // rates in the relay path); usage is logged above per Req 3.7.
@@ -11254,10 +11800,17 @@ fn claude_session_id_from(headers: &HeaderMap, request: &AnthropicRequest) -> Op
 
 /// Map a [`GatewayError`] to an Anthropic-shaped error response (Req 3.4).
 fn anthropic_gateway_error_response(err: &GatewayError) -> Response {
-    let body = from_gateway_error(err);
-    let status = StatusCode::from_u16(anthropic_http_status(&body.error.kind))
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    anthropic_json_error(status, &body)
+	let body = from_gateway_error(err);
+	// Fail-closed ZDR (Req 3.3): the rejection keeps the variant's own
+	// status (422 permanent / 503-429 transient) — the documented
+	// error-type pairing has no 422, so the status is not derived from
+	// the kind for this variant.
+	let status = match err {
+		GatewayError::ZdrUnsatisfiable { .. } => err.status_code(),
+		_ => StatusCode::from_u16(anthropic_http_status(&body.error.kind))
+			.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+	};
+	anthropic_json_error(status, &body)
 }
 
 /// Anthropic-shaped guardrail terminal outcome (Req 6.1 parity with
@@ -11265,24 +11818,26 @@ fn anthropic_gateway_error_response(err: &GatewayError) -> Response {
 /// guard, and return the mapped Anthropic error body.
 #[allow(clippy::too_many_arguments)]
 fn anthropic_guardrail_error_response(
-    state: &AppState,
-    chat_request: &OpenAIRequest,
-    claude_session_id: &Option<String>,
-    request_guard: &mut RequestCompleteGuard,
-    trace_id: &str,
-    active_handle: &crate::active_requests::ActiveRequestHandle,
-    client_tool: Option<String>,
-    err: GatewayError,
+state: &AppState,
+chat_request: &OpenAIRequest,
+claude_session_id: &Option<String>,
+request_guard: &mut RequestCompleteGuard,
+trace_id: &str,
+active_handle: &crate::active_requests::ActiveRequestHandle,
+client_tool: Option<String>,
+enforce_zdr: bool,
+err: GatewayError,
 ) -> Response {
-    let duration_ms = request_guard.complete();
-    let log_context = RequestLogContext::from_error(
-        chat_request,
-        trace_id.to_string(),
-        duration_ms,
-        &err,
-    )
-    .with_anthropic_protocol(claude_session_id.clone())
-.with_client_tool(client_tool);
+let duration_ms = request_guard.complete();
+let log_context = RequestLogContext::from_error(
+chat_request,
+trace_id.to_string(),
+duration_ms,
+&err,
+)
+.with_anthropic_protocol(claude_session_id.clone())
+.with_client_tool(client_tool)
+.with_zdr_enforced(enforce_zdr);
     log_outcome(state, chat_request, &log_context, Some(active_handle), request_guard.inbound_telemetry(), None);
     tracing::warn!(
         trace_id = %trace_id,
@@ -11566,12 +12121,26 @@ pub async fn anthropic_create(
         tracing::debug!(beta = %beta, "anthropic-beta values tolerated");
     }
 
-    // Model-group resolution mirrors the chat handler: unknown model → 404
-    // not_found_error (Req 1.1).
-    let resolved_group = state.router.find_model_group(&request.model).await;
-    if resolved_group.is_err() {
-        return anthropic_not_found(format!("model: {} was not found", request.model));
-    }
+	// Fail-closed ZDR modifier (spec fail-closed-zdr-enforcement, Req 2.3):
+	// parsed and rendered per door BEFORE model resolution so a malformed
+	// compliance header never degrades into an unrelated 404.
+	let enforce_zdr = match zdr_enforced_anthropic(&headers) {
+		Ok(flag) => flag,
+		Err(response) => return response,
+	};
+
+	// Model-group resolution mirrors the chat handler: unknown model → 404
+	// not_found_error (Req 1.1). Fail-closed ZDR (Req 3): under
+	// enforcement an unresolvable model rejects with the compliance error
+	// instead — a 404 would answer the model-existence question before
+	// the compliance gate did. The rejection is rendered AFTER guard
+	// construction below so it writes the same outcome row and failure
+	// telemetry as every other pre-dispatch rejection (Req 3.4).
+	let resolved_group = state.router.find_model_group(&request.model).await;
+	if resolved_group.is_err() && !enforce_zdr {
+		return anthropic_not_found(format!("model: {} was not found", request.model));
+	}
+	let zdr_unknown_model = enforce_zdr && resolved_group.is_err();
 
 // Translation runs BEFORE admission (review finding 4): a translation
 // rejection must never strand a reserved permit, and the translated
@@ -11589,8 +12158,57 @@ chat_request.stream = request.stream;
 let raw_body: serde_json::Value =
 serde_json::from_slice(crate::request_body_limit::bounded_by_request_limit(&body))
 .unwrap_or_else(|_| serde_json::to_value(&request).unwrap_or_default());
-(chat_request, request.stop_sequences.clone(), raw_body)
+	(chat_request, request.stop_sequences.clone(), raw_body)
 };
+
+// Fail-closed ZDR pre-dispatch rejection (Req 3.4): same completion
+// path as the door's guardrail pre-call terminal returns — outcome row
+// with error class zdr_unsatisfiable, failure metrics, OTLP span.
+if zdr_unknown_model {
+state.metrics.start_request();
+let start = std::time::Instant::now();
+let owner_id = authenticated_key
+.as_ref()
+.map(|Extension(key): &Extension<AuthenticatedKey>| key.id.clone())
+.unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+let active_handle = state.active_requests.register(build_active_request_info(
+&trace_id,
+&request.model,
+Some(&owner_id),
+crate::active_requests::RequestKind::Chat,
+));
+let mut request_guard = RequestCompleteGuard::new(
+state.metrics.clone(),
+start,
+Some((state.active_requests.clone(), trace_id.clone())),
+)
+.with_abandon_logger(
+AbandonLogger::new(&state, &active_handle)
+.with_zdr_enforced(true),
+)
+.with_inbound_telemetry(inbound_telemetry.clone())
+.with_telemetry(
+state.telemetry_exporter.clone(),
+state.telemetry_snapshot.clone(),
+)
+.with_zdr_enforced(enforce_zdr);
+return anthropic_guardrail_error_response(
+&state,
+&chat_request,
+&claude_session_id,
+&mut request_guard,
+&trace_id,
+&active_handle,
+Some(crate::client_tool::classify(&headers).as_str().to_string()),
+enforce_zdr,
+GatewayError::ZdrUnsatisfiable {
+model: request.model.clone(),
+attested_count: 0,
+transient: false,
+gate_status: None,
+},
+);
+}
 
 // Durable admission (spec virtual-keys-enterprise-readiness, task 6):
 // the Messages door is billable-bounded; a keyed request reserves
@@ -11644,39 +12262,41 @@ raw_fields.insert(field.to_owned(), serde_json::json!(application.applied_value)
         RequestOutputCapScope::new(output_cap_applied_value)
             .with_metadata(output_cap_metadata)
             .scope(async {
-            if request.stream {
-                anthropic_create_stream(
-                    state,
-                    request,
-                    chat_request,
-                    request_stop_sequences,
-                    trace_id,
-                    claude_session_id,
-                    virtual_key_id,
-                    admission_permit,
-                    raw_body,
-                    headers,
-                    memory_options,
-                    inbound_telemetry,
-                )
-                .await
-            } else {
-                anthropic_create_buffered(
-                    state,
-                    request,
-                    chat_request,
-                    request_stop_sequences,
-                    trace_id,
-                    claude_session_id,
-                    virtual_key_id,
-                    admission_permit,
-                    raw_body,
-                    headers,
-                    memory_options,
-                    inbound_telemetry,
-                )
-                .await
-            }
+	if request.stream {
+		anthropic_create_stream(
+			state,
+			request,
+			chat_request,
+			request_stop_sequences,
+			trace_id,
+			claude_session_id,
+			virtual_key_id,
+			admission_permit,
+			raw_body,
+			headers,
+			memory_options,
+			inbound_telemetry,
+			enforce_zdr,
+		)
+		.await
+	} else {
+		anthropic_create_buffered(
+			state,
+			request,
+			chat_request,
+			request_stop_sequences,
+			trace_id,
+			claude_session_id,
+			virtual_key_id,
+			admission_permit,
+			raw_body,
+			headers,
+			memory_options,
+			inbound_telemetry,
+			enforce_zdr,
+		)
+		.await
+	}
         })
         .await
 }
@@ -11684,59 +12304,62 @@ raw_fields.insert(field.to_owned(), serde_json::json!(application.applied_value)
 /// Buffered (non-streaming) /v1/messages path.
 #[allow(clippy::too_many_arguments)]
 async fn anthropic_create_buffered(
- state: AppState,
- request: AnthropicRequest,
- mut chat_request: OpenAIRequest,
- request_stop_sequences: Vec<String>,
- trace_id: String,
- claude_session_id: Option<String>,
- virtual_key_id: Option<String>,
- mut admission_permit: Option<AdmissionPermit>,
- mut raw_body: serde_json::Value,
- headers: HeaderMap,
- memory_options: MemoryRequestOptions,
- inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+	state: AppState,
+	request: AnthropicRequest,
+	mut chat_request: OpenAIRequest,
+	request_stop_sequences: Vec<String>,
+	trace_id: String,
+	claude_session_id: Option<String>,
+	virtual_key_id: Option<String>,
+	mut admission_permit: Option<AdmissionPermit>,
+	mut raw_body: serde_json::Value,
+	headers: HeaderMap,
+	memory_options: MemoryRequestOptions,
+	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+	enforce_zdr: bool,
 ) -> Response {
-state.metrics.start_request();
-let start = std::time::Instant::now();
-// Coding-tool attribution (Req 1.1/1.5): computed once from the
-// ORIGINAL client headers before any guardrail or dispatch work.
-let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
-let active_handle = state.active_requests.register(build_active_request_info(
-&trace_id,
-&request.model,
-Some(&owner_id),
-crate::active_requests::RequestKind::Chat,
-));
-// Stash the admission permit (spec virtual-keys-enterprise-readiness,
-// task 6): every emitted BillableUsage event settles under this permit.
-if let Some(permit) = &admission_permit {
-state.router.stash_billable_admission(
-Some(&active_handle),
-permit.id,
-permit.window_id.clone(),
-);
-}
-// RAII admission guard (review findings 3/5/12).
-let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
-let mut request_guard = RequestCompleteGuard::new(
-state.metrics.clone(),
-start,
-Some((state.active_requests.clone(), trace_id.clone())),
-)
-.with_abandon_logger(
+	state.metrics.start_request();
+	let start = std::time::Instant::now();
+	// Coding-tool attribution (Req 1.1/1.5): computed once from the
+	// ORIGINAL client headers before any guardrail or dispatch work.
+	let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+	let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+	let active_handle = state.active_requests.register(build_active_request_info(
+		&trace_id,
+		&request.model,
+		Some(&owner_id),
+		crate::active_requests::RequestKind::Chat,
+	));
+	// Stash the admission permit (spec virtual-keys-enterprise-readiness,
+	// task 6): every emitted BillableUsage event settles under this permit.
+	if let Some(permit) = &admission_permit {
+		state.router.stash_billable_admission(
+			Some(&active_handle),
+			permit.id,
+			permit.window_id.clone(),
+		);
+	}
+	// RAII admission guard (review findings 3/5/12).
+	let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
+	let mut request_guard = RequestCompleteGuard::new(
+		state.metrics.clone(),
+		start,
+		Some((state.active_requests.clone(), trace_id.clone())),
+	)
+	.with_abandon_logger(
 AbandonLogger::new(&state, &active_handle)
-.with_client_tool(client_tool.clone()),
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr),
 )
 .with_inbound_telemetry(inbound_telemetry.clone())
 .with_telemetry(
 state.telemetry_exporter.clone(),
 state.telemetry_snapshot.clone(),
-);
- // Snapshot request-scoped engines once and release the hot-reload lock
- // before cache lookup, guardrail evaluation, or routing (mirrors
- // `chat_completions_non_stream`).
+)
+.with_zdr_enforced(enforce_zdr);
+// Snapshot request-scoped engines once and release the hot-reload lock
+// before cache lookup, guardrail evaluation, or routing (mirrors
+// `chat_completions_non_stream`).
  let guardrail_engine = state.guardrail_engine.read().await.clone();
 
  // -----------------------------------------------------------------
@@ -11785,6 +12408,7 @@ state.telemetry_snapshot.clone(),
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -11797,6 +12421,7 @@ state.telemetry_snapshot.clone(),
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  GatewayError::GuardrailInvalidAction,
  );
  }
@@ -11810,6 +12435,7 @@ state.telemetry_snapshot.clone(),
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -11824,22 +12450,29 @@ state.telemetry_snapshot.clone(),
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
  }
  }
 
- // Tier-1 exact cache (Req 6.5): translated /v1/messages requests share
- // the chat handler's cache key space (keyed on the translated chat
- // form), so an identical Anthropic body served twice is answered from
- // cache with identical Anthropic-shaped output. The lookup runs after
- // pre-call and is policy-scoped; a hit re-runs the post-call pipeline
- // before synthesis so a post-call `block`/redact applies to replays.
- if let Some(cached_json) = state
- .exact_cache
- .get_scoped(&chat_request, policy_scope.as_deref())
- {
+// Tier-1 exact cache (Req 6.5): translated /v1/messages requests share
+// the chat handler's cache key space (keyed on the translated chat
+// form), so an identical Anthropic body served twice is answered from
+// cache with identical Anthropic-shaped output. The lookup runs after
+// pre-call and is policy-scoped; a hit re-runs the post-call pipeline
+// before synthesis so a post-call `block`/redact applies to replays.
+// ZDR requests bypass the cache entirely (Req 2.6).
+let anthropic_cached_json = if enforce_zdr {
+None
+} else {
+state
+.exact_cache
+.get_scoped(&chat_request, policy_scope.as_deref())
+};
+if let Some(cached_json) = anthropic_cached_json
+{
  if let Ok(mut cached_chat) =
  serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
  {
@@ -11871,14 +12504,15 @@ state.telemetry_snapshot.clone(),
  state.metrics.record_cache_hit();
  let duration_ms =
  u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
- let log_context = RequestLogContext::from_response(
- &chat_request,
- trace_id.clone(),
- duration_ms,
- &cached_chat,
- )
- .with_anthropic_protocol(claude_session_id.clone())
- .with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
+let log_context = RequestLogContext::from_response(
+&chat_request,
+trace_id.clone(),
+duration_ms,
+&cached_chat,
+)
+.with_anthropic_protocol(claude_session_id.clone())
+.with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat))
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
 request_guard.complete();
 // Cache-hit settlement (review finding 5, Anthropic door): the cached
@@ -11891,39 +12525,40 @@ Some(&active_handle),
 cache_adjusted_cost(&state, &chat_request.model, &cached_chat).await,
 );
 let synthesis_ctx = AnthropicSynthesisContext {
- request_model: &request.model,
- stop_sequences: &request_stop_sequences,
- };
- let response = crate::anthropic::synthesize_anthropic_response(
- &cached_chat,
- &synthesis_ctx,
- );
- let mut http = Json(&response).into_response();
- attach_trace_id_header(&mut http, &trace_id);
- // Exact-cache hit on /v1/messages: no upstream attempt (0).
- insert_attempt_count_header(&mut http, 0);
- return http;
- }
- } else if state.exact_cache.is_eligible(&chat_request) {
- state.metrics.record_cache_miss();
- }
+request_model: &request.model,
+stop_sequences: &request_stop_sequences,
+};
+let response = crate::anthropic::synthesize_anthropic_response(
+&cached_chat,
+&synthesis_ctx,
+);
+let mut http = Json(&response).into_response();
+attach_trace_id_header(&mut http, &trace_id);
+// Exact-cache hit on /v1/messages: no upstream attempt (0).
+insert_attempt_count_header(&mut http, 0);
+return http;
+}
+} else if !enforce_zdr && state.exact_cache.is_eligible(&chat_request) {
+state.metrics.record_cache_miss();
+}
 
- // Memory injection + context-overflow compression (Req 6.1 best-effort
- // parity with the chat path): the centralized post-truncation boundary
- // and memory preprocessing both mutate the translated chat request
- // exactly as in `chat_completions_non_stream` before dispatch.
- chat_request = state.router.prepare_post_truncation_request(&chat_request);
- let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
- Some(&active_handle),
- crate::active_requests::StallReason::MemoryRecall,
- );
- let memory_context = preprocess_memory_request(
- &state,
- &mut chat_request,
- &memory_options.identity(virtual_key_id.as_deref()),
- memory_options.mode,
- )
- .await;
+// Memory injection + context-overflow compression (Req 6.1 best-effort
+// parity with the chat path): the centralized post-truncation boundary
+// and memory preprocessing both mutate the translated chat request
+// exactly as in `chat_completions_non_stream` before dispatch.
+chat_request = state.router.prepare_post_truncation_request(&chat_request);
+let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::MemoryRecall,
+);
+let memory_context = preprocess_memory_request(
+&state,
+&mut chat_request,
+&memory_options.identity(virtual_key_id.as_deref()),
+memory_options.mode,
+enforce_zdr,
+)
+.await;
  drop(memory_stall);
  let memory_write = memory_write_scope(memory_context.as_ref());
 
@@ -11952,6 +12587,7 @@ let synthesis_ctx = AnthropicSynthesisContext {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -11964,6 +12600,7 @@ let synthesis_ctx = AnthropicSynthesisContext {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  GatewayError::GuardrailInvalidAction,
  );
  }
@@ -11977,6 +12614,7 @@ let synthesis_ctx = AnthropicSynthesisContext {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -11991,6 +12629,7 @@ let synthesis_ctx = AnthropicSynthesisContext {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -12011,18 +12650,24 @@ let synthesis_ctx = AnthropicSynthesisContext {
  .is_some_and(|memory| memory.injected_block.is_some()),
  );
 
- let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
- // Buffered dispatch: router events settle the permit.
- admission_guard.settle_dispatch();
- let result = crate::router::router::scope_memory_write(
- memory_write,
- passthrough_scope.scope(async {
- state
- .router
- .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
- .await
- }),
- )
+        let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
+        // Buffered dispatch: router events settle the permit.
+        admission_guard.settle_dispatch();
+        let result = crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
+                crate::router::router::scope_request_enforce_zdr(
+                    enforce_zdr,
+                    state.router.route_request(
+                        &chat_request,
+                        Some(active_handle.clone()),
+                        crate::router::router::ToolCompressionRestore::default(),
+                        enforce_zdr,
+                    ),
+                )
+                .await
+            }),
+        )
  .await;
 
     match result {
@@ -12077,6 +12722,7 @@ let synthesis_ctx = AnthropicSynthesisContext {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -12092,6 +12738,7 @@ let synthesis_ctx = AnthropicSynthesisContext {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -12123,80 +12770,85 @@ let synthesis_ctx = AnthropicSynthesisContext {
  duration_ms,
  &chat_response,
  )
- .with_anthropic_protocol(claude_session_id.clone())
- .with_client_tool(client_tool.clone()) .with_memory(
- memory_context
- .as_ref()
- .map(|memory| (&memory.context, &memory.injection)),
- memory_extraction,
- );
- log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
- request_guard.complete();
+.with_anthropic_protocol(claude_session_id.clone())
+.with_client_tool(client_tool.clone()) .with_memory(
+memory_context
+.as_ref()
+.map(|memory| (&memory.context, &memory.injection)),
+memory_extraction,
+)
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+request_guard.complete();
 
- // Verbatim relay (decision D2, Req 2.1): a stashed upstream
- // Anthropic body is relayed with the guardrail transforms applied
- // (redacted placeholders, policy-message replacement), including
- // fields the gateway's own wire types do not model.
- if let Some(raw) = chat_response
- .extra
- .get(crate::anthropic::passthrough::VERBATIM_RESPONSE_KEY)
- {
- let mut raw = raw.clone();
- if !guardrail_ctx.is_empty() {
- let transforms = request_transform_log(&guardrail_ctx);
- apply_transforms_to_json(&mut raw, &transforms);
- }
- let mut http = Json(&raw).into_response();
- attach_trace_id_header(&mut http, &trace_id);
- // Anthropic verbatim relay: routing resolved before headers —
- // rows + 1 for the terminal successful send.
- insert_attempt_count_header(
- &mut http,
- attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
- );
- return http;
- }
+// Verbatim relay (decision D2, Req 2.1): a stashed upstream
+// Anthropic body is relayed with the guardrail transforms applied
+// (redacted placeholders, policy-message replacement), including
+// fields the gateway's own wire types do not model.
+if let Some(raw) = chat_response
+.extra
+.get(crate::anthropic::passthrough::VERBATIM_RESPONSE_KEY)
+{
+let mut raw = raw.clone();
+if !guardrail_ctx.is_empty() {
+let transforms = request_transform_log(&guardrail_ctx);
+apply_transforms_to_json(&mut raw, &transforms);
+}
+let mut http = Json(&raw).into_response();
+attach_trace_id_header(&mut http, &trace_id);
+// Anthropic verbatim relay: routing resolved before headers —
+// rows + 1 for the terminal successful send.
+insert_attempt_count_header(
+&mut http,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut http, enforce_zdr);
+return http;
+}
 
- let synthesis_ctx = AnthropicSynthesisContext {
- request_model: &request.model,
- stop_sequences: &request_stop_sequences,
- };
- let response = crate::anthropic::synthesize_anthropic_response(
- &chat_response,
- &synthesis_ctx,
- );
- // Cache write (Req 6.5): mirror the chat handler's gating — only
- // responses safe to replay (`should_cache_response`) on an eligible
- // translated request are stored, keyed on the translated chat form so
- // both surfaces share one entry. The verbatim-passthrough arm above
- // intentionally never writes: its body is a native Anthropic payload,
- // not a chat response the chat path could replay.
- if crate::router::router::Router::should_cache_response(&chat_response) {
- let response_json = serde_json::to_string(&chat_response).unwrap_or_default();
- if !response_json.is_empty() {
- state.exact_cache.set_scoped(&chat_request, policy_scope.as_deref(), response_json);
- }
- }
-        let mut http = Json(&response).into_response();
-        attach_trace_id_header(&mut http, &trace_id);
-        // Anthropic synthesized success: routing resolved before
-        // headers — rows + 1 (Req 5.2).
-        insert_attempt_count_header(
-            &mut http,
-            attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-        );
-        http
-    }
-    Err(err) => {
-        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let log_context = RequestLogContext::from_error(
-            &chat_request,
-            trace_id.clone(),
-            duration_ms,
-            &err,
-        )
-        .with_anthropic_protocol(claude_session_id)
-        .with_client_tool(client_tool.clone());
+let synthesis_ctx = AnthropicSynthesisContext {
+request_model: &request.model,
+stop_sequences: &request_stop_sequences,
+};
+let response = crate::anthropic::synthesize_anthropic_response(
+&chat_response,
+&synthesis_ctx,
+);
+// Cache write (Req 6.5): mirror the chat handler's gating — only
+// responses safe to replay (`should_cache_response`) on an eligible
+// translated request are stored, keyed on the translated chat form so
+// both surfaces share one entry. The verbatim-passthrough arm above
+// intentionally never writes: its body is a native Anthropic payload,
+// not a chat response the chat path could replay. ZDR requests never
+// write the cache (Req 2.6).
+if !enforce_zdr && crate::router::router::Router::should_cache_response(&chat_response) {
+let response_json = serde_json::to_string(&chat_response).unwrap_or_default();
+if !response_json.is_empty() {
+state.exact_cache.set_scoped(&chat_request, policy_scope.as_deref(), response_json);
+}
+}
+let mut http = Json(&response).into_response();
+attach_trace_id_header(&mut http, &trace_id);
+// Anthropic synthesized success: routing resolved before
+// headers — rows + 1 (Req 5.2).
+insert_attempt_count_header(
+&mut http,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut http, enforce_zdr);
+http
+}
+Err(err) => {
+let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+let log_context = RequestLogContext::from_error(
+&chat_request,
+trace_id.clone(),
+duration_ms,
+&err,
+)
+.with_anthropic_protocol(claude_session_id)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
         log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
         request_guard.complete();
         let mut response = anthropic_gateway_error_response(&err);
@@ -12228,30 +12880,31 @@ let synthesis_ctx = AnthropicSynthesisContext {
 /// via `route_request` fallback (see `post_call_forces_buffered`).
 #[allow(clippy::too_many_arguments)]
 async fn anthropic_create_stream(
- state: AppState,
- request: AnthropicRequest,
- mut chat_request: OpenAIRequest,
- request_stop_sequences: Vec<String>,
- trace_id: String,
- claude_session_id: Option<String>,
- virtual_key_id: Option<String>,
- mut admission_permit: Option<AdmissionPermit>,
- mut raw_body: serde_json::Value,
- headers: HeaderMap,
- memory_options: MemoryRequestOptions,
- inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+	state: AppState,
+	request: AnthropicRequest,
+	mut chat_request: OpenAIRequest,
+	request_stop_sequences: Vec<String>,
+	trace_id: String,
+	claude_session_id: Option<String>,
+	virtual_key_id: Option<String>,
+	mut admission_permit: Option<AdmissionPermit>,
+	mut raw_body: serde_json::Value,
+	headers: HeaderMap,
+	memory_options: MemoryRequestOptions,
+	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+	enforce_zdr: bool,
 ) -> Response {
-// Coding-tool attribution (Req 1.1/1.5): recomputed from the original
-// headers here since the buffered path computed its own copy before
-// delegating with stream=true.
-let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-let streaming_config = state
-.config
-.read()
-.await
-.streaming
-.clone()
-.unwrap_or_default();
+	// Coding-tool attribution (Req 1.1/1.5): recomputed from the original
+	// headers here since the buffered path computed its own copy before
+	// delegating with stream=true.
+	let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+	let streaming_config = state
+		.config
+		.read()
+		.await
+		.streaming
+		.clone()
+		.unwrap_or_default();
 
 state.metrics.start_request();
 let start = std::time::Instant::now();
@@ -12280,16 +12933,18 @@ Some((state.active_requests.clone(), trace_id.clone())),
 )
 .with_abandon_logger(
 AbandonLogger::new(&state, &active_handle)
-.with_client_tool(client_tool.clone()),
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr),
 )
 .with_inbound_telemetry(inbound_telemetry.clone())
 .with_telemetry(
 state.telemetry_exporter.clone(),
 state.telemetry_snapshot.clone(),
-);
+)
+.with_zdr_enforced(enforce_zdr);
 
 // Snapshot request-scoped engine once (mirrors the chat streaming
-    // handler) so the hot-reload lock is never held across an await.
+// handler) so the hot-reload lock is never held across an await.
     let guardrail_engine = state.guardrail_engine.read().await.clone();
 
     // -----------------------------------------------------------------
@@ -12331,6 +12986,7 @@ if let Some(engine) = guardrail_engine.as_ref() {
                     &trace_id,
                     &active_handle,
                     client_tool.clone(),
+                    enforce_zdr,
                     err,
                 );
             }
@@ -12343,6 +12999,7 @@ if let Some(engine) = guardrail_engine.as_ref() {
                     &trace_id,
                     &active_handle,
                     client_tool.clone(),
+                    enforce_zdr,
                     GatewayError::GuardrailInvalidAction,
                 );
             }
@@ -12356,6 +13013,7 @@ if let Some(engine) = guardrail_engine.as_ref() {
                     &trace_id,
                     &active_handle,
                     client_tool.clone(),
+                    enforce_zdr,
                     err,
                 );
             }
@@ -12370,6 +13028,7 @@ if let Some(engine) = guardrail_engine.as_ref() {
                     &trace_id,
                     &active_handle,
                     client_tool.clone(),
+                    enforce_zdr,
                     err,
                 );
             }
@@ -12388,20 +13047,21 @@ if let Some(engine) = guardrail_engine.as_ref() {
  post_call_forces_buffered = post_call_bound || !guardrail_ctx.is_empty();
  }
 
- // Memory injection + context-overflow compression (Req 6.1 best-effort
- // parity with the chat streaming handler).
- chat_request = state.router.prepare_post_truncation_request(&chat_request);
- let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
- Some(&active_handle),
- crate::active_requests::StallReason::MemoryRecall,
- );
- let memory_context = preprocess_memory_request(
- &state,
- &mut chat_request,
- &memory_options.identity(virtual_key_id.as_deref()),
- memory_options.mode,
- )
- .await;
+// Memory injection + context-overflow compression (Req 6.1 best-effort
+// parity with the chat streaming handler).
+chat_request = state.router.prepare_post_truncation_request(&chat_request);
+let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::MemoryRecall,
+);
+let memory_context = preprocess_memory_request(
+&state,
+&mut chat_request,
+&memory_options.identity(virtual_key_id.as_deref()),
+memory_options.mode,
+enforce_zdr,
+)
+.await;
  drop(memory_stall);
  let memory_write = memory_write_scope(memory_context.as_ref());
 
@@ -12430,6 +13090,7 @@ if let Some(engine) = guardrail_engine.as_ref() {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -12442,6 +13103,7 @@ if let Some(engine) = guardrail_engine.as_ref() {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  GatewayError::GuardrailInvalidAction,
  );
  }
@@ -12455,6 +13117,7 @@ if let Some(engine) = guardrail_engine.as_ref() {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -12469,6 +13132,7 @@ if let Some(engine) = guardrail_engine.as_ref() {
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -12499,32 +13163,44 @@ let passthrough_scope = anthropic_passthrough_scope(&raw_body, &headers);
 // Dispatch: routing events settle the permit (the PassThrough arm
 // emits its own terminal billable event — finding 1).
 admission_guard.settle_dispatch();
-let result = if post_call_forces_buffered {
-        // Buffered dispatch for post-call analysis; the Buffered arm below
-        // runs the full post-call pipeline on the assembled response.
-        crate::router::router::scope_memory_write(
-            memory_write,
-            passthrough_scope.scope(async {
-                state
-                    .router
-                    .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+        let result = if post_call_forces_buffered {
+            // Buffered dispatch for post-call analysis; the Buffered arm below
+            // runs the full post-call pipeline on the assembled response.
+            crate::router::router::scope_memory_write(
+                memory_write,
+                passthrough_scope.scope(async {
+                    crate::router::router::scope_request_enforce_zdr(
+                        enforce_zdr,
+                        state.router.route_request(
+                            &chat_request,
+                            Some(active_handle.clone()),
+                            crate::router::router::ToolCompressionRestore::default(),
+                            enforce_zdr,
+                        ),
+                    )
                     .await
                     .map(StreamingResponse::Buffered)
-            }),
-        )
-        .await
-    } else {
-        crate::router::router::scope_memory_write(
-            memory_write,
-            passthrough_scope.scope(async {
-                state
-                    .router
-                    .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+                }),
+            )
+            .await
+        } else {
+            crate::router::router::scope_memory_write(
+                memory_write,
+                passthrough_scope.scope(async {
+                    crate::router::router::scope_request_enforce_zdr(
+                        enforce_zdr,
+                        state.router.route_request_streaming(
+                            &chat_request,
+                            Some(active_handle.clone()),
+                            crate::router::router::ToolCompressionRestore::default(),
+                            enforce_zdr,
+                        ),
+                    )
                     .await
-            }),
-        )
-        .await
-    };
+                }),
+            )
+            .await
+        };
 
 match result {
 Ok(StreamingResponse::Buffered(mut chat_response)) => {
@@ -12575,6 +13251,7 @@ return anthropic_guardrail_error_response(
 &trace_id,
 &active_handle,
 client_tool.clone(),
+enforce_zdr,
 err,
 );
 }
@@ -12590,6 +13267,7 @@ return anthropic_guardrail_error_response(
 &trace_id,
 &active_handle,
 client_tool.clone(),
+enforce_zdr,
 err,
 );
 }
@@ -12631,18 +13309,19 @@ err,
  duration_ms,
  &chat_response,
  )
- .with_anthropic_protocol(claude_session_id.clone())
- .with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
- .with_memory(
- memory_context
- .as_ref()
- .map(|memory| (&memory.context, &memory.injection)),
- None,
- );
- log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
- request_guard.complete();
+.with_anthropic_protocol(claude_session_id.clone())
+.with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
+.with_memory(
+memory_context
+.as_ref()
+.map(|memory| (&memory.context, &memory.injection)),
+None,
+)
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+request_guard.complete();
 
- let text = raw_sse.to_string();
+let text = raw_sse.to_string();
  let stream = async_stream::stream! {
  for (event, data) in
  crate::anthropic::passthrough::sse_relay_frames(&text)
@@ -12663,14 +13342,15 @@ err,
                 .keep_alive(build_keepalive(&streaming_config))
                 .into_response();
             attach_trace_id_header(&mut sse, &trace_id);
-            // Verbatim SSE relay: routing resolved (buffered dispatch)
-            // before headers — rows + 1 (Req 5.2).
-            insert_attempt_count_header(
-                &mut sse,
-                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-            );
-            return sse;
-        }
+// Verbatim SSE relay: routing resolved (buffered dispatch)
+// before headers — rows + 1 (Req 5.2).
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
+return sse;
+}
 
 // Reuse the buffered synthesizer's chunk replay: convert the
 // response into chat streaming chunks, then feed the assembler.
@@ -12689,17 +13369,18 @@ duration_ms,
 &chat_response,
 )
 .with_anthropic_protocol(claude_session_id.clone())
-        .with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
+.with_client_tool(client_tool.clone()).with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
 .with_memory(
 memory_context
 .as_ref()
 .map(|memory| (&memory.context, &memory.injection)),
 None,
-);
+)
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
 request_guard.complete();
 
-        let stream = anthropic_replay_stream(
+let stream = anthropic_replay_stream(
             &request.model,
             chunks,
             finish_reason,
@@ -12711,14 +13392,15 @@ request_guard.complete();
             .keep_alive(build_keepalive(&streaming_config))
             .into_response();
         attach_trace_id_header(&mut sse, &trace_id);
-        // Buffered-arm SSE: routing resolved before headers — rows + 1
-        // (Req 5.2).
-        insert_attempt_count_header(
-            &mut sse,
-            attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-        );
-        sse
-    }
+// Buffered-arm SSE: routing resolved before headers — rows + 1
+// (Req 5.2).
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
+sse
+}
  Ok(StreamingResponse::PassThrough {
  byte_stream,
  provider,
@@ -12869,26 +13551,26 @@ if let Some((name, data)) = sse_event_parts(&event) {
 // streaming-resume Task 10: open the journal on the first
 // message_start (its payload carries the `msg_…` id), then
 // pass every data event through the seam.
-if journal.is_none() && name == "message_start" {
-if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
-if let Some(msg_id) = value.pointer("/message/id").and_then(|v| v.as_str()) {
-journal = journal_for_stream.open(msg_id, &journal_owner_id);
-}
-}
-}
-yield Ok::<_, Infallible>(
-journal_event(&journal, &data, Some(&name), None),
-);
-if name == "message_stop" {
-if let Some(handle) = journal.as_ref() {
-handle.mark_terminal();
-}
-}
-}
-}
-}
-}
-// Keep only the unconsumed remainder (incomplete last line).
+        if journal.is_none() && name == "message_start" && !enforce_zdr {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
+                if let Some(msg_id) = value.pointer("/message/id").and_then(|v| v.as_str()) {
+                    journal = journal_for_stream.open(msg_id, &journal_owner_id);
+                }
+            }
+        }
+        yield Ok::<_, Infallible>(
+        journal_event(&journal, &data, Some(&name), None),
+        );
+        if name == "message_stop" {
+        if let Some(handle) = journal.as_ref() {
+        handle.mark_terminal();
+        }
+        }
+    }
+    }
+    }
+    }
+    // Keep only the unconsumed remainder (incomplete last line).
 buffer.drain(..cursor);
 }
 
@@ -12928,9 +13610,9 @@ generated_text.push_str(arguments)
 }
 for event in assembler.feed(delta) {
 if let Some((name, data)) = sse_event_parts(&event) {
-// streaming-resume Task 10: trailing-line events pass the
-// seam too (lazy journal open on message_start).
-if journal.is_none() && name == "message_start" {
+        // streaming-resume Task 10: trailing-line events pass the
+        // seam too (lazy journal open on message_start).
+        if journal.is_none() && name == "message_start" && !enforce_zdr {
 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
 if let Some(msg_id) = value.pointer("/message/id").and_then(|v| v.as_str()) {
 journal = journal_for_stream.open(msg_id, &journal_owner_id);
@@ -12994,7 +13676,8 @@ duration_ms,
 &err,
 )
 .with_anthropic_protocol(claude_session_id.clone())
-.with_client_tool(client_tool.clone());
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
 // Mid-stream failure after billable work: close the ledger as failed
 // (review finding 1 — no silently-stranded permit).
@@ -13068,7 +13751,8 @@ compression.clone(),
 )
 .with_cost(cost)
 .with_anthropic_protocol(claude_session_id.clone())
-.with_client_tool(client_tool.clone()).with_usage(input_tokens, output_tokens);
+.with_client_tool(client_tool.clone()).with_usage(input_tokens, output_tokens)
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
 // Explicit + automatic extraction of the new turn after the stream
 // completed; no response-text feedback on this protocol.
@@ -13086,15 +13770,16 @@ uuid::Uuid::parse_str(&stream_trace_id).ok(),
         .keep_alive(build_keepalive(&streaming_config))
         .into_response();
     attach_trace_id_header(&mut sse, &trace_id);
-    // Pass-through SSE: headers commit before routing resolves inside
-    // the stream; emit the best-known count at header time (routing
-    // succeeded enough to yield a byte stream, but later failovers
-    // are not reflected — documented timing choice).
-    insert_attempt_count_header(
-        &mut sse,
-        attempt_count_header_value_from_total(passthrough_attempt_rows, false),
-    );
-    sse
+// Pass-through SSE: headers commit before routing resolves inside
+// the stream; emit the best-known count at header time (routing
+// succeeded enough to yield a byte stream, but later failovers
+// are not reflected — documented timing choice).
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(passthrough_attempt_rows, false),
+);
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
+sse
 }
 Err(err) => {
 let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -13105,7 +13790,8 @@ duration_ms,
 &err,
 )
 .with_anthropic_protocol(claude_session_id)
-.with_client_tool(client_tool.clone());
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), inbound_telemetry.as_ref(), None);
 // Routing failed before any stream: close the ledger (started sends
 // report failed; nothing outstanding is released) so the permit does
@@ -13216,7 +13902,7 @@ pub async fn anthropic_count_tokens(
 
     // Model-group resolution mirrors anthropic_create: unknown model → 404
     // not_found_error (Req 5.1).
-    let model = match state.router.first_provider_for_model(&request.model).await {
+    let model = match state.router.first_provider_for_model(&request.model, false).await {
         Ok(Some((_provider_cfg, provider_model))) => provider_model.model.clone(),
         _ => {
             return anthropic_not_found(format!("model: {} was not found", request.model));
@@ -13327,10 +14013,16 @@ fn gemini_gateway_error_response(err: &GatewayError) -> Response {
         )
             .into_response();
     }
-    let body = crate::gemini::errors::from_gateway_error(err);
-    let status = StatusCode::from_u16(crate::gemini::errors::http_status(&body.error.status))
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    gemini_json_error(status, &body)
+	let body = crate::gemini::errors::from_gateway_error(err);
+	// Fail-closed ZDR (Req 3.3): HTTP status matches the [OI] door
+	// (422 permanent / 503-429 transient); the envelope's `status` field
+	// is not the status source for this variant.
+	let status = match err {
+		GatewayError::ZdrUnsatisfiable { .. } => err.status_code(),
+		_ => StatusCode::from_u16(crate::gemini::errors::http_status(&body.error.status))
+			.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+	};
+	gemini_json_error(status, &body)
 }
 
 /// Gemini-shaped guardrail terminal outcome (Req 6.1 parity with
@@ -13338,20 +14030,22 @@ fn gemini_gateway_error_response(err: &GatewayError) -> Response {
 /// guard, and return the mapped Gemini error body.
 #[allow(clippy::too_many_arguments)]
 fn gemini_guardrail_error_response(
-    state: &AppState,
-    chat_request: &OpenAIRequest,
-    log_path: &'static str,
-    request_guard: &mut RequestCompleteGuard,
-    trace_id: &str,
-    active_handle: &crate::active_requests::ActiveRequestHandle,
-    client_tool: Option<String>,
-    err: GatewayError,
+state: &AppState,
+chat_request: &OpenAIRequest,
+log_path: &'static str,
+request_guard: &mut RequestCompleteGuard,
+trace_id: &str,
+active_handle: &crate::active_requests::ActiveRequestHandle,
+client_tool: Option<String>,
+enforce_zdr: bool,
+err: GatewayError,
 ) -> Response {
-    let duration_ms = request_guard.complete();
-    let log_context =
-        RequestLogContext::from_error(chat_request, trace_id.to_string(), duration_ms, &err)
-            .with_gemini_protocol(log_path)
-            .with_client_tool(client_tool);
+let duration_ms = request_guard.complete();
+let log_context =
+RequestLogContext::from_error(chat_request, trace_id.to_string(), duration_ms, &err)
+.with_gemini_protocol(log_path)
+.with_client_tool(client_tool)
+.with_zdr_enforced(enforce_zdr);
     log_outcome(state, chat_request, &log_context, Some(active_handle), request_guard.inbound_telemetry(), None);
     tracing::warn!(
         trace_id = %trace_id,
@@ -13446,23 +14140,37 @@ pub async fn gemini_generate_content(
             return gemini_invalid_request(format!("invalid request body: {e}"));
         }
     };
-    let trace_id = trace_id_from_headers(&headers);
-    let memory_options = MemoryRequestOptions::from_headers(&headers);
-    let inbound_telemetry =
-        super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
+	// Fail-closed ZDR modifier (spec fail-closed-zdr-enforcement, Req 2.3):
+	// parsed and rendered per door BEFORE model resolution so a malformed
+	// compliance header never degrades into an unrelated 404.
+	let enforce_zdr = match zdr_enforced_gemini(&headers) {
+		Ok(flag) => flag,
+		Err(response) => return response,
+	};
+	let trace_id = trace_id_from_headers(&headers);
+	let memory_options = MemoryRequestOptions::from_headers(&headers);
+	let inbound_telemetry =
+		super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
 
-    tracing::info!(
-        model = %model,
-        action = %action,
-        trace_id = %trace_id,
-        "Received Gemini GenerateContent request"
-    );
+	tracing::info!(
+	model = %model,
+	action = %action,
+	trace_id = %trace_id,
+	"Received Gemini GenerateContent request"
+	);
 
-    // Model-group resolution mirrors the chat/Anthropic handlers: unknown
-    // model → 404 Gemini envelope (Req 1.1/3.3).
-    if state.router.find_model_group(model).await.is_err() {
-        return gemini_not_found(format!("model not found: {model}"));
-    }
+	// Model-group resolution mirrors the chat/Anthropic handlers: unknown
+	// model → 404 Gemini envelope (Req 1.1/3.3). Fail-closed ZDR (Req 3):
+	// under enforcement an unresolvable model rejects with the compliance
+	// error instead — a 404 would answer the model-existence question
+	// before the compliance gate did. The rejection is rendered AFTER
+	// guard construction below so it writes the same outcome row and
+	// failure telemetry as every other pre-dispatch rejection (Req 3.4).
+	let model_unresolvable = state.router.find_model_group(model).await.is_err();
+	if model_unresolvable && !enforce_zdr {
+		return gemini_not_found(format!("model not found: {model}"));
+	}
+	let zdr_unknown_model = enforce_zdr && model_unresolvable;
 
 // Durable admission (spec virtual-keys-enterprise-readiness, task 6):
 // generateContent/streamGenerateContent are billable-bounded; a keyed
@@ -13502,41 +14210,45 @@ Err(response) => return response,
             trace_id,
         )
         .await,
-        "generateContent" => {
-            gemini_generate(
-                state,
-                model,
-                request,
-                raw_body,
-                trace_id,
-                authenticated_key.map(|Extension(key)| key),
-                admission_permit,
-                headers,
-                memory_options,
-                inbound_telemetry,
-                false,
-            )
-            .await
-        }
-        "streamGenerateContent" => {
-            // `alt=sse` is the documented streaming transport (Req 1.2);
-            // it is tolerated in the query (path-only routing) — the
-            // action already decides the streaming arm.
-            gemini_generate(
-                state,
-                model,
-                request,
-                raw_body,
-                trace_id,
-                authenticated_key.map(|Extension(key)| key),
-                admission_permit,
-                headers,
-                memory_options,
-                inbound_telemetry,
-                true,
-            )
-            .await
-        }
+	"generateContent" => {
+		gemini_generate(
+			state,
+			model,
+			request,
+			raw_body,
+			trace_id,
+			authenticated_key.map(|Extension(key)| key),
+			admission_permit,
+			headers,
+	memory_options,
+	inbound_telemetry,
+	enforce_zdr,
+	zdr_unknown_model,
+	false,
+)
+.await
+}
+"streamGenerateContent" => {
+// `alt=sse` is the documented streaming transport (Req 1.2);
+// it is tolerated in the query (path-only routing) — the
+// action already decides the streaming arm.
+gemini_generate(
+state,
+model,
+request,
+raw_body,
+trace_id,
+authenticated_key.map(|Extension(key)| key),
+admission_permit,
+headers,
+memory_options,
+inbound_telemetry,
+enforce_zdr,
+zdr_unknown_model,
+true,
+)
+.await
+}
         other => gemini_invalid_request(format!(
             "unsupported action ':{other}': expected generateContent, streamGenerateContent or countTokens"
         )),
@@ -13557,7 +14269,7 @@ async fn gemini_count_tokens(
     let _ = authenticated_key;
     // Group resolution already happened in the caller; resolve the primary
     // model for the tokenizer (mirrors anthropic_count_tokens).
-    let model_name = match state.router.first_provider_for_model(model).await {
+    let model_name = match state.router.first_provider_for_model(model, false).await {
         Ok(Some((_provider_cfg, provider_model))) => provider_model.model.clone(),
         _ => {
         return gemini_not_found(format!("model not found: {model}"));
@@ -13589,17 +14301,19 @@ async fn gemini_count_tokens(
 /// Gemini synthesis.
 #[allow(clippy::too_many_arguments)]
 async fn gemini_generate(
-    state: AppState,
-    model: &str,
-    request: crate::gemini::GeminiRequest,
-    mut raw_body: serde_json::Value,
-    trace_id: String,
-    authenticated_key: Option<AuthenticatedKey>,
-    admission_permit: Option<AdmissionPermit>,
-    headers: HeaderMap,
-    memory_options: MemoryRequestOptions,
-    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
-    stream: bool,
+	state: AppState,
+	model: &str,
+	request: crate::gemini::GeminiRequest,
+	mut raw_body: serde_json::Value,
+	trace_id: String,
+	authenticated_key: Option<AuthenticatedKey>,
+	admission_permit: Option<AdmissionPermit>,
+	headers: HeaderMap,
+	memory_options: MemoryRequestOptions,
+	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+	enforce_zdr: bool,
+	zdr_unknown_model: bool,
+	stream: bool,
 ) -> Response {
     let mut chat_request = match crate::gemini::translate_request::translate(&request) {
         Ok(translated) => translated,
@@ -13614,7 +14328,62 @@ async fn gemini_generate(
     // upstream action (`:streamGenerateContent?alt=sse` vs `:generateContent`)
     // from this flag, and the SSE action is what makes the buffered
     // passthrough stash the verbatim SSE wire for the relay arm to replay.
-    chat_request.stream = stream;
+	chat_request.stream = stream;
+
+	// Fail-closed ZDR pre-dispatch rejection (Req 3.4): same completion
+	// path as the door's guardrail pre-call terminal returns — outcome row
+	// with error class zdr_unsatisfiable, failure metrics, OTLP span.
+	if zdr_unknown_model {
+		state.metrics.start_request();
+		let start = std::time::Instant::now();
+		let owner_id = authenticated_key
+			.as_ref()
+			.map(|key| key.id.clone())
+			.unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+		let active_handle = state.active_requests.register(build_active_request_info(
+			&trace_id,
+			model,
+			Some(&owner_id),
+			crate::active_requests::RequestKind::Chat,
+		));
+		let log_path = if stream {
+			GEMINI_LOG_PATH_STREAM
+		} else {
+			GEMINI_LOG_PATH_GENERATE
+		};
+		let mut request_guard = RequestCompleteGuard::new(
+			state.metrics.clone(),
+			start,
+			Some((state.active_requests.clone(), trace_id.clone())),
+		)
+		.with_abandon_logger(
+			AbandonLogger::new(&state, &active_handle)
+				.with_zdr_enforced(true),
+		)
+		.with_inbound_telemetry(inbound_telemetry.clone())
+		.with_telemetry(
+			state.telemetry_exporter.clone(),
+			state.telemetry_snapshot.clone(),
+		)
+		.with_zdr_enforced(enforce_zdr);
+		return gemini_guardrail_error_response(
+			&state,
+			&chat_request,
+			log_path,
+			&mut request_guard,
+			&trace_id,
+			&active_handle,
+			Some(crate::client_tool::classify(&headers).as_str().to_string()),
+			enforce_zdr,
+			GatewayError::ZdrUnsatisfiable {
+				model: model.to_string(),
+				attested_count: 0,
+				transient: false,
+				gate_status: None,
+			},
+		);
+	}
+
 
 // Output-cap parity (Req 1.5): the clamped values are reflected into
 // the raw body (the native door dispatches the raw body via the
@@ -13654,37 +14423,39 @@ if let Some(application) = &output_cap_application {
     RequestOutputCapScope::new(output_cap_applied_value)
         .with_metadata(output_cap_metadata)
         .scope(async {
-            if stream {
-                gemini_generate_stream(
-                    state,
-                    model,
-                    chat_request,
-                    raw_body,
-                    trace_id,
-                    log_path,
-                    virtual_key_id,
-                    admission_permit,
-                    headers,
-                    memory_options,
-                    inbound_telemetry,
-                )
-                .await
-            } else {
-                gemini_generate_buffered(
-                    state,
-                    model,
-                    chat_request,
-                    raw_body,
-                    trace_id,
-                    log_path,
-                    virtual_key_id,
-                    admission_permit,
-                    headers,
-                    memory_options,
-                    inbound_telemetry,
-                )
-                .await
-            }
+	if stream {
+		gemini_generate_stream(
+			state,
+			model,
+			chat_request,
+			raw_body,
+			trace_id,
+			log_path,
+			virtual_key_id,
+			admission_permit,
+			headers,
+			memory_options,
+			inbound_telemetry,
+			enforce_zdr,
+		)
+		.await
+	} else {
+		gemini_generate_buffered(
+			state,
+			model,
+			chat_request,
+			raw_body,
+			trace_id,
+			log_path,
+			virtual_key_id,
+			admission_permit,
+			headers,
+			memory_options,
+			inbound_telemetry,
+			enforce_zdr,
+		)
+		.await
+	}
         })
         .await
 }
@@ -13692,28 +14463,29 @@ if let Some(application) = &output_cap_application {
 /// Buffered (non-streaming) generateContent path.
 #[allow(clippy::too_many_arguments)]
 async fn gemini_generate_buffered(
-    state: AppState,
-    model: &str,
-    mut chat_request: OpenAIRequest,
-    mut raw_body: serde_json::Value,
-    trace_id: String,
-    log_path: &'static str,
-    virtual_key_id: Option<String>,
-    mut admission_permit: Option<AdmissionPermit>,
-    headers: HeaderMap,
-    memory_options: MemoryRequestOptions,
-    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+	state: AppState,
+	model: &str,
+	mut chat_request: OpenAIRequest,
+	mut raw_body: serde_json::Value,
+	trace_id: String,
+	log_path: &'static str,
+	virtual_key_id: Option<String>,
+	mut admission_permit: Option<AdmissionPermit>,
+	headers: HeaderMap,
+	memory_options: MemoryRequestOptions,
+	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+	enforce_zdr: bool,
 ) -> Response {
-    state.metrics.start_request();
-    let start = std::time::Instant::now();
-let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
-let active_handle = state.active_requests.register(build_active_request_info(
-    &trace_id,
-    model,
-    Some(&owner_id),
-    crate::active_requests::RequestKind::Chat,
-));
+	state.metrics.start_request();
+	let start = std::time::Instant::now();
+	let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+	let owner_id = virtual_key_id.clone().unwrap_or_else(|| ANONYMOUS_KEY_ID.to_string());
+	let active_handle = state.active_requests.register(build_active_request_info(
+		&trace_id,
+		model,
+		Some(&owner_id),
+		crate::active_requests::RequestKind::Chat,
+	));
 // Stash the admission permit (spec virtual-keys-enterprise-readiness,
 // task 6): every emitted BillableUsage event settles under this permit.
 if let Some(permit) = &admission_permit {
@@ -13734,20 +14506,22 @@ let mut request_guard = RequestCompleteGuard::new(
     Some((state.active_requests.clone(), trace_id.clone())),
 )
 .with_abandon_logger(
-    AbandonLogger::new(&state, &active_handle)
-    .with_client_tool(client_tool.clone())
-    .with_protocol_path("gemini", log_path),
+AbandonLogger::new(&state, &active_handle)
+.with_client_tool(client_tool.clone())
+.with_protocol_path("gemini", log_path)
+.with_zdr_enforced(enforce_zdr),
 )
 .with_inbound_telemetry(inbound_telemetry.clone())
 .with_telemetry(
 state.telemetry_exporter.clone(),
 state.telemetry_snapshot.clone(),
-);
+)
+.with_zdr_enforced(enforce_zdr);
 let guardrail_engine = state.guardrail_engine.read().await.clone();
 
- // Guardrail pre-call parity (Req 6.1). Pre-call runs BEFORE the cache
- // lookup so a `block` can never be bypassed by a cache hit and the
- // lookup only sees the redacted request; the key is policy-scoped.
+// Guardrail pre-call parity (Req 6.1). Pre-call runs BEFORE the cache
+// lookup so a `block` can never be bypassed by a cache hit and the
+// lookup only sees the redacted request; the key is policy-scoped.
  let mut guardrail_ctx = guardrail_engine
  .as_ref()
  .map(|e| e.new_context())
@@ -13784,6 +14558,7 @@ let guardrail_engine = state.guardrail_engine.read().await.clone();
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -13796,6 +14571,7 @@ let guardrail_engine = state.guardrail_engine.read().await.clone();
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  GatewayError::GuardrailInvalidAction,
  );
  }
@@ -13809,6 +14585,7 @@ let guardrail_engine = state.guardrail_engine.read().await.clone();
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -13823,20 +14600,27 @@ let guardrail_engine = state.guardrail_engine.read().await.clone();
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
  }
  }
 
- // Tier-1 exact cache parity (Req 6.5): the translated chat form shares
- // the chat handler's cache key space. The lookup runs after pre-call
- // and is policy-scoped; a hit re-runs the post-call pipeline before
- // synthesis so a post-call `block`/redact applies to replays.
- if let Some(cached_json) = state
- .exact_cache
- .get_scoped(&chat_request, policy_scope.as_deref())
- {
+// Tier-1 exact cache parity (Req 6.5): the translated chat form shares
+// the chat handler's cache key space. The lookup runs after pre-call
+// and is policy-scoped; a hit re-runs the post-call pipeline before
+// synthesis so a post-call `block`/redact applies to replays. ZDR
+// requests bypass the cache entirely (Req 2.6).
+let gemini_cached_json = if enforce_zdr {
+None
+} else {
+state
+.exact_cache
+.get_scoped(&chat_request, policy_scope.as_deref())
+};
+if let Some(cached_json) = gemini_cached_json
+{
  if let Ok(mut cached_chat) =
  serde_json::from_str::<crate::models::openai::OpenAIResponse>(&cached_json)
  {
@@ -13873,9 +14657,10 @@ let guardrail_engine = state.guardrail_engine.read().await.clone();
  duration_ms,
  &cached_chat,
  )
- .with_gemini_protocol(log_path)
- .with_client_tool(client_tool.clone())
- .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat));
+.with_gemini_protocol(log_path)
+.with_client_tool(client_tool.clone())
+.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &cached_chat))
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
 request_guard.complete();
 // Cache-hit settlement (review finding 5, Gemini door).
@@ -13895,27 +14680,28 @@ request_model: model,
  );
  let mut http = Json(&response).into_response();
  attach_trace_id_header(&mut http, &trace_id);
- // Exact-cache hit: no upstream attempt (0).
- insert_attempt_count_header(&mut http, 0);
- return http;
- }
- } else if state.exact_cache.is_eligible(&chat_request) {
- state.metrics.record_cache_miss();
- }
+// Exact-cache hit: no upstream attempt (0).
+insert_attempt_count_header(&mut http, 0);
+return http;
+}
+} else if !enforce_zdr && state.exact_cache.is_eligible(&chat_request) {
+state.metrics.record_cache_miss();
+}
 
- // Memory injection + context-overflow compression (Req 6.1 parity).
-    chat_request = state.router.prepare_post_truncation_request(&chat_request);
-    let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-        Some(&active_handle),
-        crate::active_requests::StallReason::MemoryRecall,
-    );
-    let memory_context = preprocess_memory_request(
-        &state,
-        &mut chat_request,
-        &memory_options.identity(virtual_key_id.as_deref()),
-        memory_options.mode,
-    )
- .await;
+// Memory injection + context-overflow compression (Req 6.1 parity).
+chat_request = state.router.prepare_post_truncation_request(&chat_request);
+let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::MemoryRecall,
+);
+let memory_context = preprocess_memory_request(
+&state,
+&mut chat_request,
+&memory_options.identity(virtual_key_id.as_deref()),
+memory_options.mode,
+enforce_zdr,
+)
+.await;
  drop(memory_stall);
     let memory_write = memory_write_scope(memory_context.as_ref());
 
@@ -13944,6 +14730,7 @@ request_model: model,
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -13956,6 +14743,7 @@ request_model: model,
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  GatewayError::GuardrailInvalidAction,
  );
  }
@@ -13969,6 +14757,7 @@ request_model: model,
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -13983,6 +14772,7 @@ request_model: model,
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -14003,19 +14793,25 @@ request_model: model,
  .is_some_and(|memory| memory.injected_block.is_some()),
  );
 
-    let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
-    // Buffered dispatch: router events settle the permit.
-    admission_guard.settle_dispatch();
-    let result = crate::router::router::scope_memory_write(
-        memory_write,
-        passthrough_scope.scope(async {
-            state
-                .router
-                .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+        let passthrough_scope = gemini_passthrough_scope(&state, &raw_body, model, &headers).await;
+        // Buffered dispatch: router events settle the permit.
+        admission_guard.settle_dispatch();
+        let result = crate::router::router::scope_memory_write(
+            memory_write,
+            passthrough_scope.scope(async {
+                crate::router::router::scope_request_enforce_zdr(
+                    enforce_zdr,
+                    state.router.route_request(
+                        &chat_request,
+                        Some(active_handle.clone()),
+                        crate::router::router::ToolCompressionRestore::default(),
+                        enforce_zdr,
+                    ),
+                )
                 .await
-        }),
-    )
-    .await;
+            }),
+        )
+        .await;
 
     match result {
         Ok(mut chat_response) => {
@@ -14056,6 +14852,7 @@ request_model: model,
                             &trace_id,
                             &active_handle,
                             client_tool.clone(),
+                            enforce_zdr,
                             err,
                         );
                     }
@@ -14071,6 +14868,7 @@ request_model: model,
                             &trace_id,
                             &active_handle,
                             client_tool.clone(),
+                            enforce_zdr,
                             err,
                         );
                     }
@@ -14102,78 +14900,83 @@ request_model: model,
                 duration_ms,
                 &chat_response,
             )
-            .with_gemini_protocol(log_path)
-            .with_client_tool(client_tool.clone())
-            .with_memory(
-                memory_context
-                    .as_ref()
-                    .map(|memory| (&memory.context, &memory.injection)),
-                memory_extraction,
-            );
-            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
-            request_guard.complete();
+.with_gemini_protocol(log_path)
+.with_client_tool(client_tool.clone())
+.with_memory(
+memory_context
+.as_ref()
+.map(|memory| (&memory.context, &memory.injection)),
+memory_extraction,
+)
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+request_guard.complete();
 
- // Verbatim relay (decision D2, Req 2.1): a stashed upstream
- // Gemini body is relayed with the guardrail transforms applied
- // (redacted placeholders, policy-message replacement), including
- // fields the gateway's own wire types do not model.
- if let Some(raw) = chat_response
- .extra
- .get(crate::gemini::passthrough::VERBATIM_RESPONSE_KEY)
- {
- let mut raw = raw.clone();
- if !guardrail_ctx.is_empty() {
- let transforms = request_transform_log(&guardrail_ctx);
- apply_transforms_to_json(&mut raw, &transforms);
- }
- let mut http = Json(&raw).into_response();
-                attach_trace_id_header(&mut http, &trace_id);
-                // Verbatim relay: routing resolved before headers —
-                // rows + 1 for the terminal successful send.
-                insert_attempt_count_header(
-                    &mut http,
-                    attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-                );
-                return http;
-            }
+// Verbatim relay (decision D2, Req 2.1): a stashed upstream
+// Gemini body is relayed with the guardrail transforms applied
+// (redacted placeholders, policy-message replacement), including
+// fields the gateway's own wire types do not model.
+if let Some(raw) = chat_response
+.extra
+.get(crate::gemini::passthrough::VERBATIM_RESPONSE_KEY)
+{
+let mut raw = raw.clone();
+if !guardrail_ctx.is_empty() {
+let transforms = request_transform_log(&guardrail_ctx);
+apply_transforms_to_json(&mut raw, &transforms);
+}
+let mut http = Json(&raw).into_response();
+attach_trace_id_header(&mut http, &trace_id);
+// Verbatim relay: routing resolved before headers —
+// rows + 1 for the terminal successful send.
+insert_attempt_count_header(
+&mut http,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut http, enforce_zdr);
+return http;
+}
 
-            let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
-                request_model: model,
-            };
-            let response = crate::gemini::synthesize_response::synthesize_gemini_response(
-                &chat_response,
-                &synthesis_ctx,
-            );
+let synthesis_ctx = crate::gemini::synthesize_response::GeminiSynthesisContext {
+request_model: model,
+};
+let response = crate::gemini::synthesize_response::synthesize_gemini_response(
+&chat_response,
+&synthesis_ctx,
+);
 // Cache write (Req 6.5): mirror the chat handler's gating — only
 // responses safe to replay (`should_cache_response`) on an eligible
 // translated request are stored, keyed on the translated chat form so
 // both surfaces share one entry. The verbatim-passthrough arm above
 // intentionally never writes: its body is a native Gemini payload,
-// not a chat response the chat path could replay.
-if crate::router::router::Router::should_cache_response(&chat_response) {
-                let response_json = serde_json::to_string(&chat_response).unwrap_or_default();
-                if !response_json.is_empty() {
-                    state.exact_cache.set_scoped(&chat_request, policy_scope.as_deref(), response_json);
-                }
-            }
-            let mut http = Json(&response).into_response();
-            attach_trace_id_header(&mut http, &trace_id);
-            insert_attempt_count_header(
-                &mut http,
-                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-            );
-            http
-        }
-        Err(err) => {
-            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let log_context = RequestLogContext::from_error(
-                &chat_request,
-                trace_id.clone(),
-                duration_ms,
-                &err,
-            )
-            .with_gemini_protocol(log_path)
-            .with_client_tool(client_tool.clone());
+// not a chat response the chat path could replay. ZDR requests never
+// write the cache (Req 2.6).
+if !enforce_zdr && crate::router::router::Router::should_cache_response(&chat_response) {
+let response_json = serde_json::to_string(&chat_response).unwrap_or_default();
+if !response_json.is_empty() {
+state.exact_cache.set_scoped(&chat_request, policy_scope.as_deref(), response_json);
+}
+}
+let mut http = Json(&response).into_response();
+attach_trace_id_header(&mut http, &trace_id);
+insert_attempt_count_header(
+&mut http,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut http, enforce_zdr);
+http
+}
+Err(err) => {
+let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+let log_context = RequestLogContext::from_error(
+&chat_request,
+trace_id.clone(),
+duration_ms,
+&err,
+)
+.with_gemini_protocol(log_path)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
             log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
             request_guard.complete();
             let mut response = gemini_gateway_error_response(&err);
@@ -14193,26 +14996,27 @@ if crate::router::router::Router::should_cache_response(&chat_response) {
 /// the stash key is present.
 #[allow(clippy::too_many_arguments)]
 async fn gemini_generate_stream(
-    state: AppState,
-    model: &str,
-    mut chat_request: OpenAIRequest,
-    mut raw_body: serde_json::Value,
-    trace_id: String,
-    log_path: &'static str,
-    virtual_key_id: Option<String>,
-    mut admission_permit: Option<AdmissionPermit>,
-    headers: HeaderMap,
-    memory_options: MemoryRequestOptions,
-    inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+	state: AppState,
+	model: &str,
+	mut chat_request: OpenAIRequest,
+	mut raw_body: serde_json::Value,
+	trace_id: String,
+	log_path: &'static str,
+	virtual_key_id: Option<String>,
+	mut admission_permit: Option<AdmissionPermit>,
+	headers: HeaderMap,
+	memory_options: MemoryRequestOptions,
+	inbound_telemetry: Option<crate::telemetry::propagation::W3cContext>,
+	enforce_zdr: bool,
 ) -> Response {
-let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
-let streaming_config = state
-.config
-.read()
-.await
-.streaming
-.clone()
-.unwrap_or_default();
+	let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
+	let streaming_config = state
+		.config
+		.read()
+		.await
+		.streaming
+		.clone()
+		.unwrap_or_default();
 
 state.metrics.start_request();
 let start = std::time::Instant::now();
@@ -14239,21 +15043,23 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
         start,
         Some((state.active_requests.clone(), trace_id.clone())),
     )
-        .with_abandon_logger(
-            AbandonLogger::new(&state, &active_handle)
-                .with_client_tool(client_tool.clone())
-                .with_protocol_path("gemini", log_path),
-        )
-        .with_inbound_telemetry(inbound_telemetry.clone())
-        .with_telemetry(
-            state.telemetry_exporter.clone(),
-            state.telemetry_snapshot.clone(),
-        );
+.with_abandon_logger(
+AbandonLogger::new(&state, &active_handle)
+.with_client_tool(client_tool.clone())
+.with_protocol_path("gemini", log_path)
+.with_zdr_enforced(enforce_zdr),
+)
+.with_inbound_telemetry(inbound_telemetry.clone())
+.with_telemetry(
+state.telemetry_exporter.clone(),
+state.telemetry_snapshot.clone(),
+)
+.with_zdr_enforced(enforce_zdr);
 
-    let guardrail_engine = state.guardrail_engine.read().await.clone();
+let guardrail_engine = state.guardrail_engine.read().await.clone();
 
-    // Guardrail pre-call parity (Req 6.1): terminal outcomes return a
-    // Gemini-shaped JSON error before any SSE byte is written.
+// Guardrail pre-call parity (Req 6.1): terminal outcomes return a
+// Gemini-shaped JSON error before any SSE byte is written.
     let mut guardrail_ctx = guardrail_engine
         .as_ref()
         .map(|e| e.new_context())
@@ -14287,6 +15093,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
                     &trace_id,
                     &active_handle,
                     client_tool.clone(),
+                    enforce_zdr,
                     err,
                 );
             }
@@ -14299,6 +15106,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
                     &trace_id,
                     &active_handle,
                     client_tool.clone(),
+                    enforce_zdr,
                     GatewayError::GuardrailInvalidAction,
                 );
             }
@@ -14312,6 +15120,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
                     &trace_id,
                     &active_handle,
                     client_tool.clone(),
+                    enforce_zdr,
                     err,
                 );
             }
@@ -14326,6 +15135,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
                     &trace_id,
                     &active_handle,
                     client_tool.clone(),
+                    enforce_zdr,
                     err,
                 );
             }
@@ -14340,19 +15150,20 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
         post_call_forces_buffered = post_call_bound || !guardrail_ctx.is_empty();
     }
 
-    // Memory injection + context-overflow compression (Req 6.1 parity).
-    chat_request = state.router.prepare_post_truncation_request(&chat_request);
-    let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
-        Some(&active_handle),
-        crate::active_requests::StallReason::MemoryRecall,
-    );
-    let memory_context = preprocess_memory_request(
-        &state,
-        &mut chat_request,
-        &memory_options.identity(virtual_key_id.as_deref()),
-        memory_options.mode,
-    )
- .await;
+// Memory injection + context-overflow compression (Req 6.1 parity).
+chat_request = state.router.prepare_post_truncation_request(&chat_request);
+let memory_stall = crate::active_requests::ActiveRequestHandle::begin_stall_opt(
+Some(&active_handle),
+crate::active_requests::StallReason::MemoryRecall,
+);
+let memory_context = preprocess_memory_request(
+&state,
+&mut chat_request,
+&memory_options.identity(virtual_key_id.as_deref()),
+memory_options.mode,
+enforce_zdr,
+)
+.await;
  drop(memory_stall);
     let memory_write = memory_write_scope(memory_context.as_ref());
 
@@ -14381,6 +15192,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -14393,6 +15205,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  GatewayError::GuardrailInvalidAction,
  );
  }
@@ -14406,6 +15219,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -14420,6 +15234,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
  &trace_id,
  &active_handle,
  client_tool.clone(),
+ enforce_zdr,
  err,
  );
  }
@@ -14449,30 +15264,42 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
     // Dispatch: routing events settle the permit (the PassThrough arm
     // emits its own terminal billable event — finding 1).
     admission_guard.settle_dispatch();
-    let result = if post_call_forces_buffered {
-        crate::router::router::scope_memory_write(
-            memory_write,
-            passthrough_scope.scope(async {
-                state
-                    .router
-                    .route_request(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+        let result = if post_call_forces_buffered {
+            crate::router::router::scope_memory_write(
+                memory_write,
+                passthrough_scope.scope(async {
+                    crate::router::router::scope_request_enforce_zdr(
+                        enforce_zdr,
+                        state.router.route_request(
+                            &chat_request,
+                            Some(active_handle.clone()),
+                            crate::router::router::ToolCompressionRestore::default(),
+                            enforce_zdr,
+                        ),
+                    )
                     .await
                     .map(StreamingResponse::Buffered)
-            }),
-        )
-        .await
-    } else {
-        crate::router::router::scope_memory_write(
-            memory_write,
-            passthrough_scope.scope(async {
-                state
-                    .router
-                    .route_request_streaming(&chat_request, Some(active_handle.clone()), crate::router::router::ToolCompressionRestore::default())
+                }),
+            )
+            .await
+        } else {
+            crate::router::router::scope_memory_write(
+                memory_write,
+                passthrough_scope.scope(async {
+                    crate::router::router::scope_request_enforce_zdr(
+                        enforce_zdr,
+                        state.router.route_request_streaming(
+                            &chat_request,
+                            Some(active_handle.clone()),
+                            crate::router::router::ToolCompressionRestore::default(),
+                            enforce_zdr,
+                        ),
+                    )
                     .await
-            }),
-        )
-        .await
-    };
+                }),
+            )
+            .await
+        };
 
     match result {
         Ok(StreamingResponse::Buffered(mut chat_response)) => {
@@ -14516,6 +15343,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
                                 &trace_id,
                                 &active_handle,
                                 client_tool.clone(),
+                                enforce_zdr,
                                 err,
                             );
                         }
@@ -14531,6 +15359,7 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
                                 &trace_id,
                                 &active_handle,
                                 client_tool.clone(),
+                                enforce_zdr,
                                 err,
                             );
                         }
@@ -14570,19 +15399,20 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
  duration_ms,
  &chat_response,
  )
- .with_gemini_protocol(log_path)
- .with_client_tool(client_tool.clone())
- .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
- .with_memory(
- memory_context
- .as_ref()
- .map(|memory| (&memory.context, &memory.injection)),
- None,
- );
- log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
- request_guard.complete();
+.with_gemini_protocol(log_path)
+.with_client_tool(client_tool.clone())
+.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
+.with_memory(
+memory_context
+.as_ref()
+.map(|memory| (&memory.context, &memory.injection)),
+None,
+)
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+request_guard.complete();
 
- let text = raw_sse.to_string();
+let text = raw_sse.to_string();
  let transforms = request_transform_log(&guardrail_ctx);
  let stream = async_stream::stream! {
  for (event, data) in
@@ -14600,18 +15430,19 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
  yield Ok::<_, Infallible>(frame);
  }
  };
-                let mut sse = Sse::new(stream)
-                    .keep_alive(build_keepalive(&streaming_config))
-                    .into_response();
-                attach_trace_id_header(&mut sse, &trace_id);
-                insert_attempt_count_header(
-                    &mut sse,
-                    attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-                );
-                return sse;
-            }
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
+return sse;
+}
 
-            // Synthesized replay: convert the buffered response into chat
+// Synthesized replay: convert the buffered response into chat
             // streaming chunks, then feed the Gemini assembler.
             let chunks = streaming_chunks_from_response(&chat_response);
             let response_usage = chat_response.usage.clone();
@@ -14632,30 +15463,32 @@ let admission_guard = AdmissionGuard::new(&state, admission_permit.take());
             .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &chat_response))
             .with_memory(
                 memory_context
-                    .as_ref()
-                    .map(|memory| (&memory.context, &memory.injection)),
-                None,
-            );
-            log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
-            request_guard.complete();
+.as_ref()
+.map(|memory| (&memory.context, &memory.injection)),
+None,
+)
+.with_zdr_enforced(enforce_zdr);
+log_outcome(&state, &chat_request, &log_context, Some(&active_handle), request_guard.inbound_telemetry(), None);
+request_guard.complete();
 
-            let stream = gemini_replay_stream(
-                model,
-                chunks,
-                finish_reason,
-                response_usage,
-                input_usage,
-            );
-            let mut sse = Sse::new(stream)
-                .keep_alive(build_keepalive(&streaming_config))
-                .into_response();
-            attach_trace_id_header(&mut sse, &trace_id);
-            insert_attempt_count_header(
-                &mut sse,
-                attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-            );
-            sse
-        }
+let stream = gemini_replay_stream(
+model,
+chunks,
+finish_reason,
+response_usage,
+input_usage,
+);
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
+sse
+}
         Ok(StreamingResponse::PassThrough {
  byte_stream,
  provider,
@@ -14824,8 +15657,9 @@ input_usage,
                     duration_ms,
                     &err,
                 )
-                .with_gemini_protocol(stream_log_path)
-                .with_client_tool(client_tool.clone());
+.with_gemini_protocol(stream_log_path)
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(
 &state,
 &chat_request,
@@ -14903,7 +15737,8 @@ compression.clone(),
 .with_cost(cost)
 .with_gemini_protocol(stream_log_path)
 .with_client_tool(client_tool.clone())
-.with_usage(input_tokens, output_tokens);
+.with_usage(input_tokens, output_tokens)
+.with_zdr_enforced(enforce_zdr);
     log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
         // Explicit + automatic extraction of the new turn after the
         // stream completed; no response-text feedback on this protocol.
@@ -14916,16 +15751,17 @@ compression.clone(),
             );
         }
     };
-            let mut sse = Sse::new(stream)
-                .keep_alive(build_keepalive(&streaming_config))
-                .into_response();
-            attach_trace_id_header(&mut sse, &trace_id);
-            insert_attempt_count_header(
-                &mut sse,
-                attempt_count_header_value_from_total(passthrough_attempt_rows, false),
-            );
-            sse
-        }
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(passthrough_attempt_rows, false),
+);
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
+sse
+}
 Err(err) => {
 let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 let log_context = RequestLogContext::from_error(
@@ -14935,7 +15771,8 @@ duration_ms,
 &err,
 )
 .with_gemini_protocol(log_path)
-.with_client_tool(client_tool.clone());
+.with_client_tool(client_tool.clone())
+.with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), inbound_telemetry.as_ref(), None);
 // Routing failed before any stream: close the ledger so the permit
 // settles now (started sends report failed).
@@ -14963,7 +15800,7 @@ async fn gemini_passthrough_scope(
     model: &str,
     headers: &HeaderMap,
 ) -> crate::gemini::passthrough::GeminiPassthroughScope {
-    let api_key = match state.router.first_provider_for_model(model).await {
+    let api_key = match state.router.first_provider_for_model(model, false).await {
         Ok(Some((provider_cfg, _))) => provider_cfg.resolve_api_key().unwrap_or_default(),
         _ => String::new(),
     };
@@ -15397,7 +16234,7 @@ mod tests {
 
     #[test]
     fn retrieval_query_is_bounded_for_long_conversations() {
-        let filler = "é".repeat(5_000);
+let filler = "é".repeat(5_000);
         let mut messages =
             vec![serde_json::json!({"role": "user", "content": "ancient zephyrine topic"})];
         for _ in 0..200 {
@@ -15416,9 +16253,9 @@ mod tests {
 
         // A single oversized message keeps its leading characters.
         let big = retrieval_request(serde_json::json!([
-            {"role": "user", "content": "界".repeat(10_000)}
+{"role": "user", "content": "界".repeat(10_000)}
         ]));
-        assert_eq!(build_retrieval_query(&big, 4_096), "界".repeat(4_096));
+assert_eq!(build_retrieval_query(&big, 4_096), "界".repeat(4_096));
     }
 
     proptest! {
@@ -17517,11 +18354,12 @@ data: [DONE]\n\n";
             metrics,
             request,
             mk_outcome(),
-            None,
-            None,
         None,
- None,
-        );
+        None,
+        None,
+        None,
+        false,
+    );
         let events: Vec<_> = stream.collect().await;
         // 2 forwarded chunks + 1 terminal [DONE]. Malformed + upstream [DONE] dropped.
         assert_eq!(events.len(), 3);
@@ -17551,11 +18389,12 @@ data: [DONE]\n\n";
             metrics,
             request,
             mk_outcome(),
-            None,
-            None,
         None,
- None,
-        );
+        None,
+        None,
+        None,
+        false,
+    );
         let text = relay_to_sse_text(stream).await;
 
         // Heartbeats present: empty-delta chunks with the dedicated hb id.
@@ -17600,11 +18439,12 @@ data: [DONE]\n\n";
             metrics,
             request,
             mk_outcome(),
-            None,
-            None,
         None,
- None,
-        );
+        None,
+        None,
+        None,
+        false,
+    );
         let text = relay_to_sse_text(stream).await;
         assert!(
             !text.contains("chatcmpl-hb-"),
@@ -17630,11 +18470,12 @@ data: [DONE]\n\n";
             metrics,
             request,
             mk_outcome(),
-            None,
-            None,
         None,
- None,
-        );
+        None,
+        None,
+        None,
+        false,
+    );
         let events: Vec<_> = stream.collect().await;
         // 1 forwarded chunk + error event + [DONE] (the error path's own DONE).
         assert_eq!(events.len(), 3);
@@ -17659,11 +18500,12 @@ data: [DONE]\n\n";
             metrics,
             request.clone(),
             mk_outcome(),
-            None,
-            None,
         None,
- None,
-        );
+        None,
+        None,
+        None,
+        false,
+    );
         let _events: Vec<_> = stream.collect().await;
 
         let cached = exact_cache
@@ -17694,11 +18536,12 @@ data: [DONE]\n\n";
             metrics,
             request.clone(),
             mk_outcome(),
-            None,
-            None,
         None,
- None,
-        );
+        None,
+        None,
+        None,
+        false,
+    );
         let _events: Vec<_> = stream.collect().await;
         assert!(
             exact_cache.get(&request).is_none(),
@@ -17763,11 +18606,12 @@ data: [DONE]\n\n";
             metrics,
             request,
             mk_outcome(),
-            None,
-            None,
         None,
- None,
-        );
+        None,
+        None,
+        None,
+        false,
+    );
 
         let text = relay_to_sse_text(stream).await;
         // The first chunk was forwarded before the stall.
@@ -17809,11 +18653,12 @@ data: [DONE]\n\n";
             metrics,
             request,
             mk_outcome(),
-            None,
-            None,
         None,
- None,
-        );
+        None,
+        None,
+        None,
+        false,
+    );
 
         let text = relay_to_sse_text(stream).await;
         assert!(
@@ -17982,7 +18827,9 @@ data: [DONE]\n\n";
  None,
  None,
  None,
- );
+    false,
+        );
+    
  let events: Vec<_> = stream.collect().await;
  assert!(
  events.is_empty(),
@@ -18017,7 +18864,9 @@ data: [DONE]\n\n";
  None,
  None,
  None,
- );
+    false,
+        );
+    
         let _events: Vec<_> = stream.collect().await;
         assert!(matches!(
             &*outcome.lock().await,
@@ -18842,8 +19691,12 @@ Err(response) => return response,
 };
 let virtual_key_id = authenticated_key.map(|Extension(key)| key.id);
 let memory_options = MemoryRequestOptions::from_headers(&headers);
+let enforce_zdr = match zdr_enforced_from_headers(&headers) {
+    Ok(flag) => flag,
+    Err(response) => return response,
+};
 let inbound_telemetry =
-    super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
+super::telemetry_seam::extract_inbound_context(&headers, state.telemetry_snapshot.enabled());
 let client_tool = Some(crate::client_tool::classify(&headers).as_str().to_string());
 RequestOutputCapScope::new(output_cap_applied_value)
     .with_metadata(output_cap_metadata)
@@ -18858,11 +19711,12 @@ RequestOutputCapScope::new(output_cap_applied_value)
             false,
             crate::router::router::ToolCompressionRestore::default(),
             inbound_telemetry,
-            // Legacy completions bodies carry no prompt-library field.
-            None,
-            client_tool,
-            Some("/v1/completions"),
-        )
+// Legacy completions bodies carry no prompt-library field.
+None,
+client_tool,
+enforce_zdr,
+Some("/v1/completions"),
+)
         .await
     })
     .await
@@ -19019,6 +19873,7 @@ Err(response) => return response,
         &trace_id,
         &active_handle.take_failed_attempts(),
         None,
+        false,
     );
     state.active_requests.deregister(&trace_id);
     // Root-span emission for pass-through endpoints (Req 2.1): the
@@ -19881,6 +20736,7 @@ let route_future = router.route_request(
 &request,
 Some(run_active_handle.clone()),
 crate::router::router::ToolCompressionRestore::default(),
+false,
 );
 
     tokio::pin!(route_future);
@@ -21217,7 +22073,11 @@ pub async fn responses_create(
         stream = request.stream,
         "Received responses API request"
     );
-    let trace_id = trace_id_from_headers(&headers);
+	let trace_id = trace_id_from_headers(&headers);
+	let enforce_zdr = match zdr_enforced_responses(&headers) {
+		Ok(flag) => flag,
+		Err(response) => return response,
+	};
 
 // Durable admission (spec virtual-keys-enterprise-readiness, task 6):
 // the Responses door is billable-bounded (buffered, streaming, and
@@ -21276,17 +22136,43 @@ state.telemetry_snapshot.enabled(),
         state.telemetry_exporter.clone(),
         state.telemetry_snapshot.clone(),
     )
- .with_responses_telemetry(
- &state,
- trace_id.clone(),
- request.model.clone(),
- (owner_id != ANONYMOUS_KEY_ID).then(|| owner_id.clone()),
- Some(active_handle.clone()),
- )
- .with_responses_prompt(&request);
+.with_responses_telemetry(
+&state,
+trace_id.clone(),
+request.model.clone(),
+(owner_id != ANONYMOUS_KEY_ID).then(|| owner_id.clone()),
+Some(active_handle.clone()),
+)
+	.with_responses_prompt(&request)
+	.with_zdr_enforced(enforce_zdr);
+
+	// Fail-closed ZDR model-resolution precheck (Req 3, parity with the
+	// Anthropic/Gemini doors): under enforcement an unresolvable model
+	// rejects with the typed compliance error instead of a 404 — a 404
+	// would answer the model-existence question before the compliance
+	// gate did. Rendered through the guard completion path so the
+	// failure class is recorded (Req 3.4).
+	if enforce_zdr && state.router.find_model_group(&request.model).await.is_err() {
+		let err = GatewayError::ZdrUnsatisfiable {
+			model: request.model.clone(),
+			attested_count: 0,
+			transient: false,
+			gate_status: None,
+		};
+		request_guard.complete_responses_outcome(
+			StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+			None,
+			Some("zdr_unsatisfiable".to_string()),
+			None,
+			None,
+		);
+		let mut response = err.into_response();
+		attach_trace_id_header(&mut response, &trace_id);
+		return response;
+	}
 
     let codex_dispatch = async {
-        match state.router.first_provider_for_model(&request.model).await {
+        match state.router.first_provider_for_model(&request.model, enforce_zdr).await {
             Ok(Some((provider_cfg, provider_model))) => {
                 if is_codex_provider(&provider_cfg) {
                     Some((provider_cfg, provider_model))
@@ -21354,6 +22240,7 @@ let mut memory_context = preprocess_responses_memory(
 &headers,
 authenticated_key.as_ref().map(|Extension(key)| key.id.as_str()),
 &active_handle,
+enforce_zdr,
 )
 .await;
 if let Some(engine) = guardrail_engine.as_ref() {
@@ -21526,6 +22413,7 @@ selector.clone(),
 guardrail_ctx,
 codex_permit,
 memory_context,
+enforce_zdr,
 )
 .await
 } else {
@@ -21544,6 +22432,7 @@ selector.clone(),
 guardrail_ctx,
 codex_permit,
 memory_context,
+enforce_zdr,
 )
 .await
 }
@@ -21644,6 +22533,7 @@ let mut memory_context = preprocess_responses_memory(
 &headers,
 authenticated_key.as_ref().map(|Extension(key)| key.id.as_str()),
 &active_handle,
+enforce_zdr,
 )
 .await;
 
@@ -21689,6 +22579,7 @@ guardrail_engine,
 selector,
 guardrail_ctx,
 memory_context,
+enforce_zdr,
 )
 .await
 } else {
@@ -21704,6 +22595,7 @@ guardrail_engine,
 selector,
 guardrail_ctx,
 memory_context,
+enforce_zdr,
 )
 .await
 }
@@ -21726,25 +22618,30 @@ guardrail_engine: Option<Arc<GuardrailEngine>>,
     selector: BindingSelector,
     mut guardrail_ctx: GuardrailContext,
     memory: Option<MemoryRequestContext>,
+    enforce_zdr: bool,
 ) -> Response {
     let result = crate::router::router::scope_memory_write(
         memory_write_scope(memory.as_ref()),
-        state.router.route_request(
-            &chat_request,
-            Some(active_handle.clone()),
-            crate::router::router::ToolCompressionRestore::default(),
+        crate::router::router::scope_request_enforce_zdr(
+            enforce_zdr,
+            state.router.route_request(
+                &chat_request,
+                Some(active_handle.clone()),
+                crate::router::router::ToolCompressionRestore::default(),
+                enforce_zdr,
+            ),
         ),
     )
     .await;
 
-match result {
-Ok(mut chat_response) => {
-// Post-call on the routed response BEFORE synthesis (F1): a
-// terminal outcome returns a Responses-shaped error; a Replaced
-// outcome synthesizes from the replaced response; re-injection
-// already ran inside run_post_call (or the refusal branch below).
-if let Some(engine) = guardrail_engine.as_ref() {
-if let Some(error) = responses_run_post_call(
+    match result {
+        Ok(mut chat_response) => {
+            // Post-call on the routed response BEFORE synthesis (F1): a
+    // terminal outcome returns a Responses-shaped error; a Replaced
+    // outcome synthesizes from the replaced response; re-injection
+    // already ran inside run_post_call (or the refusal branch below).
+    if let Some(engine) = guardrail_engine.as_ref() {
+    if let Some(error) = responses_run_post_call(
 engine,
 &chat_request,
 &mut chat_response,
@@ -21840,32 +22737,33 @@ let synthesis_ctx = ResponsesSynthesisContext {
  Some(chat_response.model.clone()),
  );
 
-        let mut http = Json(&response_object).into_response();
-        attach_trace_id_header(&mut http, &trace_id);
-        // Responses buffered success: routing resolved before headers —
-        // rows + 1 (Req 5.2).
-        insert_attempt_count_header(
-            &mut http,
-            attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-        );
-        http
-    }
-    Err(err) => {
-        request_guard.complete_responses_outcome(
-            err.status_code().as_u16(),
-            None,
-            Some(crate::error::error_class_for(&err)),
-            None,
-            None,
-        );
-        let mut response = err.into_response();
-        // Responses buffered error: ledger rows as-is (Req 5.3).
-        insert_attempt_count_header(
-            &mut response,
-            attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
-        );
-        response
-    }
+let mut http = Json(&response_object).into_response();
+attach_trace_id_header(&mut http, &trace_id);
+// Responses buffered success: routing resolved before headers —
+// rows + 1 (Req 5.2).
+insert_attempt_count_header(
+&mut http,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut http, enforce_zdr);
+http
+}
+Err(err) => {
+request_guard.complete_responses_outcome(
+err.status_code().as_u16(),
+None,
+Some(crate::error::error_class_for(&err)),
+None,
+None,
+);
+let mut response = err.into_response();
+// Responses buffered error: ledger rows as-is (Req 5.3).
+insert_attempt_count_header(
+&mut response,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+);
+response
+}
 }
 }
 
@@ -21883,13 +22781,14 @@ active_handle: crate::active_requests::ActiveRequestHandle,
 mut request_guard: RequestCompleteGuard,
 guardrail_engine: Option<Arc<GuardrailEngine>>,
 selector: BindingSelector,
-    mut guardrail_ctx: GuardrailContext,
-    admission_permit: Option<AdmissionPermit>,
-    memory: Option<MemoryRequestContext>,
+ mut guardrail_ctx: GuardrailContext,
+ admission_permit: Option<AdmissionPermit>,
+ memory: Option<MemoryRequestContext>,
+ enforce_zdr: bool,
 ) -> Response {
-// Codex native dispatch bypasses the router billable ledger; the
-// permit settles directly through the admission seam on every exit
-// (review findings 3/12: no path may skip release or settle).
+ // Codex native dispatch bypasses the router billable ledger; the
+ // permit settles directly through the admission seam on every exit
+ // (review findings 3/12: no path may skip release or settle).
 let admission_guard = AdmissionGuard::new(&state, admission_permit);
 let access_token = match codex_client.oauth().get_access_token().await {
         Some(t) => t,
@@ -22306,29 +23205,31 @@ crate::virtual_keys::UsageOutcome::Completed,
         // Codex buffered success: single native dispatch, no ledger rows
         // — 0 + 1 = 1 (Req 5.2). (Native Codex dispatch bypasses the
         // router ledger; the handle stays live for parity.)
-        insert_attempt_count_header(
-            &mut http,
-            attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-        );
-        http
-    }
+insert_attempt_count_header(
+&mut http,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut http, enforce_zdr);
+http
+}
 
 /// Streaming create path using native Codex API dispatch.
 async fn responses_create_codex_stream(
-    state: AppState,
-    request: ResponsesRequest,
-    codex_client: crate::codex::client::CodexProviderClient,
-    envelope: serde_json::Value,
-    provider_cfg: crate::config::Provider,
-    trace_id: String,
-    owner_id: String,
-    active_handle: crate::active_requests::ActiveRequestHandle,
-    mut request_guard: RequestCompleteGuard,
-    guardrail_engine: Option<Arc<GuardrailEngine>>,
-    selector: BindingSelector,
-    guardrail_ctx: GuardrailContext,
-    admission_permit: Option<AdmissionPermit>,
-    memory: Option<MemoryRequestContext>,
+state: AppState,
+request: ResponsesRequest,
+codex_client: crate::codex::client::CodexProviderClient,
+envelope: serde_json::Value,
+provider_cfg: crate::config::Provider,
+trace_id: String,
+owner_id: String,
+active_handle: crate::active_requests::ActiveRequestHandle,
+mut request_guard: RequestCompleteGuard,
+guardrail_engine: Option<Arc<GuardrailEngine>>,
+selector: BindingSelector,
+guardrail_ctx: GuardrailContext,
+admission_permit: Option<AdmissionPermit>,
+memory: Option<MemoryRequestContext>,
+enforce_zdr: bool,
 ) -> Response {
     // Codex native dispatch bypasses the router billable ledger; the
     // permit settles directly through the admission seam on every exit.
@@ -22352,24 +23253,25 @@ async fn responses_create_codex_stream(
         buffered_request.stream = false;
         // Hand the permit to the buffered leaf (owns settlement there).
         let permit = admission_guard.take_permit();
-        return responses_create_codex_buffered(
-            state,
-            buffered_request,
-            codex_client,
-            envelope,
-            provider_cfg,
-            trace_id,
-            owner_id,
-            active_handle,
-            request_guard,
-            guardrail_engine,
-            selector,
-            guardrail_ctx,
-            permit,
-            memory,
-        )
-        .await;
-    }
+ return responses_create_codex_buffered(
+state,
+buffered_request,
+codex_client,
+envelope,
+provider_cfg,
+trace_id,
+owner_id,
+active_handle,
+request_guard,
+guardrail_engine,
+selector,
+guardrail_ctx,
+permit,
+memory,
+enforce_zdr,
+)
+.await;
+}
 
     let streaming_config = state
         .config
@@ -22589,9 +23491,12 @@ let mut parser = crate::codex::sse::SseLineParser::new();
 let mut terminal_response: Option<ResponseObject> = None;
 // Lazy journal open: keyed by the `resp_…` id inside the first
 // id-bearing (usually `response.created`) event.
-let mut journal: Option<JournalHandle> = None;
-let mut journal_tried = false;
-let mut client_attached = true;
+        let mut journal: Option<JournalHandle> = None;
+        let mut journal_tried = false;
+        // ZDR requests never persist frames to the stream journal (spec
+        // fail-closed-zdr-enforcement); the producer skips the lazy open.
+        let journal_disabled_for_zdr = enforce_zdr;
+        let mut client_attached = true;
 macro_rules! forward {
 ($event:expr) => {{
 if client_attached {
@@ -22638,14 +23543,16 @@ match chunk_result {
                             if let ResponsesSseEvent::Completed { response, .. } = &responses_event {
                                 terminal_response = Some(response.clone());
                             }
-                            if !journal_tried {
-                                if let Some(id) = responses_event_response_id(&responses_event)
-                                    .filter(|id| !id.is_empty())
-                                {
-                                    journal_tried = true;
-                                    journal = journal_registry.open(id, &journal_owner_id);
-                                }
+                    if !journal_tried {
+                        if let Some(id) = responses_event_response_id(&responses_event)
+                            .filter(|id| !id.is_empty())
+                        {
+                            journal_tried = true;
+                            if !journal_disabled_for_zdr {
+                                journal = journal_registry.open(id, &journal_owner_id);
                             }
+                        }
+                    }
                             forward!(responses_event_to_sse_journaled(&journal, &responses_event));
                         }
                     }
@@ -22735,18 +23642,19 @@ producer_close
         }
     };
 
-    let mut sse = Sse::new(stream)
-        .keep_alive(build_keepalive(&streaming_config))
-        .into_response();
-    attach_trace_id_header(&mut sse, &trace_id);
-    // Codex native stream: headers commit before the upstream send
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
+// Codex native stream: headers commit before the upstream send
 // resolves; the ledger is empty at this point, so emit 0 (native
 // Codex dispatch bypasses the router ledger entirely — documented
 // timing choice).
 insert_attempt_count_header(
-    &mut sse,
-    attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
+&mut sse,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
 );
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
 sse
 }
 
@@ -22764,14 +23672,15 @@ async fn responses_create_stream(
     selector: BindingSelector,
     mut guardrail_ctx: GuardrailContext,
     memory: Option<MemoryRequestContext>,
+    enforce_zdr: bool,
 ) -> Response {
     let streaming_config = state
-        .config
-        .read()
-        .await
-        .streaming
-        .clone()
-        .unwrap_or_default();
+    .config
+    .read()
+    .await
+    .streaming
+    .clone()
+    .unwrap_or_default();
 
     // Post-call inspection needs the assembled response (F1): when any
     // post-call/tool_call stage is bound (or pre-call left pending
@@ -22793,10 +23702,14 @@ async fn responses_create_stream(
     let result = if needs_buffering {
         crate::router::router::scope_memory_write(
             memory_write,
-            state.router.route_request(
-                &chat_request,
-                Some(active_handle.clone()),
-                crate::router::router::ToolCompressionRestore::default(),
+            crate::router::router::scope_request_enforce_zdr(
+                enforce_zdr,
+                state.router.route_request(
+                    &chat_request,
+                    Some(active_handle.clone()),
+                    crate::router::router::ToolCompressionRestore::default(),
+                    enforce_zdr,
+                ),
             ),
         )
         .await
@@ -22804,10 +23717,14 @@ async fn responses_create_stream(
     } else {
         crate::router::router::scope_memory_write(
             memory_write,
-            state.router.route_request_streaming(
-                &chat_request,
-                Some(active_handle.clone()),
-                crate::router::router::ToolCompressionRestore::default(),
+            crate::router::router::scope_request_enforce_zdr(
+                enforce_zdr,
+                state.router.route_request_streaming(
+                    &chat_request,
+                    Some(active_handle.clone()),
+                    crate::router::router::ToolCompressionRestore::default(),
+                    enforce_zdr,
+                ),
             ),
         )
         .await
@@ -22908,11 +23825,16 @@ async fn responses_create_stream(
             // seam BEFORE the first yield (write-before-send; the routing
             // already resolved and the full event list is known, so a client
             // drop mid-replay still leaves a complete, terminal entry).
-            // Fail-open: `open → None` reduces every frame to plain events
-            // byte-identical to today (Req 1.5).
-            let journal = state
+        // Fail-open: `open → None` reduces every frame to plain events
+        // byte-identical to today (Req 1.5). ZDR requests never journal
+        // (spec fail-closed-zdr-enforcement).
+        let journal = if enforce_zdr {
+            None
+        } else {
+            state
                 .stream_journal
-                .open(&response_object.id, &journal_owner(Some(&owner_id)));
+                .open(&response_object.id, &journal_owner(Some(&owner_id)))
+        };
             let created_event = serde_json::to_value(&ResponsesSseEvent::Created {
                 sequence_number: 0,
                 response: response_object.clone(),
@@ -22958,27 +23880,28 @@ async fn responses_create_stream(
                 }
             };
 
-        let mut sse = Sse::new(stream)
-            .keep_alive(build_keepalive(&streaming_config))
-            .into_response();
-        attach_trace_id_header(&mut sse, &trace_id);
-        // Buffered-under-streaming success: routing resolved before
-        // headers — rows + 1 (Req 5.2).
-        insert_attempt_count_header(
-            &mut sse,
-            attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
-        );
-        sse
-    }
-    Ok(StreamingResponse::PassThrough {
- byte_stream,
- provider,
- model,
- compression: _,
- concurrency_permit: _,
- smart_routing: _,
- dispatched_at,
- }) => {
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
+// Buffered-under-streaming success: routing resolved before
+// headers — rows + 1 (Req 5.2).
+insert_attempt_count_header(
+&mut sse,
+attempt_count_header_value_from_total(active_handle.attempt_rows_total(), true),
+);
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
+sse
+}
+Ok(StreamingResponse::PassThrough {
+byte_stream,
+provider,
+model,
+compression: _,
+concurrency_permit: _,
+smart_routing: _,
+dispatched_at,
+}) => {
  let store = request.store;
         let request_model = request.model.clone();
         let instructions = request.instructions.clone();
@@ -23057,10 +23980,13 @@ let mut translator = ResponsesStreamTranslator::new(
                 // opened on the first id-bearing event and reused for the
                 // rest of the stream. `journal_tried` distinguishes "not yet
                 // opened" from "open failed" (disabled ⇒ plain events).
-                let mut journal: Option<JournalHandle> = None;
-                let mut journal_tried = false;
-                let mut client_attached = true;
-                // Forward one rendered event to the client; on send failure
+    let mut journal: Option<JournalHandle> = None;
+    let mut journal_tried = false;
+    // ZDR requests never persist frames to the stream journal (spec
+    // fail-closed-zdr-enforcement); the producer skips the lazy open.
+    let journal_disabled_for_zdr = enforce_zdr;
+    let mut client_attached = true;
+    // Forward one rendered event to the client; on send failure
                 // detach (journal-only continuation) or stop when there is
                 // no journal to continue into.
                 macro_rules! forward {
@@ -23123,33 +24049,37 @@ let mut translator = ResponsesStreamTranslator::new(
                             final_usage = map_chat_usage(usage);
                         }
 
-                        let events = translator.feed_chunk(&chunk);
-                        for event in &events {
-                            if !journal_tried {
-                                if let Some(id) =
-                                    responses_event_response_id(event).filter(|id| !id.is_empty())
-                                {
-                                    journal_tried = true;
-                                    journal = journal_registry.open(id, &journal_owner_id);
-                                }
-                            }
-                            forward!(responses_event_to_sse_journaled(&journal, event));
-                        }
-                    }
-                }
+    let events = translator.feed_chunk(&chunk);
+    for event in &events {
+    if !journal_tried {
+    if let Some(id) =
+    responses_event_response_id(event).filter(|id| !id.is_empty())
+    {
+    journal_tried = true;
+    if !journal_disabled_for_zdr {
+    journal = journal_registry.open(id, &journal_owner_id);
+    }
+    }
+    }
+    forward!(responses_event_to_sse_journaled(&journal, event));
+    }
+    }
+    }
 
-                let terminal_events = translator.finish(final_usage.take());
-                for event in &terminal_events {
-                    if !journal_tried {
-                        if let Some(id) =
-                            responses_event_response_id(event).filter(|id| !id.is_empty())
-                        {
-                            journal_tried = true;
-                            journal = journal_registry.open(id, &journal_owner_id);
-                        }
-                    }
-                    forward!(responses_event_to_sse_journaled(&journal, event));
-                }
+    let terminal_events = translator.finish(final_usage.take());
+    for event in &terminal_events {
+    if !journal_tried {
+    if let Some(id) =
+    responses_event_response_id(event).filter(|id| !id.is_empty())
+    {
+    journal_tried = true;
+    if !journal_disabled_for_zdr {
+    journal = journal_registry.open(id, &journal_owner_id);
+    }
+    }
+    }
+    forward!(responses_event_to_sse_journaled(&journal, event));
+    }
 
                 // Explicit + automatic extraction of the new input once the
                 // response completed (detached); no feedback on Responses.
@@ -23247,10 +24177,10 @@ producer_close.settled = true;
                 }
             };
 
-        let mut sse = Sse::new(stream)
-            .keep_alive(build_keepalive(&streaming_config))
-            .into_response();
-        attach_trace_id_header(&mut sse, &trace_id);
+let mut sse = Sse::new(stream)
+.keep_alive(build_keepalive(&streaming_config))
+.into_response();
+attach_trace_id_header(&mut sse, &trace_id);
 // Pass-through SSE: headers commit before the upstream stream
 // resolves; emit the best-known count at header time
 // (documented timing choice).
@@ -23258,6 +24188,7 @@ insert_attempt_count_header(
 &mut sse,
 attempt_count_header_value_from_total(active_handle.attempt_rows_total(), false),
 );
+insert_zdr_enforced_header(&mut sse, enforce_zdr);
 sse
 }
 Err(err) => {

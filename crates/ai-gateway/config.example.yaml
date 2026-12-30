@@ -39,6 +39,10 @@ providers:
     timeout_seconds: 30
     max_connections: 100
     rate_limit_per_minute: 60 # 0 = unlimited
+ # Attest this provider for zero-data-retention routing. Requests carrying
+ # X-Obey-ZDR: true route only to providers with this flag; without enough
+ # attested providers those requests fail closed (422 zdr_unsatisfiable).
+ # zero_data_retention: true
     # Persistent budget: when cumulative spend for this provider crosses
     # limit_usd, requests skip it until the budget resets.
     # reset_policy controls when spend resets to 0:

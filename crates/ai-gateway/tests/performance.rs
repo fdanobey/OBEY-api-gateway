@@ -230,6 +230,7 @@ impl ProviderSelectionFixture {
                 total_timeout_seconds: None,
                 buffered_upstream_streaming: None,
                 disable_parallel_tool_calls: false,
+                zero_data_retention: false,
                 rate_limit_max_wait_ms: None,
                 max_connections: 10,
                 rate_limit_per_minute: 0,
@@ -339,13 +340,13 @@ async fn provider_selection_responsiveness_baseline() {
             let model_group = fixture.build_model_group();
 
             for _ in 0..warmup_iterations {
-                let _ = std::hint::black_box(router.select_provider_order(&model_group).await);
+                let _ = std::hint::black_box(router.select_provider_order(&model_group, false).await.unwrap());
             }
 
             let mut samples = ResponsivenessSampleSet::new();
             for _ in 0..sample_iterations {
                 let start = Instant::now();
-                let _ = std::hint::black_box(router.select_provider_order(&model_group).await);
+                let _ = std::hint::black_box(router.select_provider_order(&model_group, false).await.unwrap());
                 samples.record(start.elapsed());
             }
 
@@ -592,7 +593,7 @@ async fn provider_order_matches_reference_policy_fixed_scenarios() {
             models: scenario.models.clone(),
         };
 
-        let actual = router.select_provider_order(&model_group).await;
+        let actual = router.select_provider_order(&model_group, false).await.unwrap();
         let expected =
             reference_provider_order(&scenario.models, &tracker, scenario.version_fallback);
 
@@ -675,7 +676,7 @@ async fn provider_order_matches_reference_policy_generated_scenarios() {
             models: models.clone(),
         };
 
-        let actual = router.select_provider_order(&model_group).await;
+        let actual = router.select_provider_order(&model_group, false).await.unwrap();
         let expected = reference_provider_order(&models, &tracker, version_fallback);
 
         assert_eq!(
@@ -720,6 +721,7 @@ fn test_config() -> Config {
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 10,
             rate_limit_per_minute: 0,
@@ -1504,6 +1506,7 @@ fn build_cardinality_scenario(scenario: &CardinalityScenario) -> (Arc<RwLock<Con
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 10,
             rate_limit_per_minute: 0,

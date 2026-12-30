@@ -60,10 +60,20 @@ pub fn from_translator_rejection(reason: &str) -> AnthropicErrorResponse {
 /// Client messages are generic per-kind summaries — full error detail stays
 /// in the handler's tracing log and never reaches the client body.
 pub fn from_gateway_error(err: &GatewayError) -> AnthropicErrorResponse {
-    let kind = match err {
-        GatewayError::InvalidRequest(_) | GatewayError::GuardrailInvalidAction => {
-            error_types::INVALID_REQUEST_ERROR
-        }
+	let kind = match err {
+	GatewayError::InvalidRequest(_) | GatewayError::GuardrailInvalidAction => {
+	error_types::INVALID_REQUEST_ERROR
+	}
+	// Fail-closed ZDR (spec fail-closed-zdr-enforcement, Req 3.3): the
+	// Anthropic error object has no `code` field, so the machine-readable
+	// code rides the message. The variant Display names only the model
+	// and attested count — never provider names.
+	GatewayError::ZdrUnsatisfiable { .. } => {
+	return error_response(
+	error_types::INVALID_REQUEST_ERROR,
+	format!("{} (code: zdr_unsatisfiable)", err),
+	)
+	}
         GatewayError::Authentication(_) => error_types::AUTHENTICATION_ERROR,
         GatewayError::GuardrailPolicyViolation { .. } => error_types::PERMISSION_ERROR,
         GatewayError::ContextCapacityExceeded { .. } => error_types::REQUEST_TOO_LARGE,

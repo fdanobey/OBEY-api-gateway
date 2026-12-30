@@ -54,9 +54,12 @@ pub fn classify(err: &GatewayError) -> RetryDecision {
         GatewayError::GuardrailPolicyViolation { .. }
         | GatewayError::GuardrailInvalidAction
         | GatewayError::GuardrailUnavailable(_) => RetryDecision::FailOver,
-        // Refused upstream redirects (F-06) fail over to the next target.
-        GatewayError::RedirectRefused => RetryDecision::FailOver,
-    }
+    // Refused upstream redirects (F-06) fail over to the next target.
+    GatewayError::RedirectRefused => RetryDecision::FailOver,
+    // A ZDR rejection means the candidate list was already exhausted at
+    // selection time; there is nothing left to fail over to.
+    GatewayError::ZdrUnsatisfiable { .. } => RetryDecision::FailOver,
+}
 }
 
 #[cfg(test)]

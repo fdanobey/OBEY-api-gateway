@@ -72,6 +72,23 @@ tokio::task_local! {
     pub static REQUEST_OUTPUT_CAP_METADATA: Option<serde_json::Value>;
     static INTERNAL_REQUEST_TAG: &'static str;
     static MEMORY_WRITE_SCOPE: Option<crate::memory::MemoryWriteScope>;
+    static REQUEST_ENFORCE_ZDR: bool;
+}
+
+/// Runs `fut` with the request's ZDR-enforcement flag, so dispatch-time
+/// gates can re-check the policy without threading a new parameter through
+/// every dispatch seam (spec fail-closed-zdr-enforcement).
+pub async fn scope_request_enforce_zdr<F: std::future::Future>(
+    enforce_zdr: bool,
+    fut: F,
+) -> F::Output {
+    REQUEST_ENFORCE_ZDR.scope(enforce_zdr, fut).await
+}
+
+/// The ZDR-enforcement flag of the enclosing request; `false` outside a
+/// scoped request (internal calls, tests).
+pub fn current_request_enforce_zdr() -> bool {
+    REQUEST_ENFORCE_ZDR.try_with(|flag| *flag).unwrap_or(false)
 }
 
 /// Runs `fut` with the caller's memory write scope, so memory writes made
@@ -3440,29 +3457,49 @@ pub async fn set_web_search_test_backend(
         self.get_or_create_http_client(provider_name, config)
     }
 
-    /// Resolve the first candidate provider for a model group.
-    /// Returns `(provider_config, provider_model)` if found.
-    /// Used by the Responses API handler to detect Codex providers.
-    pub async fn first_provider_for_model(
-        &self,
-        model: &str,
-    ) -> Result<Option<(Provider, ProviderModel)>, GatewayError> {
-        let model_group = self.find_model_group(model).await?;
-        let candidates = self.select_provider_order(&model_group).await;
+/// Resolve the first candidate provider for a model group.
+/// Returns `(provider_config, provider_model)` if found.
+/// Used by the Responses API handler to detect Codex providers.
+pub async fn first_provider_for_model(
+    &self,
+    model: &str,
+    enforce_zdr: bool,
+) -> Result<Option<(Provider, ProviderModel)>, GatewayError> {
+    let model_group = self.find_model_group(model).await?;
+    let candidates = match self.select_provider_order(&model_group, enforce_zdr).await {
+        Ok(candidates) => candidates,
+        // A lookup helper, not a dispatch: a fail-closed ZDR outcome
+        // simply means no eligible first provider.
+        Err(GatewayError::ZdrUnsatisfiable { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
 
-        let Some(first) = candidates.into_iter().next() else {
-            return Ok(None);
-        };
+    let Some(first) = candidates.into_iter().next() else {
+        return Ok(None);
+    };
 
-        let config = self.config.read().await;
-        let provider_cfg = config
-            .providers
-            .iter()
-            .find(|p| p.name == first.provider)
-            .cloned();
+    let config = self.config.read().await;
+    let provider_cfg = config
+        .providers
+        .iter()
+        .find(|p| p.name == first.provider)
+        .cloned();
 
-        Ok(provider_cfg.map(|p| (p, first)))
-    }
+    Ok(provider_cfg.map(|p| (p, first)))
+}
+
+/// Names of providers attested for zero data retention (spec
+/// fail-closed-zdr-enforcement): read in one short config lock, never
+/// held across an await.
+async fn zdr_attested_provider_names(&self) -> HashSet<String> {
+    let config = self.config.read().await;
+    config
+        .providers
+        .iter()
+        .filter(|provider| provider.zero_data_retention)
+        .map(|provider| provider.name.clone())
+        .collect()
+}
 
 /// Resolve a model name to its effective model group — the router-side
 /// counterpart of `virtual_keys::access::resolve_effective_model_group`
@@ -3598,7 +3635,16 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
         &self,
         request: &OpenAIRequest,
         model_group: &ModelGroup,
+        enforce_zdr: bool,
     ) -> Result<Option<crate::smart_routing::CandidatePlan>, GatewayError> {
+        // ZDR fail-closed (spec fail-closed-zdr-enforcement): planning may
+        // embed the prompt into the semantic cache and dispatch it to an
+        // LLM classifier — neither backend is attested. `Ok(None)` keeps
+        // the plain heuristic ordering (health-gated, ZDR-filtered by
+        // `select_provider_order`).
+        if enforce_zdr {
+            return Ok(None);
+        }
         let Some(smart_router) = self.smart_router_snapshot() else {
             return Ok(None);
         };
@@ -3655,6 +3701,7 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
         request: &OpenAIRequest,
         model_group: ModelGroup,
         active: Option<&ActiveRequestHandle>,
+        enforce_zdr: bool,
     ) -> Result<RoutedProviders, GatewayError> {
         // Smart-routing planning (classification, internal semantic cache,
         // budget, tier selection) runs BEFORE the first attempt and can include
@@ -3663,7 +3710,7 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
         let _routing_stall =
             ActiveRequestHandle::begin_stall_opt(active, StallReason::SmartRouting);
         let (tier_group, overflow, decision, bypassed, diagnostics) =
-            match self.smart_routing_plan(request, &model_group).await? {
+            match self.smart_routing_plan(request, &model_group, enforce_zdr).await? {
                 Some(plan) => {
                     let mut tier_group = model_group.clone();
                     tier_group.models = plan.candidates;
@@ -3689,17 +3736,19 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
                 ),
             };
 
-        let mut providers = self.select_provider_order(&tier_group).await;
-        // Cache-aware sticky routing (Req 1.2): promote the provider that
-        // last served this conversation prefix to the head of the list.
-        // Applied after `select_provider_order`'s health gates so an
-        // unhealthy sticky provider falls through to normal routing.
-        self.promote_sticky_provider(request, &mut providers).await;
+    let mut providers = self.select_provider_order(&tier_group, enforce_zdr).await?;
+    // Cache-aware sticky routing (Req 1.2): promote the provider that
+    // last served this conversation prefix to the head of the list.
+    // Applied after `select_provider_order`'s health gates so an
+    // unhealthy sticky provider falls through to normal routing.
+    self.promote_sticky_provider(request, &mut providers).await;
 
-        if !overflow.is_empty() {
-            let mut overflow_group = model_group.clone();
-            overflow_group.models = overflow;
-            let extra = self.select_provider_order(&overflow_group).await;
+    if !overflow.is_empty() {
+        let mut overflow_group = model_group.clone();
+        overflow_group.models = overflow;
+        let extra = self
+            .select_provider_order(&overflow_group, enforce_zdr)
+            .await?;
             let mut seen: HashSet<String> = providers
                 .iter()
                 .map(|pm| format!("{}:{}", pm.provider, pm.model))
@@ -3711,39 +3760,54 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
             );
         }
 
-        // Proactive context routing (US-2/US-7, task 4.3): when a
-        // reduction-tolerant policy is active, models the smart-routing
-        // capacity filter dropped are re-attached as reduce-candidates at
-        // the tail — fitting candidates stay first, the gate decides at
-        // dispatch. `reject` / `route_larger_context` / disabled keep the
-        // hard exclusion. Only meaningful when Smart Routing actually
-        // filtered; plain ordering never drops over-budget models.
-        let context_cfg = {
-            let config = self.config.read().await;
-            config.context.clone()
-        };
-        if context_cfg.enabled
-            && context_cfg.proactive_enforcement
-            && decision.is_some()
-            && !bypassed
-            && matches!(
-                ContextOverflowPolicy::from_config(&context_cfg.overflow_policy),
-                ContextOverflowPolicy::Reduce | ContextOverflowPolicy::RouteThenReduce
-            )
-        {
-            let requirement =
-                crate::smart_routing::context_filter::ContextRequirement::from_gate_estimate(
-                    request,
-                );
-            let mut seen: HashSet<String> = providers
+    // Proactive context routing (US-2/US-7, task 4.3): when a
+    // reduction-tolerant policy is active, models the smart-routing
+    // capacity filter dropped are re-attached as reduce-candidates at
+    // the tail — fitting candidates stay first, the gate decides at
+    // dispatch. `reject` / `route_larger_context` / disabled keep the
+    // hard exclusion. Only meaningful when Smart Routing actually
+    // filtered; plain ordering never drops over-budget models.
+    let context_cfg = {
+        let config = self.config.read().await;
+        config.context.clone()
+    };
+    if context_cfg.enabled
+        && context_cfg.proactive_enforcement
+        && decision.is_some()
+        && !bypassed
+        && matches!(
+            ContextOverflowPolicy::from_config(&context_cfg.overflow_policy),
+            ContextOverflowPolicy::Reduce | ContextOverflowPolicy::RouteThenReduce
+        )
+    {
+        let requirement =
+            crate::smart_routing::context_filter::ContextRequirement::from_gate_estimate(
+                request,
+            );
+        let mut seen: HashSet<String> = providers
+            .iter()
+            .map(|pm| format!("{}:{}", pm.provider, pm.model))
+            .collect();
+        // ZDR fail-closed (spec fail-closed-zdr-enforcement): the
+        // reduce-candidate re-attachment reads `model_group.models`
+        // directly and would otherwise re-admit an unattested provider
+        // that `select_provider_order` just excluded.
+        let reduce_source = if enforce_zdr {
+            let attested = self.zdr_attested_provider_names().await;
+            model_group
+                .models
                 .iter()
-                .map(|pm| format!("{}:{}", pm.provider, pm.model))
-                .collect();
-            let reduce_group =
-                crate::smart_routing::context_filter::reduce_candidates_by_context_capacity(
-                    &model_group.models,
-                    requirement,
-                );
+                .filter(|pm| attested.contains(&pm.provider))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            model_group.models.clone()
+        };
+        let reduce_group =
+            crate::smart_routing::context_filter::reduce_candidates_by_context_capacity(
+                &reduce_source,
+                requirement,
+            );
             let appended: Vec<ProviderModel> = reduce_group
                 .models
                 .into_iter()
@@ -3808,9 +3872,52 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
     ///    model is preferred even over a lower-priority (or cheaper) undated
     ///    model, and undated models keep their relative order after all
     ///    dated ones. See `test_version_fallback_sorting`.
-    pub async fn select_provider_order(&self, model_group: &ModelGroup) -> Vec<ProviderModel> {
-        let mut filtered = Vec::with_capacity(model_group.models.len());
-        for m in &model_group.models {
+pub async fn select_provider_order(
+    &self,
+    model_group: &ModelGroup,
+    enforce_zdr: bool,
+) -> Result<Vec<ProviderModel>, GatewayError> {
+    // Spec fail-closed-zdr-enforcement, Task 4: when the client demanded
+    // zero-data-retention routing, an unattested provider is a policy
+    // exclusion, not a health gate — drop it BEFORE the breaker/cooldown/
+    // deprecation/slots walk so `attested_count` reflects attested
+    // candidates that serve the model, and `gate_status` below can name
+    // the dominant *health* gate when every attested candidate is
+    // transiently unavailable. The `enforce_zdr == false` path is
+    // byte-identical to before: no allocation, no extra lock.
+    let (attested_count, zdr_attested) = if enforce_zdr {
+        let config = self.config.read().await;
+        let attested: Vec<bool> = model_group
+            .models
+            .iter()
+            .map(|m| {
+                config
+                    .providers
+                    .iter()
+                    .find(|p| p.name == m.provider)
+                    .is_some_and(|p| p.zero_data_retention)
+            })
+            .collect();
+        let count = attested.iter().filter(|flag| **flag).count();
+        (count, Some(attested))
+    } else {
+        (0, None)
+    };
+
+    let mut gate_status: Option<u16> = None;
+
+    let mut filtered = Vec::with_capacity(model_group.models.len());
+    for (index, m) in model_group.models.iter().enumerate() {
+        // ZDR policy gate (spec fail-closed-zdr-enforcement): fail closed —
+        // an unattested provider is never a candidate, regardless of
+        // health. Evaluated from the pre-loop config snapshot, never a
+        // guard held across the awaits below.
+        if zdr_attested
+            .as_ref()
+            .is_some_and(|attested| !attested[index])
+        {
+            continue;
+        }
             // CB keys are "provider:model" (per-model circuit breakers).
             // Clone the Arc out of the DashMap guard and drop the guard
             // before awaiting — holding a shard guard across `.await`
@@ -3885,9 +3992,34 @@ let deprecation_ok = self
 
         if cb_ok && cooldown_ok && deprecation_ok && slots_ok {
             filtered.push(m.clone());
-        }
-        }
-        let mut candidates = filtered;
+		} else if zdr_attested.is_some() {
+		// Track the dominant health gate for the fail-closed error
+		// below: breaker-open dominates cooldown (503 over 429).
+		// Deprecation holds and slot saturation reject with 503 at
+		// dispatch (`acquire_provider_slot_or_reject`), so they rank
+		// with the breaker, not the 429 cooldown.
+		if !cb_ok || !deprecation_ok || !slots_ok {
+			gate_status = Some(503u16);
+		} else if !cooldown_ok && gate_status.is_none() {
+			gate_status = Some(429u16);
+		}
+	}
+    }
+    let mut candidates = filtered;
+
+    // Fail-closed ZDR (spec fail-closed-zdr-enforcement, Req 3): every
+    // attested candidate was gated off (or none attested at all). Surface
+    // the typed error instead of the misleading "No available providers"
+    // 400 — never fall through to a retaining provider.
+    if enforce_zdr && candidates.is_empty() {
+        let transient = attested_count > 0;
+        return Err(GatewayError::ZdrUnsatisfiable {
+            model: model_group.name.clone(),
+            attested_count,
+            transient,
+            gate_status: if transient { gate_status } else { None },
+        });
+    }
 
         // Capture latency snapshot once before sorting.
         // Eliminates repeated DashMap traversal and median calculation in the comparator.
@@ -3951,13 +4083,13 @@ let deprecation_ok = self
             }
         });
 
-        // Stage 4: Version fallback sorting (if enabled)
-        if model_group.version_fallback_enabled {
-            candidates = self.sort_by_version_fallback(candidates);
-        }
+// Stage 4: Version fallback sorting (if enabled)
+if model_group.version_fallback_enabled {
+candidates = self.sort_by_version_fallback(candidates);
+}
 
-        candidates
-    }
+Ok(candidates)
+}
 
     /// Whether sticky/affinity routing is active right now: the cache-aware
     /// feature flag must be enabled with a positive stickiness TTL
@@ -6606,6 +6738,26 @@ return Ok(response);
                     ))
                 })?
         };
+        // Fail-closed ZDR dispatch-time re-check (spec
+        // fail-closed-zdr-enforcement): `enforce_zdr` rides the request-scope
+        // task local, so a provider de-attested by a hot-reload between
+        // `select_provider_order` and this send is skipped exactly like a
+        // gated candidate — the caller's failover loop advances.
+        if crate::router::router::current_request_enforce_zdr()
+            && !provider_cfg.zero_data_retention
+        {
+            warn!(
+                provider = provider_name,
+                model = %provider_model.model,
+                "ZDR dispatch gate: provider no longer zero-data-retention attested, skipping"
+            );
+            return Err(GatewayError::ZdrUnsatisfiable {
+                model: provider_model.model.clone(),
+                attested_count: 0,
+                transient: true,
+                gate_status: Some(503),
+            });
+        }
  let _concurrency_permit = match concurrency_permit {
  Some(permit) => permit,
  None => {
@@ -9833,14 +9985,15 @@ last_error = Some(err);
     /// fallback never re-sends to the provider that just failed (mirrors the
     /// 429 path). When no other entry is available, `failure` is returned.
 async fn passthrough_fallback_excluding(
- &self,
- request: &OpenAIRequest,
- exclude: &[String],
- active: Option<ActiveRequestHandle>,
- provider_model: &ProviderModel,
- failure: GatewayError,
- dispatched_at: Option<Instant>,
- compression_restore: ToolCompressionRestore,
+    &self,
+    request: &OpenAIRequest,
+    exclude: &[String],
+    active: Option<ActiveRequestHandle>,
+    provider_model: &ProviderModel,
+    failure: GatewayError,
+    dispatched_at: Option<Instant>,
+    compression_restore: ToolCompressionRestore,
+    enforce_zdr: bool,
 ) -> Result<StreamingResponse, GatewayError> {
  let reason = match &failure {
  GatewayError::Provider {
@@ -9865,15 +10018,16 @@ async fn passthrough_fallback_excluding(
         if !excluded.contains(&failed_key) {
             excluded.push(failed_key);
         }
-        match self
-            .route_request_with_exclusions(
-                request,
-                active,
-                &excluded,
-                compression_restore,
-            )
-            .await
-        {
+    match self
+        .route_request_with_exclusions(
+            request,
+            active,
+            &excluded,
+            compression_restore,
+            enforce_zdr,
+        )
+        .await
+    {
             Ok(response) => Ok(StreamingResponse::Buffered(response)),
             // Nothing left to fail over to: surface this provider's failure
             // instead of a misleading "no providers" 400.
@@ -10522,36 +10676,70 @@ PARAM_REJECTION_CUES
     /// post-truncation group-aware implementation.
     ///
     /// Requirements: 8.1-8.10
-    pub async fn route_with_failover(
-        &self,
-        request: &OpenAIRequest,
-        providers: Vec<ProviderModel>,
-        active: Option<ActiveRequestHandle>,
-        compression_restore: ToolCompressionRestore,
-    ) -> Result<OpenAIResponse, GatewayError> {
-        let model_group = self.find_model_group(&request.model).await?;
-        self.route_with_failover_for_group(
-            request,
-            &model_group,
-            providers,
-            active,
-            ActivePhase::Primary,
-            compression_restore,
-        )
-        .await
-    }
+pub async fn route_with_failover(
+    &self,
+    request: &OpenAIRequest,
+    providers: Vec<ProviderModel>,
+    active: Option<ActiveRequestHandle>,
+    compression_restore: ToolCompressionRestore,
+    enforce_zdr: bool,
+) -> Result<OpenAIResponse, GatewayError> {
+    let model_group = self.find_model_group(&request.model).await?;
+    self.route_with_failover_for_group(
+        request,
+        &model_group,
+        providers,
+        active,
+        ActivePhase::Primary,
+        compression_restore,
+        enforce_zdr,
+    )
+    .await
+}
 
-    /// Model-group-aware failover implementation used after pre-flight truncation.
-    async fn route_with_failover_for_group(
-        &self,
-        request: &OpenAIRequest,
-        model_group: &ModelGroup,
-        providers: Vec<ProviderModel>,
-        active: Option<ActiveRequestHandle>,
-        initial_phase: ActivePhase,
-        compression_restore: ToolCompressionRestore,
-    ) -> Result<OpenAIResponse, GatewayError> {
-        let mut attempts = Vec::new();
+/// Model-group-aware failover implementation used after pre-flight truncation.
+async fn route_with_failover_for_group(
+    &self,
+    request: &OpenAIRequest,
+    model_group: &ModelGroup,
+    providers: Vec<ProviderModel>,
+    active: Option<ActiveRequestHandle>,
+    initial_phase: ActivePhase,
+    compression_restore: ToolCompressionRestore,
+    enforce_zdr: bool,
+) -> Result<OpenAIResponse, GatewayError> {
+    // ZDR fail-closed (spec fail-closed-zdr-enforcement, Task 4): this
+    // entry receives an explicit candidate list (handlers' refusal
+    // re-dispatch and structured-output retry build their own), so the
+    // policy gate is applied here too. When the list came from
+    // `resolve_routed_providers` the filter is a no-op — the candidates
+    // were already attested-only. `false` keeps the list byte-identical.
+    let providers = if enforce_zdr {
+        let attested = self.zdr_attested_provider_names().await;
+        let attested_count = providers
+            .iter()
+            .filter(|provider_model| attested.contains(&provider_model.provider))
+            .count();
+        let filtered: Vec<ProviderModel> = providers
+            .into_iter()
+            .filter(|provider_model| attested.contains(&provider_model.provider))
+            .collect();
+        if filtered.is_empty() {
+            return Err(GatewayError::ZdrUnsatisfiable {
+                model: model_group.name.clone(),
+                attested_count,
+                transient: false,
+                gate_status: None,
+            });
+        }
+	filtered
+} else {
+	providers
+};
+// Attested-candidate count for the terminal fail-closed ZDR error
+// (Req 3.2): captured before the failover loop consumes the list.
+let providers_len = providers.len();
+let mut attempts = Vec::new();
         // Running count of provider attempts across the whole request, surfaced
         // to the dashboard's in-flight view.
         let mut attempt_counter: usize = 0;
@@ -11921,15 +12109,29 @@ PARAM_REJECTION_CUES
  return Ok(best);
  }
 
- // Terminal failure of this routing pass: every started billable send
- // with no event yet becomes one `known_usage: false, source: Unknown,
- // outcome: Failed` event (task 4). A 5xx/timeout after generation may
- // still have been billed upstream, so it is surfaced as an explicit
- // liability, never silently zero. Sends marked unbilled never appear.
- self.emit_billable_failures(active.as_ref(), &model_group.name);
- Err(GatewayError::AllProvidersFailed(AggregatedError::new(
- attempts,
- )))
+	// Terminal failure of this routing pass: every started billable send
+	// with no event yet becomes one `known_usage: false, source: Unknown,
+	// outcome: Failed` event (task 4). A 5xx/timeout after generation may
+	// still have been billed upstream, so it is surfaced as an explicit
+	// liability, never silently zero. Sends marked unbilled never appear.
+	self.emit_billable_failures(active.as_ref(), &model_group.name);
+	// Fail-closed ZDR (Req 3.2): under enforcement the candidate chain
+	// was attested-only, so "all candidates exhausted" means the ZDR
+	// route was unsatisfiable at dispatch time — surface the typed
+	// error (transient: the attested provider(s) gated or failed) so
+	// every door renders code `zdr_unsatisfiable` instead of the
+	// generic all-providers envelope.
+	if enforce_zdr {
+		return Err(GatewayError::ZdrUnsatisfiable {
+			model: model_group.name.clone(),
+			attested_count: providers_len,
+			transient: true,
+			gate_status: Some(503),
+		});
+	}
+	Err(GatewayError::AllProvidersFailed(AggregatedError::new(
+		attempts,
+	)))
 }
 
 /// `gateway_cost` a last-resort candidate (truncated / reasoning-only) was
@@ -14120,8 +14322,9 @@ pub async fn route_request(
     request: &OpenAIRequest,
     active: Option<ActiveRequestHandle>,
     compression_restore: ToolCompressionRestore,
+    enforce_zdr: bool,
 ) -> Result<OpenAIResponse, GatewayError> {
-    self.route_request_with_exclusions(request, active, &[], compression_restore)
+    self.route_request_with_exclusions(request, active, &[], compression_restore, enforce_zdr)
         .await
 }
 
@@ -14180,10 +14383,13 @@ pub async fn route_request_pinned(
                 replacement_model: None,
             }],
         });
-        if let Some(handle) = &active {
-            handle.set_group(&group.name);
-        }
-        let providers = self.select_provider_order(&group).await;
+    if let Some(handle) = &active {
+        handle.set_group(&group.name);
+    }
+    // Pinned dispatch targets one operator-chosen entry; ZDR is a client
+    // routing constraint and never applies here (`false` keeps the
+    // pinned pool byte-identical).
+    let providers = self.select_provider_order(&group, false).await?;
         self.record_breaker_skips(&group, &providers, &[], active.as_ref())
             .await;
         self.record_deprecation_skips(&group, &providers, &[], active.as_ref())
@@ -14193,16 +14399,17 @@ pub async fn route_request_pinned(
                 "No available providers for model".to_string(),
             ));
         }
- let outcome = self
- .route_with_failover_for_group(
- request,
- &group,
- providers,
- active.clone(),
- ActivePhase::Primary,
- ToolCompressionRestore::default(),
- )
- .await;
+    let outcome = self
+        .route_with_failover_for_group(
+            request,
+            &group,
+            providers,
+            active.clone(),
+            ActivePhase::Primary,
+            ToolCompressionRestore::default(),
+            false,
+        )
+        .await;
  // Terminal outcome for a pinned route: finalize the billable ledger.
  self.finalize_billable_request(
  active.as_ref(),
@@ -14225,15 +14432,22 @@ pub async fn route_request_pinned(
     /// window is near zero. Smart-routing cascade escalation re-derives its
     /// own candidates and is not filtered.
 pub(crate) async fn route_request_with_exclusions(
-&self,
-request: &OpenAIRequest,
-active: Option<ActiveRequestHandle>,
-exclude: &[String],
-compression_restore: ToolCompressionRestore,
+    &self,
+    request: &OpenAIRequest,
+    active: Option<ActiveRequestHandle>,
+    exclude: &[String],
+    compression_restore: ToolCompressionRestore,
+    enforce_zdr: bool,
 ) -> Result<OpenAIResponse, GatewayError> {
-let (outcome, resolved_group) = self
-.route_request_with_exclusions_inner(request, active.clone(), exclude, compression_restore)
-.await;
+    let (outcome, resolved_group) = self
+        .route_request_with_exclusions_inner(
+            request,
+            active.clone(),
+            exclude,
+            compression_restore,
+            enforce_zdr,
+        )
+        .await;
 // Billable ledger lifecycle (task 4): this is the buffered request's
 // terminal outcome (including the smart-routing escalation cascade
 // inside the inner call). Sends that did billable work but were not
@@ -14256,11 +14470,12 @@ outcome
 /// group name it resolved (empty/`None` when resolution failed before
 /// a group was found).
 async fn route_request_with_exclusions_inner(
-&self,
-request: &OpenAIRequest,
-active: Option<ActiveRequestHandle>,
-exclude: &[String],
-compression_restore: ToolCompressionRestore,
+    &self,
+    request: &OpenAIRequest,
+    active: Option<ActiveRequestHandle>,
+    exclude: &[String],
+    compression_restore: ToolCompressionRestore,
+    enforce_zdr: bool,
 ) -> (Result<OpenAIResponse, GatewayError>, Option<String>) {
 let prepared_request = request.clone();
 
@@ -14283,8 +14498,8 @@ decision: mut routing_decision,
 bypassed: routing_bypassed,
 diagnostics: routing_diagnostics,
 } = match self
-.resolve_routed_providers(&prepared_request, model_group, active.as_ref())
-.await
+    .resolve_routed_providers(&prepared_request, model_group, active.as_ref(), enforce_zdr)
+    .await
 {
 Ok(routed) => routed,
 Err(error) => return (Err(error), None),
@@ -14302,33 +14517,51 @@ Err(error) => return (Err(error), None),
                 })
                 .collect()
         };
-        debug!(count = providers.len(), "Selected providers");
-        self.record_breaker_skips(&model_group, &providers, exclude, active.as_ref())
-            .await;
-        self.record_deprecation_skips(&model_group, &providers, exclude, active.as_ref())
-            .await;
+    debug!(count = providers.len(), "Selected providers");
+    self.record_breaker_skips(&model_group, &providers, exclude, active.as_ref())
+        .await;
+    self.record_deprecation_skips(&model_group, &providers, exclude, active.as_ref())
+        .await;
 
-if providers.is_empty() {
-return (
-Err(GatewayError::InvalidRequest(
-"No available providers for model".to_string(),
-)),
-Some(model_group.name.clone()),
-);
-}
+    if providers.is_empty() {
+        // Fail-closed ZDR (spec fail-closed-zdr-enforcement): streaming
+        // exclusions emptied an already-attested candidate list — surface
+        // the typed error instead of the misleading "No available
+        // providers" 400 (same shape `select_provider_order` produces:
+        // the shortfall is transient, the dominant gate was the failed
+        // provider that produced the exclusions).
+        if enforce_zdr {
+            return (
+                Err(GatewayError::ZdrUnsatisfiable {
+                    model: model_group.name.clone(),
+                    attested_count: 0,
+                    transient: true,
+                    gate_status: Some(503),
+                }),
+                Some(model_group.name.clone()),
+            );
+        }
+        return (
+            Err(GatewayError::InvalidRequest(
+                "No available providers for model".to_string(),
+            )),
+            Some(model_group.name.clone()),
+        );
+    }
 
 // Route with failover and bounded response-quality cascade.
 let original_request = prepared_request.clone();
 let mut response = match self
-.route_with_failover_for_group(
-&prepared_request,
-&model_group,
-providers,
-active.clone(),
-ActivePhase::Primary,
-compression_restore.clone(),
-)
-.await
+    .route_with_failover_for_group(
+        &prepared_request,
+        &model_group,
+        providers,
+        active.clone(),
+        ActivePhase::Primary,
+        compression_restore.clone(),
+        enforce_zdr,
+    )
+    .await
 {
 Ok(response) => response,
 Err(error) => return (Err(error), Some(model_group.name.clone())),
@@ -14379,21 +14612,30 @@ Err(error) => return (Err(error), Some(model_group.name.clone())),
                 if next.bypassed || next.model_group.models.is_empty() {
                     break;
                 }
-                let escalated_providers = self.select_provider_order(&next.model_group).await;
-                if escalated_providers.is_empty() {
-                    break;
-                }
-response = match self
-.route_with_failover_for_group(
-&original_request,
-&next.model_group,
-escalated_providers,
-active.clone(),
-ActivePhase::Cascade,
-compression_restore.clone(),
-)
-.await
-{
+        let escalated_providers = match self
+            .select_provider_order(&next.model_group, enforce_zdr)
+            .await
+        {
+            Ok(providers) => providers,
+            // No attested escalation candidate: stop the cascade rather
+            // than dropping ZDR for the retry (fail closed).
+            Err(_) => break,
+        };
+        if escalated_providers.is_empty() {
+            break;
+        }
+        response = match self
+            .route_with_failover_for_group(
+                &original_request,
+                &next.model_group,
+                escalated_providers,
+                active.clone(),
+                ActivePhase::Cascade,
+                compression_restore.clone(),
+                enforce_zdr,
+            )
+            .await
+        {
 Ok(response) => response,
 Err(error) => return (Err(error), Some(model_group.name.clone())),
 };
@@ -14490,8 +14732,9 @@ pub async fn route_request_streaming(
     request: &OpenAIRequest,
     active: Option<ActiveRequestHandle>,
     compression_restore: ToolCompressionRestore,
+    enforce_zdr: bool,
 ) -> Result<StreamingResponse, GatewayError> {
-    self.route_request_streaming_excluding(request, &[], active, compression_restore)
+    self.route_request_streaming_excluding(request, &[], active, compression_restore, enforce_zdr)
         .await
 }
 
@@ -14517,6 +14760,7 @@ pub async fn route_request_streaming_excluding(
     exclude: &[String],
     active: Option<ActiveRequestHandle>,
     compression_restore: ToolCompressionRestore,
+    enforce_zdr: bool,
 ) -> Result<StreamingResponse, GatewayError> {
     let prepared_request = request.clone();
 
@@ -14552,27 +14796,28 @@ pub async fn route_request_streaming_excluding(
             decision: routing_decision,
             bypassed: routing_bypassed,
             diagnostics: routing_diagnostics,
-        } = self
-            .resolve_routed_providers(&prepared_request, model_group, active.as_ref())
-            .await?;
-        if providers.is_empty() {
-            return Err(GatewayError::InvalidRequest(
-                "No available providers for model".to_string(),
-            ));
-        }
+} = self
+    .resolve_routed_providers(&prepared_request, model_group, active.as_ref(), enforce_zdr)
+    .await?;
+if providers.is_empty() {
+return Err(GatewayError::InvalidRequest(
+"No available providers for model".to_string(),
+));
+}
 
-        // Pass-through disabled globally, or Smart Routing applied without
-        // Streaming Reliability ? buffer the whole request.
-        let smart_routing_applied = routing_decision.is_some() && !routing_bypassed;
-        if streaming_requires_buffering(&streaming_config, smart_routing_applied) {
-            debug!(
-                smart_routing_applied,
-                "Streaming pass-through disabled or Smart Routing without Streaming Reliability, using buffered path"
-            );
-            return Ok(StreamingResponse::Buffered(
-                self.route_request(request, active.clone(), compression_restore.clone()).await?,
-            ));
-        }
+// Pass-through disabled globally, or Smart Routing applied without
+// Streaming Reliability ? buffer the whole request.
+let smart_routing_applied = routing_decision.is_some() && !routing_bypassed;
+if streaming_requires_buffering(&streaming_config, smart_routing_applied) {
+debug!(
+smart_routing_applied,
+"Streaming pass-through disabled or Smart Routing without Streaming Reliability, using buffered path"
+);
+return Ok(StreamingResponse::Buffered(
+self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+    .await?,
+));
+}
 
         // Find the first provider eligible to serve (circuit breaker closed and
         // not in an upstream rate-limit cooldown). Mirrors the gating in
@@ -14636,20 +14881,22 @@ pub async fn route_request_streaming_excluding(
                 let (provider_model, permit) = chosen;
                 (provider_model, Some(permit))
             }
-            None => {
-                let Some((provider_model, provider_cfg)) = chosen_without_capacity else {
-                    debug!("No eligible pass-through provider, using buffered path");
-                    return Ok(StreamingResponse::Buffered(
-                        self.route_request(request, active.clone(), compression_restore.clone()).await?,
-                    ));
-                };
-                debug!(provider = %provider_model.provider, model = %provider_model.model, "Waiting for provider concurrency before buffered dispatch");
-                drop(provider_cfg);
+        None => {
+            let Some((provider_model, provider_cfg)) = chosen_without_capacity else {
+                debug!("No eligible pass-through provider, using buffered path");
                 return Ok(StreamingResponse::Buffered(
-                    self.route_request(request, active.clone(), compression_restore.clone()).await?,
+                    self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                        .await?,
                 ));
-            }
-        };
+            };
+            debug!(provider = %provider_model.provider, model = %provider_model.model, "Waiting for provider concurrency before buffered dispatch");
+            drop(provider_cfg);
+            return Ok(StreamingResponse::Buffered(
+                self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                    .await?,
+            ));
+        }
+    };
 
         // Report the streaming pass-through target to the in-flight registry.
         // If providers were excluded it means an earlier pass-through failed and
@@ -14679,13 +14926,14 @@ let search_routing_active = !matches!(
 if search_routing_active {
     debug!(
         provider = %provider_model.provider,
-        "Search tool injection active; routing streaming request through buffered path for tool-call interception"
-    );
-    drop(concurrency_permit.take());
-    return Ok(StreamingResponse::Buffered(
-        self.route_request(request, active.clone(), compression_restore.clone()).await?,
-    ));
-}
+                "Search tool injection active; routing streaming request through buffered path for tool-call interception"
+            );
+            drop(concurrency_permit.take());
+            return Ok(StreamingResponse::Buffered(
+                self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                    .await?,
+            ));
+        }
 
         // Compression is provider-specific and completes before model rewrite,
         // sanitization, or the upstream streaming request starts.
@@ -14772,7 +15020,8 @@ if is_codex
             debug!(provider = %provider_model.provider, "Provider needs transformation or is Codex, using buffered path with full failover");
             drop(concurrency_permit.take());
             return Ok(StreamingResponse::Buffered(
-                self.route_request(request, active.clone(), compression_restore.clone()).await?,
+                self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                    .await?,
             ));
         }
 
@@ -14798,12 +15047,13 @@ if is_codex
         // OAuth provider without a usable token ? fall back to the buffered
         // path so the auth failure surfaces consistently via failover.
         if is_oauth_provider && oauth_bearer.is_none() {
-            debug!(provider = %provider_model.provider, "OAuth session unusable, using buffered path");
-            drop(concurrency_permit.take());
-            return Ok(StreamingResponse::Buffered(
-                self.route_request(request, active.clone(), compression_restore.clone()).await?,
-            ));
-        }
+        debug!(provider = %provider_model.provider, "OAuth session unusable, using buffered path");
+        drop(concurrency_permit.take());
+        return Ok(StreamingResponse::Buffered(
+            self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                .await?,
+        ));
+    }
 
         // Base URL normalization — strip trailing '/', ensure '/v1'. Bedrock
         // never reaches this pass-through path (it takes the buffered gate
@@ -14935,13 +15185,19 @@ if is_codex
                     && u64::from(check.estimate) * 100
                         > u64::from(check.budget)
                             * u64::from(context_config.summarize_trigger_percent);
-        if !check.fits || summarize {
-            drop(concurrency_permit.take());
-            return Ok(StreamingResponse::Buffered(
-                self.route_request_with_exclusions(request, active, exclude, compression_restore.clone())
+            if !check.fits || summarize {
+                drop(concurrency_permit.take());
+                return Ok(StreamingResponse::Buffered(
+                    self.route_request_with_exclusions(
+                        request,
+                        active,
+                        exclude,
+                        compression_restore.clone(),
+                        enforce_zdr,
+                    )
                     .await?,
-            ));
-        }
+                ));
+            }
             }
         }
         let rate_limiter = self.get_rate_limiter(&provider_model.provider).await;
@@ -14949,13 +15205,19 @@ if is_codex
             warn!(provider = %provider_model.provider, "Rate limit exhausted before streaming dispatch, using buffered path");
             self.metrics
                 .record_provider_rate_limit_exhausted(&provider_model.provider);
-            drop(concurrency_permit.take());
-            return Ok(StreamingResponse::Buffered(
-                self.route_request_with_exclusions(request, active, exclude, compression_restore.clone())
-                    .await?,
-            ));
-        }
-        let http_client = self.get_or_create_http_client(&provider_model.provider, &pool_config)?;
+        drop(concurrency_permit.take());
+        return Ok(StreamingResponse::Buffered(
+            self.route_request_with_exclusions(
+                request,
+                active,
+                exclude,
+                compression_restore.clone(),
+                enforce_zdr,
+            )
+            .await?,
+        ));
+    }
+    let http_client = self.get_or_create_http_client(&provider_model.provider, &pool_config)?;
 
         // Retry policy inputs (retry-failover-core-overhaul, Task 4): same
         // sources as the buffered dispatch loop (max_retries_per_provider,
@@ -15199,6 +15461,7 @@ active,
 err,
 last_dispatched_at,
 compression_restore.clone(),
+enforce_zdr,
 )
 .await;
 }
@@ -15236,7 +15499,8 @@ continue;
                 err,
                 last_dispatched_at,
                 compression_restore.clone(),
-            )
+             enforce_zdr,
+ )
             .await;
     }
     };
@@ -15312,7 +15576,8 @@ continue;
                     err,
                     last_dispatched_at,
                     compression_restore.clone(),
-                )
+                 enforce_zdr,
+ )
                 .await;
         }
         // DevPass `model_slots_exceeded` (streaming arm): cool down this
@@ -15335,7 +15600,8 @@ continue;
                     err,
                     last_dispatched_at,
                     compression_restore.clone(),
-                )
+                 enforce_zdr,
+ )
                 .await;
         }
         if Self::is_rate_limited(status_code, &body_text) {
@@ -15455,11 +15721,17 @@ continue;
                     if !excluded.contains(&failed_key) {
                         excluded.push(failed_key);
                     }
-                    return Ok(StreamingResponse::Buffered(
-                        self.route_request_with_exclusions(request, active.clone(), &excluded, compression_restore.clone())
-                            .await?,
-                    ));
-                }
+            return Ok(StreamingResponse::Buffered(
+                self.route_request_with_exclusions(
+                    request,
+                    active.clone(),
+                    &excluded,
+                    compression_restore.clone(),
+                    enforce_zdr,
+                )
+                .await?,
+            ));
+        }
                 // Non-rate-limit failure: the body was drained above so the
                 // connection can be reused; fall back to the buffered path
                 // which has full multi-provider failover.
@@ -15480,12 +15752,17 @@ continue;
                                 messages_removed = result.messages_removed,
                                 "Context-length error on streaming pass-through, truncated request and retrying via buffered path"
                             );
-                            drop(concurrency_permit.take());
-                            return Ok(StreamingResponse::Buffered(
-                                self.route_request(&truncated_request, active.clone(), compression_restore.clone())
-                                    .await?,
-                            ));
-                        }
+                drop(concurrency_permit.take());
+                return Ok(StreamingResponse::Buffered(
+                    self.route_request(
+                        &truncated_request,
+                        active.clone(),
+                        compression_restore.clone(),
+                        enforce_zdr,
+                    )
+                    .await?,
+                ));
+            }
                         Err(e) => {
                             warn!(
                                 provider = %provider_model.provider,
@@ -15537,12 +15814,17 @@ continue;
                             images_removed = removed,
                             "Provider rejected image inputs (streaming) — stripped images and retrying via buffered path"
                         );
-                        drop(concurrency_permit.take());
-                        return Ok(StreamingResponse::Buffered(
-                            self.route_request(&stripped_request, active.clone(), compression_restore.clone())
-                                .await?,
-                        ));
-                    }
+                drop(concurrency_permit.take());
+                return Ok(StreamingResponse::Buffered(
+                    self.route_request(
+                        &stripped_request,
+                        active.clone(),
+                        compression_restore.clone(),
+                        enforce_zdr,
+                    )
+                    .await?,
+                ));
+            }
                 }
                 // Single policy table (retry-failover-core-overhaul, Task 4):
                 // this pass-through site consumes retry_policy::classify exactly
@@ -15574,15 +15856,17 @@ continue;
                     err,
                     last_dispatched_at,
                     compression_restore.clone(),
-                )
+                 enforce_zdr,
+ )
                 .await;
         }
-                warn!(provider = %provider_model.provider, status = status_code, "Provider returned non-success status (streaming), falling back to buffered path with full failover");
-                drop(concurrency_permit.take());
-                return Ok(StreamingResponse::Buffered(
-                    self.route_request(request, active.clone(), compression_restore.clone()).await?,
-                ));
-            }
+        warn!(provider = %provider_model.provider, status = status_code, "Provider returned non-success status (streaming), falling back to buffered path with full failover");
+        drop(concurrency_permit.take());
+        return Ok(StreamingResponse::Buffered(
+            self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                .await?,
+        ));
+    }
 
             response = Some(resp);
             break;
@@ -15605,7 +15889,7 @@ continue;
                 );
                 drop(concurrency_permit.take());
                 return self
-                    .passthrough_fallback_excluding(request, exclude, active, &provider_model, err, last_dispatched_at, compression_restore.clone())
+                    .passthrough_fallback_excluding(request, exclude, active, &provider_model, err, last_dispatched_at, compression_restore.clone(), enforce_zdr)
                     .await;
             }
         };
@@ -16342,8 +16626,11 @@ status_code: None,
         endpoint: ProviderPassThroughEndpoint,
         requested_model: &str,
     ) -> Result<Vec<ProviderPassThroughTarget>, GatewayError> {
-        let model_group = self.find_model_group(requested_model).await?;
-        let candidates = self.select_provider_order(&model_group).await;
+    let model_group = self.find_model_group(requested_model).await?;
+    // ZDR enforcement is not yet threaded to the raw pass-through doors;
+    // they keep today's candidate pool (spec fail-closed-zdr-enforcement
+    // scopes enforcement to the four front doors).
+    let candidates = self.select_provider_order(&model_group, false).await?;
         if candidates.is_empty() {
             return Err(GatewayError::AllProvidersFailed(AggregatedError::new(
                 model_group
@@ -17948,7 +18235,7 @@ mod tests {
             }]),
         );
 
-        let response = router.route_request(&request, None, ToolCompressionRestore::default()).await.unwrap();
+        let response = router.route_request(&request, None, ToolCompressionRestore::default(), false).await.unwrap();
 
         // The nudge revived the turn into a real tool call.
         let tool_calls = response
@@ -18122,7 +18409,7 @@ mod tests {
         );
 
         let response = router
-            .route_request(&request, None, ToolCompressionRestore::default())
+            .route_request(&request, None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
 
@@ -18492,6 +18779,7 @@ secrets: Default::default(),
             total_timeout_seconds: Some(5),
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 10,
             rate_limit_per_minute: 0,
@@ -19346,7 +19634,7 @@ secrets: Default::default(),
         let replay_before = hub.subscribe().replay.len();
 
         let response = router
-            .route_request(&compression_request(false), None, ToolCompressionRestore::default())
+            .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         assert!(response.extra.contains_key("gateway_compression"));
@@ -19387,7 +19675,7 @@ secrets: Default::default(),
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
 
         let response = router
-            .route_request_streaming(&compression_request(true), None, ToolCompressionRestore::default())
+            .route_request_streaming(&compression_request(true), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         assert!(matches!(response, StreamingResponse::PassThrough { .. }));
@@ -19489,7 +19777,7 @@ secrets: Default::default(),
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
 
         let err = router
-            .route_request(&compression_request(false), None, ToolCompressionRestore::default())
+            .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap_err();
         assert!(
@@ -19917,7 +20205,7 @@ assert_eq!(relay.sent(), 2);
             let (relay, _rx) = RelayHandle::new();
             handle.attach_reasoning_relay(relay.clone());
             router
-                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
                 .await
                 .unwrap();
             (handle, relay)
@@ -19969,7 +20257,7 @@ assert_eq!(relay.sent(), 2);
 
         // Client asked for a non-streaming response.
         let response = router
-            .route_request(&compression_request(false), None, ToolCompressionRestore::default())
+            .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let choice = &response.choices[0];
@@ -20348,7 +20636,7 @@ use wiremock::matchers::{method, path};
         let handle = ledger_handle();
 
         let result = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await;
         let Err(GatewayError::AllProvidersFailed(agg)) = result else {
             panic!("expected AllProvidersFailed");
@@ -20399,7 +20687,7 @@ use wiremock::matchers::{method, path};
         let handle = ledger_handle();
 
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("retry rescues the request");
         assert!(response.extra.get("gateway_failed_attempts").is_none());
@@ -20470,7 +20758,7 @@ use wiremock::matchers::{method, path};
         let handle = ledger_handle();
 
         router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("provider b answers after a times out");
 
@@ -20499,7 +20787,7 @@ use wiremock::matchers::{method, path};
         let handle = ledger_handle();
 
         router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("provider b answers after a returns 504");
 
@@ -20542,7 +20830,7 @@ async fn model_not_found_404_fails_over_with_gone_mark() {
     let handle = ledger_handle();
 
     router
-        .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+        .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
         .await
         .expect("provider b answers after a reports the model gone");
 
@@ -20584,7 +20872,7 @@ async fn plain_404_stays_terminally_classified_and_marks_nothing() {
     let handle = ledger_handle();
 
     router
-        .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+        .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
         .await
         .expect("provider b answers after a's plain 404 fails over per the 4xx policy");
 
@@ -20624,7 +20912,7 @@ async fn gone_marked_model_is_skipped_for_subsequent_requests() {
     router.set_deprecation_state(deprecations.clone());
 
     router
-        .route_request(&compression_request(false), None, ToolCompressionRestore::default())
+        .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
         .await
         .expect("provider b serves while a's model is marked gone");
 
@@ -20665,7 +20953,7 @@ async fn gone_marked_model_is_skipped_for_subsequent_requests() {
         let router = failover_pair_router(&a, &b);
         let handle = ledger_handle();
         router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("provider b answers after a refuses for lack of slots");
         let ledger = handle.take_failed_attempts();
@@ -20677,7 +20965,7 @@ async fn gone_marked_model_is_skipped_for_subsequent_requests() {
         assert!(router.model_slot_cooldowns.is_cooling_at("a", "upstream-model", now));
         assert!(!router.model_slot_cooldowns.is_cooling_at("b", "upstream-model", now));
         router
-            .route_request(&compression_request(false), None, ToolCompressionRestore::default())
+            .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
             .await
             .expect("provider b serves while a's model cools down");
         a.verify().await;
@@ -20786,7 +21074,7 @@ async fn disabled_provider_attempt_restores_original_tools_and_counts_metric() {
             applied: true,
         };
         router
-            .route_request(&compressed_tools_request(), None, restore)
+            .route_request(&compressed_tools_request(), None, restore, false)
             .await
             .expect("disabled provider still serves the request");
 
@@ -20845,7 +21133,7 @@ async fn disabled_provider_attempt_restores_original_tools_and_counts_metric() {
             applied: true,
         };
         router
-            .route_request(&compressed_tools_request(), None, restore)
+            .route_request(&compressed_tools_request(), None, restore, false)
             .await
             .expect("request succeeds");
 
@@ -20876,7 +21164,7 @@ async fn disabled_provider_attempt_restores_original_tools_and_counts_metric() {
             .extra
             .insert("parallel_tool_calls".to_string(), serde_json::json!(true));
         router
-            .route_request(&request, None, ToolCompressionRestore::default())
+            .route_request(&request, None, ToolCompressionRestore::default(), false)
             .await
             .expect("request succeeds");
 
@@ -20930,7 +21218,7 @@ async fn disabled_provider_attempt_restores_original_tools_and_counts_metric() {
         let mut request = compressed_tools_request();
         request.stream = true;
         let _response = router
-            .route_request_streaming(&request, None, restore)
+            .route_request_streaming(&request, None, restore, false)
             .await
             .expect("streaming request dispatches");
 
@@ -20968,7 +21256,7 @@ async fn disabled_provider_attempt_restores_original_tools_and_counts_metric() {
             applied: true,
         };
         router
-            .route_request(&compressed_tools_request(), Some(handle), restore)
+            .route_request(&compressed_tools_request(), Some(handle), restore, false)
             .await
             .expect("provider b answers after a returns 504");
 
@@ -21006,7 +21294,7 @@ async fn disabled_provider_attempt_restores_original_tools_and_counts_metric() {
             applied: false,
         };
         router
-            .route_request(&compressed_tools_request(), None, restore)
+            .route_request(&compressed_tools_request(), None, restore, false)
             .await
             .expect("request still routes");
 
@@ -21036,7 +21324,7 @@ async fn disabled_provider_attempt_restores_original_tools_and_counts_metric() {
             applied: true,
         };
         router
-            .route_request(&compressed_tools_request(), None, restore)
+            .route_request(&compressed_tools_request(), None, restore, false)
             .await
             .expect("request still routes");
 
@@ -21090,7 +21378,7 @@ async fn codex_search_round_restores_original_tools_on_disabled_provider() {
         applied: true,
     };
     router
-        .route_request(&compressed_tools_request(), None, restore)
+        .route_request(&compressed_tools_request(), None, restore, false)
         .await
         .expect("search round completes on the disabled provider");
 
@@ -21145,7 +21433,7 @@ async fn codex_search_round_restores_original_tools_on_disabled_provider() {
         let handle = ledger_handle();
 
         router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("provider b answers after a's retries");
 
@@ -21220,7 +21508,7 @@ async fn codex_search_round_restores_original_tools_on_disabled_provider() {
             let handle = handle.clone();
             tasks.push(tokio::spawn(async move {
                 router
-                    .route_request(&compression_request(false), Some(handle), ToolCompressionRestore::default())
+                    .route_request(&compression_request(false), Some(handle), ToolCompressionRestore::default(), false)
                     .await
                     .expect("fallback provider must answer")
             }));
@@ -21408,7 +21696,7 @@ extra: Default::default(),
             test_metrics(),
         );
         let request = overflow_review_request();
-        let response = router.route_request(&request, None, ToolCompressionRestore::default()).await.unwrap();
+        let response = router.route_request(&request, None, ToolCompressionRestore::default(), false).await.unwrap();
         let choice = &response.choices[0];
         assert!(!choice.message.content_as_text().is_empty());
         assert!(!choice
@@ -21456,7 +21744,7 @@ extra: Default::default(),
         request.messages[0].content = serde_json::json!("unremovable instructions ".repeat(10_000));
         let handle = ledger_handle();
         let error = router
-            .route_request(&request, Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&request, Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -21475,7 +21763,7 @@ extra: Default::default(),
             == Some(CONTEXT_WINDOW_EXCEEDED_CLASS)
             && attempt.status_code == Some(413)));
         router
-            .route_request(&compression_request(false), None, ToolCompressionRestore::default())
+            .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         assert_eq!(chat_requests(&upstream).await, 1);
@@ -21499,7 +21787,7 @@ extra: Default::default(),
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
         let mut request = overflow_review_request();
         request.stream = true;
-        let error = match router.route_request_streaming(&request, None, ToolCompressionRestore::default()).await {
+        let error = match router.route_request_streaming(&request, None, ToolCompressionRestore::default(), false).await {
             Err(error) => error,
             Ok(_) => panic!("oversized pass-through must be rejected"),
         };
@@ -21531,7 +21819,8 @@ extra: Default::default(),
             &overflow_review_request(),
             Some(handle.clone()),
             ToolCompressionRestore::default(),
-        )
+        false,
+)
                 .await,
             Err(GatewayError::ContextCapacityExceeded { .. })
         ));
@@ -21604,7 +21893,8 @@ extra: Default::default(),
             &overflow_review_request(),
             None,
             ToolCompressionRestore::default(),
-        )
+        false,
+)
         .await,
             Err(GatewayError::ContextCapacityExceeded { .. })
         ));
@@ -21657,7 +21947,7 @@ extra: Default::default(),
         let bare_estimate =
             crate::compression::token_counter::TokenCounter::new().count_request(&request) as u64;
 
-        let error = router.route_request(&request, None, ToolCompressionRestore::default()).await.unwrap_err();
+        let error = router.route_request(&request, None, ToolCompressionRestore::default(), false).await.unwrap_err();
         let GatewayError::ContextCapacityExceeded {
             estimated_requirement,
             largest_supported_context,
@@ -21751,7 +22041,7 @@ extra: Default::default(),
             let request = compression_request(stream);
             let response = if stream {
                 match router
-                    .route_request_streaming(&request, Some(handle.clone()), ToolCompressionRestore::default())
+                    .route_request_streaming(&request, Some(handle.clone()), ToolCompressionRestore::default(), false)
                     .await
                     .unwrap_or_else(|e| panic!("{label}: {e}"))
                 {
@@ -21760,7 +22050,7 @@ extra: Default::default(),
                 }
             } else {
                 router
-                    .route_request(&request, Some(handle.clone()), ToolCompressionRestore::default())
+                    .route_request(&request, Some(handle.clone()), ToolCompressionRestore::default(), false)
                     .await
                     .unwrap_or_else(|e| panic!("{label}: {e}"))
             };
@@ -21809,7 +22099,7 @@ extra: Default::default(),
             let request = compression_request(i % 2 == 1);
             let response = if request.stream {
                 match router
-                    .route_request_streaming(&request, Some(handle.clone()), ToolCompressionRestore::default())
+                    .route_request_streaming(&request, Some(handle.clone()), ToolCompressionRestore::default(), false)
                     .await
                     .unwrap()
                 {
@@ -21818,7 +22108,7 @@ extra: Default::default(),
                 }
             } else {
                 router
-                    .route_request(&request, Some(handle.clone()), ToolCompressionRestore::default())
+                    .route_request(&request, Some(handle.clone()), ToolCompressionRestore::default(), false)
                     .await
                     .unwrap()
             };
@@ -21866,7 +22156,7 @@ extra: Default::default(),
         let handle = ledger_handle();
         let started = std::time::Instant::now();
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let waited = started.elapsed();
@@ -21895,7 +22185,7 @@ extra: Default::default(),
         while limiter.consume().await {}
         let handle = ledger_handle();
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         assert_eq!(
@@ -21933,7 +22223,7 @@ extra: Default::default(),
 
         let handle = ledger_handle();
         router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let ledger = handle.take_failed_attempts();
@@ -22022,7 +22312,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let elapsed = started.elapsed();
@@ -22076,7 +22366,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let elapsed = started.elapsed();
@@ -22135,7 +22425,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let elapsed = started.elapsed();
@@ -22201,7 +22491,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let elapsed = started.elapsed();
@@ -22253,7 +22543,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let elapsed = started.elapsed();
@@ -22297,7 +22587,7 @@ extra: Default::default(),
         let handle = ledger_handle();
 
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
 
@@ -22340,7 +22630,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let elapsed = started.elapsed();
@@ -22387,7 +22677,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let elapsed = started.elapsed();
@@ -22436,7 +22726,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let elapsed = started.elapsed();
@@ -22495,7 +22785,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("waited pass-through retry succeeds");
         let elapsed = started.elapsed();
@@ -22552,7 +22842,7 @@ extra: Default::default(),
         let handle = ledger_handle();
 
         let response = router
-            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("buffered fallback is served by b");
         assert!(
@@ -22602,7 +22892,7 @@ extra: Default::default(),
         let handle = ledger_handle();
 
         router
-            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("buffered fallback is served by b");
 
@@ -22653,7 +22943,7 @@ extra: Default::default(),
         let handle = ledger_handle();
 
         let response = router
-            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("a succeeds on its same-provider retry");
 
@@ -22694,7 +22984,7 @@ extra: Default::default(),
         let handle = ledger_handle();
 
         router
-            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("buffered fallback is served by b");
 
@@ -22728,7 +23018,7 @@ extra: Default::default(),
         let handle = ledger_handle();
 
         router
-            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request_streaming(&compression_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .expect("buffered fallback is served by b");
 
@@ -22783,7 +23073,7 @@ extra: Default::default(),
 
         for _ in 0..2 {
             router
-                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
                 .await
                 .expect("healthy provider serves the request");
         }
@@ -22813,7 +23103,7 @@ extra: Default::default(),
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
 
         let response = router
-            .route_request(&compression_request(false), None, ToolCompressionRestore::default())
+            .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         assert_eq!(response.choices[0].message.content, serde_json::json!("ok"));
@@ -22842,7 +23132,7 @@ extra: Default::default(),
 
         // Even a streaming client request is fetched with stream:false.
         let response = router
-            .route_request(&compression_request(true), None, ToolCompressionRestore::default())
+            .route_request(&compression_request(true), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         assert_eq!(response.choices[0].message.content, serde_json::json!("ok"));
@@ -22886,7 +23176,7 @@ extra: Default::default(),
             .extra
             .insert("logprobs".to_string(), serde_json::json!(true));
         for request in [multi_choice, logprobs] {
-            router.route_request(&request, None, ToolCompressionRestore::default()).await.unwrap();
+            router.route_request(&request, None, ToolCompressionRestore::default(), false).await.unwrap();
         }
         for body in received_chat_bodies(&server).await {
             assert!(body.get("stream_options").is_none());
@@ -22923,7 +23213,7 @@ extra: Default::default(),
 
         let started = std::time::Instant::now();
         let response = router
-            .route_request(&compression_request(false), None, ToolCompressionRestore::default())
+            .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         assert_eq!(response.choices[0].message.content, serde_json::json!("ok"));
@@ -22989,7 +23279,8 @@ extra: Default::default(),
             },
             None,
             ToolCompressionRestore::default(),
-        )
+        false,
+)
         .await
         .unwrap();
     assert_eq!(response.choices.len(), 1);
@@ -23100,7 +23391,7 @@ extra: Default::default(),
             extra: Default::default(),
         };
 
-        let outcome = router.route_request_streaming(&request, None, ToolCompressionRestore::default()).await;
+        let outcome = router.route_request_streaming(&request, None, ToolCompressionRestore::default(), false).await;
         // The buffered gate fired: the result is either a Buffered response (if
         // the upstream somehow answered) or an Err from the buffered route — but
         // NEVER a pass-through relay.
@@ -23166,7 +23457,7 @@ extra: Default::default(),
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
 
         router
-            .route_request(&compression_request(false), None, ToolCompressionRestore::default())
+            .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
     }
@@ -23226,7 +23517,7 @@ reasoning_relay: None,
 suppress_reasoning_content_relay: false,
 })));
         let result = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await;
         assert!(
             result.is_ok(),
@@ -23447,7 +23738,7 @@ suppress_reasoning_content_relay: false,
 
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
         let model_group = router.find_model_group("model-1").await.unwrap();
-        let order = router.select_provider_order(&model_group).await;
+        let order = router.select_provider_order(&model_group, false).await.unwrap();
 
         assert_eq!(order.len(), 2);
         assert_eq!(order[0].provider, "provider-high-priority");
@@ -23512,7 +23803,7 @@ suppress_reasoning_content_relay: false,
 
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
         let model_group = router.find_model_group("model-1").await.unwrap();
-        let order = router.select_provider_order(&model_group).await;
+        let order = router.select_provider_order(&model_group, false).await.unwrap();
 
         assert_eq!(order.len(), 2);
         assert_eq!(order[0].provider, "cheap-provider");
@@ -23586,7 +23877,7 @@ suppress_reasoning_content_relay: false,
             .update_latency("fast-provider", std::time::Duration::from_millis(100));
 
         let model_group = router.find_model_group("model-1").await.unwrap();
-        let order = router.select_provider_order(&model_group).await;
+        let order = router.select_provider_order(&model_group, false).await.unwrap();
 
         assert_eq!(order.len(), 2);
         // Costs are within 10%, so should sort by latency
@@ -23603,7 +23894,7 @@ suppress_reasoning_content_relay: false,
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
         assert!(router.smart_router_snapshot().is_none());
 
-        let direct = router.select_provider_order(&group).await;
+        let direct = router.select_provider_order(&group, false).await.unwrap();
         let request = OpenAIRequest {
             model: group.name.clone(),
             messages: vec![],
@@ -23612,12 +23903,12 @@ suppress_reasoning_content_relay: false,
             max_tokens: None,
             extra: serde_json::Map::new(),
         };
-        assert!(router
-            .smart_routing_plan(&request, &group)
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(direct, router.select_provider_order(&group).await);
+assert!(router
+    .smart_routing_plan(&request, &group, false)
+    .await
+    .unwrap()
+    .is_none());
+        assert_eq!(direct, router.select_provider_order(&group, false).await.unwrap());
     }
 
     /// Model with an explicit Smart Routing tier and context window.
@@ -23698,7 +23989,7 @@ suppress_reasoning_content_relay: false,
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
 
         let routed = router
-            .resolve_routed_providers(&smart_routing_request(false), group, None)
+            .resolve_routed_providers(&smart_routing_request(false), group, None, false)
             .await
             .unwrap();
         let order: Vec<&str> = routed
@@ -23781,7 +24072,7 @@ suppress_reasoning_content_relay: false,
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
 
         let routed = router
-            .resolve_routed_providers(&smart_routing_request(false), group, None)
+            .resolve_routed_providers(&smart_routing_request(false), group, None, false)
             .await
             .unwrap();
         let order: Vec<&str> = routed
@@ -23835,7 +24126,7 @@ router
 .await;
 
         let response = router
-            .route_request(&smart_routing_request(false), None, ToolCompressionRestore::default())
+            .route_request(&smart_routing_request(false), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         assert_eq!(
@@ -23895,7 +24186,7 @@ suppress_reasoning_content_relay: false,
 );
 
 let response = router
-            .route_request_streaming(&smart_routing_request(true), Some(handle.clone()), ToolCompressionRestore::default())
+            .route_request_streaming(&smart_routing_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let StreamingResponse::PassThrough {
@@ -23935,7 +24226,7 @@ let response = router
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
 
         let response = router
-            .route_request_streaming(&smart_routing_request(true), None, ToolCompressionRestore::default())
+            .route_request_streaming(&smart_routing_request(true), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let StreamingResponse::Buffered(response) = response else {
@@ -23974,7 +24265,7 @@ let response = router
         metrics.set_provider_cooldown("tier-cooled", "rate limited".to_string(), now_secs + 300);
 
         let response = router
-            .route_request_streaming(&smart_routing_request(true), None, ToolCompressionRestore::default())
+            .route_request_streaming(&smart_routing_request(true), None, ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let StreamingResponse::PassThrough {
@@ -24088,7 +24379,7 @@ let response = router
             .find_model_group("gpt-4-turbo-2024-01-25")
             .await
             .unwrap();
-        let order = router.select_provider_order(&model_group).await;
+        let order = router.select_provider_order(&model_group, false).await.unwrap();
 
         assert_eq!(order.len(), 3);
         // Should be sorted by version date descending (newest first), even
@@ -24216,6 +24507,7 @@ let response = router
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 10,
             rate_limit_per_minute: 0,
@@ -24283,15 +24575,16 @@ let response = router
             extra: Default::default(),
         };
 
-        let result = router
-            .route_with_failover(
-                &request,
-                providers,
-                None,
-                ToolCompressionRestore::default(),
-            )
-            .await;
-        assert!(matches!(result, Err(GatewayError::AllProvidersFailed(_))));
+let result = router
+.route_with_failover(
+&request,
+providers,
+None,
+ToolCompressionRestore::default(),
+false,
+)
+.await;
+assert!(matches!(result, Err(GatewayError::AllProvidersFailed(_))));
 
         let snapshot = router_metrics.snapshot();
         let exhausted = snapshot
@@ -25573,7 +25866,7 @@ let response = router
  let handle = keyed_ledger_handle("trace-fallback", "key-1");
 
  router
- .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+ .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
  .await
  .expect("provider b answers");
 
@@ -25617,7 +25910,7 @@ let response = router
  let handle = keyed_ledger_handle("trace-failed", "key-1");
 
  let result = router
- .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+ .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
  .await;
  assert!(result.is_err(), "all providers failed");
 
@@ -26242,7 +26535,7 @@ let response = crate::gemini::passthrough::GeminiPassthroughScope::new(
 ctx_body.clone(),
 "PROVIDER-KEY-xyz".to_string(),
 )
-.scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+.scope(router.route_request(&request, None, ToolCompressionRestore::default(), false))
 .await
 .expect("gemini passthrough dispatch should succeed");
 
@@ -26297,7 +26590,7 @@ let error = crate::gemini::passthrough::GeminiPassthroughScope::new(
 serde_json::json!({ "contents": [] }),
 "PROVIDER-KEY-xyz".to_string(),
 )
-.scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+.scope(router.route_request(&request, None, ToolCompressionRestore::default(), false))
 .await
 .expect_err("upstream 400 must surface an error");
 
@@ -26388,7 +26681,7 @@ provider_b.resolved_api_key = Some("PROVIDER-KEY-B".to_string());
         serde_json::json!({ "contents": [{ "role": "user", "parts": [{ "text": "Hello" }] }] }),
         "PROVIDER-KEY-A".to_string(),
     )
-    .scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+    .scope(router.route_request(&request, None, ToolCompressionRestore::default(), false))
     .await
     .expect("failover to provider B must succeed");
     assert_eq!(
@@ -26440,7 +26733,7 @@ async fn gemini_passthrough_forwards_user_headers_after_gateway_auth() {
         "PROVIDER-KEY-xyz".to_string(),
     )
     .with_user_headers(user_headers)
-    .scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+    .scope(router.route_request(&request, None, ToolCompressionRestore::default(), false))
     .await
     .expect("gemini passthrough dispatch should succeed");
     assert_eq!(
@@ -26499,7 +26792,7 @@ async fn gemini_passthrough_percent_encodes_model_path_segment() {
         serde_json::json!({ "contents": [] }),
         "PROVIDER-KEY-xyz".to_string(),
     )
-    .scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+    .scope(router.route_request(&request, None, ToolCompressionRestore::default(), false))
     .await
     .expect("encoded model path must reach upstream");
     assert_eq!(response.choices[0].message.content, serde_json::json!("ok"));
@@ -26563,7 +26856,7 @@ async fn gemini_passthrough_aborts_when_wire_exceeds_cap() {
         serde_json::json!({ "contents": [] }),
         "PROVIDER-KEY-xyz".to_string(),
     )
-    .scope(router.route_request(&request, None, ToolCompressionRestore::default()))
+    .scope(router.route_request(&request, None, ToolCompressionRestore::default(), false))
     .await
     .expect_err("oversized wire must abort the attempt");
 
@@ -26648,7 +26941,7 @@ Mock::given(method("POST"))
 
 let (router, request) = gemini_router_fixture(&server);
 let response = router
-.route_request(&request, None, ToolCompressionRestore::default())
+.route_request(&request, None, ToolCompressionRestore::default(), false)
 .await
 .expect("translated gemini dispatch should succeed");
 assert_eq!(
@@ -26711,7 +27004,7 @@ request.stream = true;
 // route_request_streaming: any provider type returns
 // StreamingResponse::Buffered | PassThrough; assert the variant (the
 // mock server never receives anything either way).
-let outcome = router.route_request_streaming(&request, None, ToolCompressionRestore::default()).await;
+let outcome = router.route_request_streaming(&request, None, ToolCompressionRestore::default(), false).await;
 assert!(
 matches!(outcome, Ok(StreamingResponse::Buffered(_)) | Err(_)),
 "gemini streaming must take the buffered route"
@@ -26830,7 +27123,7 @@ mod property_tests {
                 config.model_groups = vec![model_group.clone()];
 
                 let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
-                let selected = router.select_provider_order(&model_group).await;
+                let selected = router.select_provider_order(&model_group, false).await.unwrap();
 
                 // All selected providers must be in the original model group
                 let original_providers: std::collections::HashSet<_> =
@@ -26867,7 +27160,7 @@ mod property_tests {
                 config.model_groups = vec![model_group.clone()];
 
                 let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
-                let selected = router.select_provider_order(&model_group).await;
+                let selected = router.select_provider_order(&model_group, false).await.unwrap();
 
                 // Check priority ordering (ascending)
                 for window in selected.windows(2) {
@@ -27530,6 +27823,7 @@ fn test_request_output_cap_task_local_scoped() {
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 10,
             // Tight bucket so check_available() trivially returns false
@@ -27624,7 +27918,7 @@ fn test_request_output_cap_task_local_scoped() {
         // Even with the bucket exhausted, primary stays in the list.
         // The failover path is responsible for handling bucket exhaustion
         // visibly; pre-filtering here would silently shift traffic.
-        let order = router.select_provider_order(&group).await;
+        let order = router.select_provider_order(&group, false).await.unwrap();
         assert_eq!(order.len(), 2);
         assert_eq!(order[0].provider, "primary");
         assert_eq!(order[1].provider, "backup");
@@ -27640,7 +27934,7 @@ fn test_request_output_cap_task_local_scoped() {
         let limiter = router.get_rate_limiter("primary").await;
         limiter.apply_cooldown(Duration::from_secs(5)).await;
 
-        let order = router.select_provider_order(&group).await;
+        let order = router.select_provider_order(&group, false).await.unwrap();
         assert_eq!(order.len(), 1);
         assert_eq!(order[0].provider, "backup");
     }
@@ -27684,7 +27978,7 @@ fn test_request_output_cap_task_local_scoped() {
         // The cooldown must STILL be honored — primary stays out of the
         // candidate list. Without the metrics check, primary would be
         // reinstated here (None => true), and a request would be issued.
-        let order = router.select_provider_order(&group).await;
+        let order = router.select_provider_order(&group, false).await.unwrap();
         assert_eq!(
             order.len(),
             1,
@@ -27694,7 +27988,7 @@ fn test_request_output_cap_task_local_scoped() {
 
         // Sanity: clearing the metrics cooldown restores eligibility.
         metrics.clear_provider_cooldown("primary");
-        let order = router.select_provider_order(&group).await;
+        let order = router.select_provider_order(&group, false).await.unwrap();
         assert_eq!(order.len(), 2);
     }
 
@@ -27720,6 +28014,7 @@ fn test_request_output_cap_task_local_scoped() {
             total_timeout_seconds: None,
             buffered_upstream_streaming: None,
             disable_parallel_tool_calls: false,
+            zero_data_retention: false,
             rate_limit_max_wait_ms: None,
             max_connections: 10,
             rate_limit_per_minute: 0,
@@ -27982,7 +28277,7 @@ fn test_request_output_cap_task_local_scoped() {
 
             let handle = ledger_handle();
             let response = router
-                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
                 .await
                 .expect("fails over to the fallback provider");
             assert_eq!(
@@ -28048,7 +28343,7 @@ fn test_request_output_cap_task_local_scoped() {
 
             let handle = ledger_handle();
             let response = router
-                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
                 .await
                 .unwrap();
             assert_eq!(
@@ -28120,7 +28415,7 @@ fn test_request_output_cap_task_local_scoped() {
 
             let handle = ledger_handle();
             let response = router
-                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
                 .await
                 .expect("copilot dispatch succeeds");
             assert_eq!(
@@ -28210,7 +28505,7 @@ fn test_request_output_cap_task_local_scoped() {
 
             let handle = ledger_handle();
             let response = router
-                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default())
+                .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
                 .await
                 .expect("fails over after the single auth rescue");
             assert_eq!(
@@ -28331,10 +28626,10 @@ fn test_request_output_cap_task_local_scoped() {
 
             // Behavioral proof: a post-reload dispatch through the renamed
             // provider still authenticates with the seeded session and serves.
-            let response = router
-                .route_request(&compression_request(false), Some(ledger_handle()), ToolCompressionRestore::default())
-                .await
-                .expect("post-reload dispatch succeeds");
+let response = router
+.route_request(&compression_request(false), Some(ledger_handle()), ToolCompressionRestore::default(), false)
+.await
+.expect("post-reload dispatch succeeds");
             assert_eq!(
                 response.extra.get("gateway_provider"),
                 Some(&serde_json::json!("copilot-2"))

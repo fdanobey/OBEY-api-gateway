@@ -109,6 +109,7 @@ fn one_ledger_row(trace: &str) -> LogEntry {
         output_cap_metadata: None,
         client_tool: None,
     guardrail_summary: None,
+    zdr_enforced: false,
     }
 }
 
@@ -579,6 +580,7 @@ async fn runtime_404_fails_over_and_emits_single_runtime_detection() {
         total_timeout_seconds: None,
         buffered_upstream_streaming: None,
         disable_parallel_tool_calls: false,
+        zero_data_retention: false,
         rate_limit_max_wait_ms: None,
         max_connections: 10,
         rate_limit_per_minute: 0,

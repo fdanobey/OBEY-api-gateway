@@ -346,8 +346,14 @@ pub prompt_label: Option<String>,
  /// Content-free guardrail summary for the request (stages executed and
  /// non-pass action labels per phase; pipeline/stage names only, never
  /// matched content).
- #[serde(default, skip_serializing_if = "Option::is_none")]
- pub guardrail_summary: Option<String>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub guardrail_summary: Option<String>,
+/// Zero-data-retention enforcement marker for the request (spec
+/// fail-closed-zdr-enforcement): `true` when the request was served
+/// under `X-Obey-ZDR` enforcement, so admin log views can show and
+/// filter compliance-gated traffic.
+#[serde(default)]
+pub zdr_enforced: bool,
 }
 
 impl LogEntry {
@@ -470,6 +476,10 @@ pub struct LogFilter {
     pub prompt_id: Option<String>,
     /// Exact-match prompt-library version filter (Req 4.4).
     pub prompt_version: Option<i64>,
+    /// Exact-match zero-data-retention enforcement filter (spec
+    /// fail-closed-zdr-enforcement): `Some(true)` selects only
+    /// ZDR-enforced rows, `Some(false)` only unenforced rows.
+    pub zdr_enforced: Option<bool>,
     pub limit: Option<usize>,
 }
 
@@ -718,7 +728,7 @@ fn acquire_writer_lock(database_path: &str) -> Result<WriterLockOutcome> {
 /// is FIFO, so a `Query` or `CountBySecond` always observes every `Write`
 /// enqueued before it.
 enum LoggerCommand {
-    Write(LogEntry, Option<u64>),
+    Write(LogEntry, Option<u64>, bool),
     ConfigUpdate(LoggingConfig),
     #[cfg(test)]
     Panic,
@@ -902,14 +912,21 @@ counters,
     }
 
     pub fn log_with_reasoning_relay(&self, entry: LogEntry, frames: Option<u64>) -> Result<()> {
-        let error = match self.try_send(LoggerCommand::Write(entry, frames)) {
+        self.log_with_zdr(entry, frames, false)
+    }
+
+    /// [`Self::log_with_reasoning_relay`] with the ZDR-enforcement marker
+    /// persisted on the outcome row (spec fail-closed-zdr-enforcement,
+    /// Req 4.3): `true` only for requests that carried the ZDR modifier.
+    pub fn log_with_zdr(&self, entry: LogEntry, frames: Option<u64>, zdr_enforced: bool) -> Result<()> {
+        let error = match self.try_send(LoggerCommand::Write(entry, frames, zdr_enforced)) {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
         let failure = EnqueueFailure::from_send(&error);
         failure.record(&self.counters);
-        if let TrySendError::Full(LoggerCommand::Write(entry, frames))
-        | TrySendError::Disconnected(LoggerCommand::Write(entry, frames)) = error
+        if let TrySendError::Full(LoggerCommand::Write(entry, frames, zdr_enforced))
+        | TrySendError::Disconnected(LoggerCommand::Write(entry, frames, zdr_enforced)) = error
         {
             if !entry.path.ends_with("#attempt")
                 && matches!(
@@ -924,7 +941,7 @@ counters,
                     .clone();
                 let conn = Connection::open_with_flags(&self.database_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
                 conn.busy_timeout(Duration::from_secs(5))?;
-                return insert_entry(&conn, &BodySanitizer::new(config), &entry, frames);
+                return insert_entry(&conn, &BodySanitizer::new(config), &entry, frames, zdr_enforced);
             }
         }
         Err(failure.into_error())
@@ -973,7 +990,8 @@ counters,
  prompt_label TEXT,
  output_cap_metadata TEXT,
  client_tool TEXT,
- guardrail_summary TEXT
+ guardrail_summary TEXT,
+ zdr_enforced INTEGER NOT NULL DEFAULT 0
  )",
             [],
         )?;
@@ -1004,6 +1022,7 @@ counters,
  Self::ensure_column(conn, "output_cap_metadata", "TEXT")?;
  Self::ensure_column(conn, "client_tool", "TEXT")?;
  Self::ensure_column(conn, "guardrail_summary", "TEXT")?;
+ Self::ensure_column(conn, "zdr_enforced", "INTEGER NOT NULL DEFAULT 0")?;
 
         // Create indexes for common query patterns
         conn.execute(
@@ -1484,7 +1503,7 @@ fn supervise_writer(
                         }
                         match pending.take().map_or_else(|| receiver.recv_timeout(remaining), Ok) {
                             Ok(LoggerCommand::ConfigUpdate(config)) => sanitizer = BodySanitizer::new(config),
-                            Ok(LoggerCommand::Write(_, _)) => EnqueueFailure::WriterDown.record(counters),
+                            Ok(LoggerCommand::Write(_, _, _)) => EnqueueFailure::WriterDown.record(counters),
                             Ok(_) => {}
                             Err(mpsc::RecvTimeoutError::Timeout) => break,
                             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1518,12 +1537,14 @@ fn writer_loop(
 ) -> Result<()> {
     while let Ok(command) = pending.take().map_or_else(|| receiver.recv(), Ok) {
         match command {
-            LoggerCommand::Write(entry, frames) => {
+            LoggerCommand::Write(entry, frames, zdr_enforced) => {
                 let mut batch = Vec::with_capacity(MAX_WRITE_BATCH);
-                batch.push((entry, frames));
+                batch.push((entry, frames, zdr_enforced));
                 while batch.len() < MAX_WRITE_BATCH {
                     match receiver.try_recv() {
-                        Ok(LoggerCommand::Write(entry, frames)) => batch.push((entry, frames)),
+                        Ok(LoggerCommand::Write(entry, frames, zdr_enforced)) => {
+                            batch.push((entry, frames, zdr_enforced))
+                        }
                         Ok(other) => {
                             *pending = Some(other);
                             break;
@@ -1568,7 +1589,9 @@ fn handle_command(
     command: LoggerCommand,
 ) -> Result<()> {
     match command {
-        LoggerCommand::Write(entry, frames) => insert_entry(conn, sanitizer, &entry, frames)?,
+        LoggerCommand::Write(entry, frames, zdr_enforced) => {
+            insert_entry(conn, sanitizer, &entry, frames, zdr_enforced)?
+        }
         LoggerCommand::ConfigUpdate(config) => *sanitizer = BodySanitizer::new(config),
         #[cfg(test)]
         LoggerCommand::Panic => panic!("simulated request log writer panic"),
@@ -1598,12 +1621,12 @@ fn handle_command(
 fn write_batch(
     conn: &mut Connection,
     sanitizer: &BodySanitizer,
-    entries: &[(LogEntry, Option<u64>)],
+    entries: &[(LogEntry, Option<u64>, bool)],
 ) -> Result<()> {
     let batch = (|| -> Result<()> {
         let tx = conn.transaction()?;
-        for (entry, frames) in entries {
-            insert_entry(&tx, sanitizer, entry, *frames)?;
+        for (entry, frames, zdr_enforced) in entries {
+            insert_entry(&tx, sanitizer, entry, *frames, *zdr_enforced)?;
         }
         tx.commit()?;
         Ok(())
@@ -1614,8 +1637,8 @@ fn write_batch(
             return Err(error);
         }
         tracing::error!(%error, count = entries.len(), "Failed to commit request log batch");
-        for (entry, frames) in entries {
-            if let Err(error) = insert_entry(conn, sanitizer, entry, *frames) {
+        for (entry, frames, zdr_enforced) in entries {
+            if let Err(error) = insert_entry(conn, sanitizer, entry, *frames, *zdr_enforced) {
                 if connection_failed(&error) {
                     return Err(error);
                 }
@@ -1639,6 +1662,7 @@ fn insert_entry(
     sanitizer: &BodySanitizer,
     entry: &LogEntry,
     reasoning_relayed_frames: Option<u64>,
+    zdr_enforced: bool,
 ) -> Result<()> {
     let config = &sanitizer.config;
     // Process request body if logging is enabled
@@ -1689,12 +1713,12 @@ reasoning_tokens, reasoning_compat_actions, error_class, reasoning_relayed_frame
 context_reduction, client_protocol, claude_session_id,
             input_tokens, output_tokens, key_id,
  prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool,
- guardrail_summary
+ guardrail_summary, zdr_enforced
  ) VALUES (
  ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
  ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
  ?29, ?30, ?31, ?32, ?33,
- ?34, ?35, ?36, ?37, ?38, ?39
+ ?34, ?35, ?36, ?37, ?38, ?39, ?40
  )",
         params![
             entry.trace_id,
@@ -1736,6 +1760,7 @@ context_reduction, client_protocol, claude_session_id,
  entry.output_cap_metadata.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
  entry.client_tool.clone(),
  entry.guardrail_summary.clone(),
+ zdr_enforced,
  ],
     )?;
 
@@ -1744,7 +1769,7 @@ context_reduction, client_protocol, claude_session_id,
 
 /// Query log entries with optional filtering. Runs on the writer thread.
 fn run_query(conn: &Connection, filter: &LogFilter) -> Result<Vec<LogEntry>> {
-    let mut query = String::from("SELECT trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary FROM requests WHERE 1=1");
+    let mut query = String::from("SELECT trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary, zdr_enforced FROM requests WHERE 1=1");
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
     if let Some(ref trace_id) = filter.trace_id {
@@ -1818,6 +1843,11 @@ fn run_query(conn: &Connection, filter: &LogFilter) -> Result<Vec<LogEntry>> {
         params.push(Box::new(prompt_version));
     }
 
+    if let Some(zdr_enforced) = filter.zdr_enforced {
+        query.push_str(" AND zdr_enforced = ?");
+        params.push(Box::new(i64::from(zdr_enforced)));
+    }
+
     query.push_str(" ORDER BY timestamp DESC");
 
     if let Some(limit) = filter.limit {
@@ -1879,11 +1909,12 @@ fn run_query(conn: &Connection, filter: &LogFilter) -> Result<Vec<LogEntry>> {
             prompt_id: row.get(31)?,
             prompt_version: row.get(32)?,
             prompt_label: row.get(33)?,
- output_cap_metadata: row.get::<_, Option<String>>(34)?
- .and_then(|s| serde_json::from_str(&s).ok()),
- client_tool: row.get(35)?,
- guardrail_summary: row.get(36)?,
- })
+                output_cap_metadata: row.get::<_, Option<String>>(34)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
+                client_tool: row.get(35)?,
+                guardrail_summary: row.get(36)?,
+                zdr_enforced: row.get::<_, Option<i64>>(37)?.unwrap_or(0) != 0,
+            })
     })?
     .collect::<std::result::Result<Vec<_>, _>>()?;
 
@@ -2031,6 +2062,7 @@ input_tokens: None,
             output_cap_metadata: None,
             client_tool: None,
         guardrail_summary: None,
+        zdr_enforced: false,
         }
     }
 
@@ -3465,6 +3497,7 @@ fn logs_query_filters_by_prompt_attribution() {
             output_cap_metadata: None,
             client_tool: None,
         guardrail_summary: None,
+        zdr_enforced: false,
         };
 
         logger.log(entry.clone()).unwrap();
@@ -3879,6 +3912,7 @@ fn insert_caps_and_redacts_free_text_columns() {
             output_cap_metadata: None,
             client_tool: None,
         guardrail_summary: None,
+        zdr_enforced: false,
         };
 
         logger.log(old_entry).unwrap();
@@ -3922,6 +3956,7 @@ fn insert_caps_and_redacts_free_text_columns() {
         output_cap_metadata: None,
         client_tool: None,
     guardrail_summary: None,
+    zdr_enforced: false,
     };
 
 logger.log(recent_entry).unwrap();
@@ -4195,6 +4230,7 @@ mod property_tests {
             output_cap_metadata: None,
             client_tool: None,
         guardrail_summary: None,
+        zdr_enforced: false,
         }
         },
     )
@@ -4308,6 +4344,7 @@ proptest! {
  output_cap_metadata: None,
  client_tool: None,
  guardrail_summary: None,
+ zdr_enforced: false,
  };
 
 logger.log(entry.clone()).unwrap();
@@ -4396,6 +4433,7 @@ logger.log(entry.clone()).unwrap();
  output_cap_metadata: None,
  client_tool: None,
  guardrail_summary: None,
+ zdr_enforced: false,
  };
 
 logger.log(entry).unwrap();
@@ -4481,6 +4519,7 @@ trace_id: Some("test-size".to_string()),
  output_cap_metadata: None,
  client_tool: None,
  guardrail_summary: None,
+ zdr_enforced: false,
  };
 
 logger.log(entry).unwrap();
@@ -4564,6 +4603,7 @@ trace_id: Some("test-exclusion".to_string()),
  output_cap_metadata: None,
  client_tool: None,
  guardrail_summary: None,
+ zdr_enforced: false,
  };
 
 logger.log(entry).unwrap();
@@ -4656,6 +4696,7 @@ trace_id: Some("test-redaction".to_string()),
  output_cap_metadata: None,
  client_tool: None,
  guardrail_summary: None,
+ zdr_enforced: false,
  };
 
 logger.log(entry).unwrap();

@@ -142,6 +142,7 @@ mod webhooks_reload;
 mod webhooks_vk_alerts;
 mod web_search_injection;
 mod xss_lint;
+mod zdr_enforcement;
 
 /// Guard for `autotests = false`: a new `tests/*.rs` file that is neither
 /// declared above nor registered as a `[[test]]` target would otherwise be

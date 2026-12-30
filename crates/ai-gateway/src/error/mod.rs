@@ -88,6 +88,19 @@ pub enum GatewayError {
     /// and reason go to the operator log only (F-06, F-23).
     #[error("Provider redirect refused by outbound-fetch policy")]
     RedirectRefused,
+
+    /// No candidate could satisfy the zero-data-retention (ZDR) requirement
+    /// for a model. Maps to HTTP 422 when the shortfall is permanent, or to
+    /// the attestation gate's status (503 by default) when transient. The
+    /// Display names only the model and the attested count — never provider
+    /// names.
+    #[error("Zero-data-retention requirement unsatisfiable for model {model}: {attested_count} provider(s) attested")]
+    ZdrUnsatisfiable {
+        model: String,
+        attested_count: usize,
+        transient: bool,
+        gate_status: Option<u16>,
+    },
 }
 
 /// Aggregated error containing all provider attempts
@@ -138,6 +151,19 @@ impl GatewayError {
             GatewayError::GuardrailInvalidAction => StatusCode::BAD_REQUEST,
             GatewayError::GuardrailUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
     GatewayError::RedirectRefused => StatusCode::BAD_GATEWAY,
+            GatewayError::ZdrUnsatisfiable {
+                transient,
+                gate_status,
+                ..
+            } => {
+                if !transient {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                } else {
+                    gate_status
+                        .and_then(|c| StatusCode::from_u16(c).ok())
+                        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }
             GatewayError::Provider { status_code, .. } => status_code
                 .and_then(|c| StatusCode::from_u16(c).ok())
                 .unwrap_or(StatusCode::BAD_GATEWAY),
@@ -238,6 +264,7 @@ pub fn error_class_for(err: &GatewayError) -> String {
         GatewayError::ChunkTimeout(_) => "chunk_timeout".to_string(),
         GatewayError::Network(_) | GatewayError::Http(_) => "network_error".to_string(),
     GatewayError::RedirectRefused => "redirect_refused".to_string(),
+        GatewayError::ZdrUnsatisfiable { .. } => "zdr_unsatisfiable".to_string(),
         GatewayError::RateLimitExceeded(_) => "rate_limit_skip".to_string(),
         GatewayError::CircuitBreakerOpen(_) => "circuit_open_skip".to_string(),
         GatewayError::SmartRoutingBudgetExceeded { .. } => "budget_skip".to_string(),
@@ -530,9 +557,56 @@ mod tests {
         );
         assert_eq!(
     error_class_for(&GatewayError::RedirectRefused),
-        "redirect_refused"
+    "redirect_refused"
         );
-       }
+        let zdr = |transient: bool, gate_status: Option<u16>| GatewayError::ZdrUnsatisfiable {
+            model: "m".to_string(),
+            attested_count: 0,
+            transient,
+            gate_status,
+        };
+        assert_eq!(error_class_for(&zdr(false, None)), "zdr_unsatisfiable");
+        assert_eq!(error_class_for(&zdr(true, Some(503))), "zdr_unsatisfiable");
+        }
+
+    #[test]
+    fn status_code_maps_zdr_unsatisfiable() {
+        let zdr = |transient: bool, gate_status: Option<u16>| GatewayError::ZdrUnsatisfiable {
+            model: "secret-model".to_string(),
+            attested_count: 2,
+            transient,
+            gate_status,
+        };
+        assert_eq!(
+            zdr(false, None).status_code(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            zdr(false, Some(503)).status_code(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            zdr(true, Some(503)).status_code(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            zdr(true, Some(429)).status_code(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            zdr(true, None).status_code(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            zdr(true, Some(1000)).status_code(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let rendered = zdr(true, Some(503)).to_string();
+        assert!(
+            rendered.contains("secret-model") && rendered.contains("2"),
+            "display must name model and attested count: {rendered}"
+        );
+    }
 
 #[test]
 fn redirect_refused_is_content_free_and_distinguishable() {

@@ -130,6 +130,7 @@ fn provider(uri: &str) -> Provider {
         total_timeout_seconds: None,
         buffered_upstream_streaming: None,
         disable_parallel_tool_calls: false,
+        zero_data_retention: false,
         rate_limit_max_wait_ms: None,
         max_connections: 10,
         rate_limit_per_minute: 0,

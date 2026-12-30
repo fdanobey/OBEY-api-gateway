@@ -91,10 +91,28 @@ error_response(400, google_status::INVALID_ARGUMENT, reason)
 /// Client messages are generic per-kind summaries — full error detail
 /// stays in the handler's tracing log and never reaches the client body.
 pub fn from_gateway_error(err: &GatewayError) -> GeminiErrorResponse {
-let status = match err {
-GatewayError::InvalidRequest(_) | GatewayError::GuardrailInvalidAction => {
-google_status::INVALID_ARGUMENT
-}
+	let status = match err {
+	GatewayError::InvalidRequest(_) | GatewayError::GuardrailInvalidAction => {
+	google_status::INVALID_ARGUMENT
+	}
+	// Fail-closed ZDR (spec fail-closed-zdr-enforcement, Req 3.3): HTTP
+	// status matches the OpenAI door (422 permanent / 503-429 transient)
+	// while the envelope's `status` field carries the Google-RPC
+	// equivalent; the code rides the message. The variant Display names
+	// only the model and attested count — never provider names.
+	GatewayError::ZdrUnsatisfiable { .. } => {
+	let http = err.status_code().as_u16();
+	let google_status = match http {
+	429 => google_status::RESOURCE_EXHAUSTED,
+	503 => google_status::UNAVAILABLE,
+	_ => google_status::INVALID_ARGUMENT,
+	};
+	return error_response(
+	http,
+	google_status,
+	format!("{} (code: zdr_unsatisfiable)", err),
+	);
+	}
 GatewayError::Authentication(_) => google_status::UNAUTHENTICATED,
 GatewayError::GuardrailPolicyViolation { .. } => google_status::PERMISSION_DENIED,
 GatewayError::ContextCapacityExceeded { .. } => google_status::INVALID_ARGUMENT,

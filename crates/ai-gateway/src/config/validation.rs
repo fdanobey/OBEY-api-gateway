@@ -2528,6 +2528,7 @@ mod property_tests {
                 total_timeout_seconds: None,
                 buffered_upstream_streaming: None,
                 disable_parallel_tool_calls: false,
+                zero_data_retention: false,
                 rate_limit_max_wait_ms: None,
                 max_connections: 100,
                 rate_limit_per_minute: 0,
@@ -2771,14 +2772,36 @@ secrets: Default::default(),
         )));
     }
 
-    #[test]
-    fn provider_model_zero_and_plausible_context_windows_are_valid() {
+#[test]
+fn provider_model_zero_and_plausible_context_windows_are_valid() {
+    let mut config = minimal_valid_config();
+    config.model_groups[0].models[0].context_window = 0;
+    assert!(config.validate().is_ok());
+    config.model_groups[0].models[0].context_window = 1_000_000;
+    assert!(config.validate().is_ok());
+}
+
+#[test]
+fn provider_zero_data_retention_flag_is_valid_in_both_states() {
+    // ZDR attestation is a routing hint only — validation accepts the
+    // flag set or unset, and an absent field deserializes to `false`
+    // (spec fail-closed-zdr-enforcement; no new validation rules).
+    for attested in [false, true] {
         let mut config = minimal_valid_config();
-        config.model_groups[0].models[0].context_window = 0;
-        assert!(config.validate().is_ok());
-        config.model_groups[0].models[0].context_window = 1_000_000;
-        assert!(config.validate().is_ok());
+        config.providers[0].zero_data_retention = attested;
+        assert!(
+            config.validate().is_ok(),
+            "zero_data_retention = {attested} should validate cleanly"
+        );
     }
+
+    let yaml = "name: \"openai\"\ntype: \"openai\"\nbase_url: \"https://api.openai.com/v1\"\ntimeout_seconds: 30\nmax_connections: 100\n";
+    let provider: Provider = serde_yaml::from_str(yaml).unwrap();
+    assert!(
+        !provider.zero_data_retention,
+        "absent zero_data_retention must default to false"
+    );
+}
 
     // --- CORS validation (black-october-security-hardening, Req 4.2) ---
 
@@ -5794,6 +5817,7 @@ model_groups:
                 total_timeout_seconds: None,
                 buffered_upstream_streaming: None,
                 disable_parallel_tool_calls: false,
+                zero_data_retention: false,
                 rate_limit_max_wait_ms: None,
                 max_connections: 100,
                 rate_limit_per_minute: 0,

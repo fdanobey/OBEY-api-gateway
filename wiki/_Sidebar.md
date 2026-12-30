@@ -35,6 +35,7 @@
  - [Coding Tool Spend Views](Coding-Tool-Spend-Views)
  - [Guardrail Pipelines](Guardrail-Pipelines)
 - [Agent Loop Detection](Agent-Loop-Detection)
+- [Zero Data Retention](Zero-Data-Retention)
 - [OAuth & Codex](OAuth-and-Codex)
 - [GitHub Copilot Provider](GitHub-Copilot-Provider)
 ### Operations

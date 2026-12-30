@@ -279,6 +279,9 @@ prompt_id: Option<String>,
     client_tool: Option<String>,
     /// Exact-match client wire protocol filter (Req 12.1).
     client_protocol: Option<String>,
+    /// Exact-match zero-data-retention enforcement filter (spec
+    /// fail-closed-zdr-enforcement).
+    zdr_enforced: Option<bool>,
     /// Row cap (Req 11.2): absent means 100, and negative or overflowing
     /// values clamp to the cap — never unlimited.
     limit: Option<i64>,
@@ -329,9 +332,9 @@ fn read_only_connection(path: &str) -> rusqlite::Result<rusqlite::Connection> {
 /// column index by two (see `log_entry_from_row`).
 fn log_select_columns(include_bodies: bool) -> &'static str {
     if include_bodies {
-        "trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary"
+        "trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary, zdr_enforced"
     } else {
-        "trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary"
+        "trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary, zdr_enforced"
     }
 }
 
@@ -392,9 +395,10 @@ fn log_entry_from_row(
         output_cap_metadata: row
             .get::<_, Option<String>>(34 - shift)?
             .and_then(|json| serde_json::from_str(&json).ok()),
-        client_tool: row.get(35 - shift)?,
-        guardrail_summary: row.get(36 - shift)?,
-    })
+    client_tool: row.get(35 - shift)?,
+    guardrail_summary: row.get(36 - shift)?,
+    zdr_enforced: row.get::<_, Option<i64>>(37 - shift)?.unwrap_or(0) != 0,
+ })
 }
 
 /// Reader-side log query on a fresh read-only connection (Req 11.1):
@@ -751,10 +755,11 @@ async fn logs_handler(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
-        claude_session_id: None,
-        prompt_id: params.prompt_id,
-        prompt_version: params.prompt_version,
-        client_tool: params
+    claude_session_id: None,
+    prompt_id: params.prompt_id,
+    prompt_version: params.prompt_version,
+    zdr_enforced: params.zdr_enforced,
+    client_tool: params
             .client_tool
             .as_deref()
             .map(str::trim)
@@ -1712,6 +1717,7 @@ mod tests {
                 total_timeout_seconds: None,
                 buffered_upstream_streaming: None,
                 disable_parallel_tool_calls: false,
+                zero_data_retention: false,
                 rate_limit_max_wait_ms: None,
                 max_connections: 10,
                 rate_limit_per_minute: 0,
@@ -2124,6 +2130,7 @@ secrets: Default::default(),
             output_cap_metadata: None,
             client_tool: None,
         guardrail_summary: None,
+        zdr_enforced: false,
         })
         .unwrap();
     }
@@ -2197,6 +2204,7 @@ secrets: Default::default(),
             output_cap_metadata: None,
             client_tool: None,
         guardrail_summary: None,
+        zdr_enforced: false,
         })
         .unwrap();
 
@@ -2264,6 +2272,7 @@ secrets: Default::default(),
             output_cap_metadata: None,
             client_tool: None,
         guardrail_summary: None,
+        zdr_enforced: false,
         }
     }
 

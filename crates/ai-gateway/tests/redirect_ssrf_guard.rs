@@ -298,7 +298,7 @@ let request = serde_json::from_value(serde_json::json!({
 }))
 .expect("request should deserialize");
 let result = router
-.route_request(&request, Some(handle.clone()), Default::default())
+.route_request(&request, Some(handle.clone()), Default::default(), false)
 .await;
 assert!(
 result.is_err(),

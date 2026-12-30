@@ -608,6 +608,7 @@ fn write_decision_log(state: &AppState, trace_id: &str, row: DecisionLogRow) {
             output_cap_metadata: None,
             client_tool: None,
             guardrail_summary: None,
+            zdr_enforced: false,
         };
         if let Err(error) = state.logger.log(entry) {
             tracing::warn!(%error, trace_id = %trace_id, "Failed to write request log entry");
@@ -708,6 +709,7 @@ fn log_decision_attempts(state: &AppState, trace_id: &str, attempts: &[ProviderA
         output_cap_metadata: None,
         client_tool: None,
         guardrail_summary: None,
+        zdr_enforced: false,
     };
     if let Err(error) = state.logger.log(entry) {
             tracing::warn!(

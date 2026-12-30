@@ -58,9 +58,11 @@ providers:
   base_url: "https://api.openai.com/v1"
   api_key_env: "OPENAI_API_KEY"
   timeout_seconds: 30
-  max_connections: 100
-  rate_limit_per_minute: 60
-  # Optional: headers sent with every request to this provider.
+ max_connections: 100
+ rate_limit_per_minute: 60
+ # Attest this provider for zero-data-retention (ZDR) routing.
+ # zero_data_retention: true
+# Optional: headers sent with every request to this provider.
   # Values support ${ENV_VAR} substitution.
   custom_headers:
     X-Custom-Header: "static-value"
@@ -375,6 +377,21 @@ All `/v1/*` endpoints are OpenAI-compatible. Model discovery normally reflects c
 `/v1/models` entries expose optional `context_window` and `max_completion_tokens` capacity fields. Group entries advertise the MAX over enabled candidates' positive declared windows; per-model entries use the model's declared `context_window`, with the first declaration winning when a model appears in multiple groups. Unknown capacity is omitted. During upstream ingestion from OpenAI-compatible `/models` responses, the aliases `context_length` (OpenRouter), `max_model_len` (vLLM) and `max_output_tokens` (LiteLLM, mapped to `max_completion_tokens`) are accepted.
 
 The chat completions endpoint echoes request correlation through the `x-trace-id` response header. If the client provides `x-request-id` or `x-trace-id`, that value is reused; otherwise the gateway generates one.
+
+## Zero Data Retention
+
+Providers can attest that they retain no request data with `zero_data_retention: true` in the provider block (default `false`). The flag is also a checkbox in the admin panel's provider cards, and attested providers get a ZDR badge.
+
+Clients opt in per request with the `X-Obey-ZDR: true` header (case-insensitive; if the header is sent twice, only the first value counts). It is honored on `/v1/chat/completions`, `/v1/messages`, `/v1beta/models/{model}:generateContent`, and `/v1/responses`. Absent or empty means normal routing. Any other non-empty value is rejected with a 400 naming the header — the offending value is never echoed back.
+
+Enforcement is fail-closed. The router drops unattested providers before health gating, so a ZDR request never falls through to a retaining provider:
+
+- No attested provider serves the model: `422` with error code `zdr_unsatisfiable`. Permanent — retrying will not help until the config changes.
+- Attested providers exist but are all transiently gated (open circuit breaker or upstream rate-limit cooldown): the gate's own status (`503` or `429`) with the same `zdr_unsatisfiable` code, so existing client retry semantics still apply.
+
+Each front door renders the error in its native envelope: the OpenAI shape with the code in the `code` field, Anthropic `invalid_request_error` with the code in the message, and Gemini `INVALID_ARGUMENT` / `RESOURCE_EXHAUSTED` / `UNAVAILABLE` with the code in the message.
+
+ZDR requests bypass the response cache entirely — no reads, no writes — so cached content never answers a retention-sensitive request and no ZDR exchange is persisted to the cache. Responses that were served under the policy carry `X-Obey-ZDR-Enforced: true`; on streaming responses the header is flushed with the first byte. The header never appears on non-ZDR responses, nor on responses that failed before route resolution. Request-log rows record the enforcement flag, and rejected rows carry the `zdr_unsatisfiable` error class.
 
 ## Admin Panel & Dashboard
 
