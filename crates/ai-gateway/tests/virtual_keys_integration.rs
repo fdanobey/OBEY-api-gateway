@@ -185,6 +185,7 @@ fn test_config(mock_uri: &str, enforcement: EnforcementMode, db_path: String) ->
         loop_detection: Default::default(),
         guardrails: None,
         tool_compression: Default::default(),
+        model_attestation: None,
         smart_routing: Default::default(),
         xhigh_models_allowlist: Default::default(),
         reasoning_models_allowlist: Default::default(),

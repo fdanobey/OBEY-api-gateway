@@ -601,18 +601,20 @@ fn write_decision_log(state: &AppState, trace_id: &str, row: DecisionLogRow) {
         claude_session_id: None,
             input_tokens: row.input_tokens,
             output_tokens: row.output_tokens,
-            virtual_key_id: row.virtual_key_id,
-            prompt_id: None,
-            prompt_version: None,
-            prompt_label: None,
-            output_cap_metadata: None,
-            client_tool: None,
-            guardrail_summary: None,
-            zdr_enforced: false,
-        };
-        if let Err(error) = state.logger.log(entry) {
-            tracing::warn!(%error, trace_id = %trace_id, "Failed to write request log entry");
-        }
+virtual_key_id: row.virtual_key_id,
+prompt_id: None,
+prompt_version: None,
+prompt_label: None,
+output_cap_metadata: None,
+client_tool: None,
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
+if let Err(error) = state.logger.log(entry) {
+tracing::warn!(%error, trace_id = %trace_id, "Failed to write request log entry");
+}
 }
 
 /// Provider attribution for a failed decision call, mirroring
@@ -706,15 +708,17 @@ fn log_decision_attempts(state: &AppState, trace_id: &str, attempts: &[ProviderA
                 .clone()
                 .unwrap_or_else(|| "other".to_string()),
         ),
-        output_cap_metadata: None,
-        client_tool: None,
-        guardrail_summary: None,
-        zdr_enforced: false,
-    };
-    if let Err(error) = state.logger.log(entry) {
-            tracing::warn!(
-                error = %error,
-                trace_id = %trace_id,
+output_cap_metadata: None,
+client_tool: None,
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
+if let Err(error) = state.logger.log(entry) {
+tracing::warn!(
+error = %error,
+trace_id = %trace_id,
                 model = %attempt.model,
                 provider = %attempt.provider,
                 status_code,

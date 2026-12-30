@@ -175,6 +175,7 @@ fn two_provider_config(primary_uri: &str, backup_uri: &str, guardrails: Guardrai
         loop_detection: Default::default(),
         guardrails: Some(guardrails),
         tool_compression: Default::default(),
+        model_attestation: None,
         smart_routing: Default::default(),
         structured_output: None,
         xhigh_models_allowlist: Default::default(),

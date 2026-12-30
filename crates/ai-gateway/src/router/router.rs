@@ -831,6 +831,13 @@ use super::{CircuitBreaker, LatencyTracker, RateLimiter};
 /// Errors tab under this one value.
 const CONTEXT_WINDOW_EXCEEDED_CLASS: &str = "context_window_exceeded";
 
+/// Gateway-originated sentinel prefix for served-model attestation failures
+/// (spec served-model-attestation US-4.7). Streaming relay reasons are built as
+/// `format!("{ATTESTATION_MISMATCH_PREFIX} served model mismatch: dispatched {d}, upstream served {s}")`,
+/// and [`Router::record_streaming_failure`] keys off this exact prefix so a
+/// loose substring match can never misclassify an unrelated failure.
+pub(crate) const ATTESTATION_MISMATCH_PREFIX: &str = "ATTESTATION_MISMATCH:";
+
 const SSE_TRUNCATED_ERROR: &str = "Upstream stream ended before completion";
 
 const WEB_SEARCH_ITERATION_LIMIT_MESSAGE: &str = "Web search agent loop iteration limit reached. \
@@ -4510,10 +4517,15 @@ pub async fn record_streaming_success_billed(
     /// the breaker must account for the failed attempt. The circuit-breaker key
     /// matches the gating key (`"{provider}:{model}"`).
     ///
-    /// `reason` is recorded verbatim on the Provider Health dashboard via
-    /// [`Metrics::record_provider_failure_with_reason`], keeping the streaming
-    /// failure path consistent with the non-streaming failover path. Pass
-    /// `None` to leave the previous dashboard reason untouched.
+/// `reason` is recorded verbatim on the Provider Health dashboard via
+/// [`Metrics::record_provider_failure_with_reason`], keeping the streaming
+/// failure path consistent with the non-streaming failover path. Pass
+/// `None` to leave the previous dashboard reason untouched.
+///
+/// A served-model attestation mismatch (spec served-model-attestation
+/// US-4.7) is a provider integrity finding, not a health failure: the
+/// attempt still lands in the ledger, but the circuit breaker and the
+/// provider-health failure metrics are both left untouched.
 pub async fn record_streaming_failure(
  &self,
  provider: &str,
@@ -4521,6 +4533,14 @@ pub async fn record_streaming_failure(
  reason: Option<String>,
  dispatched_at: Option<Instant>,
 ) {
+ let attestation_mismatch = reason
+ .as_deref()
+ .is_some_and(|r| r.starts_with(ATTESTATION_MISMATCH_PREFIX));
+ if attestation_mismatch {
+ // A substitution is not an availability signal: no breaker
+ // failure, no provider-health failure count/reason.
+ return;
+ }
  let cb_key = format!("{}:{}", provider, model);
  let cb = self.get_circuit_breaker(&cb_key).await;
  cb.record_failure(dispatched_at).await;
@@ -10157,6 +10177,74 @@ return;
         }
     }
 
+    /// Served-model attestation `block` failover (US-4): one shared sequence
+    /// for every buffered site that refuses to serve or park a mismatching
+    /// response. Records the structured BLOCK warn, the handle's last error,
+    /// the `#attempt` ledger row with class `model_attestation_mismatch`, and
+    /// the attempt's usage event as failed. Never a breaker failure and never
+    /// a provider-health failure (a substitution is not an availability
+    /// signal), and never a second served-model counter increment (the
+    /// counter is recorded once at the top of the success arm).
+    async fn attestation_block_failover(
+        &self,
+        active: Option<&ActiveRequestHandle>,
+        attempts: &mut Vec<ProviderAttempt>,
+        provider_model: &ProviderModel,
+        response: &OpenAIResponse,
+        model_group_name: &str,
+        start: Instant,
+        dispatch_ordinal: Option<u64>,
+    ) {
+        let dispatched = provider_model.model.clone();
+        let served = response.model.clone();
+        tracing::warn!(
+            provider = %provider_model.provider,
+            dispatched_model = %dispatched,
+            served_model = %served,
+            "Served-model attestation blocked a mismatched response; failing over to the next candidate"
+        );
+    if let Some(handle) = active {
+        handle.set_last_error(&format!(
+            "served-model mismatch: dispatched {dispatched}, upstream served {served}"
+        ));
+        // R14: record the mismatching claim on the request handle BEFORE
+        // the `#attempt` row is pushed, so the handler's failed-attempt row
+        // writer (which reads `handle.served_model()` for buffered attempts)
+        // persists the claim on this `model_attestation_mismatch` row exactly
+        // like the streaming path does. The slot is first-wins per request,
+        // so only the FIRST blocked claim lands; the outcome row is not
+        // affected because the buffered success path sets the claim per
+        // response via the `gateway_served_model` extra, which the log
+        // context prefers over the request-level slot.
+        handle.record_served_model(&response.model);
+    }
+    Self::push_attempt(
+            attempts,
+            active,
+            ProviderAttempt::new(
+                provider_model.provider.clone(),
+                provider_model.model.clone(),
+                format!(
+                    "Served model mismatch: dispatched {dispatched}, upstream served {served}"
+                ),
+                Some(502),
+            )
+            .with_duration(start.elapsed())
+            .with_error_class("model_attestation_mismatch"),
+        );
+        // The blocked attempt still did upstream work: emit its usage event
+        // as failed before failing over (same as the empty and degenerate
+        // 200 paths).
+        self.emit_completed_attempt(
+            active,
+            model_group_name,
+            &provider_model.model,
+            response,
+            compute_actual_cost(provider_model, &response.usage),
+            dispatch_ordinal,
+            UsageOutcome::Failed,
+        );
+    }
     /// Add a failover-level attempt (skip or content failover) to both the
     /// client-visible aggregate and the request's attempt ledger.
     fn push_attempt(
@@ -11152,6 +11240,46 @@ let mut attempts = Vec::new();
  let dispatch_ordinal = self.last_billable_ordinal(active.as_ref());
  match dispatch_result {
                 Ok(mut response) => {
+                    // ---- Served-model attestation (US-3/US-4) --------------
+                    // Exactly one counter per upstream response OBTAINED,
+                    // before any validation or fallback branch: even a
+                    // response later rejected as empty/degenerate obtained a
+                    // claim and must count. The outcome (and the one
+                    // per-mismatch warn) is computed once here and reused by
+                    // every later site, so no path double-counts. Policy is
+                    // read once per attempt and the lock dropped before
+                    // anything else (C8).
+                    let attestation_outcome = if response.model.is_empty() {
+                        crate::metrics::ServedModelOutcome::Unknown
+                    } else if crate::attestation::is_model_mismatch(
+                        &provider_model.model,
+                        &response.model,
+                    ) {
+                        tracing::warn!(
+                            provider = %provider_model.provider,
+                            dispatched_model = %provider_model.model,
+                            served_model = %response.model,
+                            "Upstream served-model claim does not match the dispatched model"
+                        );
+                        crate::metrics::ServedModelOutcome::Mismatch
+                    } else {
+                        crate::metrics::ServedModelOutcome::Inspected
+                    };
+                    self.metrics.record_served_model(
+                        &provider_model.provider,
+                        &provider_model.model,
+                        attestation_outcome,
+                    );
+                    let attestation_block = attestation_outcome
+                        == crate::metrics::ServedModelOutcome::Mismatch
+                        && {
+                            let config = self.config.read().await;
+                            matches!(
+                                config.attestation_policy(),
+                                crate::config::AttestationPolicy::Block
+                            )
+                        };
+
                     // ---- Repair the turn before judging it ----------------
                     // Order matters here. Each of these steps can turn what
                     // looks like a dead-end turn into a usable one, so judging
@@ -11183,6 +11311,26 @@ let mut attempts = Vec::new();
                     // validation instead of being failed over.
                     Self::repair_tool_calls(&mut response);
 
+// Served-model attestation `block` policy (US-4): a mismatched claim
+// fails over to the next candidate. Nothing has reached the client on
+// this path, so the failover is transparent. The attempt is recorded
+// through the normal ledger machinery; it is NOT a breaker failure (a
+// substitution is not an availability signal). Runs BEFORE any fallback
+// candidate is parked, so a mismatching response can never come back as
+// a last resort. The counter was already recorded at the top of the arm.
+if attestation_block {
+    self.attestation_block_failover(
+        active.as_ref(),
+        &mut attempts,
+        &provider_model,
+        &response,
+        &model_group.name,
+        start,
+        dispatch_ordinal,
+    )
+    .await;
+    continue;
+}
                     // ---- Judge the turn ----------------------------------
                     // A turn carrying only reasoning is not an answer for a
                     // tool-using client; it is a turn that stopped mid-work.
@@ -11302,29 +11450,36 @@ let mut attempts = Vec::new();
                             // success path attaches so the last-resort
                             // return below needs no reprocessing.
                             let mut candidate = response;
-                            let candidate_cost =
-                                compute_actual_cost(&provider_model, &candidate.usage);
-                            candidate.extra.insert(
-                                "gateway_provider".to_string(),
-                                serde_json::Value::String(provider_model.provider.clone()),
-                            );
-                            candidate.extra.insert(
-                                "gateway_responded_model".to_string(),
-                                serde_json::Value::String(provider_model.model.clone()),
-                            );
-                            candidate.extra.insert(
-                                "gateway_cost".to_string(),
-                                serde_json::json!(candidate_cost),
-                            );
- candidate.extra.insert(
- "gateway_compression".to_string(),
- serde_json::to_value(&compression)
- .expect("CompressionStats serialization must succeed"),
- );
- // Park the completed usage: emitted under this ordinal if the candidate
- // is returned to the client, or as known-usage `failed` at finalize
- // (task 4).
- self.record_completed_usage(
+let candidate_cost =
+    compute_actual_cost(&provider_model, &candidate.usage);
+candidate.extra.insert(
+    "gateway_provider".to_string(),
+    serde_json::Value::String(provider_model.provider.clone()),
+);
+candidate.extra.insert(
+    "gateway_responded_model".to_string(),
+    serde_json::Value::String(provider_model.model.clone()),
+);
+// Served-model attestation (Task 3.1): see success path.
+if !candidate.model.is_empty() {
+candidate.extra.insert(
+"gateway_served_model".to_string(),
+serde_json::Value::String(candidate.model.clone()),
+);
+}
+candidate.extra.insert(
+"gateway_cost".to_string(),
+serde_json::json!(candidate_cost),
+);
+candidate.extra.insert(
+"gateway_compression".to_string(),
+serde_json::to_value(&compression)
+.expect("CompressionStats serialization must succeed"),
+);
+// Park the completed usage: emitted under this ordinal if the candidate
+// is returned to the client, or as known-usage `failed` at finalize
+// (task 4).
+self.record_completed_usage(
  active.as_ref(),
  dispatch_ordinal,
  &candidate.usage,
@@ -11344,11 +11499,11 @@ let mut attempts = Vec::new();
                             "Provider returned reasoning without answer content; promoted reasoning to content"
                         );
                     }
-                    // Validate that the response actually contains usable content.
-                    // Some overwhelmed providers return 200 with empty choices or
-                    // null content and no tool_calls — treat these as failures so
-                    // failover can try the next provider.
-                    if !Self::response_has_content(&response) {
+// Validate that the response actually contains usable content.
+// Some overwhelmed providers return 200 with empty choices or
+// null content and no tool_calls — treat these as failures so
+// failover can try the next provider.
+if !Self::response_has_content(&response) {
                         warn!(
                             provider = %provider_model.provider,
                             model = %provider_model.model,
@@ -11465,9 +11620,11 @@ let mut attempts = Vec::new();
                     error = %search_err,
                     "Search-round interception failed; treating as a failed attempt and failing over with the augmented request"
                 );
-                if !Self::is_rate_limit_class_error(&search_err) {
-                    cb.record_failure(Some(start)).await;
-                }
+if !Self::is_rate_limit_class_error(&search_err)
+&& !retry_policy::is_attestation_class(&search_err)
+{
+cb.record_failure(Some(start)).await;
+}
                 if let Some(handle) = &active {
                     handle.set_last_error(&search_err.to_string());
                 }
@@ -11559,25 +11716,32 @@ let mut attempts = Vec::new();
                         // response's usage already carries the provider's cache
                         // token split, so price it with the same formula as the
                         // success path. Base-price identical when no cache fields.
-                        let candidate_cost = compute_actual_cost(&provider_model, &candidate.usage);
-                        candidate.extra.insert(
-                            "gateway_provider".to_string(),
-                            serde_json::Value::String(provider_model.provider.clone()),
-                        );
-                        candidate.extra.insert(
-                            "gateway_responded_model".to_string(),
-                            serde_json::Value::String(provider_model.model.clone()),
-                        );
-                        candidate.extra.insert(
-                            "gateway_cost".to_string(),
-                            serde_json::json!(candidate_cost),
-                        );
- candidate.extra.insert(
- "gateway_compression".to_string(),
- serde_json::to_value(&compression)
- .expect("CompressionStats serialization must succeed"),
- );
- self.record_completed_usage(
+let candidate_cost = compute_actual_cost(&provider_model, &candidate.usage);
+candidate.extra.insert(
+    "gateway_provider".to_string(),
+    serde_json::Value::String(provider_model.provider.clone()),
+);
+candidate.extra.insert(
+    "gateway_responded_model".to_string(),
+    serde_json::Value::String(provider_model.model.clone()),
+);
+// Served-model attestation (Task 3.1): see success path.
+if !candidate.model.is_empty() {
+candidate.extra.insert(
+"gateway_served_model".to_string(),
+serde_json::Value::String(candidate.model.clone()),
+);
+}
+candidate.extra.insert(
+"gateway_cost".to_string(),
+serde_json::json!(candidate_cost),
+);
+candidate.extra.insert(
+"gateway_compression".to_string(),
+serde_json::to_value(&compression)
+.expect("CompressionStats serialization must succeed"),
+);
+self.record_completed_usage(
  active.as_ref(),
  dispatch_ordinal,
  &candidate.usage,
@@ -11707,17 +11871,28 @@ let mut attempts = Vec::new();
                     // <|tool_calls_section_begin|> into plain text.
                     Self::sanitize_kimi_tokens_in_response(&mut response);
 
-                    response.extra.insert(
-                        "gateway_provider".to_string(),
-                        serde_json::Value::String(provider_model.provider.clone()),
-                    );
-                    response.extra.insert(
-                        "gateway_responded_model".to_string(),
-                        serde_json::Value::String(provider_model.model.clone()),
-                    );
-                    response
-                        .extra
-                        .insert("gateway_cost".to_string(), serde_json::json!(total_cost));
+response.extra.insert(
+    "gateway_provider".to_string(),
+    serde_json::Value::String(provider_model.provider.clone()),
+);
+response.extra.insert(
+    "gateway_responded_model".to_string(),
+    serde_json::Value::String(provider_model.model.clone()),
+);
+// Served-model attestation (spec Task 3.1): expose the upstream's
+// response `model` claim to the log context. Empty claims are omitted
+// (unknown), never fabricated from the dispatched model.
+if !response.model.is_empty() {
+response.extra.insert(
+"gateway_served_model".to_string(),
+serde_json::Value::String(response.model.clone()),
+);
+}
+// Served-model attestation (US-3): the per-response counter was
+// recorded once at the top of the Ok arm; nothing to do here.
+response
+.extra
+.insert("gateway_cost".to_string(), serde_json::json!(total_cost));
                     // Prompt-cache log telemetry (Req 4.3): attach the cache token
                     // split, realized savings, and the prefix affinity hash so the
                     // request logger can persist them. Only present when the provider
@@ -11876,9 +12051,11 @@ let mut attempts = Vec::new();
                     // above), so a rate-limited provider is paused without its
                     // circuit-breaker health also being eroded: three 429s must
                     // not open the breaker on top of the cooldown.
-                    if !Self::is_rate_limit_class_error(&e) {
-                        cb.record_failure(Some(start)).await;
-                    }
+if !Self::is_rate_limit_class_error(&e)
+&& !retry_policy::is_attestation_class(&e)
+{
+cb.record_failure(Some(start)).await;
+}
 
                     // Surface the failure reason on the in-flight registry so a
                     // following retry/failover can show why the model changed.
@@ -17121,6 +17298,76 @@ mod tests {
  use std::time::Duration as StdDuration;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// R9: an attestation-flagged streaming failure is neither a breaker
+    /// failure nor a provider-health failure â€” both stores stay untouched.
+    #[tokio::test]
+    async fn record_streaming_failure_skips_breaker_and_metrics_for_attestation() {
+        let router = Router::new(
+            Arc::new(RwLock::new(create_test_config())),
+            test_metrics(),
+        );
+
+        router
+            .record_streaming_failure(
+                "attestation-stream",
+                "upstream-model",
+                Some(format!(
+                    "{ATTESTATION_MISMATCH_PREFIX} served model mismatch: dispatched d, upstream served s"
+                )),
+                None,
+            )
+            .await;
+
+        assert!(
+            router.get_circuit_breaker_states().await.is_empty(),
+            "attestation failure must not create or trip a breaker entry"
+        );
+        let health = router
+            .metrics
+            .snapshot()
+            .provider_health
+            .into_iter()
+            .find(|entry| entry.provider == "attestation-stream");
+        assert!(
+            health.is_none(),
+            "attestation failure must not be recorded as a provider-health failure"
+        );
+    }
+
+    /// R9: a plain (non-attestation) streaming failure still trips the
+    /// breaker and the provider-health metrics.
+    #[tokio::test]
+    async fn record_streaming_failure_records_breaker_and_metrics_otherwise() {
+        let router = Router::new(
+            Arc::new(RwLock::new(create_test_config())),
+            test_metrics(),
+        );
+
+        router
+            .record_streaming_failure(
+                "plain-stream",
+                "upstream-model",
+                Some("upstream reset the connection".to_string()),
+                None,
+            )
+            .await;
+
+        let states = router.get_circuit_breaker_states().await;
+        assert!(
+            states.iter().any(|(key, _)| key == "plain-stream:upstream-model"),
+            "a plain failure must land on the provider:model breaker: {states:?}"
+        );
+        let health = router
+            .metrics
+            .snapshot()
+            .provider_health
+            .into_iter()
+            .find(|entry| entry.provider == "plain-stream");
+        assert!(
+            health.is_some_and(|entry| entry.failed_requests >= 1),
+            "a plain failure must be recorded as a provider-health failure"
+        );
+    }
     #[tokio::test]
     async fn provider_concurrency_limit_serializes_and_releases_waiters() {
         let router = Arc::new(Router::new(
@@ -18742,6 +18989,7 @@ mod tests {
             loop_detection: Default::default(),
             guardrails: None,
             tool_compression: Default::default(),
+            model_attestation: None,
             smart_routing: Default::default(),
             memory: None,
             xhigh_models_allowlist: Default::default(),
@@ -20432,8 +20680,9 @@ rate_limit_wait_done: false,
 outcome_logged: false,
 breaker_skips_recorded: false,
 deprecation_skips_recorded: false,
-reasoning_relay: None,
-suppress_reasoning_content_relay: false,
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ served_model: None,
 },
 )
 }
@@ -20466,8 +20715,9 @@ rate_limit_wait_done: false,
 outcome_logged: false,
 breaker_skips_recorded: false,
 deprecation_skips_recorded: false,
-reasoning_relay: None,
-suppress_reasoning_content_relay: false,
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ served_model: None,
 },
 )
 }
@@ -23513,11 +23763,12 @@ extra: Default::default(),
 outcome_logged: false,
 breaker_skips_recorded: false,
 deprecation_skips_recorded: false,
-reasoning_relay: None,
-suppress_reasoning_content_relay: false,
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ served_model: None,
 })));
-        let result = router
-            .route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
+let result = router
+.route_request(&compression_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await;
         assert!(
             result.is_ok(),
@@ -24180,13 +24431,14 @@ router
 outcome_logged: false,
 breaker_skips_recorded: false,
 deprecation_skips_recorded: false,
-reasoning_relay: None,
-suppress_reasoning_content_relay: false,
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ served_model: None,
 },
 );
 
 let response = router
-            .route_request_streaming(&smart_routing_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
+.route_request_streaming(&smart_routing_request(true), Some(handle.clone()), ToolCompressionRestore::default(), false)
             .await
             .unwrap();
         let StreamingResponse::PassThrough {

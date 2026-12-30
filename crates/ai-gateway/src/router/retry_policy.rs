@@ -10,10 +10,10 @@ pub enum RetryDecision {
     /// Apply `max_retries_per_provider` with jittered backoff (500, 502,
     /// 408, network/body-read errors).
     RetrySameProvider,
-    /// This candidate contributes no more attempts; advance to the next
-    /// candidate (timeout class per DD10, 429, 503, all other 4xx). When no
-    /// candidate remains, return the error to the client per each stack's
-    /// existing semantics.
+/// This candidate contributes no more attempts; advance to the next
+/// candidate (timeout class per DD10, 429, 503, all other 4xx,
+/// served-model attestation mismatches). When no candidate remains,
+/// return the error to the client per each stack's existing semantics.
     FailOver,
 }
 
@@ -56,10 +56,22 @@ pub fn classify(err: &GatewayError) -> RetryDecision {
         | GatewayError::GuardrailUnavailable(_) => RetryDecision::FailOver,
     // Refused upstream redirects (F-06) fail over to the next target.
     GatewayError::RedirectRefused => RetryDecision::FailOver,
+    // A served-model substitution is not an availability signal: fail
+    // over without a same-provider retry and never record a breaker
+    // failure.
+    GatewayError::ModelAttestationMismatch { .. } => RetryDecision::FailOver,
     // A ZDR rejection means the candidate list was already exhausted at
     // selection time; there is nothing left to fail over to.
     GatewayError::ZdrUnsatisfiable { .. } => RetryDecision::FailOver,
+    }
 }
+
+/// Served-model attestation class (D5): the upstream substitution is an
+/// integrity signal about this response, not an availability signal
+/// about the provider. Like the timeout and rate-limit classes, it must
+/// never count toward the circuit-breaker failure threshold.
+pub fn is_attestation_class(err: &GatewayError) -> bool {
+    matches!(err, GatewayError::ModelAttestationMismatch { .. })
 }
 
 #[cfg(test)]
@@ -223,13 +235,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn refused_redirect_error_fails_over() {
-        assert_eq!(
-            classify(&GatewayError::RedirectRefused),
-            RetryDecision::FailOver
-        );
-    }
+#[test]
+fn refused_redirect_error_fails_over() {
+    assert_eq!(
+        classify(&GatewayError::RedirectRefused),
+        RetryDecision::FailOver
+    );
+}
+
+#[test]
+fn model_attestation_mismatch_fails_over() {
+    let err = GatewayError::ModelAttestationMismatch {
+        dispatched: "gpt-4o".to_string(),
+        served: "gpt-4o-mini".to_string(),
+    };
+    assert_eq!(classify(&err), RetryDecision::FailOver);
+    assert!(is_attestation_class(&err));
+    assert!(!is_attestation_class(&GatewayError::RedirectRefused));
+    assert!(!is_attestation_class(&provider(Some(502))));
+}
 
     #[test]
     fn stream_param_rejection_classifies_as_client_error_fail_over() {

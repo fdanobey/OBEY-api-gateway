@@ -156,6 +156,7 @@ fn base_config(base_url: &str) -> Config {
         loop_detection: Default::default(),
         guardrails: None,
         tool_compression: Default::default(),
+        model_attestation: None,
         smart_routing: Default::default(),
         xhigh_models_allowlist: Default::default(),
         reasoning_models_allowlist: Default::default(),

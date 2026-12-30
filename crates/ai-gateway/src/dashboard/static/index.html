@@ -83,6 +83,8 @@ tbody tr:hover{background:rgba(59,130,246,.06)}
 
 /* Zero-data-retention badge (fail-closed-zdr-enforcement Req 4.4) */
 .badge-zdr{background:rgba(59,130,246,.15);color:var(--primary);margin-left:.35rem}
+.badge-mismatch{background:rgba(124,45,18,.55);color:#fed7aa;border:1px solid var(--warning);margin-left:.35rem}
+.served-model-cell{max-width:16ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* Client protocol badges (anthropic-messages-front-door Req 6.3) */
 .badge-protocol-anthropic{background:rgba(217,119,6,.18);color:#d97706}
@@ -607,7 +609,7 @@ body.sec-banner-active{padding-top:3.2rem}
         <thead>
           <tr>
 <th>Timestamp</th><th>Trace ID</th><th>Provider</th><th>Model</th><th>Protocol</th><th>Tool</th>
-<th>Status</th><th>Duration</th><th>Cost</th><th>Compression</th><th>Reduction</th><th>Session</th>
+<th>Status</th><th>Duration</th><th>Cost</th><th>Compression</th><th>Reduction</th><th>Served model</th><th>Session</th>
           </tr>
         </thead>
         <tbody id="logs-tbody"></tbody>
@@ -1417,7 +1419,7 @@ function renderErrors(errors){
       html+='<tr><td>'+fmtTime(e.timestamp)+'</td><td>'+esc(kind)+'</td><td>'+esc(e.provider||'')+'</td>'
         +'<td>'+esc(e.model||'')+'</td><td>'+esc(String(e.status_code||''))+'</td>'
         +'<td class="failure-reason" title="'+esc(errorText)+'">'+esc(errorText)+'</td>'
-        +'<td title="'+esc(trace)+'"><code>'+esc(trace.slice(0,8))+'</code>'+(e.zdr_enforced===true?'<span class="badge badge-zdr" title="Zero data retention enforced (X-Obey-ZDR: true)">ZDR</span>':'')+'</td></tr>';
+        +'<td title="'+esc(trace)+'"><code>'+esc(trace.slice(0,8))+'</code>'+(e.zdr_enforced===true?'<span class="badge badge-zdr" title="Zero data retention enforced (X-Obey-ZDR: true)">ZDR</span>':'')+(e.served_model_mismatch===true?'<span class="badge badge-mismatch" title="'+esc(String(e.served_model||''))+'">MISMATCH</span>':'')+'</td></tr>';
     });
     tbody.innerHTML=html; /* xss-audit: escaped via esc()/escHtml() in builder */
   }
@@ -1442,6 +1444,7 @@ function renderErrors(errors){
       body_read_error:'Failed to read provider response body',
       stream_truncated:'Provider stream ended early',
       error_in_200:'Provider returned an error inside HTTP 200',
+      model_attestation_mismatch:'Upstream served a different model than dispatched (attestation)',
       empty_response:'Provider returned an empty response',
       reasoning_only:'Provider returned reasoning only',
       truncated_response:'Provider response truncated',
@@ -1618,6 +1621,21 @@ cell.appendChild(badge);
 row.appendChild(cell);
 }
 
+// Served-model attestation (served-model-attestation spec): the model
+// the upstream claims to have served, with a badge when the claim
+// failed the comparison rule. Never rendered as raw HTML.
+function appendServedModelCell(row,log){
+var served=log.served_model==null?'':String(log.served_model);
+var cell=appendTextCell(row,served? served :'—','served-model-cell');
+if(log.served_model_mismatch===true){
+var badge=document.createElement('span');
+badge.className='badge badge-mismatch';
+badge.title='Upstream served-model claim did not match the dispatched model (served-model attestation)';
+badge.textContent='MISMATCH';
+cell.appendChild(badge);
+}
+}
+
 function renderLogs(logs){
 var tbody=$('logs-tbody');
 clearNode(tbody);
@@ -1644,6 +1662,7 @@ appendTextCell(row,fmtMs(log.duration_ms));
 appendTextCell(row,fmtCost(log.cost));
 appendCompressionDetail(row,log.compression);
 appendReductionDetail(row,log.context_reduction);
+appendServedModelCell(row,log);
 appendTextCell(row,log.claude_session_id?String(log.claude_session_id):'—','session-id-cell');
 tbody.appendChild(row);
 });

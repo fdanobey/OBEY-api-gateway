@@ -20,6 +20,7 @@
 - [Token Compression](Token-Compression)
 - [Tool Definition Compression](Tool-Definition-Compression)
 - [Structured Output](Structured-Output)
+- [Served-Model Attestation](Served-Model-Attestation)
 - [Output Caps](Output-Caps)
 - [Config History & Rollback](Config-History-and-Rollback)
 - [Web Search Injection](Web-Search-Injection)

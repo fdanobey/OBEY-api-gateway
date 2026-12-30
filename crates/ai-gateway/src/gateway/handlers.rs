@@ -44,7 +44,9 @@ use crate::reasoning_relay::{
 classify_reasoning_frame, sse_data_payload, RelayFrame, RelayHandle,
 };
 use crate::router::output_caps::{apply_output_cap, resolve_output_cap, OutputCapApplication};
-use crate::router::router::{ProviderPassThroughEndpoint, ProviderPassThroughResponse};
+use crate::router::router::{
+    ATTESTATION_MISMATCH_PREFIX, ProviderPassThroughEndpoint, ProviderPassThroughResponse,
+};
 use crate::router::trace_id::generate_trace_id;
 use crate::router::router::RequestOutputCapScope;
 use crate::router::StreamingResponse;
@@ -111,6 +113,15 @@ struct RequestLogContext {
     provider: String,
     requested_model: String,
     responded_model: Option<String>,
+ /// Upstream served-model claim (served-model-attestation US-1);
+ /// `None` when the response carried no `model` field.
+ served_model: Option<String>,
+ /// The substitute model claimed by the attempt that was blocked for a
+ /// served-model mismatch (served-model-attestation R5). Streaming
+ /// failover resets the request-level claim per attempt (R6), so the
+ /// blocked attempt's own claim is snapshotted here and written ONLY on
+ /// the `model_attestation_mismatch` `#attempt` row.
+ attempt_mismatch_claim: Option<String>,
     cost: f64,
     /// Detailed error message for failed requests (shown in dashboard log viewer).
     error_message: Option<String>,
@@ -275,10 +286,18 @@ fn with_prompt_meta(mut self, meta: Option<&PromptResolutionMeta>) -> Self {
     /// path threads the cost accrued by `record_streaming_success`
     /// (0.0 when usage was unknown) into the ledger row instead of
     /// logging a fake zero.
-    fn with_cost(mut self, cost: f64) -> Self {
-        self.cost = cost;
-        self
-    }
+ fn with_cost(mut self, cost: f64) -> Self {
+ self.cost = cost;
+ self
+ }
+
+ /// Snapshot the substitute model claimed by the attempt blocked for a
+ /// served-model mismatch (R5): persisted ONLY on that attempt's
+ /// `#attempt` row, never on the request outcome row.
+ fn with_attempt_mismatch_claim(mut self, claim: Option<String>) -> Self {
+ self.attempt_mismatch_claim = claim;
+ self
+ }
 
     fn from_response(
         request: &OpenAIRequest,
@@ -312,18 +331,25 @@ fn with_prompt_meta(mut self, meta: Option<&PromptResolutionMeta>) -> Self {
                 .get("gateway_responded_model")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .or_else(|| {
-                    if response.model.is_empty() {
-                        None
-                    } else {
-                        Some(response.model.clone())
-                    }
-                }),
-            cost: response
-                .extra
-                .get("gateway_cost")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
+        .or_else(|| {
+            if response.model.is_empty() {
+                None
+            } else {
+                Some(response.model.clone())
+            }
+        }),
+ served_model: response
+ .extra
+ .get("gateway_served_model")
+ .and_then(|v| v.as_str())
+ .filter(|s| !s.is_empty())
+ .map(|s| s.to_string()),
+ attempt_mismatch_claim: None,
+ cost: response
+ .extra
+ .get("gateway_cost")
+ .and_then(|v| v.as_f64())
+ .unwrap_or(0.0),
             error_message: None,
             compression: response
                 .extra
@@ -417,22 +443,25 @@ fn with_prompt_meta(mut self, meta: Option<&PromptResolutionMeta>) -> Self {
  }
  }
 
- fn from_streaming_success(
-        request: &OpenAIRequest,
-        trace_id: String,
-        duration_ms: u64,
-        provider: String,
-        model: String,
-        compression: CompressionStats,
-    ) -> Self {
-        Self {
-            trace_id,
-            status_code: StatusCode::OK.as_u16(),
-            duration_ms,
-            provider,
-            requested_model: request.model.clone(),
-            responded_model: Some(model),
-            cost: 0.0,
+fn from_streaming_success(
+    request: &OpenAIRequest,
+    trace_id: String,
+    duration_ms: u64,
+    provider: String,
+    model: String,
+    compression: CompressionStats,
+    served_model: Option<String>,
+) -> Self {
+    Self {
+        trace_id,
+        status_code: StatusCode::OK.as_u16(),
+        duration_ms,
+        provider,
+        requested_model: request.model.clone(),
+ responded_model: Some(model),
+ served_model,
+ attempt_mismatch_claim: None,
+ cost: 0.0,
             error_message: None,
             compression: Some(CompressionLogMetadata::from(&compression)),
             memories_injected: 0,
@@ -502,10 +531,12 @@ fn with_prompt_meta(mut self, meta: Option<&PromptResolutionMeta>) -> Self {
             status_code: error.status_code().as_u16(),
             duration_ms,
             provider,
-            requested_model: request.model.clone(),
-            responded_model: None,
-            cost: 0.0,
-            error_message,
+ requested_model: request.model.clone(),
+ responded_model: None,
+ served_model: None,
+ attempt_mismatch_claim: None,
+ cost: 0.0,
+ error_message,
             compression: None,
             memories_injected: 0,
             memories_stored: 0,
@@ -622,21 +653,30 @@ fn log_outcome_with_emission(
     emission: Option<super::telemetry_seam::EmissionConfig>,
     prompt_meta: Option<&PromptResolutionMeta>,
 ) {
-    let mut telemetry_attempts = Vec::new();
-    if let Some(handle) = handle {
-        let attempts = handle.take_failed_attempts();
-        if state.telemetry_snapshot.enabled() {
-            telemetry_attempts = attempts.clone();
-        }
-        log_failed_attempts(
-            &state.logger,
-            &state.metrics,
-            &context.trace_id,
-            &attempts,
-            context.client_tool.as_deref(),
-            context.zdr_enforced,
-        );
-    }
+ let mut telemetry_attempts = Vec::new();
+ if let Some(handle) = handle {
+ let attempts = handle.take_failed_attempts();
+ if state.telemetry_snapshot.enabled() {
+ telemetry_attempts = attempts.clone();
+ }
+ // R5: the claim for `model_attestation_mismatch` rows is the blocked
+ // attempt's own snapshot when the context carries one (streaming
+ // failover); otherwise the request-level claim (buffered path, where
+ // the handle's first-wins claim IS the blocked attempt's).
+ let mismatch_claim = context
+ .attempt_mismatch_claim
+ .clone()
+ .or_else(|| handle.served_model());
+ log_failed_attempts(
+ &state.logger,
+ &state.metrics,
+ &context.trace_id,
+ &attempts,
+ context.client_tool.as_deref(),
+ context.zdr_enforced,
+ mismatch_claim.as_deref(),
+ );
+ }
     let relay = handle.and_then(|handle| handle.reasoning_relay());
     let key = handle.and_then(|handle| {
         handle
@@ -646,11 +686,25 @@ fn log_outcome_with_emission(
             .and_then(|info| info.virtual_key_id.clone())
             .filter(|key| key != ANONYMOUS_KEY_ID)
     });
-    let context = context
-        .clone()
-        .with_reasoning_relay(relay.as_ref())
-        .with_virtual_key(key.as_deref())
-        .with_prompt_meta(prompt_meta);
+ let context = context
+ .clone()
+ .with_reasoning_relay(relay.as_ref())
+ .with_virtual_key(key.as_deref())
+ .with_prompt_meta(prompt_meta);
+ // Served-model attestation (Task 3.2): the claim lives on the handle,
+ // so error-termination rows built via `from_error` persist it too. The
+ // backfill only fills an empty slot, so a context that already carries
+ // the CURRENT attempt's claim (per-attempt slot / buffered response
+ // extras) is never overwritten by the request-level value.
+ let context = {
+ let mut context = context;
+ if context.served_model.is_none() {
+ if let Some(handle) = handle {
+ context.served_model = handle.served_model();
+ }
+ }
+ context
+ };
     // Disabled fast path (NFR perf): a single atomic load; no clones,
     // no allocation. Only after enabled do the cheap Arc/config clones.
     if state.telemetry_snapshot.enabled() {
@@ -876,8 +930,18 @@ fn write_request_log(
         client_tool: context.client_tool.clone(),
         guardrail_summary: context.guardrail_summary.clone(),
         zdr_enforced: context.zdr_enforced,
-    };
-    logger.log_with_zdr(entry, context.reasoning_relayed_frames, context.zdr_enforced)
+ served_model: context.served_model.clone(),
+ served_model_mismatch: false,
+ };
+ // A terminal attestation failure carries no `responded_model` (nothing
+ // was served), so read-time derivation cannot see the comparison; the
+ // gateway already judged the attempt, so trust the error class.
+ let entry = if context.error_class.as_deref() == Some("model_attestation_mismatch") {
+ entry.with_served_model_mismatch_or(true)
+ } else {
+ entry.with_served_model_mismatch()
+ };
+ logger.log_with_zdr(entry, context.reasoning_relayed_frames, context.zdr_enforced)
 }
 
 /// `path` marker distinguishing per-attempt failure rows from the normal
@@ -911,66 +975,89 @@ const ANONYMOUS_KEY_ID: &str = "anonymous";
 ///
 /// Best-effort and off the request hot path: it never blocks or fails the
 /// request (log failures are only warned).
+///
+/// `mismatch_claim` is the substitute model claimed by the attempt that
+/// was blocked for a served-model mismatch (R5). Per-attempt claims are
+/// not tracked on `ProviderAttempt`, so the claim is written ONLY on the
+/// row whose class is `model_attestation_mismatch` — exactly the case
+/// the spec mitigation cares about ("the attempt ledger row records the
+/// substitute attempt"). Every other row stays claim-free rather than
+/// carrying a claim another attempt produced.
 fn log_failed_attempts(
-    logger: &crate::logger::RequestLogger,
-    metrics: &Metrics,
-    trace_id: &str,
-    attempts: &[ProviderAttempt],
-    client_tool: Option<&str>,
-    zdr_enforced: bool,
+ logger: &crate::logger::RequestLogger,
+ metrics: &Metrics,
+ trace_id: &str,
+ attempts: &[ProviderAttempt],
+ client_tool: Option<&str>,
+ zdr_enforced: bool,
+ mismatch_claim: Option<&str>,
 ) {
-    for attempt in attempts {
-        let status_code = attempt.status_code.unwrap_or(ATTEMPT_FALLBACK_STATUS);
-        metrics.record_provider_attempt_failure(&attempt.provider, &attempt.model, status_code);
+ for attempt in attempts {
+ let status_code = attempt.status_code.unwrap_or(ATTEMPT_FALLBACK_STATUS);
+ metrics.record_provider_attempt_failure(&attempt.provider, &attempt.model, status_code);
 
-        let entry = LogEntry {
-            trace_id: trace_id.to_string(),
-            timestamp: attempt.timestamp,
-            method: "POST".to_string(),
-            path: ATTEMPT_LOG_PATH.to_string(),
-            model: attempt.model.clone(),
-            provider: attempt.provider.clone(),
-            status_code,
-            duration_ms: attempt.duration_ms.unwrap_or(0),
-            cost: 0.0,
-            requested_model: None,
-            responded_model: None,
-            response_body: Some(attempt.error.clone()),
-            request_body: None,
-            compression: None,
-            memories_injected: 0,
-            memories_stored: 0,
-            injection_tokens: 0,
-            detected_project: None,
-            cache_read_tokens: None,
-            cache_creation_tokens: None,
-            cache_savings_cents: None,
-            prefix_hash: None,
-            reasoning_tokens: None,
-            reasoning_compat_actions: None,
-            context_reduction: None,
-            client_protocol: None,
-            claude_session_id: None,
-        // Attempt rows never carry usage; they are excluded from cost
-        // reports by the `#attempt` path filter.
-            input_tokens: None,
-            output_tokens: None,
-            virtual_key_id: None,
-            prompt_id: None,
-            prompt_version: None,
-            prompt_label: None,
-                error_class: Some(
-                    attempt
-                        .error_class
-                        .clone()
-                        .unwrap_or_else(|| "other".to_string()),
-                ),
-            output_cap_metadata: None,
-            client_tool: client_tool.map(str::to_string),
-            guardrail_summary: None,
-            zdr_enforced,
-        };
-        if let Err(e) = logger.log_with_zdr(entry, None, zdr_enforced) {
+ let served_model = (attempt.error_class.as_deref() == Some("model_attestation_mismatch"))
+ .then_some(mismatch_claim)
+ .flatten();
+ // R5: the mismatch row records the DISPATCHED model as the
+ // comparison target so the read-side `served_model_mismatch`
+ // derivation (which needs a non-empty `responded_model`, R12) yields
+ // true for exactly this row. Other attempt rows stay target-free.
+ let responded_model = served_model
+ .as_ref()
+ .map(|_| attempt.model.clone());
+ let entry = LogEntry {
+ trace_id: trace_id.to_string(),
+ timestamp: attempt.timestamp,
+ method: "POST".to_string(),
+ path: ATTEMPT_LOG_PATH.to_string(),
+ model: attempt.model.clone(),
+ provider: attempt.provider.clone(),
+ status_code,
+ duration_ms: attempt.duration_ms.unwrap_or(0),
+ cost: 0.0,
+ requested_model: None,
+ responded_model,
+ response_body: Some(attempt.error.clone()),
+ request_body: None,
+ compression: None,
+ memories_injected: 0,
+ memories_stored: 0,
+ injection_tokens: 0,
+ detected_project: None,
+ cache_read_tokens: None,
+ cache_creation_tokens: None,
+ cache_savings_cents: None,
+ prefix_hash: None,
+ reasoning_tokens: None,
+ reasoning_compat_actions: None,
+ context_reduction: None,
+ client_protocol: None,
+ claude_session_id: None,
+ // Attempt rows never carry usage; they are excluded from cost
+ // reports by the `#attempt` path filter.
+ input_tokens: None,
+ output_tokens: None,
+ virtual_key_id: None,
+ prompt_id: None,
+ prompt_version: None,
+ prompt_label: None,
+ error_class: Some(
+ attempt
+ .error_class
+ .clone()
+ .unwrap_or_else(|| "other".to_string()),
+ ),
+ output_cap_metadata: None,
+ client_tool: client_tool.map(str::to_string),
+ guardrail_summary: None,
+ zdr_enforced,
+ served_model: served_model.map(str::to_string),
+ // R5: the gateway already judged this attempt; persist the verdict
+ // so every read projection reports it without re-deriving.
+ served_model_mismatch: served_model.is_some(),
+};
+ if let Err(e) = logger.log_with_zdr(entry, None, zdr_enforced) {
             tracing::warn!(
                 error = %e,
                 trace_id = %trace_id,
@@ -986,6 +1073,7 @@ fn log_failed_attempts(
 fn strip_gateway_response_metadata(response: &mut OpenAIResponse) {
     response.extra.remove("gateway_provider");
     response.extra.remove("gateway_responded_model");
+    response.extra.remove("gateway_served_model");
     response.extra.remove("gateway_cost");
     response.extra.remove("gateway_compression");
     response.extra.remove("gateway_smart_routing");
@@ -3172,15 +3260,16 @@ impl AbandonLogger {
          model.as_deref().unwrap_or("-"),
          phase.label(),
      );
-    let attempts = self.handle.take_failed_attempts();
-    log_failed_attempts(
-        &self.logger,
-        metrics,
-        &trace_id,
-        &attempts,
-        self.client_tool.as_deref(),
-        self.zdr_enforced,
-    );
+ let attempts = self.handle.take_failed_attempts();
+ log_failed_attempts(
+ &self.logger,
+ metrics,
+ &trace_id,
+ &attempts,
+ self.client_tool.as_deref(),
+ self.zdr_enforced,
+ self.handle.served_model().as_deref(),
+ );
 let entry = LogEntry {
  trace_id: trace_id.clone(),
  timestamp: chrono::Utc::now(),
@@ -3229,16 +3318,24 @@ claude_session_id: None,
         error_class: Some(error_class.to_string()),
         output_cap_metadata: None,
         client_tool: self.client_tool.clone(),
-        guardrail_summary: None,
-        zdr_enforced: self.zdr_enforced,
-    };
-        tracing::info!(
-            trace_id = %trace_id,
-            status_code,
-            error_class,
-            duration_ms = entry.duration_ms,
-            "Request abandoned before completion"
-        );
+ guardrail_summary: None,
+ zdr_enforced: self.zdr_enforced,
+ // Served-model attestation (Task 3.2): the relay stored the first
+ // observed claim on the handle; abandoned 499/504 rows persist it.
+ // R6: the handler resets this slot at the top of every failover
+ // iteration, so it reflects the in-flight (current) attempt only —
+ // never a stale claim from an earlier failed candidate.
+ served_model: self.handle.served_model(),
+ served_model_mismatch: false,
+ };
+ let entry = entry.with_served_model_mismatch();
+ tracing::info!(
+ trace_id = %trace_id,
+ status_code,
+ error_class,
+ duration_ms = entry.duration_ms,
+ "Request abandoned before completion"
+ );
         let frames = self.handle.reasoning_relay().map(|relay| relay.forwarded());
         if let Err(e) = self.logger.log_with_zdr(entry, frames, self.zdr_enforced) {
             tracing::warn!(error = %e, trace_id = %trace_id, "Failed to write abandoned-request log entry");
@@ -3738,10 +3835,11 @@ attempt_rows_total: 0,
 rate_limit_wait_done: false,
 outcome_logged: false,
 breaker_skips_recorded: false,
-deprecation_skips_recorded: false,
-reasoning_relay: None,
-suppress_reasoning_content_relay: false,
-}
+ deprecation_skips_recorded: false,
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ served_model: None,
+ }
 }
 
 /// Dispatch a gateway-internal chat request (memory consolidation or
@@ -3858,16 +3956,17 @@ pub(crate) async fn dispatch_internal_chat(
         Err(error) => RequestLogContext::from_error(&request, trace_id.clone(), duration_ms, error),
     };
     log_context.client_protocol = Some(origin.log_protocol());
-    log_failed_attempts(
-        &ctx.logger,
-        &ctx.metrics,
-        &trace_id,
-        &handle.take_failed_attempts(),
-        // Internal dispatches have no client headers; internal rows stay
-        // unattributed in the ledger.
-        None,
-        false,
-    );
+ log_failed_attempts(
+ &ctx.logger,
+ &ctx.metrics,
+ &trace_id,
+ &handle.take_failed_attempts(),
+ // Internal dispatches have no client headers; internal rows stay
+ // unattributed in the ledger.
+ None,
+ false,
+ handle.served_model().as_deref(),
+ );
     if let Err(error) = write_request_log(&ctx.logger, &request, &log_context) {
         tracing::warn!(%error, trace_id = %trace_id, "Failed to write internal request log entry");
     }
@@ -6017,13 +6116,16 @@ model = %request.model,
 // up front so every SSE path below (cache replay, early event, and the
 // buffer-and-replay fallback) can apply the configured keep-alive interval.
 // An absent `streaming` section falls back to defaults.
-let streaming_config = state
-.config
-.read()
-.await
-.streaming
-.clone()
-.unwrap_or_default();
+// Served-model attestation `block` policy (US-4.5/4.6): resolved in the
+// SAME config read so the relay receives a plain bool and no config lock
+// is held across the stream (C8).
+let (streaming_config, attestation_block) = {
+let config = state.config.read().await;
+(
+config.streaming.clone().unwrap_or_default(),
+config.attestation_policy() == crate::config::AttestationPolicy::Block,
+)
+};
 
 // Snapshot request-scoped engines once before cache lookup, pre-call
 // processing, routing, or validation. The hot-reload locks are never held
@@ -6793,8 +6895,13 @@ state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
                                     let mut tried_providers: Vec<String> = Vec::new();
                                     // Req 4.3: accumulate each failed pass-through attempt so a
                                     // total failure surfaces every provider, not just the last.
-                                    let mut streaming_attempts: Vec<ProviderAttempt> = Vec::new();
-                                    let mut failover_attempts: usize = 0;
+ let mut streaming_attempts: Vec<ProviderAttempt> = Vec::new();
+ let mut failover_attempts: usize = 0;
+ // R5: served-model claim of the attempt blocked for an attestation
+ // mismatch. The request-level slot is reset per failover iteration
+ // (R6), so the blocked attempt's own claim is snapshotted here and
+ // written only on its `#attempt` ledger row.
+ let mut attempt_mismatch_claim: Option<String> = None;
                                     // Pre-content stream-truncation retry (transient `unexpected
                                     // EOF` etc.): track which `provider:model` keys have already
                                     // been given their ONE same-provider retry so a repeatedly
@@ -6811,8 +6918,14 @@ state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
  // 9): threaded into the breaker success/failure recorders.
  let mut current_dispatched_at = dispatched_at;
 
-                                    'failover: loop {
-                                        let relay_start = Instant::now();
+'failover: loop {
+ // R6: the request-level served-model slot is first-wins per REQUEST,
+ // so reset it at the top of every attempt. It now tracks the CURRENT
+ // attempt only: the per-attempt outcome rows below prefer the
+ // per-attempt slot, and a mid-attempt disconnect (499/504 abandon row)
+ // reads the in-flight attempt's claim instead of a failed candidate's.
+ active_handle_stream.clear_served_model();
+ let relay_start = Instant::now();
                                         // Defensive bound (see note above): unreachable in normal
                                         // operation because the exclusion list already bounds the
                                         // loop. If ever tripped, emit whatever was accumulated.
@@ -6828,9 +6941,10 @@ let aggregated = GatewayError::AllProvidersFailed(
 AggregatedError::new(std::mem::take(&mut streaming_attempts)),
 );
 let duration_ms = start.elapsed().as_millis() as u64;
-let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
-.with_client_tool(stream_client_tool.clone());
-log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
+ .with_client_tool(stream_client_tool.clone())
+ .with_attempt_mismatch_claim(attempt_mismatch_claim.clone());
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
 state.router.finalize_billable_request(
 _guard.active_handle(),
 &request.model,
@@ -6885,23 +6999,33 @@ break 'failover;
 				request_id: uuid::Uuid::parse_str(&stream_trace_id).ok(),
 				mode: memory.mode,
 			}
-		});
-        let relay = relay_passthrough_stream(
-            current_stream,
-            streaming_config_relay.clone(),
-            stream_trace_id.clone(),
-            total_timeout,
-            state.exact_cache.clone(),
-            state.metrics.clone(),
-            request.clone(),
-            outcome.clone(),
-            xml_detect,
-            relay_memory_extraction,
-            journal.clone(),
-            policy_scope.clone(),
-            enforce_zdr,
-        );
-                                        // The relay emits its own terminal `[DONE]` (or a graceful
+});
+// Served-model attestation (US-4.5/4.6): per-attempt claim slot. The
+// request handle is first-wins across failovers, so the per-attempt
+// counter and outcome rows must read THIS attempt's claim, not a stale
+// one from an earlier failed candidate.
+let attempt_served_model: Arc<tokio::sync::Mutex<Option<String>>> =
+ Arc::new(tokio::sync::Mutex::new(None));
+let relay = relay_passthrough_stream(
+ current_stream,
+ streaming_config_relay.clone(),
+ stream_trace_id.clone(),
+ total_timeout,
+ state.exact_cache.clone(),
+ state.metrics.clone(),
+ request.clone(),
+ outcome.clone(),
+ xml_detect,
+ relay_memory_extraction,
+ journal.clone(),
+ policy_scope.clone(),
+ enforce_zdr,
+ current_model.clone(),
+ attestation_block,
+ attempt_served_model.clone(),
+ active_handle_stream.clone(),
+);
+// The relay emits its own terminal `[DONE]` (or a graceful
                                         // error event that appends one, or — on pre-content
                                         // failure — nothing), so we must NOT emit another here.
                                         // `relay_passthrough_stream` returns an `!Unpin` async
@@ -6912,7 +7036,30 @@ break 'failover;
                                         }
                                         drop(relay);
 
-                        let final_outcome = { outcome.lock().await.clone() };
+ let final_outcome = { outcome.lock().await.clone() };
+ // Served-model attestation (US-3): exactly one counter per relay
+ // attempt, recorded before the branch so every outcome (completed,
+ // failed after/before content) counts exactly once.
+ let attempt_served = attempt_served_model.lock().await.clone();
+ // R5: snapshot the substitute claim when this attempt was blocked for
+ // a mismatch, so its `#attempt` row records it even after the
+ // request-level slot is reset for the next candidate. The block fires
+ // only under `attestation_block` with a mismatching claim, so both
+ // conditions identify the attempt exactly.
+ if attestation_block
+ && attempt_served
+ .as_deref()
+ .is_some_and(|served| crate::attestation::is_model_mismatch(&current_model, served))
+ {
+ attempt_mismatch_claim = attempt_served.clone();
+ }
+ record_passthrough_attestation(
+ &state.metrics,
+ &stream_trace_id,
+ &current_provider,
+ &current_model,
+ attempt_served.as_deref(),
+ );
 match final_outcome {
 // Clean finish — relay already emitted `[DONE]`.
 RelayOutcome::Completed { usage } => {
@@ -6937,21 +7084,23 @@ let duration = start.elapsed();
  Some(current_dispatched_at),
  )
  .await;
-                                let duration_ms = duration.as_millis() as u64;
-                                let log_context = RequestLogContext::from_streaming_success(
-                                    &request,
-                                    stream_trace_id.clone(),
-                                    duration_ms,
-                                    current_provider.clone(),
-                                    current_model.clone(),
-                                    current_compression.clone(),
-                                )
-.with_cost(cost)
-.with_usage(usage.prompt_tokens, usage.completion_tokens)
-.with_client_tool(stream_client_tool.clone())
-.with_zdr_enforced(enforce_zdr);
-// Streaming attempts that failed before this success are
-// in the ledger; log_outcome writes them as #attempt rows.
+ let duration_ms = duration.as_millis() as u64;
+ let log_context = RequestLogContext::from_streaming_success(
+ &request,
+ stream_trace_id.clone(),
+ duration_ms,
+ current_provider.clone(),
+ current_model.clone(),
+ current_compression.clone(),
+ attempt_served.clone(),
+ )
+ .with_cost(cost)
+ .with_usage(usage.prompt_tokens, usage.completion_tokens)
+ .with_client_tool(stream_client_tool.clone())
+ .with_attempt_mismatch_claim(attempt_mismatch_claim.clone())
+ .with_zdr_enforced(enforce_zdr);
+ // Streaming attempts that failed before this success are
+ // in the ledger; log_outcome writes them as #attempt rows.
 log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
 break 'failover;
 }
@@ -6960,19 +7109,21 @@ break 'failover;
                                             // cannot transparently fail over mid-content, so
                                             // account the failed attempt against the circuit
                                             // breaker + metrics (Req 4.5) and stop — no retry.
-RelayOutcome::FailedAfterContent(reason) => {
-let duration_ms = start.elapsed().as_millis() as u64;
-let log_context = RequestLogContext::from_streaming_success(
-&request,
-stream_trace_id.clone(),
-duration_ms,
-current_provider.clone(),
-current_model.clone(),
-current_compression.clone(),
-)
-.with_client_tool(stream_client_tool.clone())
-.with_zdr_enforced(enforce_zdr);
-                                                active_handle_stream.record_failed_attempt(relay_failure_attempt(
+ RelayOutcome::FailedAfterContent(reason) => {
+ let duration_ms = start.elapsed().as_millis() as u64;
+ let log_context = RequestLogContext::from_streaming_success(
+ &request,
+ stream_trace_id.clone(),
+ duration_ms,
+ current_provider.clone(),
+ current_model.clone(),
+ current_compression.clone(),
+ attempt_served,
+ )
+ .with_client_tool(stream_client_tool.clone())
+ .with_attempt_mismatch_claim(attempt_mismatch_claim.clone())
+ .with_zdr_enforced(enforce_zdr);
+ active_handle_stream.record_failed_attempt(relay_failure_attempt(
                                                     &current_provider,
                                                     &current_model,
                                                     &reason,
@@ -7100,20 +7251,21 @@ state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
 }
 }
 let duration_ms = start.elapsed().as_millis() as u64;
-let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
-.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-.with_client_tool(client_tool.clone())
-.with_zdr_enforced(enforce_zdr);
-log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-if let Some(memory) = memory_context.as_ref() {
-let response_content = response
-.choices
-.first()
-                                                                    .map(|choice| choice.message.content_as_text())
-                                                                    .unwrap_or_default();
-                                                                spawn_streaming_memory_extraction(
-                                                                    &state,
-                                                                    memory,
+ let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
+ .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
+ .with_client_tool(client_tool.clone())
+ .with_attempt_mismatch_claim(attempt_mismatch_claim.clone())
+ .with_zdr_enforced(enforce_zdr);
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ if let Some(memory) = memory_context.as_ref() {
+ let response_content = response
+ .choices
+ .first()
+ .map(|choice| choice.message.content_as_text())
+ .unwrap_or_default();
+ spawn_streaming_memory_extraction(
+ &state,
+ memory,
                                                                     response_content,
                                                                     uuid::Uuid::parse_str(&stream_trace_id).ok(),
                                                                 );
@@ -7146,15 +7298,16 @@ let response_content = response
 					&request.model,
 				);
 let duration_ms = start.elapsed().as_millis() as u64;
-let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
-.with_client_tool(stream_client_tool.clone())
-.with_zdr_enforced(enforce_zdr);
-log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
-state.router.finalize_billable_request(
-_guard.active_handle(),
-&request.model,
-crate::virtual_keys::UsageOutcome::Failed,
-);
+ let log_context = RequestLogContext::from_error(&request, stream_trace_id.clone(), duration_ms, &aggregated)
+ .with_client_tool(stream_client_tool.clone())
+ .with_attempt_mismatch_claim(attempt_mismatch_claim.clone())
+ .with_zdr_enforced(enforce_zdr);
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ state.router.finalize_billable_request(
+ _guard.active_handle(),
+ &request.model,
+ crate::virtual_keys::UsageOutcome::Failed,
+ );
 let (error_type, message) = classify_stream_error(&aggregated);
 for event in emit_sse_error_event_journaled(&journal, error_type, &message, &stream_trace_id) {
 yield Ok(event);
@@ -7224,20 +7377,21 @@ if let Ok(json) = serde_json::to_string(&response) {
 state.exact_cache.set_scoped(&request, policy_scope.as_deref(), json);
 }
 }
-let duration_ms = start.elapsed().as_millis() as u64;
-let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
-.with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
-.with_client_tool(client_tool.clone())
-.with_zdr_enforced(enforce_zdr);
-log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
+ let duration_ms = start.elapsed().as_millis() as u64;
+ let log_context = RequestLogContext::from_response(&request, stream_trace_id.clone(), duration_ms, &response)
+ .with_completion_text(telemetry_completion_text(&state.telemetry_snapshot, &response))
+ .with_client_tool(client_tool.clone())
+ .with_attempt_mismatch_claim(attempt_mismatch_claim.clone())
+ .with_zdr_enforced(enforce_zdr);
+ log_outcome(&state, &request, &log_context, _guard.active_handle(), _guard.inbound_telemetry(), _guard.prompt_meta());
  if let Some(memory) = memory_context.as_ref() {
-                                                            let response_content = response
-                                                                .choices
-                                                                .first()
-                                                                .map(|choice| choice.message.content_as_text())
-                                                                .unwrap_or_default();
-                                                            spawn_streaming_memory_extraction(
-                                                                &state,
+ let response_content = response
+ .choices
+ .first()
+ .map(|choice| choice.message.content_as_text())
+ .unwrap_or_default();
+ spawn_streaming_memory_extraction(
+ &state,
                                                                 memory,
                                                                 response_content,
                                                                 uuid::Uuid::parse_str(&stream_trace_id).ok(),
@@ -10297,51 +10451,85 @@ enum RelayLineAction {
     Error(String),
 }
 
+/// Classification of a relay line plus the served-model claim it carries
+/// (served-model-attestation Task 3.2). `model` is the first non-empty
+/// `model` field on a forwarded chunk payload — lifted from the SAME parse
+/// that classified the line (zero extra parses).
+struct ClassifiedRelayLine {
+action: RelayLineAction,
+model: Option<String>,
+}
+
 /// Classify a single SSE `data:` payload (already stripped of the `data:`
-/// prefix and trimmed) into a [`RelayLineAction`] (Req 3.2, 3.3, 3.6).
-fn classify_relay_line(payload: &str) -> RelayLineAction {
-    if payload == "[DONE]" {
-        return RelayLineAction::Done;
-    }
+/// prefix and trimmed) into a [`RelayLineAction`] (Req 3.2, 3.3, 3.6) and
+/// lift the chunk's served-model claim from the same parse.
+fn classify_relay_line_with_model(payload: &str) -> ClassifiedRelayLine {
+if payload == "[DONE]" {
+return ClassifiedRelayLine {
+action: RelayLineAction::Done,
+model: None,
+};
+}
 
-    let value: serde_json::Value = match serde_json::from_str(payload) {
-        Ok(v) => v,
-        // Req 3.3: malformed chunks are skipped with a warning (logged by caller).
-        Err(_) => return RelayLineAction::SkipMalformed,
-    };
+let value: serde_json::Value = match serde_json::from_str(payload) {
+Ok(v) => v,
+// Req 3.3: malformed chunks are skipped with a warning (logged by caller).
+Err(_) => {
+return ClassifiedRelayLine {
+action: RelayLineAction::SkipMalformed,
+model: None,
+}
+}
+};
 
-    // Req 3.6 / Req 5: a top-level `error` object is a mid-stream failure.
-    if let Some(err) = value.get("error") {
-        let message = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("Provider returned a stream error")
-            .to_string();
-        return RelayLineAction::Error(message);
-    }
+// Served-model claim (served-model-attestation US-2): read from the
+// value that was already parsed for classification — never a second
+// parse of the wire bytes. Empty strings are not claims.
+let model = value
+.get("model")
+.and_then(|m| m.as_str())
+.filter(|s| !s.is_empty())
+.map(str::to_owned);
 
-    // Req 3.6: `finish_reason: "error"` on the first choice is also a failure.
-    let finish_is_error = value
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("finish_reason"))
-        .and_then(|fr| fr.as_str())
-        == Some("error");
-    if finish_is_error {
-        return RelayLineAction::Error(
-            "Provider signaled a mid-stream error (finish_reason=error)".to_string(),
-        );
-    }
+// Req 3.6 / Req 5: a top-level `error` object is a mid-stream failure.
+if let Some(err) = value.get("error") {
+let message = err
+.get("message")
+.and_then(|m| m.as_str())
+.unwrap_or("Provider returned a stream error")
+.to_string();
+return ClassifiedRelayLine {
+action: RelayLineAction::Error(message),
+model,
+};
+}
 
-    if value.get("choices").is_some() {
-        RelayLineAction::Forward
-    } else {
-        // Valid JSON without choices (e.g. a stray usage-only frame the client
-        // does not expect mid-stream). Skip quietly; accumulation/usage handling
-        // is task 5.4's responsibility.
-        RelayLineAction::SkipNonChunk
-    }
+// Req 3.6: `finish_reason: "error"` on the first choice is also a failure.
+let finish_is_error = value
+.get("choices")
+.and_then(|c| c.as_array())
+.and_then(|choices| choices.first())
+.and_then(|choice| choice.get("finish_reason"))
+.and_then(|fr| fr.as_str())
+== Some("error");
+if finish_is_error {
+return ClassifiedRelayLine {
+action: RelayLineAction::Error(
+"Provider signaled a mid-stream error (finish_reason=error)".to_string(),
+),
+model,
+};
+}
+
+let action = if value.get("choices").is_some() {
+RelayLineAction::Forward
+} else {
+// Valid JSON without choices (e.g. a stray usage-only frame the client
+// does not expect mid-stream). Skip quietly; accumulation/usage handling
+// is task 5.4's responsibility.
+RelayLineAction::SkipNonChunk
+};
+ ClassifiedRelayLine { action, model }
 }
 
 /// Outcome of a single true-streaming pass-through relay, written by
@@ -10491,8 +10679,13 @@ fn reqwest_error_chain(error: &reqwest::Error) -> String {
 /// - `IncompleteMessage` / `incomplete` bodies
 /// - `connection reset` / `connection closed` before content
 /// Content-free `error_class` for a pass-through relay failure reason.
+/// Sentinel-based (R7): the attestation class is detected only via the
+/// `ATTESTATION_MISMATCH_PREFIX` the relay writes, never by searching
+/// for the class name inside (upstream-controlled) reason text.
 fn relay_failure_class(reason: &str) -> &'static str {
-    if reason.starts_with("Provider stopped sending data") {
+ if reason.starts_with(ATTESTATION_MISMATCH_PREFIX) {
+ "model_attestation_mismatch"
+ } else if reason.starts_with("Provider stopped sending data") {
         "chunk_timeout"
     } else if reason.contains("total timeout") {
         "total_timeout"
@@ -10517,8 +10710,39 @@ fn relay_failure_attempt(
         .with_error_class(relay_failure_class(reason))
 }
 
+/// Record exactly one served-model attestation outcome for a pass-through
+/// attempt (US-3) and emit the per-mismatch structured warn (D6).
+fn record_passthrough_attestation(
+    metrics: &Metrics,
+    trace_id: &str,
+    provider: &str,
+    dispatched: &str,
+    served: Option<&str>,
+) {
+    let outcome = match served {
+        None => crate::metrics::ServedModelOutcome::Unknown,
+        Some(served) if crate::attestation::is_model_mismatch(dispatched, served) => {
+            tracing::warn!(
+                trace_id = %trace_id,
+                provider = %provider,
+                dispatched_model = %dispatched,
+                served_model = %served,
+                "Upstream served-model claim does not match the dispatched model"
+            );
+            crate::metrics::ServedModelOutcome::Mismatch
+        }
+        Some(_) => crate::metrics::ServedModelOutcome::Inspected,
+    };
+    metrics.record_served_model(provider, dispatched, outcome);
+}
+
 fn is_transient_stream_truncation(reason: &str) -> bool {
-    let r = reason.to_ascii_lowercase();
+ // R7: a served-model attestation block is a deterministic integrity
+ // finding, never a transient truncation — no same-provider retry.
+ if reason.starts_with(ATTESTATION_MISMATCH_PREFIX) {
+ return false;
+ }
+ let r = reason.to_ascii_lowercase();
     const TRANSIENT_MARKERS: [&str; 8] = [
         "unexpected eof",
         "unexpected end of file",
@@ -10727,45 +10951,61 @@ fn relay_passthrough_stream(
     outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
     xml_detect: Option<XmlToolDetect>,
     memory_extraction: Option<RelayMemoryExtraction>,
-    journal: Option<JournalHandle>,
-    policy_scope: Option<String>,
-    enforce_zdr: bool,
+ journal: Option<JournalHandle>,
+ policy_scope: Option<String>,
+ enforce_zdr: bool,
+ // The provider model actually dispatched for this attempt (US-4.5/4.6).
+ // `request.model` is the client's group name, so the dispatched model
+ // must be supplied separately for the served-model comparison.
+ dispatched_model: String,
+ // `true` when the served-model attestation policy is `block`, resolved
+ // once per request by the handler so the relay never reads config.
+ attestation_block: bool,
+ // Per-ATTEMPT served-model claim (first claim of this relay). The
+ // request-scoped handle is first-wins across failovers, so the handler
+ // reads the per-attempt counter and outcome row from this fresh slot.
+ attempt_served_model: Arc<tokio::sync::Mutex<Option<String>>>,
+ active_handle: crate::active_requests::ActiveRequestHandle,
 ) -> impl futures::Stream<Item = Result<Event, Infallible>> {
-    // streaming-resume Task 6 (design Component 3, detached continuation):
-    // the relay core runs as a spawned producer task that owns the upstream
-    // stream; the client-facing stream below forwards from an mpsc channel.
-    // While the client stays attached, events flow through the channel. When
-    // the client drops the body mid-stream, channel sends fail: the producer
-    // then switches to journal-only mode (every data event still passes the
-    // seam — write-before-send already happened at `journal_event` call
-    // sites) and continues consuming upstream under the captured
-    // chunk/total-timeout budgets until the terminal event, then marks the
-    // journal terminal (Req 3.1, 3.2). With no journal handle (resume
-    // disabled), a send failure ends the producer immediately — exactly
-    // today's drop behavior (Req 3.5). No re-dispatch, no new rate token:
-    // the producer only drains the already-admitted upstream stream.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
-    let journal_for_producer = journal.clone();
-    let trace_for_producer = trace_id.clone();
-    tokio::spawn(async move {
-        relay_passthrough_producer(
-            upstream,
-            streaming_config,
-            trace_for_producer,
-            total_timeout,
-            exact_cache,
-            metrics,
-            request,
-            outcome,
-            xml_detect,
-            memory_extraction,
-            journal_for_producer,
-            policy_scope,
-            enforce_zdr,
-            tx,
-        )
-        .await;
-    });
+ // streaming-resume Task 6 (design Component 3, detached continuation):
+ // the relay core runs as a spawned producer task that owns the upstream
+ // stream; the client-facing stream below forwards from an mpsc channel.
+ // While the client stays attached, events flow through the channel. When
+ // the client drops the body mid-stream, channel sends fail: the producer
+ // then switches to journal-only mode (every data event still passes the
+ // seam — write-before-send already happened at `journal_event` call
+ // sites) and continues consuming upstream under the captured
+ // chunk/total-timeout budgets until the terminal event, then marks the
+ // journal terminal (Req 3.1, 3.2). With no journal handle (resume
+ // disabled), a send failure ends the producer immediately — exactly
+ // today's drop behavior (Req 3.5). No re-dispatch, no new rate token:
+ // the producer only drains the already-admitted upstream stream.
+ let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+ let journal_for_producer = journal.clone();
+ let trace_for_producer = trace_id.clone();
+ tokio::spawn(async move {
+ relay_passthrough_producer(
+ upstream,
+ streaming_config,
+ trace_for_producer,
+ total_timeout,
+ exact_cache,
+ metrics,
+ request,
+ outcome,
+ xml_detect,
+ memory_extraction,
+ journal_for_producer,
+ policy_scope,
+ enforce_zdr,
+ dispatched_model,
+ attestation_block,
+ attempt_served_model,
+ active_handle,
+ tx,
+ )
+ .await;
+ });
     async_stream::stream! {
         while let Some(item) = rx.recv().await {
             yield item;
@@ -10797,10 +11037,14 @@ async fn relay_passthrough_producer(
     outcome: Arc<tokio::sync::Mutex<RelayOutcome>>,
     xml_detect: Option<XmlToolDetect>,
     memory_extraction: Option<RelayMemoryExtraction>,
-    journal: Option<JournalHandle>,
-    policy_scope: Option<String>,
-    enforce_zdr: bool,
-    client_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+ journal: Option<JournalHandle>,
+ policy_scope: Option<String>,
+ enforce_zdr: bool,
+ dispatched_model: String,
+ attestation_block: bool,
+ attempt_served_model: Arc<tokio::sync::Mutex<Option<String>>>,
+ active_handle: crate::active_requests::ActiveRequestHandle,
+ client_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
 ) {
     // Client attachment state: `true` while events forward to the client.
     // Flipped to `false` on the first channel-send failure (receiver
@@ -10882,8 +11126,12 @@ async fn relay_passthrough_producer(
 
            // Task 6.1: track whether any content/tool_call/reasoning delta has been
            // forwarded. Drives the pre- vs post-content failure branch below.
-           let mut content_forwarded = false;
-           // Narrower than `content_forwarded`: only answer text or a tool call
+ let mut content_forwarded = false;
+ // Served-model attestation (US-4.5/4.6): only the FIRST `model` claim of
+ // a relay is compared against the dispatched model; later claims never
+ // trigger a second block decision.
+ let mut attestation_checked = false;
+ // Narrower than `content_forwarded`: only answer text or a tool call
            // counts, never reasoning. A turn made of pure reasoning deltas has
            // sent bytes to the client (so silent failover is off the table) yet
            // gave a tool-using client nothing to act on — see the clean-close
@@ -11061,9 +11309,88 @@ match next {
                        None => continue,
                    };
 
-                   match classify_relay_line(payload) {
-                       RelayLineAction::Forward => {
-                           // Req 3.2: forward the validated chunk verbatim.
+ let ClassifiedRelayLine { action, model } = classify_relay_line_with_model(payload);
+ // R4: attestation is enforced and captured only on chunks that will
+ // actually be forwarded. A usage-only / skipped frame's `model` field
+ // must never trigger a block decision or become the attempt's claim.
+ let is_forwardable = matches!(action, RelayLineAction::Forward);
+ // Served-model attestation `block` policy (US-4.5/4.6): the first claim
+ // of the relay is compared once, BEFORE the chunk is forwarded, so a
+ // mismatching first frame still counts as pre-content. The handler's
+ // per-attempt counter (`record_passthrough_attestation`) owns the
+ // metrics call and derives the mismatch from the same claim on the
+ // handle, so this site only emits the structured warn — never a second
+ // metrics increment.
+ if attestation_block && !attestation_checked && is_forwardable {
+ if let Some(served) = model.as_deref() {
+ attestation_checked = true;
+ if crate::attestation::is_model_mismatch(&dispatched_model, served) {
+ // R8: bound the upstream-controlled served string before it
+ // reaches the client-visible SSE error / ledger reason.
+ let served_bounded: String = served.chars().take(128).collect();
+ let dispatched_bounded: String =
+ dispatched_model.chars().take(128).collect();
+ let message = format!(
+ "{ATTESTATION_MISMATCH_PREFIX} served model mismatch: dispatched {dispatched_bounded}, upstream served {served_bounded}"
+ );
+ tracing::warn!(
+ trace_id = %trace_id,
+ dispatched_model = %dispatched_model,
+ served_model = %served,
+ "Upstream served-model claim does not match the dispatched model; blocking response"
+ );
+ // The claim is still persisted (per-attempt slot + request handle) so
+ // the handler's counter and the outcome row classify this attempt
+ // correctly. First claim wins (R3); the guard is dropped before any
+ // relay yield.
+ {
+ let mut slot = attempt_served_model.lock().await;
+ if slot.is_none() {
+ *slot = Some(served.to_string());
+ }
+ }
+ active_handle.record_served_model(served);
+ if content_forwarded {
+ // Req 4.2: content already reached the client — no transparent
+ // failover is possible, so surface a graceful error + [DONE].
+ for event in emit_sse_error_event_journaled(
+ &journal,
+ "model_attestation_mismatch",
+ &message,
+ &trace_id,
+ ) {
+ relay_yield!(event);
+ }
+ *outcome.lock().await = RelayOutcome::FailedAfterContent(message);
+ } else {
+ // Req 4.1: stay silent so the handler fails over to the next
+ // candidate (the mismatching chunk itself is never forwarded).
+ *outcome.lock().await = RelayOutcome::FailedBeforeContent(message);
+ }
+ terminated = true;
+ break 'relay;
+ }
+ }
+ }
+ // Served-model attestation (Task 3.2): first non-empty claim on a
+ // forwarded chunk wins (R3, R4); stored once (per-attempt slot for the
+ // handler's counter/outcome row, plus the request handle) so every
+ // outcome-row writer (clean, errored, abandoned) persists it without
+ // plumbing. The lock guard is dropped before any relay yield.
+ if is_forwardable {
+ if let Some(model) = model {
+ {
+ let mut slot = attempt_served_model.lock().await;
+ if slot.is_none() {
+ *slot = Some(model.clone());
+ }
+ }
+ active_handle.record_served_model(&model);
+ }
+ }
+ match action {
+ RelayLineAction::Forward => {
+ // Req 3.2: forward the validated chunk verbatim.
                            // Req 3.10: also retain it for background reassembly so a
                            // clean completion can be cached.
                            // Task 6.1: once a real content delta is forwarded,
@@ -13741,16 +14068,17 @@ start.elapsed(),
 Some(dispatched_at),
 )
 .await;
-let log_context = RequestLogContext::from_streaming_success(
-&chat_request,
-stream_trace_id.clone(),
-duration_ms,
-provider.clone(),
-model.clone(),
-compression.clone(),
-)
-.with_cost(cost)
-.with_anthropic_protocol(claude_session_id.clone())
+ let log_context = RequestLogContext::from_streaming_success(
+ &chat_request,
+ stream_trace_id.clone(),
+ duration_ms,
+ provider.clone(),
+ model.clone(),
+ compression.clone(),
+ active_handle.served_model(),
+ )
+ .with_cost(cost)
+ .with_anthropic_protocol(claude_session_id.clone())
 .with_client_tool(client_tool.clone()).with_usage(input_tokens, output_tokens)
 .with_zdr_enforced(enforce_zdr);
 log_outcome(&state, &chat_request, &log_context, Some(&active_handle), stream_inbound_telemetry.as_ref(), None);
@@ -15726,16 +16054,17 @@ start.elapsed(),
 Some(dispatched_at),
 )
 .await;
-let log_context = RequestLogContext::from_streaming_success(
-&chat_request,
-stream_trace_id.clone(),
-duration_ms,
-provider.clone(),
-responded_model.clone(),
-compression.clone(),
-)
-.with_cost(cost)
-.with_gemini_protocol(stream_log_path)
+ let log_context = RequestLogContext::from_streaming_success(
+ &chat_request,
+ stream_trace_id.clone(),
+ duration_ms,
+ provider.clone(),
+ responded_model.clone(),
+ compression.clone(),
+ active_handle.served_model(),
+ )
+ .with_cost(cost)
+ .with_gemini_protocol(stream_log_path)
 .with_client_tool(client_tool.clone())
 .with_usage(input_tokens, output_tokens)
 .with_zdr_enforced(enforce_zdr);
@@ -16009,17 +16338,19 @@ fn gemini_model_from_entry(entry: &Model) -> crate::gemini::GeminiModel {
 mod tests {
  use super::{
  append_feedback_to_response, attach_smart_routing_headers, attach_validation_status_header,
- build_keepalive, build_retrieval_query, cache_allowed_for_validation, chunk_carries_answer, chunk_carries_content,
- classify_relay_line, classify_stream_error, collect_structured_output_failure,
+ build_active_request_info, build_keepalive, build_retrieval_query, cache_allowed_for_validation, chunk_carries_answer,
+ chunk_carries_content,
+ classify_relay_line_with_model, classify_stream_error, collect_structured_output_failure,
  eager_sse_response, early_event_chunk, emit_sse_error_event, force_eager_structured_stream,
  heartbeat_chunk, heartbeat_chunk_placeholder_reasoning, insert_feedback_before_finish, is_tool_call_turn, is_transient_stream_truncation, json_model,
  journal_event, memory_feedback_chunk, memory_mode, memory_project_header, memory_write_scope,
  merge_prompt_into_request, multipart_model, MemoryRequestOptions,
  openai_json_response,
- prepare_response_for_client,
- provider_pass_through_response, reasoning_relay_chunk, reasoning_relay_chunk_with_role,
- rechunk_structured_response, relay_passthrough_stream, requests_structured_output,
- should_cache_eager_structured, smart_routing_headers, sse_error_payload, plain_event,
+    prepare_response_for_client,
+    provider_pass_through_response, reasoning_relay_chunk, reasoning_relay_chunk_with_role,
+    rechunk_structured_response, relay_failure_class, relay_passthrough_stream, requests_structured_output,
+    should_cache_eager_structured, smart_routing_headers, sse_error_payload, plain_event,
+    strip_gateway_response_metadata,
  streaming_chunks_after_early_event, streaming_chunks_after_early_event_suppress_reasoning,
  streaming_chunks_from_response, structured_stream_overflow_events,
  upstream_stream_metadata, MemoryMode, RelayLineAction, RelayOutcome, RequestCompleteGuard,
@@ -17087,13 +17418,127 @@ async fn responses_guard_complete_then_drop_does_not_double_emit() {
         assert!(!client_response.extra.contains_key("gateway_compression"));
         assert!(!client_response.extra.contains_key("gateway_provider"));
         assert!(!client_response.extra.contains_key("gateway_smart_routing"));
-        assert!(!serde_json::to_string(&client_response)
-            .unwrap()
-            .contains("gateway_compression"));
-    }
+    assert!(!serde_json::to_string(&client_response)
+        .unwrap()
+        .contains("gateway_compression"));
+}
 
-    #[test]
-    fn streaming_log_context_uses_explicit_compression_metadata() {
+#[test]
+fn log_context_carries_served_model_from_gateway_extra() {
+    let request = OpenAIRequest {
+        model: "requested-model".to_owned(),
+        messages: Vec::new(),
+        stream: false,
+        temperature: None,
+        max_tokens: None,
+        extra: Default::default(),
+    };
+    let mut response = base_response(Message {
+        role: "assistant".to_owned(),
+        content: serde_json::json!("ok"),
+        extra: Default::default(),
+    });
+    response.model = "gpt-4o-mini".to_owned();
+    response.extra.insert(
+        "gateway_served_model".to_owned(),
+        serde_json::json!("gpt-4o-mini"),
+    );
+    response.extra.insert(
+        "gateway_responded_model".to_owned(),
+        serde_json::json!("gpt-4o"),
+    );
+
+    let context = RequestLogContext::from_response_with_compression(
+        &request,
+        "trace".to_owned(),
+        10,
+        &response,
+        None,
+    );
+    assert_eq!(context.served_model.as_deref(), Some("gpt-4o-mini"));
+    assert_eq!(context.responded_model.as_deref(), Some("gpt-4o"));
+}
+
+#[test]
+fn log_context_served_model_none_when_claim_absent() {
+    let request = OpenAIRequest {
+        model: "requested-model".to_owned(),
+        messages: Vec::new(),
+        stream: false,
+        temperature: None,
+        max_tokens: None,
+        extra: Default::default(),
+    };
+    let mut response = base_response(Message {
+        role: "assistant".to_owned(),
+        content: serde_json::json!("ok"),
+        extra: Default::default(),
+    });
+    response.model = String::new();
+
+    let context = RequestLogContext::from_response(&request, "trace".to_owned(), 10, &response);
+    assert!(context.served_model.is_none());
+}
+
+#[test]
+fn log_context_served_model_none_when_claim_empty_string() {
+    let request = OpenAIRequest {
+        model: "requested-model".to_owned(),
+        messages: Vec::new(),
+        stream: false,
+        temperature: None,
+        max_tokens: None,
+        extra: Default::default(),
+    };
+    let mut response = base_response(Message {
+        role: "assistant".to_owned(),
+        content: serde_json::json!("ok"),
+        extra: Default::default(),
+    });
+    response
+        .extra
+        .insert("gateway_served_model".to_owned(), serde_json::json!(""));
+
+    let context = RequestLogContext::from_response(&request, "trace".to_owned(), 10, &response);
+    assert!(context.served_model.is_none());
+}
+
+#[test]
+fn strip_gateway_metadata_removes_served_model() {
+    let mut response = base_response(Message {
+        role: "assistant".to_owned(),
+        content: serde_json::json!("ok"),
+        extra: Default::default(),
+    });
+    response.extra.insert(
+        "gateway_served_model".to_owned(),
+        serde_json::json!("gpt-4o-mini"),
+    );
+
+    strip_gateway_response_metadata(&mut response);
+    assert!(!response.extra.contains_key("gateway_served_model"));
+}
+
+#[test]
+fn client_response_has_no_served_model_key() {
+    let mut response = base_response(Message {
+        role: "assistant".to_owned(),
+        content: serde_json::json!("ok"),
+        extra: Default::default(),
+    });
+    response.extra.insert(
+        "gateway_served_model".to_owned(),
+        serde_json::json!("gpt-4o-mini"),
+    );
+
+    let client_response = prepare_response_for_client(&response);
+    assert!(!serde_json::to_string(&client_response)
+        .unwrap()
+        .contains("gateway_served_model"));
+}
+
+#[test]
+fn streaming_log_context_uses_explicit_compression_metadata() {
         let request = OpenAIRequest {
             model: "requested-model".to_owned(),
             messages: Vec::new(),
@@ -17102,14 +17547,15 @@ async fn responses_guard_complete_then_drop_does_not_double_emit() {
             max_tokens: None,
             extra: Default::default(),
         };
-        let context = RequestLogContext::from_streaming_success(
-            &request,
-            "trace".to_owned(),
-            10,
-            "provider".to_owned(),
-            "model".to_owned(),
-            test_compression_stats(),
-        );
+ let context = RequestLogContext::from_streaming_success(
+ &request,
+ "trace".to_owned(),
+ 10,
+ "provider".to_owned(),
+ "model".to_owned(),
+ test_compression_stats(),
+ None,
+ );
         assert_eq!(context.provider, "provider");
         assert_eq!(context.responded_model.as_deref(), Some("model"));
         assert_eq!(
@@ -17658,15 +18104,16 @@ async fn responses_guard_complete_then_drop_does_not_double_emit() {
         assert_eq!(context.output_tokens, Some(2));
 
         // with_usage maps reassembled streaming usage; zero stays None.
-        let streamed = RequestLogContext::from_streaming_success(
-            &request,
-            "trace-stream".to_owned(),
-            10,
-            "provider".to_owned(),
-            "model".to_owned(),
-            test_compression_stats(),
-        )
-        .with_usage(1_500, 0);
+ let streamed = RequestLogContext::from_streaming_success(
+ &request,
+ "trace-stream".to_owned(),
+ 10,
+ "provider".to_owned(),
+ "model".to_owned(),
+ test_compression_stats(),
+ None,
+ )
+ .with_usage(1_500, 0);
         assert_eq!(streamed.input_tokens, Some(1_500));
         assert_eq!(streamed.output_tokens, None);
 
@@ -18235,54 +18682,63 @@ fn prompt_resolved_request_body_is_not_logged_even_with_body_logging_on() {
 
     // -- True streaming pass-through relay (task 5.3) ------------------------
 
-    /// Req 3.2: a well-formed chunk (carries a `choices` array) is forwarded.
-    #[test]
-    fn classify_relay_line_forwards_well_formed_chunk() {
-        let payload = r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#;
-        assert_eq!(classify_relay_line(payload), RelayLineAction::Forward);
-    }
+/// Req 3.2: a well-formed chunk (carries a `choices` array) is forwarded.
+#[test]
+fn classify_relay_line_forwards_well_formed_chunk() {
+ let payload = r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#;
+ assert_eq!(
+ classify_relay_line_with_model(payload).action,
+ RelayLineAction::Forward
+ );
+}
 
-    /// Req 3.3: malformed (non-JSON) chunks are skipped.
-    #[test]
-    fn classify_relay_line_skips_malformed_json() {
-        assert_eq!(
-            classify_relay_line("{not json"),
-            RelayLineAction::SkipMalformed
-        );
-    }
+/// Req 3.3: malformed (non-JSON) chunks are skipped.
+#[test]
+fn classify_relay_line_skips_malformed_json() {
+ assert_eq!(
+ classify_relay_line_with_model("{not json").action,
+ RelayLineAction::SkipMalformed
+ );
+}
 
-    /// Valid JSON without `choices`/`error` is skipped quietly (accumulation is task 5.4).
-    #[test]
-    fn classify_relay_line_skips_non_chunk_json() {
-        let payload = r#"{"usage":{"prompt_tokens":1,"completion_tokens":2}}"#;
-        assert_eq!(classify_relay_line(payload), RelayLineAction::SkipNonChunk);
-    }
+/// Valid JSON without `choices`/`error` is skipped quietly (accumulation is task 5.4).
+#[test]
+fn classify_relay_line_skips_non_chunk_json() {
+ let payload = r#"{"usage":{"prompt_tokens":1,"completion_tokens":2}}"#;
+ assert_eq!(
+ classify_relay_line_with_model(payload).action,
+ RelayLineAction::SkipNonChunk
+ );
+}
 
-    /// The upstream `[DONE]` sentinel maps to `Done` (we emit our own).
-    #[test]
-    fn classify_relay_line_detects_done_sentinel() {
-        assert_eq!(classify_relay_line("[DONE]"), RelayLineAction::Done);
-    }
+/// The upstream `[DONE]` sentinel maps to `Done` (we emit our own).
+#[test]
+fn classify_relay_line_detects_done_sentinel() {
+ assert_eq!(
+ classify_relay_line_with_model("[DONE]").action,
+ RelayLineAction::Done
+ );
+}
 
-    /// Req 3.6: a top-level `error` object is a mid-stream failure carrying the message.
-    #[test]
-    fn classify_relay_line_detects_top_level_error_frame() {
-        let payload = r#"{"error":{"message":"upstream exploded","type":"server_error"}}"#;
-        assert_eq!(
-            classify_relay_line(payload),
-            RelayLineAction::Error("upstream exploded".to_string())
-        );
-    }
+/// Req 3.6: a top-level `error` object is a mid-stream failure carrying the message.
+#[test]
+fn classify_relay_line_detects_top_level_error_frame() {
+ let payload = r#"{"error":{"message":"upstream exploded","type":"server_error"}}"#;
+ assert_eq!(
+ classify_relay_line_with_model(payload).action,
+ RelayLineAction::Error("upstream exploded".to_string())
+ );
+}
 
-    /// Req 3.6: `finish_reason: "error"` on the first choice is a mid-stream failure.
-    #[test]
-    fn classify_relay_line_detects_finish_reason_error() {
-        let payload = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}"#;
-        assert!(matches!(
-            classify_relay_line(payload),
-            RelayLineAction::Error(_)
-        ));
-    }
+/// Req 3.6: `finish_reason: "error"` on the first choice is a mid-stream failure.
+#[test]
+fn classify_relay_line_detects_finish_reason_error() {
+ let payload = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}"#;
+ assert!(matches!(
+ classify_relay_line_with_model(payload).action,
+ RelayLineAction::Error(_)
+ ));
+}
 
 /// Build a synthetic streaming `reqwest::Response` from raw SSE bytes so the
 /// relay loop can be driven without a live server.
@@ -18300,6 +18756,17 @@ fn fake_delayed_streaming_response(body: &'static str, delay: Duration) -> reqwe
         tokio::time::sleep(delay).await;
         Ok::<_, std::io::Error>(body.as_bytes())
     });
+    let http_response = axum::http::Response::new(reqwest::Body::wrap_stream(stream));
+    reqwest::Response::from(http_response)
+}
+
+/// Like [`fake_streaming_response`] but the upstream stays OPEN after the
+/// first chunk: the body delivers `first`, then pends forever. Drives the
+/// mid-stream client-disconnect path — the relay is provably still awaiting
+/// upstream when the client-facing stream is dropped.
+fn fake_open_streaming_response(first: &'static str) -> reqwest::Response {
+    let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(first.as_bytes()) })
+        .chain(futures::stream::pending::<Result<&[u8], std::io::Error>>());
     let http_response = axum::http::Response::new(reqwest::Body::wrap_stream(stream));
     reqwest::Response::from(http_response)
 }
@@ -18327,12 +18794,29 @@ fn fake_delayed_streaming_response(body: &'static str, delay: Duration) -> reqwe
         (exact_cache, metrics, request)
     }
 
-    /// Throwaway outcome handle for relay tests that don't assert the signal.
-    fn mk_outcome() -> std::sync::Arc<tokio::sync::Mutex<RelayOutcome>> {
-        std::sync::Arc::new(tokio::sync::Mutex::new(RelayOutcome::Completed {
-            usage: Usage::default(),
-        }))
-    }
+/// Throwaway outcome handle for relay tests that don't assert the signal.
+fn mk_outcome() -> std::sync::Arc<tokio::sync::Mutex<RelayOutcome>> {
+ std::sync::Arc::new(tokio::sync::Mutex::new(RelayOutcome::Completed {
+ usage: Usage::default(),
+ }))
+}
+
+/// Fresh per-attempt served-model slot for relay tests
+/// (served-model-attestation Task 5.2).
+fn mk_attempt_served_model() -> std::sync::Arc<tokio::sync::Mutex<Option<String>>> {
+ std::sync::Arc::new(tokio::sync::Mutex::new(None))
+}
+
+/// In-flight handle for relay tests (served-model-attestation Task 3.2):
+/// the relay records the first observed `model` claim on it.
+fn mk_relay_handle(trace_id: &str) -> crate::active_requests::ActiveRequestHandle {
+    crate::active_requests::ActiveRequestRegistry::new().register(build_active_request_info(
+        trace_id,
+        "test-model",
+        None,
+        crate::active_requests::RequestKind::Stream,
+    ))
+}
 
     /// Req 3.2 / 3.6: forwarded chunks reach the client and the relay always
     /// terminates with exactly one `[DONE]` on a clean finish. Malformed and
@@ -18344,22 +18828,26 @@ data: not-json\n\n\
 data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"}}]}\n\n\
 data: [DONE]\n\n";
         let response = fake_streaming_response(body);
-        let (exact_cache, metrics, request) = relay_cache_deps();
-        let stream = relay_passthrough_stream(
-            response,
-            StreamingConfig::default(),
-            "tr-relay".to_string(),
-            Duration::from_secs(30),
-            exact_cache,
-            metrics,
-            request,
-            mk_outcome(),
-        None,
-        None,
-        None,
-        None,
-        false,
-    );
+ let (exact_cache, metrics, request) = relay_cache_deps();
+ let stream = relay_passthrough_stream(
+ response,
+ StreamingConfig::default(),
+ "tr-relay".to_string(),
+ Duration::from_secs(30),
+ exact_cache,
+ metrics,
+ request,
+ mk_outcome(),
+ None,
+ None,
+ None,
+ None,
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-relay"),
+ );
         let events: Vec<_> = stream.collect().await;
         // 2 forwarded chunks + 1 terminal [DONE]. Malformed + upstream [DONE] dropped.
         assert_eq!(events.len(), 3);
@@ -18383,18 +18871,22 @@ data: [DONE]\n\n";
         let stream = relay_passthrough_stream(
             response,
             cfg,
-            "tr-hb".to_string(),
-            Duration::from_secs(120),
-            exact_cache,
-            metrics,
-            request,
-            mk_outcome(),
-        None,
-        None,
-        None,
-        None,
-        false,
-    );
+ "tr-hb".to_string(),
+ Duration::from_secs(120),
+ exact_cache,
+ metrics,
+ request,
+ mk_outcome(),
+ None,
+ None,
+ None,
+ None,
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-hb"),
+ );
         let text = relay_to_sse_text(stream).await;
 
         // Heartbeats present: empty-delta chunks with the dedicated hb id.
@@ -18433,18 +18925,22 @@ data: [DONE]\n\n";
                 heartbeat_interval_seconds: 0,
                 ..StreamingConfig::default()
             },
-            "tr-hb-off".to_string(),
-            Duration::from_secs(120),
-            exact_cache,
-            metrics,
-            request,
-            mk_outcome(),
-        None,
-        None,
-        None,
-        None,
-        false,
-    );
+ "tr-hb-off".to_string(),
+ Duration::from_secs(120),
+ exact_cache,
+ metrics,
+ request,
+ mk_outcome(),
+ None,
+ None,
+ None,
+ None,
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-hb-off"),
+ );
         let text = relay_to_sse_text(stream).await;
         assert!(
             !text.contains("chatcmpl-hb-"),
@@ -18464,18 +18960,22 @@ data: [DONE]\n\n";
         let stream = relay_passthrough_stream(
             response,
             StreamingConfig::default(),
-            "tr-relay-err".to_string(),
-            Duration::from_secs(30),
-            exact_cache,
-            metrics,
-            request,
-            mk_outcome(),
-        None,
-        None,
-        None,
-        None,
-        false,
-    );
+ "tr-relay-err".to_string(),
+ Duration::from_secs(30),
+ exact_cache,
+ metrics,
+ request,
+ mk_outcome(),
+ None,
+ None,
+ None,
+ None,
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-relay-err"),
+ );
         let events: Vec<_> = stream.collect().await;
         // 1 forwarded chunk + error event + [DONE] (the error path's own DONE).
         assert_eq!(events.len(), 3);
@@ -18494,18 +18994,22 @@ data: [DONE]\n\n";
         let stream = relay_passthrough_stream(
             response,
             StreamingConfig::default(),
-            "tr-relay-cache".to_string(),
-            Duration::from_secs(30),
-            exact_cache.clone(),
-            metrics,
-            request.clone(),
-            mk_outcome(),
-        None,
-        None,
-        None,
-        None,
-        false,
-    );
+ "tr-relay-cache".to_string(),
+ Duration::from_secs(30),
+ exact_cache.clone(),
+ metrics,
+ request.clone(),
+ mk_outcome(),
+ None,
+ None,
+ None,
+ None,
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-relay-cache"),
+ );
         let _events: Vec<_> = stream.collect().await;
 
         let cached = exact_cache
@@ -18530,18 +19034,22 @@ data: [DONE]\n\n";
         let stream = relay_passthrough_stream(
             response,
             StreamingConfig::default(),
-            "tr-relay-noerr-cache".to_string(),
-            Duration::from_secs(30),
-            exact_cache.clone(),
-            metrics,
-            request.clone(),
-            mk_outcome(),
-        None,
-        None,
-        None,
-        None,
-        false,
-    );
+ "tr-relay-noerr-cache".to_string(),
+ Duration::from_secs(30),
+ exact_cache.clone(),
+ metrics,
+ request.clone(),
+ mk_outcome(),
+ None,
+ None,
+ None,
+ None,
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-relay-noerr-cache"),
+ );
         let _events: Vec<_> = stream.collect().await;
         assert!(
             exact_cache.get(&request).is_none(),
@@ -18599,19 +19107,23 @@ data: [DONE]\n\n";
         let stream = relay_passthrough_stream(
             response,
             cfg,
-            "tr-chunk-timeout".to_string(),
-            // Large total budget so the inter-chunk timeout fires first (Req 3.12).
-            Duration::from_secs(3600),
-            exact_cache,
-            metrics,
-            request,
-            mk_outcome(),
-        None,
-        None,
-        None,
-        None,
-        false,
-    );
+ "tr-chunk-timeout".to_string(),
+ // Large total budget so the inter-chunk timeout fires first (Req 3.12).
+ Duration::from_secs(3600),
+ exact_cache,
+ metrics,
+ request,
+ mk_outcome(),
+ None,
+ None,
+ None,
+ None,
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-chunk-timeout"),
+ );
 
         let text = relay_to_sse_text(stream).await;
         // The first chunk was forwarded before the stall.
@@ -18647,18 +19159,22 @@ data: [DONE]\n\n";
         let stream = relay_passthrough_stream(
             response,
             cfg,
-            "tr-total-timeout".to_string(),
-            Duration::from_secs(1),
-            exact_cache,
-            metrics,
-            request,
-            mk_outcome(),
-        None,
-        None,
-        None,
-        None,
-        false,
-    );
+ "tr-total-timeout".to_string(),
+ Duration::from_secs(1),
+ exact_cache,
+ metrics,
+ request,
+ mk_outcome(),
+ None,
+ None,
+ None,
+ None,
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-total-timeout"),
+ );
 
         let text = relay_to_sse_text(stream).await;
         assert!(
@@ -18827,8 +19343,12 @@ data: [DONE]\n\n";
  None,
  None,
  None,
-    false,
-        );
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-pre-content-fail"),
+ );
     
  let events: Vec<_> = stream.collect().await;
  assert!(
@@ -18864,17 +19384,308 @@ data: [DONE]\n\n";
  None,
  None,
  None,
-    false,
-        );
+ false,
+ "test-model".to_string(),
+ false,
+ mk_attempt_served_model(),
+ mk_relay_handle("tr-clean"),
+ );
     
-        let _events: Vec<_> = stream.collect().await;
-        assert!(matches!(
-            &*outcome.lock().await,
-            RelayOutcome::Completed { .. }
-        ));
-    }
+ let _events: Vec<_> = stream.collect().await;
+ assert!(matches!(
+ &*outcome.lock().await,
+ RelayOutcome::Completed { .. }
+ ));
+}
 
-    // -- Task 9 parity tests: Codex native vs chat-synthesized event taxonomy --
+/// Build a pass-through relay over `body` with the given dispatched model
+/// and attestation policy, returning the client-facing stream, the request
+/// handle, and the shared outcome cell so each test supplies only what it
+/// varies. The per-attempt served-model slot is owned internally.
+fn attestation_relay(
+    body: &'static str,
+    trace: &str,
+    dispatched: &str,
+    attestation_block: bool,
+) -> (
+    futures::stream::BoxStream<'static, Result<super::Event, std::convert::Infallible>>,
+    crate::active_requests::ActiveRequestHandle,
+    std::sync::Arc<tokio::sync::Mutex<RelayOutcome>>,
+) {
+    attestation_relay_from(
+        fake_streaming_response(body),
+        trace,
+        dispatched,
+        attestation_block,
+    )
+}
+
+/// [`attestation_relay`] over a caller-built upstream `response`, so a test
+/// can supply an upstream that stays open mid-stream.
+fn attestation_relay_from(
+    response: reqwest::Response,
+    trace: &str,
+    dispatched: &str,
+    attestation_block: bool,
+) -> (
+    futures::stream::BoxStream<'static, Result<super::Event, std::convert::Infallible>>,
+    crate::active_requests::ActiveRequestHandle,
+    std::sync::Arc<tokio::sync::Mutex<RelayOutcome>>,
+) {
+    let (exact_cache, metrics, request) = relay_cache_deps();
+    let outcome = mk_outcome();
+    let handle = mk_relay_handle(trace);
+    let stream = relay_passthrough_stream(
+        response,
+        StreamingConfig::default(),
+        trace.to_string(),
+        Duration::from_secs(30),
+        exact_cache,
+        metrics,
+        request,
+        outcome.clone(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        dispatched.to_string(),
+        attestation_block,
+        mk_attempt_served_model(),
+        handle.clone(),
+    );
+    (stream.boxed(), handle, outcome)
+}
+
+/// Served-model attestation Task 3.2: the first chunk's non-empty `model`
+/// claim is recorded on the handle; later chunks never overwrite it.
+#[tokio::test]
+async fn passthrough_relay_records_first_chunk_model_claim() {
+    let body = "data: {\"model\":\"m-alias\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
+data: {\"model\":\"m-other\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"there\"}}]}\n\n\
+data: [DONE]\n\n";
+    let (stream, handle, _outcome) = attestation_relay(body, "tr-served-first", "test-model", false);
+    let events: Vec<_> = stream.collect().await;
+    assert!(!events.is_empty(), "claimed chunks must be forwarded");
+    assert_eq!(handle.served_model().as_deref(), Some("m-alias"));
+}
+
+/// Served-model attestation Task 3.2: chunks without a `model` field leave
+/// the claim `None` (absent, not empty) — and the relay still completes.
+#[tokio::test]
+async fn passthrough_relay_no_model_claim_stays_none() {
+    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
+data: [DONE]\n\n";
+    let (stream, handle, outcome) = attestation_relay(body, "tr-served-none", "test-model", false);
+    let events: Vec<_> = stream.collect().await;
+    assert!(
+        !events.is_empty(),
+            "an empty relay would satisfy `is_none()` vacuously"
+    );
+    assert!(matches!(
+        &*outcome.lock().await,
+        RelayOutcome::Completed { .. }
+    ));
+    assert!(handle.served_model().is_none());
+}
+
+/// Served-model attestation Task 3.2: an error frame after a claimed chunk
+/// still yields `FailedAfterContent` with the claim recorded on the handle.
+#[tokio::test]
+async fn passthrough_relay_claim_recorded_on_error_after_first_chunk() {
+    let body = "data: {\"model\":\"m-err\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
+data: {\"error\":{\"message\":\"boom\"}}\n\n";
+    let (stream, handle, outcome) = attestation_relay(body, "tr-served-err", "test-model", false);
+    let _events: Vec<_> = stream.collect().await;
+    let final_outcome = outcome.lock().await.clone();
+    match &final_outcome {
+        RelayOutcome::FailedAfterContent(reason) => assert!(
+            !reason.is_empty(),
+                "post-content failure must carry a reason"
+        ),
+        other => panic!("expected FailedAfterContent, got {other:?}"),
+    }
+    assert_eq!(handle.served_model().as_deref(), Some("m-err"));
+}
+
+/// Served-model attestation Task 3.2: a mid-stream client disconnect (the
+/// client-facing stream dropped while the upstream is still OPEN) keeps the
+/// claim recorded on the handle — the Drop-written 499 row reads it from
+/// there. The upstream yields one claimed chunk then parks forever, so the
+/// relay is provably mid-stream when the client goes away.
+#[tokio::test]
+async fn passthrough_relay_claim_recorded_on_midstream_client_disconnect() {
+    let first = "data: {\"model\":\"m-drop\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    let upstream = fake_open_streaming_response(first);
+    let (stream, handle, _outcome) =
+        attestation_relay_from(upstream, "tr-served-drop", "test-model", false);
+    let mut stream = std::pin::pin!(stream);
+    // Read only the first forwarded chunk, then drop the client stream.
+    let first = stream.next().await;
+    assert!(
+        first.is_some(),
+            "first claimed chunk must be forwarded: {first:?}"
+    );
+    drop(stream);
+    // Give the detached producer a beat to observe the closed channel.
+    tokio::task::yield_now().await;
+    // First chunk's claim survives the disconnect.
+    assert_eq!(handle.served_model().as_deref(), Some("m-drop"));
+    // A disconnect well before the deadline classifies as 499 client_disconnect
+    // — the outcome class the abandoned-request ledger row records.
+    assert_eq!(
+        super::abandon_outcome(Duration::from_secs(5), 300),
+        (499, "client_disconnect")
+    );
+}
+
+/// Drive [`relay_passthrough_stream`] through [`attestation_relay`] with an
+/// explicit `dispatched_model` and attestation policy, returning the rendered
+/// SSE wire text plus the terminal outcome (Task 5.2 harness).
+async fn drive_relay_attestation(
+    body: &'static str,
+    dispatched_model: &str,
+    attestation_block: bool,
+) -> (
+    String,
+    std::sync::Arc<tokio::sync::Mutex<RelayOutcome>>,
+) {
+    let (stream, _handle, outcome) =
+        attestation_relay(body, "tr-attestation", dispatched_model, attestation_block);
+    (relay_to_sse_text(stream).await, outcome)
+}
+
+/// US-4.5: `block` + a FIRST claim that mismatches before any content
+/// (role-only frame) → `FailedBeforeContent` carrying the class token, and
+/// the stream stays silent (no error frame, no `[DONE]`) so the handler
+/// can fail over.
+#[tokio::test]
+async fn relay_block_first_claim_mismatch_before_content_signals_failed_before_content() {
+ let body = "data: {\"model\":\"m-swap\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n\
+ data: {\"model\":\"m-swap\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
+ data: [DONE]\n\n";
+ let (text, outcome) = drive_relay_attestation(body, "test-model", true).await;
+
+ let guard = outcome.lock().await;
+ match &*guard {
+ RelayOutcome::FailedBeforeContent(reason) => {
+ assert!(
+ reason.starts_with(crate::router::router::ATTESTATION_MISMATCH_PREFIX),
+ "reason must carry the sentinel prefix: {reason}"
+ );
+ assert!(reason.contains("test-model"), "reason names dispatched: {reason}");
+ assert!(reason.contains("m-swap"), "reason names served: {reason}");
+ }
+ other => panic!("expected FailedBeforeContent, got {other:?}"),
+ }
+ drop(guard);
+ assert!(
+ !text.contains("\"error\""),
+ "pre-content block must stay silent, got: {text}"
+ );
+ assert!(!text.contains("[DONE]"), "no terminal frame on pre-content block: {text}");
+ assert!(!text.contains("\"content\":\"hi\""), "mismatching content never forwarded: {text}");
+}
+
+/// US-4.6: `block` + a mid-stream mismatch (content already forwarded) →
+/// an SSE `error` frame typed `model_attestation_mismatch` followed by
+/// `[DONE]`, and `FailedAfterContent`.
+#[tokio::test]
+async fn relay_block_midstream_mismatch_emits_error_event() {
+ let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
+ data: {\"model\":\"m-swap\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"more\"}}]}\n\n\
+ data: [DONE]\n\n";
+ let (text, outcome) = drive_relay_attestation(body, "test-model", true).await;
+
+ assert!(
+ text.contains("\"content\":\"hi\""),
+ "pre-mismatch content is forwarded: {text}"
+ );
+ assert!(
+ text.contains("\"type\":\"model_attestation_mismatch\""),
+ "mid-stream block emits the typed error frame: {text}"
+ );
+ assert!(
+ text.trim_end().ends_with("data: [DONE]"),
+ "error frame followed by [DONE]: {text}"
+ );
+ let guard = outcome.lock().await;
+ match &*guard {
+ RelayOutcome::FailedAfterContent(reason) => assert!(
+ reason.starts_with(crate::router::router::ATTESTATION_MISMATCH_PREFIX),
+ "reason: {reason}"
+ ),
+ other => panic!("expected FailedAfterContent, got {other:?}"),
+ }
+}
+
+/// Default `log` policy: the same first-chunk mismatch streams through
+/// untouched — `Completed`, no error frame.
+#[tokio::test]
+async fn relay_log_policy_mismatch_streams_through() {
+ let body = "data: {\"model\":\"m-swap\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n\
+ data: {\"model\":\"m-swap\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
+ data: [DONE]\n\n";
+ let (text, outcome) = drive_relay_attestation(body, "test-model", false).await;
+
+ assert!(matches!(
+ &*outcome.lock().await,
+ RelayOutcome::Completed { .. }
+ ));
+ assert!(text.contains("\"content\":\"hi\""), "content flows under log policy: {text}");
+ assert!(
+ !text.contains("\"error\""),
+ "log policy must not inject an error frame: {text}"
+ );
+ assert!(text.trim_end().ends_with("data: [DONE]"), "clean [DONE]: {text}");
+}
+
+/// US-4.5: `block` + a MATCHING first claim is untouched — `Completed`,
+/// no error frame.
+#[tokio::test]
+async fn relay_block_matching_claim_is_untouched() {
+ let body = "data: {\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
+ data: [DONE]\n\n";
+ let (text, outcome) = drive_relay_attestation(body, "test-model", true).await;
+
+ assert!(matches!(
+ &*outcome.lock().await,
+ RelayOutcome::Completed { .. }
+ ));
+ assert!(text.contains("\"content\":\"hi\""), "content flows on matching claim: {text}");
+ assert!(
+ !text.contains("\"error\""),
+ "matching claim must not raise an error frame: {text}"
+ );
+ assert!(text.trim_end().ends_with("data: [DONE]"), "clean [DONE]: {text}");
+}
+
+/// US-4.7: the relay failure-class table maps the attestation reason to
+/// its own class, and the reason never matches the transient-truncation
+/// retry markers (no same-provider retry for a deterministic block).
+#[test]
+fn relay_failure_class_maps_attestation_mismatch_and_skips_truncation_retry() {
+ let reason = "ATTESTATION_MISMATCH: served model mismatch: dispatched gpt-4o, upstream served gpt-4o-mini";
+ assert_eq!(relay_failure_class(reason), "model_attestation_mismatch");
+ assert!(
+ !is_transient_stream_truncation(reason),
+ "attestation block must not trigger the same-provider truncation retry"
+ );
+}
+
+/// R7: classification is sentinel-based — an upstream error that merely
+/// MENTIONS the class name in its message is not an attestation mismatch.
+#[test]
+fn relay_failure_class_ignores_upstream_error_mentioning_the_class() {
+ let reason = "upstream said model_attestation_mismatch in its message";
+ assert_ne!(
+ relay_failure_class(reason),
+ "model_attestation_mismatch",
+ "an upstream message mentioning the class name must not classify as one"
+ );
+}
+
+// -- Task 9 parity tests: Codex native vs chat-synthesized event taxonomy --
 
     fn event_type_name(event: &crate::responses::ResponsesSseEvent) -> String {
         serde_json::to_value(event)
@@ -19867,14 +20678,15 @@ Err(response) => return response,
     // Drain the pass-through attempt ledger into `#attempt` rows (Req
     // 11.1): same writer and row shape as the chat path, so failed
     // embeddings/images/audio tries surface in the Errors tab.
-    log_failed_attempts(
-        &state.logger,
-        &state.metrics,
-        &trace_id,
-        &active_handle.take_failed_attempts(),
-        None,
-        false,
-    );
+log_failed_attempts(
+ &state.logger,
+ &state.metrics,
+ &trace_id,
+ &active_handle.take_failed_attempts(),
+ None,
+ false,
+ active_handle.served_model().as_deref(),
+ );
     state.active_requests.deregister(&trace_id);
     // Root-span emission for pass-through endpoints (Req 2.1): the
     // pass-through path records no chat outcome row, so a root-only
@@ -21554,6 +22366,7 @@ state.metrics.write_stream_resume_prometheus(&mut out);
 state
 .metrics
 .write_provider_attempt_failures_prometheus(&mut out);
+state.metrics.write_served_model_prometheus(&mut out);
 state.metrics.write_master_key_prometheus(&mut out);
     state
         .loop_detector
@@ -24958,12 +25771,13 @@ attempt_rows_total: 0,
 rate_limit_wait_done: false,
 outcome_logged: false,
 breaker_skips_recorded: false,
-deprecation_skips_recorded: false,
-reasoning_relay: None,
-suppress_reasoning_content_relay: false,
-});
+ deprecation_skips_recorded: false,
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ served_model: None,
+ });
 
-    // Chat default (no override): protocol falls back to "chat" and the
+ // Chat default (no override): protocol falls back to "chat" and the
     // hardcoded chat path (byte-identical behavior).
     let plain = super::AbandonLogger::from_parts(logger.clone(), &handle, 0);
     assert!(plain.protocol_path.is_none());

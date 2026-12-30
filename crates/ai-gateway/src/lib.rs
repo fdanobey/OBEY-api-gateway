@@ -1,6 +1,7 @@
 pub mod active_requests;
 pub mod admin;
 pub mod admin_auth;
+pub mod attestation;
 pub mod anthropic;
 pub mod assistants;
 pub mod cache;

@@ -114,6 +114,7 @@ fn test_config() -> Config {
         loop_detection: Default::default(),
         guardrails: None,
         tool_compression: Default::default(),
+        model_attestation: None,
         smart_routing: Default::default(),
         structured_output: None,
         xhigh_models_allowlist: Default::default(),

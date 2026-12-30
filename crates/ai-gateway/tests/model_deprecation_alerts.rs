@@ -107,10 +107,12 @@ fn one_ledger_row(trace: &str) -> LogEntry {
         prompt_version: None,
         prompt_label: None,
         output_cap_metadata: None,
-        client_tool: None,
-    guardrail_summary: None,
-    zdr_enforced: false,
-    }
+client_tool: None,
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+}
 }
 
 /// Poll the wiremock receiver until it holds at least `min` requests.

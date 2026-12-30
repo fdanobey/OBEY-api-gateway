@@ -248,6 +248,16 @@ retry:
   # recommended.
   upstream_retry_after_max_wait_ms: 0
 
+# Served-model attestation: records the model the upstream claims to have
+# served (response `model` field) in the requests ledger (`served_model`
+# column) and the obey_api_served_model_{inspected,mismatch,unknown}_total
+# counters. Observability is always on; `policy` only controls enforcement.
+#   log   (default) record only; client responses are never altered
+#   block           fail mismatched responses: fail over to the next
+#                   candidate first, then HTTP 502 model_attestation_mismatch
+model_attestation:
+  policy: log
+
 logging:
   level: "info"                         # trace | debug | info | warn | error
   database_path: "./logs.db"

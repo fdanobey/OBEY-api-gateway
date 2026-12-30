@@ -354,6 +354,18 @@ pub guardrail_summary: Option<String>,
 /// filter compliance-gated traffic.
 #[serde(default)]
 pub zdr_enforced: bool,
+/// The model the upstream claims to have served (response `model`
+/// field), recorded for served-model attestation. NULL means no claim
+/// was observed on the response. Verbatim upstream value — a claim,
+/// not proof.
+#[serde(default)]
+pub served_model: Option<String>,
+    /// Gateway's write-time verdict that `served_model` fails the D5
+    /// attestation rule against `responded_model`. Persisted so every
+    /// read projection reports the same flag; a terminal attestation
+    /// failure (no `responded_model`) is written as `true` directly.
+    #[serde(default)]
+    pub served_model_mismatch: bool,
 }
 
 impl LogEntry {
@@ -404,9 +416,39 @@ impl LogEntry {
     /// response-extras reader calls `entry.with_context_reduction(outcome)`
     /// before `logger.log(entry)`; callers without a reduction pass `None`
     /// and the column stays NULL.
-    pub fn with_context_reduction(mut self, outcome: Option<&ReductionOutcome>) -> Self {
-        self.context_reduction = outcome.map(ContextReductionLog::from);
+pub fn with_context_reduction(mut self, outcome: Option<&ReductionOutcome>) -> Self {
+self.context_reduction = outcome.map(ContextReductionLog::from);
+self
+}
+
+    /// Recompute the derived `served_model_mismatch` flag from the
+    /// current `responded_model`/`served_model` pair. A missing or empty
+    /// `responded_model` leaves no comparison target, so the flag is
+    /// `false` — a claim alone cannot assert a mismatch.
+    pub fn with_served_model_mismatch(self) -> Self {
+        self.with_served_model_mismatch_or(false)
+    }
+
+    /// Recompute `served_model_mismatch`, or force it when the gateway
+    /// already judged the attempt (a terminal attestation failure has no
+    /// `responded_model` to derive from).
+    pub fn with_served_model_mismatch_or(mut self, judged_mismatch: bool) -> Self {
+        self.served_model_mismatch = judged_mismatch || self.derive_served_model_mismatch();
         self
+    }
+
+    /// The single owner of the D5 comparison rule for the persisted
+    /// `served_model_mismatch` flag: `true` only when both a non-empty
+    /// `responded_model` (comparison target) and a `served_model` claim
+    /// exist and the claim fails [`crate::attestation::is_model_mismatch`].
+    fn derive_served_model_mismatch(&self) -> bool {
+        match (
+        self.responded_model.as_deref().filter(|r| !r.is_empty()),
+        self.served_model.as_deref(),
+        ) {
+        (Some(dispatched), Some(served)) => crate::attestation::is_model_mismatch(dispatched, served),
+        _ => false,
+        }
     }
 }
 
@@ -989,9 +1031,11 @@ counters,
  prompt_version INTEGER,
  prompt_label TEXT,
  output_cap_metadata TEXT,
- client_tool TEXT,
- guardrail_summary TEXT,
- zdr_enforced INTEGER NOT NULL DEFAULT 0
+client_tool TEXT,
+guardrail_summary TEXT,
+ zdr_enforced INTEGER NOT NULL DEFAULT 0,
+ served_model TEXT,
+ served_model_mismatch INTEGER NOT NULL DEFAULT 0
  )",
             [],
         )?;
@@ -1022,9 +1066,11 @@ counters,
  Self::ensure_column(conn, "output_cap_metadata", "TEXT")?;
  Self::ensure_column(conn, "client_tool", "TEXT")?;
  Self::ensure_column(conn, "guardrail_summary", "TEXT")?;
- Self::ensure_column(conn, "zdr_enforced", "INTEGER NOT NULL DEFAULT 0")?;
+Self::ensure_column(conn, "zdr_enforced", "INTEGER NOT NULL DEFAULT 0")?;
+ Self::ensure_column(conn, "served_model", "TEXT")?;
+ Self::ensure_column(conn, "served_model_mismatch", "INTEGER NOT NULL DEFAULT 0")?;
 
-        // Create indexes for common query patterns
+ // Create indexes for common query patterns
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_requests_timestamp ON requests(timestamp)",
             [],
@@ -1662,8 +1708,14 @@ fn insert_entry(
     sanitizer: &BodySanitizer,
     entry: &LogEntry,
     reasoning_relayed_frames: Option<u64>,
-    zdr_enforced: bool,
+ zdr_enforced: bool,
 ) -> Result<()> {
+    // Served-model attestation: capture the gateway's verdict at write
+    // time so every read projection reports the same flag without
+    // re-deriving from columns. A forced `true` (terminal attestation
+    // failure) is preserved; otherwise derive from the column pair.
+    let served_model_mismatch =
+        entry.served_model_mismatch || entry.derive_served_model_mismatch();
     let config = &sanitizer.config;
     // Process request body if logging is enabled
     let request_body = if config.request_body_logging {
@@ -1712,14 +1764,14 @@ cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash,
 reasoning_tokens, reasoning_compat_actions, error_class, reasoning_relayed_frames,
 context_reduction, client_protocol, claude_session_id,
             input_tokens, output_tokens, key_id,
- prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool,
- guardrail_summary, zdr_enforced
- ) VALUES (
+prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool,
+ guardrail_summary, zdr_enforced, served_model, served_model_mismatch
+) VALUES (
  ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
  ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
  ?29, ?30, ?31, ?32, ?33,
- ?34, ?35, ?36, ?37, ?38, ?39, ?40
- )",
+ ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42
+)",
         params![
             entry.trace_id,
             entry.timestamp.timestamp(),
@@ -1758,18 +1810,20 @@ context_reduction, client_protocol, claude_session_id,
             entry.prompt_version,
             entry.prompt_label,
  entry.output_cap_metadata.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
- entry.client_tool.clone(),
- entry.guardrail_summary.clone(),
- zdr_enforced,
+entry.client_tool.clone(),
+entry.guardrail_summary.clone(),
+zdr_enforced,
+ entry.served_model.as_deref().map(sanitize_entry_label),
+ served_model_mismatch,
  ],
-    )?;
+ )?;
 
-    Ok(())
+Ok(())
 }
 
 /// Query log entries with optional filtering. Runs on the writer thread.
 fn run_query(conn: &Connection, filter: &LogFilter) -> Result<Vec<LogEntry>> {
-    let mut query = String::from("SELECT trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary, zdr_enforced FROM requests WHERE 1=1");
+    let mut query = String::from("SELECT trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary, zdr_enforced, served_model, served_model_mismatch FROM requests WHERE 1=1");
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
     if let Some(ref trace_id) = filter.trace_id {
@@ -1865,27 +1919,30 @@ fn run_query(conn: &Connection, filter: &LogFilter) -> Result<Vec<LogEntry>> {
                 .as_deref()
                 .and_then(compression_log_metadata_from_json);
             let context_reduction_json: Option<String> = row.get(25)?;
-            let context_reduction = context_reduction_json
-                .as_deref()
-                .and_then(context_reduction_log_from_json);
-            Ok(LogEntry {
-                trace_id: row.get(0)?,
-                timestamp: row
-                    .get(1)
-                    .ok()
-                    .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
-                    .unwrap_or_default(),
-                method: row.get(2)?,
-                path: row.get(3)?,
-                model: row.get(4)?,
-                provider: row.get(5)?,
-                status_code: row.get(6)?,
-                duration_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-                cost: row.get(8)?,
-                request_body: row.get(9)?,
-                response_body: row.get(10)?,
-                requested_model: row.get(11)?,
-                responded_model: row.get(12)?,
+let context_reduction = context_reduction_json
+.as_deref()
+.and_then(context_reduction_log_from_json);
+ let responded_model: Option<String> = row.get(12)?;
+ let served_model: Option<String> = row.get(38)?;
+ let served_model_mismatch: bool = row.get::<_, Option<i64>>(39)?.unwrap_or(0) != 0;
+ Ok(LogEntry {
+trace_id: row.get(0)?,
+timestamp: row
+.get(1)
+.ok()
+.and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+.unwrap_or_default(),
+method: row.get(2)?,
+path: row.get(3)?,
+model: row.get(4)?,
+provider: row.get(5)?,
+status_code: row.get(6)?,
+duration_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+cost: row.get(8)?,
+request_body: row.get(9)?,
+response_body: row.get(10)?,
+requested_model: row.get(11)?,
+responded_model,
                 compression,
                 memories_injected: row.get(14)?,
                 memories_stored: row.get(15)?,
@@ -1913,12 +1970,14 @@ fn run_query(conn: &Connection, filter: &LogFilter) -> Result<Vec<LogEntry>> {
                     .and_then(|s| serde_json::from_str(&s).ok()),
                 client_tool: row.get(35)?,
                 guardrail_summary: row.get(36)?,
-                zdr_enforced: row.get::<_, Option<i64>>(37)?.unwrap_or(0) != 0,
-            })
-    })?
-    .collect::<std::result::Result<Vec<_>, _>>()?;
+zdr_enforced: row.get::<_, Option<i64>>(37)?.unwrap_or(0) != 0,
+ served_model,
+ served_model_mismatch,
+ })
+ })?
+ .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    Ok(entries)
+ Ok(entries)
 }
 
 /// Per-second `COUNT(*)` aggregation for entries newer than `start_epoch`.
@@ -2061,12 +2120,14 @@ input_tokens: None,
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
-        guardrail_summary: None,
-        zdr_enforced: false,
-        }
-    }
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+}
+}
 
-    fn sample_compression(level: CompressionLevel) -> CompressionLogMetadata {
+fn sample_compression(level: CompressionLevel) -> CompressionLogMetadata {
         CompressionLogMetadata {
             compression_level: compression_level_label(level).to_owned(),
             original_tokens: 1_000,
@@ -3496,11 +3557,13 @@ fn logs_query_filters_by_prompt_attribution() {
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
-        guardrail_summary: None,
-        zdr_enforced: false,
-        };
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
 
-        logger.log(entry.clone()).unwrap();
+logger.log(entry.clone()).unwrap();
 
         let results = logger
             .query(LogFilter {
@@ -3911,11 +3974,13 @@ fn insert_caps_and_redacts_free_text_columns() {
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
-        guardrail_summary: None,
-        zdr_enforced: false,
-        };
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
 
-        logger.log(old_entry).unwrap();
+logger.log(old_entry).unwrap();
 
         // Insert a recent entry
         let recent_entry = LogEntry {
@@ -3955,9 +4020,11 @@ fn insert_caps_and_redacts_free_text_columns() {
         prompt_label: None,
         output_cap_metadata: None,
         client_tool: None,
-    guardrail_summary: None,
-    zdr_enforced: false,
-    };
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
 
 logger.log(recent_entry).unwrap();
 
@@ -4150,6 +4217,241 @@ fn delete_by_trace_id_batches_large_trace_and_removes_all_rows() {
 		.unwrap();
 	assert_eq!(remaining_keeper, 1, "other traces must be untouched");
 }
+
+/// Column names of `requests` in schema order (shared helper for the
+/// served-model migration tests).
+fn requests_table_columns(database_path: &str) -> Vec<String> {
+    let conn = Connection::open(database_path).unwrap();
+    let columns = conn
+        .prepare("PRAGMA table_info(requests)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    columns
+}
+
+/// Both served-model columns must exist and never be duplicated by a
+/// re-run of the additive migration.
+fn assert_served_model_columns_exactly_once(columns: &[String]) {
+    for column in ["served_model", "served_model_mismatch"] {
+        assert_eq!(
+            columns.iter().filter(|c| c.as_str() == column).count(),
+            1,
+            "{column} must appear exactly once in PRAGMA table_info(requests), got: {columns:?}"
+        );
+    }
+}
+
+#[test]
+fn served_model_column_created_on_fresh_db() {
+    let (_logger, temp) = create_test_logger();
+    let columns = requests_table_columns(temp.path().to_str().unwrap());
+    assert_served_model_columns_exactly_once(&columns);
+}
+
+#[test]
+fn served_model_column_added_idempotently_on_old_db() {
+    // A pre-feature table with every column except served_model.
+    let temp_file = NamedTempFile::new().unwrap();
+    let database_path = temp_file.path().to_string_lossy().into_owned();
+    let conn = Connection::open(temp_file.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE requests (
+            id INTEGER PRIMARY KEY,
+            trace_id TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            method TEXT NOT NULL,
+            path TEXT NOT NULL,
+            model TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            status_code INTEGER NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            cost REAL NOT NULL,
+            request_body TEXT,
+            response_body TEXT,
+            requested_model TEXT,
+            responded_model TEXT,
+            compression_metadata TEXT,
+            compression_level TEXT,
+            memories_injected INTEGER NOT NULL DEFAULT 0,
+            memories_stored INTEGER NOT NULL DEFAULT 0,
+            injection_tokens INTEGER NOT NULL DEFAULT 0,
+            detected_project TEXT,
+            cache_read_tokens INTEGER,
+            cache_creation_tokens INTEGER,
+            cache_savings_cents INTEGER,
+            prefix_hash TEXT,
+            reasoning_tokens INTEGER,
+            reasoning_compat_actions TEXT,
+            error_class TEXT,
+            reasoning_relayed_frames INTEGER,
+            context_reduction TEXT,
+            client_protocol TEXT,
+            claude_session_id TEXT,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            key_id TEXT,
+            prompt_id TEXT,
+            prompt_version INTEGER,
+            prompt_label TEXT,
+            output_cap_metadata TEXT,
+            client_tool TEXT,
+            guardrail_summary TEXT,
+            zdr_enforced INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO requests (
+            trace_id, timestamp, method, path, model, provider, status_code,
+            duration_ms, cost
+        ) VALUES (
+            'legacy-row', 1700000000, 'POST', '/v1/chat/completions', 'gpt-4',
+            'openai', 200, 10, 0.0
+        );"
+    )
+    .unwrap();
+    drop(conn);
+
+    let config = LoggingConfig {
+        database_path: database_path.clone(),
+        ..Default::default()
+    };
+    let logger = RequestLogger::new(config.clone()).unwrap();
+    let legacy = logger
+        .query(LogFilter {
+            trace_id: Some("legacy-row".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert!(legacy[0].served_model.is_none());
+    // The pre-feature row carries no verdict; the column default must read 0.
+    assert!(!legacy[0].served_model_mismatch);
+    drop(logger);
+
+    // Re-open on the already-migrated database is a no-op.
+    let logger = RequestLogger::new(config).unwrap();
+    let columns = requests_table_columns(&database_path);
+    // Exactly one migration ran: no duplicated columns.
+    assert_served_model_columns_exactly_once(&columns);
+    let legacy_stored: i64 = Connection::open(&database_path)
+        .unwrap()
+        .query_row(
+            "SELECT served_model_mismatch FROM requests WHERE trace_id = 'legacy-row'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_stored, 0, "legacy row's stored mismatch flag must be 0");
+    let _ = logger.query(LogFilter::default()).unwrap();
+}
+
+#[test]
+fn served_model_persists_on_insert() {
+let (logger, _temp) = create_test_logger();
+let mut entry = sample_entry("served-claim", None);
+entry.served_model = Some("gpt-4o-mini".to_owned());
+logger.log(entry).unwrap();
+
+let rows = logger
+.query(LogFilter {
+trace_id: Some("served-claim".to_owned()),
+..Default::default()
+})
+.unwrap();
+assert_eq!(rows.len(), 1);
+assert_eq!(rows[0].trace_id, "served-claim");
+assert_eq!(rows[0].served_model.as_deref(), Some("gpt-4o-mini"));
+}
+
+#[test]
+fn served_model_mismatch_flag_computed_on_read() {
+let (logger, _temp) = create_test_logger();
+
+let mut mismatched = sample_entry("mismatch-claim", None);
+mismatched.responded_model = Some("gpt-4o".to_owned());
+mismatched.served_model = Some("gpt-4o-mini".to_owned());
+logger.log(mismatched).unwrap();
+
+let mut resolved = sample_entry("resolved-claim", None);
+resolved.responded_model = Some("gpt-4o".to_owned());
+resolved.served_model = Some("gpt-4o-2024-08-06".to_owned());
+logger.log(resolved).unwrap();
+
+let rows = logger.query(LogFilter::default()).unwrap();
+let mismatched = rows
+.iter()
+.find(|row| row.trace_id == "mismatch-claim")
+.unwrap();
+assert!(mismatched.served_model_mismatch);
+
+let resolved = rows
+.iter()
+.find(|row| row.trace_id == "resolved-claim")
+.unwrap();
+assert!(!resolved.served_model_mismatch);
+}
+
+#[test]
+fn served_model_mismatch_flag_false_when_null() {
+ let (logger, _temp) = create_test_logger();
+ let mut entry = sample_entry("null-claim-flag", None);
+ entry.responded_model = Some("gpt-4o".to_owned());
+ logger.log(entry).unwrap();
+
+ let rows = logger
+ .query(LogFilter {
+ trace_id: Some("null-claim-flag".to_owned()),
+ ..Default::default()
+ })
+ .unwrap();
+ assert_eq!(rows.len(), 1);
+ assert!(rows[0].served_model.is_none());
+ assert!(!rows[0].served_model_mismatch);
+}
+
+/// R12: a claim without a comparison target (`responded_model` NULL or
+/// empty) can never assert a mismatch — the flag must stay false both on
+/// the builder and on the read path.
+#[test]
+fn served_model_mismatch_flag_false_without_comparison_target() {
+ let mut entry = sample_entry("claim-only-flag", None);
+ entry.responded_model = None;
+ entry.served_model = Some("x".to_owned());
+ assert!(!entry.clone().with_served_model_mismatch().served_model_mismatch);
+
+ entry.responded_model = Some(String::new());
+ assert!(!entry.clone().with_served_model_mismatch().served_model_mismatch);
+
+ let (logger, _temp) = create_test_logger();
+ let mut persisted = sample_entry("claim-only-flag", None);
+ persisted.responded_model = None;
+ persisted.served_model = Some("x".to_owned());
+ logger.log(persisted).unwrap();
+ let rows = logger
+ .query(LogFilter {
+ trace_id: Some("claim-only-flag".to_owned()),
+ ..Default::default()
+ })
+ .unwrap();
+ assert_eq!(rows.len(), 1);
+ assert_eq!(rows[0].served_model.as_deref(), Some("x"));
+ assert!(!rows[0].served_model_mismatch);
+}
+
+#[test]
+fn served_model_serializes_as_explicit_null() {
+let entry = sample_entry("null-claim", None);
+let json = serde_json::to_value(&entry).unwrap();
+let object = json.as_object().expect("entry serializes to an object");
+assert!(object.contains_key("served_model"));
+assert!(object.get("served_model").is_some_and(serde_json::Value::is_null));
+
+let mut claimed = sample_entry("claimed", None);
+claimed.served_model = Some("gpt-4o-mini".to_owned());
+let json = serde_json::to_value(&claimed).unwrap();
+assert_eq!(json["served_model"], serde_json::json!("gpt-4o-mini"));
+}
 }
 
 #[cfg(test)]
@@ -4229,11 +4531,13 @@ mod property_tests {
             prompt_label: None,
             output_cap_metadata: None,
             client_tool: None,
-        guardrail_summary: None,
-        zdr_enforced: false,
-        }
-        },
-    )
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+}
+},
+)
 }
 
 fn create_test_logger_with_config(config: LoggingConfig) -> (RequestLogger, NamedTempFile) {
@@ -4343,9 +4647,11 @@ proptest! {
  prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
- guardrail_summary: None,
- zdr_enforced: false,
- };
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
 
 logger.log(entry.clone()).unwrap();
 
@@ -4432,9 +4738,11 @@ logger.log(entry.clone()).unwrap();
         prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
- guardrail_summary: None,
- zdr_enforced: false,
- };
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
 
 logger.log(entry).unwrap();
 
@@ -4518,9 +4826,11 @@ trace_id: Some("test-size".to_string()),
         prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
- guardrail_summary: None,
- zdr_enforced: false,
- };
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
 
 logger.log(entry).unwrap();
 
@@ -4602,9 +4912,11 @@ trace_id: Some("test-exclusion".to_string()),
         prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
- guardrail_summary: None,
- zdr_enforced: false,
- };
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
 
 logger.log(entry).unwrap();
 
@@ -4695,9 +5007,11 @@ trace_id: Some("test-redaction".to_string()),
  prompt_label: None,
  output_cap_metadata: None,
  client_tool: None,
- guardrail_summary: None,
- zdr_enforced: false,
- };
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
 
 logger.log(entry).unwrap();
 
@@ -4985,6 +5299,6 @@ fn concurrent_in_process_lock_acquisitions_do_not_collide() {
         leftovers.is_empty(),
         "no lock temp files may remain after concurrent acquisitions: {leftovers:?}"
     );
-    let _ = std::fs::remove_file(&lock_path);
+let _ = std::fs::remove_file(&lock_path);
 }
 }

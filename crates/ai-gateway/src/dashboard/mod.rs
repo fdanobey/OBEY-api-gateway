@@ -331,40 +331,43 @@ fn read_only_connection(path: &str) -> rusqlite::Result<rusqlite::Connection> {
 /// fetched when `include_bodies` is set; the flag shifts every later
 /// column index by two (see `log_entry_from_row`).
 fn log_select_columns(include_bodies: bool) -> &'static str {
-    if include_bodies {
-        "trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary, zdr_enforced"
-    } else {
-        "trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary, zdr_enforced"
-    }
+if include_bodies {
+"trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, request_body, response_body, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary, zdr_enforced, served_model, served_model_mismatch"
+} else {
+"trace_id, timestamp, method, path, model, provider, status_code, duration_ms, cost, requested_model, responded_model, compression_metadata, memories_injected, memories_stored, injection_tokens, detected_project, cache_read_tokens, cache_creation_tokens, cache_savings_cents, prefix_hash, reasoning_tokens, reasoning_compat_actions, error_class, context_reduction, client_protocol, claude_session_id, input_tokens, output_tokens, key_id, prompt_id, prompt_version, prompt_label, output_cap_metadata, client_tool, guardrail_summary, zdr_enforced, served_model, served_model_mismatch"
+}
 }
 
 fn log_entry_from_row(
-    row: &rusqlite::Row<'_>,
-    include_bodies: bool,
+row: &rusqlite::Row<'_>,
+include_bodies: bool,
 ) -> rusqlite::Result<crate::logger::LogEntry> {
-    let shift = if include_bodies { 0 } else { 2 };
-    let request_body: Option<String> = if include_bodies { row.get(9)? } else { None };
-    let response_body: Option<String> = if include_bodies { row.get(10)? } else { None };
-    let compression_json: Option<String> = row.get(13 - shift)?;
-    let context_reduction_json: Option<String> = row.get(25 - shift)?;
-    Ok(crate::logger::LogEntry {
-        trace_id: row.get(0)?,
-        timestamp: row
-            .get(1)
-            .ok()
-            .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
-            .unwrap_or_default(),
-        method: row.get(2)?,
-        path: row.get(3)?,
-        model: row.get(4)?,
-        provider: row.get(5)?,
-        status_code: row.get(6)?,
-        duration_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-        cost: row.get(8)?,
-        request_body,
-        response_body,
-        requested_model: row.get(11 - shift)?,
-        responded_model: row.get(12 - shift)?,
+let shift = if include_bodies { 0 } else { 2 };
+let request_body: Option<String> = if include_bodies { row.get(9)? } else { None };
+let response_body: Option<String> = if include_bodies { row.get(10)? } else { None };
+let compression_json: Option<String> = row.get(13 - shift)?;
+let context_reduction_json: Option<String> = row.get(25 - shift)?;
+ let responded_model: Option<String> = row.get(12 - shift)?;
+ let served_model: Option<String> = row.get(38 - shift)?;
+ let served_model_mismatch: bool = row.get::<_, Option<i64>>(39 - shift)?.unwrap_or(0) != 0;
+ Ok(crate::logger::LogEntry {
+trace_id: row.get(0)?,
+timestamp: row
+.get(1)
+.ok()
+.and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+.unwrap_or_default(),
+method: row.get(2)?,
+path: row.get(3)?,
+model: row.get(4)?,
+provider: row.get(5)?,
+status_code: row.get(6)?,
+duration_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+cost: row.get(8)?,
+request_body,
+response_body,
+requested_model: row.get(11 - shift)?,
+responded_model,
         compression: compression_json
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok()),
@@ -397,7 +400,9 @@ fn log_entry_from_row(
             .and_then(|json| serde_json::from_str(&json).ok()),
     client_tool: row.get(35 - shift)?,
     guardrail_summary: row.get(36 - shift)?,
-    zdr_enforced: row.get::<_, Option<i64>>(37 - shift)?.unwrap_or(0) != 0,
+ zdr_enforced: row.get::<_, Option<i64>>(37 - shift)?.unwrap_or(0) != 0,
+ served_model,
+ served_model_mismatch,
  })
 }
 
@@ -1792,6 +1797,7 @@ config_history: Default::default(),
 updates: Default::default(),
 secrets: Default::default(),
             tool_compression: Default::default(),
+            model_attestation: None,
             smart_routing: Default::default(),
             memory: None,
             xhigh_models_allowlist: Default::default(),
@@ -2128,17 +2134,19 @@ secrets: Default::default(),
             prompt_version: None,
             prompt_label: None,
             output_cap_metadata: None,
-            client_tool: None,
-        guardrail_summary: None,
-        zdr_enforced: false,
-        })
-        .unwrap();
-    }
+client_tool: None,
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+})
+.unwrap();
+}
 
-        let response = server
-            .build_router()
-            .oneshot(
-                Request::get("/dashboard/logs?provider=test-provider&compression_level=standard")
+let response = server
+.build_router()
+.oneshot(
+Request::get("/dashboard/logs?provider=test-provider&compression_level=standard")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2202,16 +2210,18 @@ secrets: Default::default(),
             prompt_version: None,
             prompt_label: None,
             output_cap_metadata: None,
-            client_tool: None,
-        guardrail_summary: None,
-        zdr_enforced: false,
-        })
-        .unwrap();
+client_tool: None,
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+})
+.unwrap();
 
-        let app = server.build_router();
-        let response = app
-            .oneshot(
-                Request::get("/dashboard/errors")
+let app = server.build_router();
+let response = app
+.oneshot(
+Request::get("/dashboard/errors")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2223,9 +2233,54 @@ secrets: Default::default(),
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(json.as_array().is_some_and(|arr| !arr.is_empty()));
-        assert_eq!(json[0]["status_code"], 502);
-    }
+assert!(json.as_array().is_some_and(|arr| !arr.is_empty()));
+assert_eq!(json[0]["status_code"], 502);
+}
+
+/// `/dashboard/logs` serializes `LogEntry` directly, so the read-side
+/// `served_model` projection and the server-computed
+/// `served_model_mismatch` flag must both ride the payload (UIs never
+/// re-implement the D5 comparison).
+#[tokio::test]
+async fn logs_payload_carries_served_model_and_mismatch_flag() {
+let mut config = test_config();
+let database = tempfile::NamedTempFile::new().unwrap();
+config.logging.database_path = database.path().to_string_lossy().into_owned();
+let server = GatewayServer::new(config, None).await.unwrap();
+
+let mut entry = content_free_row(
+"trace-served-claim",
+"/v1/chat/completions",
+200,
+None,
+chrono::Utc::now(),
+);
+entry.responded_model = Some("gpt-4o".to_owned());
+entry.served_model = Some("gpt-4o-mini".to_owned());
+entry.served_model_mismatch = true;
+server.state.logger.log(entry).unwrap();
+
+let response = server
+.build_router()
+.oneshot(
+Request::get("/dashboard/logs?trace_id=trace-served-claim")
+.body(Body::empty())
+.unwrap(),
+)
+.await
+.unwrap();
+assert_eq!(response.status(), StatusCode::OK);
+let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+.await
+.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+let first = json
+.as_array()
+.and_then(|entries| entries.first())
+.expect("logs payload is a non-empty array");
+assert_eq!(first["served_model"], serde_json::json!("gpt-4o-mini"));
+assert_eq!(first["served_model_mismatch"], serde_json::json!(true));
+}
 
     fn content_free_row(
         trace_id: &str,
@@ -2270,13 +2325,15 @@ secrets: Default::default(),
             prompt_version: None,
             prompt_label: None,
             output_cap_metadata: None,
-            client_tool: None,
-        guardrail_summary: None,
-        zdr_enforced: false,
-        }
-    }
+client_tool: None,
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+}
+}
 
-    /// ADR 0002 guard: failed attempts of a request that later succeeded
+/// ADR 0002 guard: failed attempts of a request that later succeeded
     /// (local skips, timeouts, upstream errors) stay on the Errors tab no
     /// matter how many successful requests were logged after them.
     #[tokio::test]

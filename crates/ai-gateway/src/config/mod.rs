@@ -122,6 +122,10 @@ pub struct Config {
     /// [`crate::tool_compression::config::ToolCompressionConfig`].
     #[serde(default)]
     pub tool_compression: ToolCompressionConfig,
+    /// Served-model attestation (spec served-model-attestation). `None`
+    /// means observability-only defaults (policy = log).
+    #[serde(default)]
+    pub model_attestation: Option<ModelAttestationConfig>,
     /// Complexity- and task-aware model routing. Disabled by default.
     #[serde(default)]
     pub smart_routing: SmartRoutingConfig,
@@ -465,6 +469,36 @@ impl Default for TrayConfig {
             auto_open_browser: true,
             splash_duration_ms: default_splash_duration(),
         }
+    }
+}
+
+/// Enforcement policy for served-model attestation (spec
+/// served-model-attestation). `Log` (default) only records the claim,
+/// mismatch metrics, and a structured warn; `Block` additionally fails
+/// mismatched responses via the existing failover machinery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AttestationPolicy {
+    #[default]
+    Log,
+    Block,
+}
+
+/// Served-model attestation settings (spec served-model-attestation).
+/// Observability (ledger column + counters) is always on; only blocking
+/// requires opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ModelAttestationConfig {
+    #[serde(default)]
+    pub policy: AttestationPolicy,
+}
+
+impl Config {
+    /// Effective attestation policy: `Log` when the section is absent.
+    pub fn attestation_policy(&self) -> AttestationPolicy {
+        self.model_attestation
+            .map(|config| config.policy)
+            .unwrap_or_default()
     }
 }
 
@@ -3789,4 +3823,45 @@ mod admin_oidc_config_tests {
     let config: Config = serde_yaml::from_str(&yaml).unwrap();
     assert!(config.validate().is_ok());
 }
+}
+
+// Feature: served-model-attestation, Task 1.2: attestation config section.
+#[cfg(test)]
+mod model_attestation_config_tests {
+    use super::*;
+
+    const BASE_YAML: &str = "\
+server: { host: '127.0.0.1', port: 8080 }
+providers: []
+model_groups: []
+";
+
+    #[test]
+    fn model_attestation_defaults_to_log_when_absent() {
+        let config: Config = serde_yaml::from_str(BASE_YAML).unwrap();
+        assert_eq!(config.attestation_policy(), AttestationPolicy::Log);
+        assert!(config.model_attestation.is_none());
+    }
+
+    #[test]
+    fn model_attestation_block_policy_parses() {
+        let yaml = format!("{BASE_YAML}model_attestation:\n  policy: block\n");
+        let config: Config = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(config.attestation_policy(), AttestationPolicy::Block);
+        assert_eq!(
+            config.model_attestation.map(|section| section.policy),
+            Some(AttestationPolicy::Block)
+        );
+    }
+
+    #[test]
+    fn model_attestation_bogus_policy_fails_config_load() {
+        let yaml = format!("{BASE_YAML}model_attestation:\n  policy: bogus\n");
+        let error = serde_yaml::from_str::<Config>(&yaml)
+            .expect_err("unknown policy must be rejected");
+        assert!(
+            error.to_string().contains("policy"),
+            "error should name the policy field: {error}"
+        );
+    }
 }

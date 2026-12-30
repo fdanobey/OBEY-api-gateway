@@ -176,9 +176,9 @@ pub struct ActiveRequestInfo {
     /// The per-request Smart Routing decision line was already logged.
     #[serde(skip)]
     pub smart_routing_logged: bool,
-    /// Ledger of failed upstream tries and skips, drained into `#attempt` log rows.
-    #[serde(skip)]
-    pub failed_attempts: Vec<ProviderAttempt>,
+/// Ledger of failed upstream tries and skips, drained into `#attempt` log rows.
+#[serde(skip)]
+pub failed_attempts: Vec<ProviderAttempt>,
     /// Monotonic total of ledger rows ever recorded for this request
     /// (failed upstream sends plus recorded skips). Unlike
     /// [`Self::failed_attempts`], it survives the outcome-log drain and is
@@ -210,6 +210,14 @@ pub deprecation_skips_recorded: bool,
  /// reasoning must not reach the client before approval (F11).
  #[serde(skip)]
  pub suppress_reasoning_content_relay: bool,
+ /// Served-model claim observed on the relayed stream
+ /// (served-model-attestation US-2): the first non-empty `model`
+ /// field on a forwarded chunk payload. First observation wins.
+ /// Read by every outcome-row writer so clean, errored, and
+ /// abandoned streams all persist the claim. Never serialized to
+ /// the dashboard.
+ #[serde(skip)]
+ pub served_model: Option<String>,
 }
 
 impl ActiveRequestInfo {
@@ -323,16 +331,16 @@ impl ActiveRequestHandle {
         self.0.lock().map(|info| info.elapsed_ms()).unwrap_or(0)
     }
 
-    /// Append a failed upstream try (or skip) to the request's attempt ledger.
-    pub fn record_failed_attempt(&self, attempt: ProviderAttempt) {
-        if let Ok(mut info) = self.0.lock() {
-            if attempt.error_class.as_deref() == Some("rate_limit_wait") {
-                info.rate_limit_wait_done = true;
-            }
-            info.failed_attempts.push(attempt);
-            info.attempt_rows_total += 1;
-        }
-    }
+/// Append a failed upstream try (or skip) to the request's attempt ledger.
+pub fn record_failed_attempt(&self, attempt: ProviderAttempt) {
+ if let Ok(mut info) = self.0.lock() {
+ if attempt.error_class.as_deref() == Some("rate_limit_wait") {
+ info.rate_limit_wait_done = true;
+ }
+ info.failed_attempts.push(attempt);
+ info.attempt_rows_total += 1;
+ }
+}
 
     /// Total ledger rows recorded over the request's lifetime (upstream
     /// failed sends plus recorded skips), surviving the outcome-log drain.
@@ -377,13 +385,13 @@ pub fn failed_attempt_count(&self) -> usize {
             .unwrap_or(false)
     }
 
-    /// Drain the ledger, leaving it empty so a second drain writes nothing.
-    pub fn take_failed_attempts(&self) -> Vec<ProviderAttempt> {
-        self.0
-            .lock()
-            .map(|mut info| std::mem::take(&mut info.failed_attempts))
-            .unwrap_or_default()
-    }
+/// Drain the ledger, leaving it empty so a second drain writes nothing.
+pub fn take_failed_attempts(&self) -> Vec<ProviderAttempt> {
+ self.0
+ .lock()
+ .map(|mut info| std::mem::take(&mut info.failed_attempts))
+ .unwrap_or_default()
+}
 
     /// Mark that a terminal outcome row was written for this request.
     pub fn mark_outcome_logged(&self) {
@@ -456,6 +464,34 @@ self.0
 .map(|info| info.suppress_reasoning_content_relay)
 .unwrap_or(false)
 }
+
+/// Record the upstream's served-model claim for this request.
+/// First non-empty observation wins; later chunks never overwrite it.
+pub fn record_served_model(&self, served_model: &str) {
+if served_model.is_empty() {
+return;
+}
+if let Ok(mut info) = self.0.lock() {
+if info.served_model.is_none() {
+info.served_model = Some(served_model.to_string());
+}
+}
+}
+
+/// The served-model claim observed so far, if any.
+pub fn served_model(&self) -> Option<String> {
+ self.0.lock().ok().and_then(|info| info.served_model.clone())
+ }
+
+ /// Clear the served-model claim. Called at the top of each streaming
+ /// failover iteration so the request-level slot tracks the CURRENT
+ /// attempt (a prior attempt's claim must never leak into a later
+ /// attempt's outcome or abandon row).
+ pub fn clear_served_model(&self) {
+ if let Ok(mut info) = self.0.lock() {
+ info.served_model = None;
+ }
+ }
 }
 
 /// RAII stall scope created by [`ActiveRequestHandle::begin_stall`].
@@ -591,11 +627,12 @@ mod tests {
         deprecation_skips_recorded: false,
  reasoning_relay: None,
  suppress_reasoning_content_relay: false,
+ served_model: None,
  }
 }
 
-    #[test]
-    fn failed_attempt_ledger_records_and_drains() {
+#[test]
+fn failed_attempt_ledger_records_and_drains() {
         let reg = ActiveRequestRegistry::new();
         let handle = reg.register(sample_info("trace-ledger"));
         assert_eq!(handle.failed_attempt_count(), 0);
@@ -858,14 +895,37 @@ handle.detach_reasoning_relay();
 assert!(handle.reasoning_relay().is_none());
 }
 
-    #[test]
-    fn reasoning_relay_never_reaches_dashboard_json() {
-        let reg = ActiveRequestRegistry::new();
-        let handle = reg.register(sample_info("trace-relay-json"));
-        let (relay, _rx) = RelayHandle::new();
-        handle.attach_reasoning_relay(relay);
-        let json = serde_json::to_string(&reg.snapshot()[0]).unwrap();
-        assert!(!json.contains("reasoning_relay"));
-    }
+#[test]
+fn reasoning_relay_never_reaches_dashboard_json() {
+let reg = ActiveRequestRegistry::new();
+let handle = reg.register(sample_info("trace-relay-json"));
+let (relay, _rx) = RelayHandle::new();
+handle.attach_reasoning_relay(relay);
+let json = serde_json::to_string(&reg.snapshot()[0]).unwrap();
+assert!(!json.contains("reasoning_relay"));
+}
+
+#[test]
+fn record_served_model_first_observation_wins() {
+let handle = ActiveRequestRegistry::new().register(sample_info("trace-served"));
+assert!(handle.served_model().is_none());
+
+handle.record_served_model("a");
+handle.record_served_model("b");
+assert_eq!(handle.served_model().as_deref(), Some("a"));
+
+// Empty claims are ignored entirely (no claim, not an empty one).
+let fresh = ActiveRequestRegistry::new().register(sample_info("trace-served-empty"));
+fresh.record_served_model("");
+assert!(fresh.served_model().is_none());
+
+// The claim never reaches the dashboard JSON.
+let json = serde_json::to_string(&ActiveRequestInfo {
+served_model: Some("secret-sibling".to_string()),
+..sample_info("trace-served-json")
+})
+.unwrap();
+assert!(!json.contains("served_model"));
+}
 }
 

@@ -2597,6 +2597,7 @@ mod property_tests {
             structured_output: None,
             guardrails: None,
             tool_compression: Default::default(),
+            model_attestation: None,
             smart_routing: Default::default(),
             xhigh_models_allowlist: Default::default(),
             reasoning_models_allowlist: Default::default(),

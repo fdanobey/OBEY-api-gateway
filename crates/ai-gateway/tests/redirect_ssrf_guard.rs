@@ -287,9 +287,10 @@ rate_limit_wait_done: false,
 outcome_logged: false,
 breaker_skips_recorded: false,
 deprecation_skips_recorded: false,
-reasoning_relay: None,
-suppress_reasoning_content_relay: false,
-});
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ served_model: None,
+ });
 
 let request = serde_json::from_value(serde_json::json!({
 "model": REDIRECT_GROUP,

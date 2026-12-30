@@ -440,6 +440,7 @@ table.pl-table tbody tr:hover{background:rgba(13,110,253,.04)}
 .pl-label-badge{display:inline-block;font-size:.7rem;padding:.1rem .45rem;border-radius:999px;font-weight:600;margin:0 .15rem .15rem 0;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;background:rgba(108,117,125,.08);color:var(--text-muted);border:1px solid rgba(108,117,125,.25)}
 .pl-label-badge.pl-label-current{background:rgba(25,135,84,.1);color:var(--success);border-color:rgba(25,135,84,.35)}
 .pl-label-badge.pl-label-latest{background:rgba(13,110,253,.08);color:var(--primary);border-color:rgba(13,110,253,.25)}
+.served-mismatch-badge{display:inline-block;font-size:.65rem;padding:.1rem .4rem;border-radius:999px;font-weight:700;letter-spacing:.03em;margin-left:.35rem;background:rgba(220,53,69,.1);color:#dc3545;border:1px solid rgba(220,53,69,.3);text-transform:uppercase}
 .pl-diff-grid{display:grid;grid-template-columns:1fr 1fr;gap:.75rem}
 @media(max-width:700px){.pl-diff-grid{grid-template-columns:1fr}}
 .pl-diff-side{border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}
@@ -525,6 +526,7 @@ body.sec-banner-active{padding-top:3.2rem}
       <ul class="nav-group-children" id="nav-group-pipeline" role="group" aria-label="Request Pipeline" hidden>
         <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="context" id="tab-context" aria-controls="page-context">Context</button></li>
         <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="streaming" id="tab-streaming" aria-controls="page-streaming">Streaming</button></li>
+ <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="model-attestation" id="tab-model-attestation" aria-controls="page-model-attestation">Model Attestation</button></li>
         <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="compression" id="tab-compression-config" aria-controls="page-compression">Compression</button></li>
         <li role="presentation" class="nav-group-item-indent"><button class="nav-btn" role="tab" aria-selected="false" data-page="caching" id="tab-caching" aria-controls="page-caching">Caching</button></li>
       </ul>
@@ -2131,6 +2133,7 @@ IdP when SSO is enabled. -->
 <th scope="col">Trace ID</th>
 <th scope="col">Provider</th>
 <th scope="col">Model</th>
+<th scope="col">Served Model</th>
 <th scope="col">Status</th>
 <th scope="col">Tool</th>
 <th scope="col">Prompt</th>
@@ -2611,6 +2614,29 @@ IdP when SSO is enabled. -->
 <div class="hint">At least 65536 (64 KiB). Per-stream byte ceiling on the journal; oldest events are evicted first when exceeded.</div>
 </div>
 </div>
+</fieldset>
+<div class="actions">
+<button class="btn btn-primary" data-action="save">Save</button>
+<button class="btn btn-secondary" data-action="reset">Reset</button>
+</div>
+</section>
+
+ <!-- Served-Model Attestation (model_attestation: { policy: log | block }) -->
+ <section class="page" id="page-model-attestation" role="tabpanel" tabindex="-1" aria-labelledby="tab-model-attestation">
+ <h2>Served-Model Attestation</h2>
+ <p class="hint" style="margin-bottom:1rem">Records the model each upstream claims to have served (the response <code>model</code> field) on every request. The claim is stored in the requests ledger (<code>served_model</code>) with a <code>served_model_mismatch</code> flag, exported as <code>obey_api_served_model_{inspected,mismatch,unknown}_total</code> counters, and surfaced on the dashboard Logs and Errors tabs. A claim is not proof; this never alters responses in <code>log</code> mode.</p>
+ <fieldset><legend>Enforcement Policy</legend>
+ <div class="form-group">
+ <label for="attestation-policy">Policy</label>
+ <select id="attestation-policy">
+ <option value="log">log — record only (default)</option>
+ <option value="block">block — fail mismatched responses</option>
+ </select>
+ <div class="hint"><code>log</code>: ledger + counters + a structured warn per mismatch; client responses are never altered. <code>block</code>: fail over to the next candidate first; only when every candidate mismatches does the request fail with HTTP 502 <code>model_attestation_mismatch</code>. On the streaming path a mismatch detected after content already streamed terminates the relay with an SSE error event. A mismatch never counts as a circuit-breaker failure.</div>
+ </div>
+ </fieldset>
+ <fieldset><legend>Comparison Rule</legend>
+ <div class="hint" style="margin-bottom:.5rem">A non-empty claim mismatches when it differs from the dispatched model and is not an alias-to-snapshot resolution (<code>gpt-4o</code> → <code>gpt-4o-2024-08-06</code>) or a vendor-prefixed echo (<code>openai/gpt-4o-2024-08-06</code>). Cheaper or quantized siblings (<code>gpt-4o-mini</code>, <code>gpt-4o-mini-q4</code>) are mismatches.</div>
 </fieldset>
 <div class="actions">
 <button class="btn btn-primary" data-action="save">Save</button>
@@ -6664,6 +6690,7 @@ if(cfg.cors){document.getElementById('cors-enabled').checked=!!cfg.cors.enabled;
     if(cfg.context){document.getElementById('context-enabled').checked=!!cfg.context.enabled; document.getElementById('context-strategy').value=cfg.context.truncation_strategy||'remove_oldest'; document.getElementById('context-window-size').value=populateNonNegativeInt('context-window-size',cfg.context.sliding_window_size,10); document.getElementById('context-cache-ttl').value=populateNonNegativeInt('context-cache-ttl',cfg.context.capabilities_cache_ttl_seconds,3600); document.getElementById('context-max-retries').value=populateNonNegativeInt('context-max-retries',cfg.context.max_truncation_retries,3); document.getElementById('context-default-window').value=populateNonNegativeInt('context-default-window',cfg.context.default_context_window,32768); document.getElementById('context-proactive').checked=!!cfg.context.proactive_enforcement; document.getElementById('context-overflow-policy').value=cfg.context.overflow_policy||'reduce'; document.getElementById('context-reduction-strategy').value=cfg.context.reduction_strategy||'remove_oldest'; document.getElementById('context-tool-keep-recent').value=populateNonNegativeInt('context-tool-keep-recent',cfg.context.tool_result_keep_recent,3); document.getElementById('context-tool-exclude').value=(cfg.context.tool_result_exclude_tools||[]).join(', '); document.getElementById('context-tool-placeholder').value=cfg.context.tool_result_placeholder!=null?cfg.context.tool_result_placeholder:'[Earlier tool output omitted to meet the context budget.]'; document.getElementById('context-summarize-trigger').value=populateNonNegativeInt('context-summarize-trigger',cfg.context.summarize_trigger_percent,80); document.getElementById('context-summarize-target').value=populateNonNegativeInt('context-summarize-target',cfg.context.summarize_target_percent,65); document.getElementById('context-summarize-timeout').value=populateNonNegativeInt('context-summarize-timeout',cfg.context.summarize_timeout_seconds,10); populateContextSummarizeModels(cfg.context.summarize_model||''); updateContextOverflowVisibility();}
     populateCompression(cfg.compression || COMPRESSION_DEFAULTS);
     var sc=cfg.streaming||{};document.getElementById('stream-early-event').checked=sc.emit_early_event!==false;document.getElementById('stream-keepalive').value=sc.keepalive_interval_seconds!=null?sc.keepalive_interval_seconds:5;document.getElementById('stream-heartbeat').value=sc.heartbeat_interval_seconds!=null?sc.heartbeat_interval_seconds:15;document.getElementById('stream-placeholder-reasoning').checked=!!sc.placeholder_reasoning;document.getElementById('stream-passthrough').checked=sc.passthrough_enabled!==false;document.getElementById('stream-chunk-timeout').value=sc.chunk_timeout_seconds||60;document.getElementById('stream-retry-truncation').checked=sc.retry_on_truncation!==false;document.getElementById('stream-retry-stream-truncation').checked=sc.retry_on_stream_truncation!==false;document.getElementById('stream-relay-reasoning').checked=sc.relay_reasoning_progress!==false;var sr=sc.resume||{};document.getElementById('stream-resume-enabled').checked=sr.enabled!==false;document.getElementById('stream-resume-ttl').value=sr.resume_ttl_seconds!=null?sr.resume_ttl_seconds:900;document.getElementById('stream-resume-max-bytes').value=sr.resume_max_bytes_per_stream!=null?sr.resume_max_bytes_per_stream:16777216;
+ var ma=cfg.model_attestation||{};document.getElementById('attestation-policy').value=ma.policy||'log';
     populateLoopDetection(cfg.loop_detection||LOOP_DEFAULTS);
     populateProviderSelects();
     if(cfg.semantic_cache&&cfg.semantic_cache.embedding_provider){
@@ -6929,6 +6956,7 @@ cfg.circuit_breaker.backoff_sequence_seconds=cbSequence;
     cfg.tool_compression=collectToolCompression();
     cfg.memory=collectMemory();
     cfg.streaming={emit_early_event:document.getElementById('stream-early-event').checked,keepalive_interval_seconds:parseInt(document.getElementById('stream-keepalive').value,10),heartbeat_interval_seconds:parseInt(document.getElementById('stream-heartbeat').value,10),placeholder_reasoning:document.getElementById('stream-placeholder-reasoning').checked,passthrough_enabled:document.getElementById('stream-passthrough').checked,chunk_timeout_seconds:parseInt(document.getElementById('stream-chunk-timeout').value,10),retry_on_truncation:document.getElementById('stream-retry-truncation').checked,retry_on_stream_truncation:document.getElementById('stream-retry-stream-truncation').checked,relay_reasoning_progress:document.getElementById('stream-relay-reasoning').checked,resume:{enabled:document.getElementById('stream-resume-enabled').checked,resume_ttl_seconds:parseInt(document.getElementById('stream-resume-ttl').value,10),resume_max_bytes_per_stream:parseInt(document.getElementById('stream-resume-max-bytes').value,10)}};
+ cfg.model_attestation={policy:document.getElementById('attestation-policy').value};
     cfg.loop_detection=collectLoopDetection();
     cfg.guardrails=collectGuardrails();
     if(document.getElementById('so-enabled').checked || (config && config.structured_output)){cfg.structured_output=collectStructuredOutput();}else{delete cfg.structured_output;}
@@ -13013,6 +13041,15 @@ traceCell.appendChild(zdrBadge);
 tr.appendChild(traceCell);
 tr.appendChild(plTd(String(log.provider || '—')));
 tr.appendChild(plTd(String(log.model || '—')));
+var servedCell = plTd(log.served_model ? String(log.served_model) : '—', 'pl-monospace');
+if (log.served_model_mismatch === true) {
+var servedBadge = document.createElement('span');
+servedBadge.className = 'served-mismatch-badge';
+servedBadge.textContent = 'MISMATCH';
+servedBadge.title = 'The upstream response model claim does not match the dispatched model (served_model_mismatch)';
+servedCell.appendChild(servedBadge);
+}
+tr.appendChild(servedCell);
 tr.appendChild(plTd(log.status_code != null ? String(log.status_code) : '—'));
 var toolCell = plTd('', 'pl-monospace');
 var toolBadge = document.createElement('span');

@@ -7,7 +7,10 @@ use crate::router::sticky_cache::CacheUsage;
 use crate::structured_output::metrics::StructuredOutputMetrics;
 
 mod provider_attempt;
+mod served_model;
 use provider_attempt::ProviderAttemptFailureMetrics;
+use served_model::ServedModelMetrics;
+pub use served_model::ServedModelOutcome;
 pub mod forecast;
 pub mod provider_budget_store;
 pub mod telemetry;
@@ -179,6 +182,9 @@ master_key_rotation_conflicts_total: AtomicU64,
     /// Failed provider attempts keyed by (provider, model, status_code),
     /// including attempts masked by a successful retry/fallback.
     provider_attempt_failures: Arc<ProviderAttemptFailureMetrics>,
+    /// Served-model attestation outcomes keyed by (provider, model)
+    /// (served-model-attestation spec, design D3).
+    served_model: Arc<ServedModelMetrics>,
     /// OTLP trace-export counters shared with the telemetry exporter
     /// (opentelemetry-trace-export spec, Req 7.1/7.2).
     otlp_telemetry: Arc<TelemetryMetrics>,
@@ -1168,6 +1174,7 @@ master_key_rotation_conflicts_total: AtomicU64::new(0),
             guardrail_stego_detections: Arc::new(DashMap::new()),
             structured_output: Arc::new(StructuredOutputMetrics::new()),
             provider_attempt_failures: Arc::new(ProviderAttemptFailureMetrics::new()),
+            served_model: Arc::new(ServedModelMetrics::new()),
             otlp_telemetry: Arc::new(TelemetryMetrics::new()),
             compression_tokens_saved: Arc::new(DashMap::new()),
             compression_ratio: Arc::new(DashMap::new()),
@@ -2397,6 +2404,18 @@ Total unicode_stego provider detections by category and phase\n",
     /// `write_provider_attempt_failures_prometheus` renders.
     pub fn otlp_telemetry_metrics(&self) -> Arc<TelemetryMetrics> {
         self.otlp_telemetry.clone()
+    }
+
+    /// Record one served-model attestation outcome for an upstream attempt
+    /// (served-model-attestation spec, US-3). Exactly one of the three
+    /// outcomes is recorded per attempt that produces a response.
+    pub fn record_served_model(&self, provider: &str, model: &str, outcome: ServedModelOutcome) {
+        self.served_model.record(provider, model, outcome);
+    }
+
+    /// Append served-model attestation counters in Prometheus text format.
+    pub fn write_served_model_prometheus(&self, out: &mut String) {
+        self.served_model.write_prometheus(out);
     }
 
     /// Record content-free compression metrics for one pipeline operation.

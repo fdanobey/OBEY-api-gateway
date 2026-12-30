@@ -61,10 +61,12 @@ fn log_entry(trace_id: &str, timestamp: DateTime<Utc>) -> LogEntry {
         prompt_version: None,
         prompt_label: None,
         output_cap_metadata: None,
-        client_tool: None,
-    guardrail_summary: None,
-    zdr_enforced: false,
-    }
+client_tool: None,
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+}
 }
 
 async fn fetch_rate_history(server: &GatewayServer) -> Value {

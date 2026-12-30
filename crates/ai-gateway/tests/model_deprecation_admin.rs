@@ -139,11 +139,13 @@ async fn get_status_rows_reflect_operator_override_with_model_group_refs() {
         prompt_version: None,
         prompt_label: None,
         output_cap_metadata: None,
-        client_tool: None,
-    guardrail_summary: None,
-    zdr_enforced: false,
-    };
-    server.state.logger.log(entry("md-admin-1")).unwrap();
+client_tool: None,
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+};
+server.state.logger.log(entry("md-admin-1")).unwrap();
     server.state.logger.log(entry("md-admin-2")).unwrap();
 
     let mut saw_usage = false;

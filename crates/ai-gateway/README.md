@@ -393,6 +393,42 @@ Each front door renders the error in its native envelope: the OpenAI shape with 
 
 ZDR requests bypass the response cache entirely — no reads, no writes — so cached content never answers a retention-sensitive request and no ZDR exchange is persisted to the cache. Responses that were served under the policy carry `X-Obey-ZDR-Enforced: true`; on streaming responses the header is flushed with the first byte. The header never appears on non-ZDR responses, nor on responses that failed before route resolution. Request-log rows record the enforcement flag, and rejected rows carry the `zdr_unsatisfiable` error class.
 
+## Served-Model Attestation
+
+The gateway records the model each upstream response claims to have served (the response `model` field). This is the provider's claim. It is not proof, and the gateway does not verify it.
+
+Recording works with no configuration. The claim lands in the `served_model` column of the requests ledger and in three Prometheus counters. One optional setting controls enforcement:
+
+```yaml
+model_attestation:
+  policy: log   # log | block
+```
+
+- `log` (default): record only. Client responses are never altered.
+- `block`: a mismatched response is failed over to the next candidate provider. Only when every candidate mismatches does the request fail with HTTP 502 and error class `model_attestation_mismatch`. On the buffered path nothing has reached the client yet, so the failover is transparent. On the streaming path, a mismatch detected on the first chunk that carries a `model` claim, before any content was forwarded, also fails over. If content already streamed, the relay ends with an SSE error event carrying the same class and the request is recorded as failed. The already-streamed generation is discarded.
+
+A mismatch never counts as a circuit-breaker failure and never retries the same provider. A substitution is not an availability signal.
+
+Counters (labels `provider` and `model`, where `model` is the dispatched provider model). Exactly one increments per upstream attempt that produces a response:
+
+- `obey_api_served_model_inspected_total`: the claim matched the dispatched model
+- `obey_api_served_model_mismatch_total`: a non-empty claim failed the rule, including block-policy attempts that later failed over
+- `obey_api_served_model_unknown_total`: the response carried no observable claim
+
+A mismatch also emits a structured `warn` log line.
+
+Comparison rule: a leading `vendor/` prefix is stripped from the served claim when the remainder matches the dispatched model. A non-empty claim is a mismatch when it differs from the dispatched model and is not an alias-to-snapshot resolution, that is, `served` starting with `dispatched + "-"` followed by a 4-digit year.
+
+| Dispatched | Served | Result |
+|---|---|---|
+| `gpt-4o` | `gpt-4o` | match |
+| `gpt-4o` | `gpt-4o-2024-08-06` | match (snapshot resolution) |
+| `gpt-4o-2024-08-06` | `openai/gpt-4o-2024-08-06` | match (vendor prefix) |
+| `gpt-4o` | `gpt-4o-mini` | mismatch (cheaper sibling) |
+| `gpt-4o` | `gpt-4o-mini-q4` | mismatch (quantized sibling) |
+
+The dashboard exposes `served_model` (null when unknown) and a server-computed `served_model_mismatch` boolean on `/dashboard/logs` and `/dashboard/errors`. The admin panel has a "Served-model attestation" policy select that matches the YAML setting. See the wiki page for details: [Served-Model Attestation](../../wiki/Served-Model-Attestation.md).
+
 ## Admin Panel & Dashboard
 
 - **Admin panel**: configurable via `admin.path`, disabled when `admin.enabled: false`

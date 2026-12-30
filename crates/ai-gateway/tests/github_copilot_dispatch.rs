@@ -195,6 +195,7 @@ fn base_config() -> Config {
         loop_detection: Default::default(),
         guardrails: None,
         tool_compression: Default::default(),
+        model_attestation: None,
         smart_routing: Default::default(),
         memory: None,
         xhigh_models_allowlist: Default::default(),
@@ -303,9 +304,10 @@ fn ledger_handle() -> ai_gateway::active_requests::ActiveRequestHandle {
 outcome_logged: false,
 breaker_skips_recorded: false,
 deprecation_skips_recorded: false,
-reasoning_relay: None,
-suppress_reasoning_content_relay: false,
-})
+ reasoning_relay: None,
+ suppress_reasoning_content_relay: false,
+ served_model: None,
+ })
 }
 
 /// Seed an Authenticated Copilot session whose dispatch `api_base`

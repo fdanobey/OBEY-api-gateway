@@ -94,13 +94,22 @@ pub enum GatewayError {
     /// the attestation gate's status (503 by default) when transient. The
     /// Display names only the model and the attested count — never provider
     /// names.
-    #[error("Zero-data-retention requirement unsatisfiable for model {model}: {attested_count} provider(s) attested")]
-    ZdrUnsatisfiable {
-        model: String,
-        attested_count: usize,
-        transient: bool,
-        gate_status: Option<u16>,
-    },
+#[error("Zero-data-retention requirement unsatisfiable for model {model}: {attested_count} provider(s) attested")]
+ZdrUnsatisfiable {
+    model: String,
+    attested_count: usize,
+    transient: bool,
+    gate_status: Option<u16>,
+},
+
+/// The upstream's served-model claim fails the D5 attestation rule and
+/// the `block` policy is active. Maps to HTTP 502. Names only the
+/// dispatched and served model identifiers — never response content.
+#[error("Served model mismatch: dispatched {dispatched}, upstream served {served}")]
+ModelAttestationMismatch {
+    dispatched: String,
+    served: String,
+},
 }
 
 /// Aggregated error containing all provider attempts
@@ -150,7 +159,8 @@ impl GatewayError {
             GatewayError::GuardrailPolicyViolation { .. } => StatusCode::FORBIDDEN,
             GatewayError::GuardrailInvalidAction => StatusCode::BAD_REQUEST,
             GatewayError::GuardrailUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-    GatewayError::RedirectRefused => StatusCode::BAD_GATEWAY,
+        GatewayError::RedirectRefused => StatusCode::BAD_GATEWAY,
+        GatewayError::ModelAttestationMismatch { .. } => StatusCode::BAD_GATEWAY,
             GatewayError::ZdrUnsatisfiable {
                 transient,
                 gate_status,
@@ -254,7 +264,8 @@ impl ProviderAttempt {
 /// `error_in_200`, `rate_limit_skip`, `cooldown_skip`, `circuit_open_skip`,
 /// `budget_skip`, `slot_saturated`, `empty_response`, `reasoning_only`,
 /// `truncated_response`, `context_window_exceeded`, `client_disconnect`,
-/// `gateway_deadline`, `redirect_refused`, `body_too_large`, `other`.
+/// `gateway_deadline`, `redirect_refused`, `model_attestation_mismatch`,
+/// `body_too_large`, `other`.
 /// Only the timeout/network/HTTP families can be derived from an error value;
 /// the rest are assigned at the call site that knows the reason.
 pub fn error_class_for(err: &GatewayError) -> String {
@@ -263,7 +274,10 @@ pub fn error_class_for(err: &GatewayError) -> String {
         GatewayError::TotalTimeout(_) => "total_timeout".to_string(),
         GatewayError::ChunkTimeout(_) => "chunk_timeout".to_string(),
         GatewayError::Network(_) | GatewayError::Http(_) => "network_error".to_string(),
-    GatewayError::RedirectRefused => "redirect_refused".to_string(),
+        GatewayError::RedirectRefused => "redirect_refused".to_string(),
+        GatewayError::ModelAttestationMismatch { .. } => {
+            "model_attestation_mismatch".to_string()
+        }
         GatewayError::ZdrUnsatisfiable { .. } => "zdr_unsatisfiable".to_string(),
         GatewayError::RateLimitExceeded(_) => "rate_limit_skip".to_string(),
         GatewayError::CircuitBreakerOpen(_) => "circuit_open_skip".to_string(),
@@ -608,8 +622,26 @@ mod tests {
         );
     }
 
-#[test]
-fn redirect_refused_is_content_free_and_distinguishable() {
+    #[test]
+    fn status_code_maps_model_attestation_mismatch_to_502() {
+        let err = GatewayError::ModelAttestationMismatch {
+            dispatched: "gpt-4o".to_string(),
+            served: "gpt-4o-mini".to_string(),
+        };
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn error_class_is_model_attestation_mismatch() {
+        let err = GatewayError::ModelAttestationMismatch {
+            dispatched: "gpt-4o".to_string(),
+            served: "gpt-4o-mini".to_string(),
+        };
+        assert_eq!(error_class_for(&err), "model_attestation_mismatch");
+    }
+
+    #[test]
+    fn redirect_refused_is_content_free_and_distinguishable() {
     // F-06/F-23: the refusal must be a dedicated variant (Task 15 fails
     // over on it), not a generic Network error, and its Display must
     // never carry a URL — the refused host/reason are operator-log only.

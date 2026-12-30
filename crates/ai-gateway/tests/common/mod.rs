@@ -200,6 +200,7 @@ pub fn budget_test_config(
         loop_detection: Default::default(),
         guardrails: None,
         tool_compression: Default::default(),
+        model_attestation: None,
         smart_routing: Default::default(),
         xhigh_models_allowlist: Default::default(),
         reasoning_models_allowlist: Default::default(),
@@ -350,11 +351,13 @@ pub fn sample_log_entry(
             prompt_version: None,
             prompt_label: None,
             output_cap_metadata: None,
-            client_tool: None,
-        guardrail_summary: None,
-        zdr_enforced: false,
-        }
-    }
+client_tool: None,
+guardrail_summary: None,
+zdr_enforced: false,
+served_model: None,
+served_model_mismatch: false,
+}
+}
 
 /// Legacy pre-cost-reporting `requests` DDL (original columns only — no
 /// token/attribution columns and no indexes): the unmigrated-ledger shape
