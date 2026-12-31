@@ -413,27 +413,49 @@ fn response_truncated(response: &OpenAIResponse) -> bool {
 /// Resolution, in order:
 /// 1. A reply with tool calls supersedes the pre-nudge turn.
 /// 2. A truncated pre-nudge turn was cut short mid-answer, so the
-///    (completed) reply supersedes it.
-/// 3. An empty reply carries nothing: keep the pre-nudge turn.
-/// 4. A reply that is task-state commentary about work already done is
-///    dropped in favor of the pre-nudge answer.
-/// 5. Otherwise the reply is a genuine continuation (the pre-nudge turn
-///    was a stall such as "Let me check the docs.") and supersedes it —
-///    the behavior the nudge was added for.
+/// (completed) reply supersedes it.
+/// 3. An empty pre-nudge turn carries nothing the client can use, so the
+/// reply supersedes it even when it is commentary: a substantive reply
+/// beats a turn the caller would otherwise receive as empty.
+/// 4. An empty reply carries nothing: keep the pre-nudge turn.
+/// 5. A reply that is task-state commentary about work already done is
+/// dropped in favor of the pre-nudge answer.
+/// 6. Otherwise the reply is a genuine continuation (the pre-nudge turn
+/// was a stall such as "Let me check the docs.") and supersedes it —
+/// the behavior the nudge was added for.
 fn resolve_nudged_turn(pre_nudge: OpenAIResponse, nudged: OpenAIResponse) -> OpenAIResponse {
-    if !extract_tool_calls(&nudged).is_empty() || response_truncated(&pre_nudge) {
-        return nudged;
-    }
-    let reply = nudged
-        .choices
-        .first()
-        .map(|c| c.message.content_as_text())
-        .unwrap_or_default();
-    let trimmed = reply.trim();
-    if trimmed.is_empty() || is_task_commentary(trimmed) {
-        return pre_nudge;
-    }
-    nudged
+ if !extract_tool_calls(&nudged).is_empty() || response_truncated(&pre_nudge) {
+ return nudged;
+ }
+ let reply = nudged
+ .choices
+ .first()
+ .map(|c| c.message.content_as_text())
+ .unwrap_or_default();
+ let trimmed = reply.trim();
+ if trimmed.is_empty() {
+ return pre_nudge;
+ }
+ if is_task_commentary(trimmed) {
+ // Reasoning-only models emit an empty pre-nudge turn (null
+ // content, no tool calls) after the search round. Preferring it
+ // over the nudge reply hands the client an empty turn, which the
+ // caller backfills with a "no answer text" note — the exact
+ // failure this resolution was meant to prevent.
+ let pre_nudge_empty = pre_nudge
+ .choices
+ .first()
+ .map(|c| {
+ extract_tool_calls(&pre_nudge).is_empty()
+ && c.message.content_as_text().trim().is_empty()
+ })
+ .unwrap_or(true);
+ if pre_nudge_empty {
+ return nudged;
+ }
+ return pre_nudge;
+ }
+ nudged
 }
 
 /// True when a nudge reply talks about the task/conversation state rather
@@ -1185,6 +1207,45 @@ async fn meta_commentary_nudge_reply_does_not_replace_the_answer() {
 
 /// A truncated (finish_reason "length") pre-nudge turn was cut short
 /// mid-answer, so a longer nudge reply is allowed to replace it.
+/// Regression: a reasoning-only model emits an EMPTY pre-nudge turn (null
+/// content, no tool calls) after the search round. Preferring it over the
+/// nudge reply handed the client an empty turn, which the failover layer
+/// then backfilled with a "no answer text and no tool call" note — the
+/// harness read that as a finished turn and stopped. The nudge reply,
+/// even commentary, is the only usable turn and must win.
+#[tokio::test]
+async fn commentary_nudge_reply_supersedes_an_empty_pre_nudge_turn() {
+ let executor = make_executor();
+ let interceptor = test_interceptor(executor, 5, false);
+ let search_call = make_tool_call("call_1", "codex_search", r#"{"q":"test"}"#);
+ let empty_turn = make_final_response("");
+ let provider = MockProvider::new(vec![
+ empty_turn,
+ make_final_response(
+ "The task is complete — my previous response fully addressed the question. \
+ No further work remains.",
+ ),
+ ]);
+
+ let initial = make_response_with_tool_calls(vec![search_call]);
+ let result = interceptor
+ .intercept(&provider, make_request(), initial)
+ .await
+ .unwrap();
+
+ let content = result
+ .response
+ .choices
+ .first()
+ .map(|c| c.message.content_as_text())
+ .unwrap_or_default();
+ assert!(
+ !content.trim().is_empty(),
+ "the nudge reply must supersede an empty pre-nudge turn instead of \
+ leaving the client with nothing: {content:?}"
+ );
+}
+
 #[tokio::test]
 async fn nudge_reply_supersedes_a_truncated_answer() {
     let executor = make_executor();
