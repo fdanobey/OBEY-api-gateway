@@ -98,11 +98,41 @@ pub struct AppState {
     /// task-7 adapter); same `Arc` as the router's. `None` under the same
     /// master-key gate as `copilot_manager`.
     pub copilot_usage_tracker: Option<Arc<crate::oauth::UsageTracker>>,
-    /// Copilot model catalog sync (task 8); feeds `/v1/models` when a
-    /// `github-copilot` provider exists. `None` under the same
-    /// master-key gate as the router's Copilot token manager.
-    pub copilot_catalog: Option<Arc<crate::oauth::github_copilot::catalog::CopilotCatalogSync>>,
-    /// Gemini model-catalog sync (gemini-model-catalog-discovery,
+/// Copilot model catalog sync (task 8); feeds `/v1/models` when a
+/// `github-copilot` provider exists. `None` under the same
+/// master-key gate as the router's Copilot token manager.
+pub copilot_catalog: Option<Arc<crate::oauth::github_copilot::catalog::CopilotCatalogSync>>,
+/// Free-tier credential registry (oauth-free-tier-stacking, task 8):
+/// the SAME `Arc` the router resolves preset bearers through, surfaced
+/// here for the admin free-tier endpoints. `None` without a master-key
+/// path (the same gate that constructs the router's registry).
+///
+/// STARTUP LIFETIME: the registry and its managers are constructed once
+/// in `GatewayServer::new`. `apply_runtime_config_update` (config
+/// hot-reload) deliberately NEVER rebuilds or clears them — login
+/// sessions, refresh loops and per-preset usage trackers survive every
+/// reload (same discipline as `copilot_manager` / `oauth_manager`).
+pub free_tier_registry: Option<Arc<crate::oauth::free_tier::registry::FreeTierCredentialRegistry>>,
+/// Free-tier model catalog syncs (oauth-free-tier-stacking, task 10):
+/// one [`FreeTierCatalogSync`](crate::oauth::free_tier::catalog::FreeTierCatalogSync)
+/// per preset present in config, keyed by preset. Each sync feeds the
+/// FREE subset of its preset's `/models` catalog into the `/v1/models`
+/// aggregation, owner-tagged with the provider name (the same
+/// association Copilot catalog entries carry). Behind a lock — like
+/// `gemini_catalog` — because `apply_runtime_config_update` swaps the
+/// set when a preset provider's identity (preset, provider name,
+/// effective base URL, auth kind, static-key fingerprint) changes on
+/// reload; identity-unchanged presets keep their `Arc` so the
+/// last-known-good model list survives.
+pub free_tier_catalogs: Arc<
+    std::sync::RwLock<
+        Vec<(
+            crate::oauth::free_tier::presets::FreeTierPreset,
+            Arc<crate::oauth::free_tier::catalog::FreeTierCatalogSync>,
+        )>,
+    >,
+>,
+/// Gemini model-catalog sync (gemini-model-catalog-discovery,
     /// task 4): serves the last known good catalog for the FIRST
     /// configured `gemini` provider to `/v1/models` and the Gemini
     /// native models doors; `None` (inner) without a gemini provider.
@@ -323,11 +353,19 @@ const COPILOT_HTTP_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// HTTP client for Copilot OAuth legs (device flow, token exchange,
 /// catalog fetch) with explicit connect + total timeouts.
 fn copilot_oauth_http_client() -> reqwest::Client {
- reqwest::Client::builder()
- .connect_timeout(COPILOT_HTTP_CONNECT_TIMEOUT)
- .timeout(COPILOT_HTTP_TOTAL_TIMEOUT)
- .build()
- .unwrap_or_else(|_| reqwest::Client::new())
+reqwest::Client::builder()
+.connect_timeout(COPILOT_HTTP_CONNECT_TIMEOUT)
+.timeout(COPILOT_HTTP_TOTAL_TIMEOUT)
+.build()
+.unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// HTTP client for the free-tier preset OAuth legs (Kilo / OrcaRouter
+/// device flow, token exchange, refresh) — same timeout discipline as
+/// the Copilot OAuth client so a stalled exchange on the dispatch-path
+/// inline refresh fails over instead of hanging the request.
+fn free_tier_oauth_http_client() -> reqwest::Client {
+copilot_oauth_http_client()
 }
 
 /// Stream-journal reaper cadence (streaming-resume Task 1): half the TTL,
@@ -743,10 +781,124 @@ true,
                     None
                 }
             }
-            (None, _) | (_, None) => None,
-        };
+(None, _) | (_, None) => None,
+};
 
-        // --- Gemini catalog wiring (gemini-model-catalog-discovery, task 4) ---
+// --- Free-tier credential registry wiring (oauth-free-tier-stacking,
+// task 8) ---
+// Mirrors the copilot_manager block above: master-key gated, per-preset
+// stores defaulted under the secrets storage dir, persisted sessions
+// restored, and the Kilo background refresh loop started. Without a
+// master-key path the gateway still starts — device-oauth presets are
+// simply unavailable and the router's eligibility gate keeps requests
+// failing over. The registry lives on the router (bearer resolution +
+// eligibility) and as the same Arc on AppState for the admin
+// endpoints. STARTUP lifetime: hot-reload never touches it.
+let free_tier_registry = match crate::secrets::master_key_path() {
+Ok(key_path) => {
+let storage_dir = key_path
+.parent()
+.unwrap_or_else(|| std::path::Path::new("."))
+.to_path_buf();
+let kilo_store = crate::oauth::free_tier::store::default_path(
+&storage_dir,
+crate::oauth::free_tier::presets::FreeTierPreset::Kilo,
+)
+.map(crate::oauth::free_tier::store::FreeTierCredentialStore::new);
+let orca_store = crate::oauth::free_tier::store::default_path(
+&storage_dir,
+crate::oauth::free_tier::presets::FreeTierPreset::OrcaRouter,
+)
+.map(crate::oauth::free_tier::store::FreeTierCredentialStore::new);
+            let registry = Arc::new(crate::oauth::free_tier::registry::FreeTierCredentialRegistry::new());
+            // Readiness-probe base URL for the Kilo manager: the FIRST
+            // configured `kilo`-preset provider's effective base URL
+            // (same one-provider-per-preset rule as the catalog block),
+            // so a custom provider base_url is probed instead of the
+            // preset default. None = no such provider configured.
+            let kilo_base_url = config.providers.iter().find(|provider| {
+                provider.free_tier_preset.as_deref()
+                    == Some(crate::oauth::free_tier::presets::FreeTierPreset::Kilo.wire_name())
+            }).and_then(|provider| provider.effective_base_url().map(str::to_string));
+            if let Some(store) = kilo_store {
+                let manager = Arc::new(crate::oauth::free_tier::kilo::KiloTokenManager::new(
+                    store,
+                    kilo_base_url
+                        .map(crate::oauth::free_tier::kilo::KiloEndpoints::with_base_url)
+                        .unwrap_or_else(crate::oauth::free_tier::kilo::KiloEndpoints::production),
+                    free_tier_oauth_http_client(),
+                ));
+if let Err(e) = manager.load_existing_session().await {
+tracing::warn!(error = %e, "Failed to load persisted Kilo free-tier session; starting unauthenticated");
+}
+manager.clone().start_refresh_loop();
+registry.register_kilo(manager);
+registry.register_usage_tracker(
+crate::oauth::free_tier::presets::FreeTierPreset::Kilo,
+Arc::new(crate::oauth::UsageTracker::new()),
+);
+}
+if let Some(store) = orca_store {
+let manager = Arc::new(crate::oauth::free_tier::orca_router::OrcaRouterManager::new(
+store,
+crate::oauth::free_tier::orca_router::production_endpoints(),
+free_tier_oauth_http_client(),
+));
+if let Err(e) = manager.load_existing_session().await {
+tracing::warn!(error = %e, "Failed to load persisted OrcaRouter free-tier session; starting unauthenticated");
+}
+registry.register_orca_router(manager);
+registry.register_usage_tracker(
+crate::oauth::free_tier::presets::FreeTierPreset::OrcaRouter,
+Arc::new(crate::oauth::UsageTracker::new()),
+);
+}
+router.set_free_tier_registry(registry.clone());
+// Usage-tracker slots for the API-token presets (Req 7.1/8.2/8.3):
+// their providers carry traffic and reject with quota-class 429s like
+// the device-oauth presets, so the quota-classification path and the
+// `/usage` endpoint need a per-preset tracker to record into. No
+// manager exists for them — only the tracker slot.
+registry.register_usage_tracker(
+crate::oauth::free_tier::presets::FreeTierPreset::CloudflareWorkersAi,
+Arc::new(crate::oauth::UsageTracker::new()),
+);
+registry.register_usage_tracker(
+crate::oauth::free_tier::presets::FreeTierPreset::BazaarLink,
+Arc::new(crate::oauth::UsageTracker::new()),
+);
+registry.register_usage_tracker(
+crate::oauth::free_tier::presets::FreeTierPreset::Kado,
+Arc::new(crate::oauth::UsageTracker::new()),
+);
+Some(registry)
+}
+Err(e) => {
+tracing::warn!(error = %e, "Could not determine free-tier OAuth storage path; device-oauth free-tier presets disabled");
+None
+}
+};
+
+// --- Free-tier model catalog wiring (oauth-free-tier-stacking, task 10) ---
+// One FreeTierCatalogSync per preset PRESENT in config (first
+// configured provider per preset wins — the registry's one-provider-
+// per-preset invariant). Mirrors the Copilot catalog block: the
+// constructor performs no network I/O — the initial fetch runs in the
+// spawned background tick — and each sync feeds the FREE subset of its
+// preset's `/models` catalog into `/v1/models`, owner-tagged with the
+// provider name. Bearer source per auth kind: device-oauth presets
+// resolve through the shared registry (None while unauthenticated —
+// a skip, never a failure); API-token presets use the provider's
+// resolved key. Hot-reload re-seeds each sync's configured-models list
+// and rebuilds a preset's sync when its provider identity changes
+// (`apply_runtime_config_update`); identity-unchanged presets keep
+// their sync so the last-known-good catalog survives.
+let free_tier_catalogs = build_free_tier_catalogs(&config, free_tier_registry.clone()).await;
+for (_, catalog) in &free_tier_catalogs {
+    catalog.clone().spawn_background_sync();
+}
+
+// --- Gemini catalog wiring (gemini-model-catalog-discovery, task 4) ---
         // Built from the FIRST configured `gemini` provider; the background
         // sync task is spawned (never awaited) so startup does not block on
         // the first fetch. The task handle is kept on AppState so a
@@ -1348,10 +1500,12 @@ anchor,
             shutting_down: Arc::new(AtomicBool::new(false)),
             oauth_manager,
             oauth_usage_tracker,
-            copilot_manager,
-            copilot_usage_tracker,
+ copilot_manager,
+ copilot_usage_tracker,
             copilot_catalog,
-    gemini_catalog: Arc::new(RwLock::new(gemini_catalog)),
+            free_tier_registry,
+            free_tier_catalogs: Arc::new(std::sync::RwLock::new(free_tier_catalogs)),
+ gemini_catalog: Arc::new(RwLock::new(gemini_catalog)),
     gemini_catalog_task,
     codex_models_discovery: Arc::new(crate::codex::models_discovery::ModelsDiscovery::new()),
     virtual_key_manager,
@@ -2648,6 +2802,190 @@ fn copilot_catalog_owner(config: &Config) -> String {
         .unwrap_or_else(|| "github-copilot".to_string())
 }
 
+/// Build one [`FreeTierCatalogSync`] per free-tier preset present in
+/// config (oauth-free-tier-stacking, task 10), keyed by preset.
+///
+/// Mirrors the Copilot catalog construction block: base URL is the
+/// provider's effective base URL (explicit `base_url` or the preset
+/// default); a preset without a resolvable base URL (Cloudflare Workers
+/// AI with no explicit `base_url` — rejected by validation anyway) is
+/// skipped. Bearer source follows the preset's auth kind: device-oauth
+/// presets resolve through the shared credential registry (`None`
+/// while unauthenticated — the sync skips, never fails), API-token
+/// presets use the provider's resolved key. The first configured
+/// provider per preset wins, matching the registry's one-provider-per-
+/// preset invariant. Construction performs NO network I/O; the caller
+/// spawns each sync's background tick.
+async fn build_free_tier_catalogs(
+    config: &Config,
+    registry: Option<
+        Arc<crate::oauth::free_tier::registry::FreeTierCredentialRegistry>,
+    >,
+) -> Vec<(
+    crate::oauth::free_tier::presets::FreeTierPreset,
+    Arc<crate::oauth::free_tier::catalog::FreeTierCatalogSync>,
+)> {
+    use crate::oauth::free_tier::presets::FreeTierPreset;
+
+    let mut catalogs = Vec::new();
+    for provider in &config.providers {
+        let Some(preset) = provider
+            .free_tier_preset
+            .as_deref()
+            .and_then(FreeTierPreset::from_wire)
+        else {
+            continue;
+        };
+        // One provider per preset: the first configured one wins.
+        if catalogs.iter().any(|(existing, _)| *existing == preset) {
+            continue;
+        }
+        if let Some(catalog) = build_free_tier_catalog_for_preset(config, registry.clone(), preset).await {
+            catalogs.push((preset, catalog));
+        }
+    }
+    catalogs
+}
+
+/// Build the [`FreeTierCatalogSync`] for one preset from the FIRST
+/// provider configured with it (the registry's one-provider-per-preset
+/// invariant). `None` when no provider carries the preset or its
+/// base URL is unresolvable (Cloudflare Workers AI with no explicit
+/// `base_url` — rejected by validation anyway). Bearer source follows
+/// the preset's auth kind (see [`build_free_tier_catalogs`]); the
+/// constructor performs NO network I/O. Hot-reload uses this to
+/// rebuild a preset whose identity changed; startup drives it once
+/// per preset via [`build_free_tier_catalogs`].
+async fn build_free_tier_catalog_for_preset(
+    config: &Config,
+    registry: Option<
+        Arc<crate::oauth::free_tier::registry::FreeTierCredentialRegistry>,
+    >,
+    preset: crate::oauth::free_tier::presets::FreeTierPreset,
+) -> Option<Arc<crate::oauth::free_tier::catalog::FreeTierCatalogSync>> {
+    use crate::oauth::free_tier::catalog::BearerSource;
+    use crate::oauth::free_tier::presets::AuthKind;
+
+    let provider = config.providers.iter().find(|p| {
+        p.free_tier_preset
+            .as_deref()
+            .and_then(crate::oauth::free_tier::presets::FreeTierPreset::from_wire)
+            == Some(preset)
+    })?;
+    let base_url = provider
+        .effective_base_url()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())?;
+    let bearer = match preset.auth_kind() {
+        AuthKind::DeviceOauth => match registry {
+            Some(registry) => BearerSource::Registry(registry),
+            // No master-key path: the gateway still starts — the
+            // catalog simply stays empty (bearer source resolves
+            // None, so every refresh skips).
+            None => BearerSource::Static(None),
+        },
+        AuthKind::ApiToken => {
+            BearerSource::Static(provider.resolve_api_key().filter(|key| !key.is_empty()))
+        }
+    };
+    let catalog = Arc::new(
+        crate::oauth::free_tier::catalog::FreeTierCatalogSync::new(
+            preset,
+            bearer,
+            free_tier_oauth_http_client(),
+            base_url.to_string(),
+            provider.name.clone(),
+        ),
+    );
+    // Seed the configured-models-absent input from model-group
+    // entries pointing at this provider (same derivation as the
+    // Copilot catalog's configured list). Lock-only write, no
+    // network I/O — startup never blocks on the catalog.
+    catalog
+        .set_configured_models(copilot_configured_models(config, &provider.name))
+        .await;
+    Some(catalog)
+}
+
+/// Non-reversible fingerprint of a resolved static bearer key for
+/// catalog-identity comparison: key rotation between reloads must
+/// rebuild the sync (a `BearerSource::Static` captures its key at
+/// construction), while the identity value itself never carries key
+/// material (mirrors the resolved-key component of
+/// `gemini_catalog_identity`, hashed here because it lands in
+/// equality comparisons of debug-formatted values).
+fn free_tier_bearer_fingerprint(key: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(key.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Per-preset catalog identity for hot-reload rebuild decisions: the
+/// preset, its owning provider name, the effective base URL, the auth
+/// kind, and — for static (API-token) bearers — a non-reversible
+/// fingerprint of the resolved key. Mirrors `gemini_catalog_identity`:
+/// a reload that changes any component of a preset's entry rebuilds
+/// that preset's sync; an identity-unchanged preset keeps its `Arc`
+/// (the last-known-good model list survives). Ordered by config
+/// provider order (first provider per preset wins), so a preset added
+/// or removed by reload changes the vector shape too.
+fn free_tier_catalog_identity(
+    config: &Config,
+) -> Vec<(
+    crate::oauth::free_tier::presets::FreeTierPreset,
+    String,
+    String,
+    crate::oauth::free_tier::presets::AuthKind,
+    Option<String>,
+)> {
+    use crate::oauth::free_tier::presets::FreeTierPreset;
+
+    let mut identity: Vec<(
+        crate::oauth::free_tier::presets::FreeTierPreset,
+        String,
+        String,
+        crate::oauth::free_tier::presets::AuthKind,
+        Option<String>,
+    )> = Vec::new();
+    for provider in &config.providers {
+        let Some(preset) = provider
+            .free_tier_preset
+            .as_deref()
+            .and_then(FreeTierPreset::from_wire)
+        else {
+            continue;
+        };
+        if identity.iter().any(|(existing, ..)| *existing == preset) {
+            continue;
+        }
+        let Some(base_url) = provider
+            .effective_base_url()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            continue;
+        };
+        let auth_kind = preset.auth_kind();
+        // Only static bearers capture a key at construction; registry
+        // bearers resolve live per refresh, so the registry — which
+        // survives reloads untouched — contributes no identity input.
+        let key_fingerprint = match auth_kind {
+            crate::oauth::free_tier::presets::AuthKind::DeviceOauth => None,
+            crate::oauth::free_tier::presets::AuthKind::ApiToken => provider
+                .resolve_api_key()
+                .map(|key| free_tier_bearer_fingerprint(&key)),
+        };
+        identity.push((
+            preset,
+            provider.name.clone(),
+            base_url.to_string(),
+            auth_kind,
+            key_fingerprint,
+        ));
+    }
+    identity
+}
+
 /// Default Gemini API base when the provider leaves `base_url` empty.
 const GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
@@ -2919,6 +3257,11 @@ let previous_logging = Some(state.config.read().await.logging.clone());
     // post-publish comparison can tell a gemini-identity change from
     // an unrelated reload.
     let gemini_identity_before = gemini_catalog_identity(&*state.config.read().await);
+// Free-tier catalogs (oauth-free-tier-stacking, task 10): same
+// pre-publish snapshot of the per-preset identities, so the
+// post-publish diff can tell which presets need a rebuilt sync and
+// which keep theirs.
+let identity_before = free_tier_catalog_identity(&*state.config.read().await);
     let current_memory_snapshot = state.memory_system.read().await.clone();
     let current_memory_config = match &current_memory_snapshot {
         Some(system) => Some(system.config.read().await.clone()),
@@ -3032,26 +3375,85 @@ if new_max_snapshots > 0 && new_max_snapshots < previous_max_snapshots {
             &*state.config.read().await,
             outbound_fetch_config,
         );
-        let handle = replacement
-            .as_ref()
-            .map(|sync| sync.clone().spawn_background_sync());
-        *state.gemini_catalog_task.lock().await = handle;
-        *state.gemini_catalog.write().await = replacement;
+    let handle = replacement
+        .as_ref()
+        .map(|sync| sync.clone().spawn_background_sync());
+    *state.gemini_catalog_task.lock().await = handle;
+    *state.gemini_catalog.write().await = replacement;
+}
+// Free-tier catalogs (oauth-free-tier-stacking, task 10): mirror the
+// gemini identity pattern per preset — re-seed configured models for
+// identity-unchanged presets (their `Arc` and last-known-good model
+// list survive), and rebuild a preset's sync (fresh bearer source +
+// background tick) when its identity — preset set, provider name,
+// effective base URL, auth kind, static-key fingerprint — changed.
+// Static bearers capture their key at construction, so a key
+// rotation rebuilds here instead of fetching /models with the
+// startup key forever. The NEW config is already published above, so
+// identities and the registry are read from `state`; the old syncs'
+// background ticks stop on their own — each tick re-resolves its
+// bearer, and a replaced sync is no longer read by handlers.
+{
+    let identity_after = free_tier_catalog_identity(&*state.config.read().await);
+    let catalogs_before = state
+        .free_tier_catalogs
+        .read()
+        .expect("free-tier catalog lock poisoned")
+        .clone();
+    let registry = state.free_tier_registry.clone();
+    // Owned snapshot for the seed/build below, cloned out under the
+    // read lock and dropped before any await (no config lock across
+    // awaits).
+    let config_snapshot = state.config.read().await.clone();
+    let mut rebuilt = Vec::with_capacity(identity_after.len());
+    for entry in identity_after {
+        let unchanged = identity_before.contains(&entry);
+        let (preset, provider_name, _base_url, _auth_kind, _key_fingerprint) = entry;
+        let preserved = catalogs_before
+            .iter()
+            .find(|(existing, _)| *existing == preset)
+            .filter(|_| unchanged)
+            .map(|(_, catalog)| catalog.clone());
+        if let Some(catalog) = preserved {
+            // Re-seed the configured-models-absent input from the
+            // reloaded config (lock-only write, no network I/O).
+            let configured_models = copilot_configured_models(&config_snapshot, &provider_name);
+            catalog.set_configured_models(configured_models).await;
+            rebuilt.push((preset, catalog));
+            continue;
+        }
+        // Identity changed (or preset newly added): build a fresh sync
+        // with a bearer source resolved from the CURRENT config/registry
+        // and spawn its background tick, exactly like startup does.
+        if let Some(catalog) =
+            build_free_tier_catalog_for_preset(&config_snapshot, registry.clone(), preset).await
+        {
+            catalog.clone().spawn_background_sync();
+            rebuilt.push((preset, catalog));
+        }
     }
+    *state.free_tier_catalogs
+        .write()
+        .expect("free-tier catalog lock poisoned") = rebuilt;
+}
     // Republish the lock-free per-request limits so the body ceiling and the
     // global deadline track the new config without any request needing to take
     // the config lock.
     {
         let cfg = state.config.read().await;
         state.runtime_limits.apply(&cfg);
-        // GitHub Copilot (github-copilot-oauth-provider, NFR
-        // Reliability): hot-reload re-seeds ONLY the catalog's
-        // configured-models list. The token manager, its session
-        // state, and the background sync task are startup-attached
-        // and deliberately untouched here — reload never
-        // reconstructs or drops Copilot auth state (same discipline
-        // as oauth_manager, which is also never rebuilt on reload).
-        if let Some(catalog) = &state.copilot_catalog {
+ // GitHub Copilot (github-copilot-oauth-provider, NFR
+ // Reliability): hot-reload re-seeds ONLY the catalog's
+ // configured-models list. The token manager, its session
+ // state, and the background sync task are startup-attached
+ // and deliberately untouched here — reload never
+ // reconstructs or drops Copilot auth state (same discipline
+ // as oauth_manager, which is also never rebuilt on reload).
+ // The free-tier credential registry (oauth-free-tier-stacking,
+ // task 8) follows the same startup-lifetime invariant: reload
+ // never rebuilds or clears it, its managers, or its per-preset
+ // usage trackers.
+ if let Some(catalog) = &state.copilot_catalog {
             // Derive the owner from the RELOADED config exactly like
             // startup does, so a differently-named copilot provider
             // keeps its configured-models list across reload.
@@ -3577,6 +3979,7 @@ mod tests {
                 codex_model_override: None,
                 instructions_override: None,
                 max_rate_limit_cooldown_seconds: None,
+                free_tier_preset: None,
             }],
             model_groups: vec![ModelGroup {
                 name: "test-group".to_string(),
@@ -4859,6 +5262,7 @@ let _ = std::fs::remove_dir_all(&storage_dir);
                                codex_model_override: None,
                                instructions_override: None,
                                max_rate_limit_cooldown_seconds: None,
+                               free_tier_preset: None,
                            }
                        }).collect();
 
@@ -5535,6 +5939,7 @@ secrets: Default::default(),
                                codex_model_override: None,
                                instructions_override: None,
                                max_rate_limit_cooldown_seconds: None,
+                               free_tier_preset: None,
                            }],
  model_groups: vec![ModelGroup {
  name: format!("group-{}", provider_suffix),
@@ -5840,6 +6245,7 @@ assert!(text.contains("# TYPE request_log_cleanup_runs_total counter"));
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         });
         let storage_dir =
             std::env::temp_dir().join(format!("obey-gw-copilot-{}", uuid::Uuid::new_v4().simple()));
@@ -5951,6 +6357,7 @@ assert!(text.contains("# TYPE request_log_cleanup_runs_total counter"));
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         });
         let storage_dir = std::env::temp_dir().join(format!(
             "obey-gw-copilot-models-{}",
@@ -6052,10 +6459,400 @@ assert!(text.contains("# TYPE request_log_cleanup_runs_total counter"));
             "disabled copilot model filtered: {ids:?}"
         );
 
-        let _ = std::fs::remove_dir_all(&storage_dir);
-    }
+let _ = std::fs::remove_dir_all(&storage_dir);
+}
 
-    // ---- gemini-model-catalog-discovery, task 4 gateway wiring ----------
+// ---- oauth-free-tier-stacking, task 10 gateway wiring ----------------
+
+/// Free-tier test provider fixture: `openai` provider stacked from a
+/// preset with an explicit base URL and a resolved API token.
+fn free_tier_catalog_test_provider(name: &str, preset: &str, base_url: &str) -> Provider {
+    Provider {
+        name: name.to_string(),
+        provider_type: "openai".to_string(),
+        base_url: Some(base_url.to_string()),
+        api_key_env: None,
+        api_key_encrypted: None,
+        api_secret_env: None,
+        api_secret_encrypted: None,
+        auth_method: None,
+        resolved_api_key: Some("test-free-tier-token".to_string()),
+        resolved_api_secret: None,
+        region: None,
+        timeout_seconds: 30,
+        ttfb_timeout_seconds: None,
+        total_timeout_seconds: None,
+        buffered_upstream_streaming: None,
+        disable_parallel_tool_calls: false,
+        zero_data_retention: false,
+        rate_limit_max_wait_ms: None,
+        max_connections: 10,
+        rate_limit_per_minute: 0,
+        custom_headers: Default::default(),
+        user_agent: None,
+        connection_pool: ProviderConnectionPoolConfig::default(),
+        memory: None,
+        budget: None,
+        manual_models: vec![],
+        global_inference_profile: false,
+        cross_region_inference: false,
+        custom_vpc_endpoint: false,
+        prompt_caching: false,
+        compression: None,
+        reasoning: true,
+        codex_base_url_override: None,
+        codex_model_override: None,
+        instructions_override: None,
+        max_rate_limit_cooldown_seconds: None,
+        free_tier_preset: Some(preset.to_string()),
+    }
+}
+
+/// One catalog sync is attached per preset present in config, and none
+/// without a preset provider.
+#[tokio::test]
+async fn free_tier_catalog_attached_per_configured_preset() {
+    let mut config = minimal_config();
+    config.providers.push(free_tier_catalog_test_provider(
+        "kado-free",
+        "kado",
+        "http://127.0.0.1:9",
+    ));
+    let storage_dir = std::env::temp_dir().join(format!(
+        "obey-gw-free-tier-catalog-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    config.logging.database_path = storage_dir.join("logs.db").to_string_lossy().into_owned();
+    config.virtual_keys.database_path =
+        storage_dir.join("keys.db").to_string_lossy().into_owned();
+
+	let server = GatewayServer::new(config, None).await.unwrap();
+	let catalogs = server
+	.state
+	.free_tier_catalogs
+	.read()
+	.expect("free-tier catalog lock poisoned")
+	.clone();
+	assert_eq!(
+		catalogs.len(),
+		1,
+		"one catalog per preset present in config"
+	);
+	let (preset, catalog) = &catalogs[0];
+    assert_eq!(
+        preset.wire_name(),
+        "kado",
+        "catalog keyed by the configured preset"
+    );
+    assert_eq!(catalog.preset().wire_name(), "kado");
+
+    let _ = std::fs::remove_dir_all(&storage_dir);
+}
+
+#[tokio::test]
+async fn free_tier_catalog_absent_without_preset_provider() {
+    let mut config = minimal_config();
+    let storage_dir = std::env::temp_dir().join(format!(
+        "obey-gw-free-tier-none-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    config.logging.database_path = storage_dir.join("logs.db").to_string_lossy().into_owned();
+    config.virtual_keys.database_path =
+        storage_dir.join("keys.db").to_string_lossy().into_owned();
+
+	let server = GatewayServer::new(config, None).await.unwrap();
+	assert!(server
+		.state
+		.free_tier_catalogs
+		.read()
+		.expect("free-tier catalog lock poisoned")
+		.is_empty());
+
+	let _ = std::fs::remove_dir_all(&storage_dir);
+}
+
+/// /v1/models includes the FREE subset of a preset's catalog, tagged
+/// with the provider name as `owned_by` (task 10 wiring). Drives a real
+/// sync over wiremock through the API-token bearer source, then asserts
+/// the aggregated response carries the free model and filters the paid
+/// one.
+#[tokio::test]
+async fn models_list_includes_free_tier_catalog_models() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                { "id": "qwen/qwen3-32b:free" },
+                { "id": "anthropic/claude-sonnet-4" }
+            ]
+        })))
+        .mount(&upstream)
+        .await;
+
+    let mut config = minimal_config();
+    config.providers.push(free_tier_catalog_test_provider(
+        "kilo-free",
+        "kilo",
+        &upstream.uri(),
+    ));
+    let storage_dir = std::env::temp_dir().join(format!(
+        "obey-gw-free-tier-models-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    config.logging.database_path = storage_dir.join("logs.db").to_string_lossy().into_owned();
+    config.virtual_keys.database_path =
+        storage_dir.join("keys.db").to_string_lossy().into_owned();
+
+let server = GatewayServer::new(config, None).await.unwrap();
+
+// The kilo preset is device-oauth: its production bearer source is
+	// the registry, which is unauthenticated here. Swap in an
+	// API-token-shaped bearer source pointing at the wiremock upstream
+	// so the fetch is drivable (public constructor).
+	let production_catalog = {
+		let mut catalogs = server
+			.state
+			.free_tier_catalogs
+			.write()
+			.expect("free-tier catalog lock poisoned");
+		catalogs.remove(0).1
+	};
+	assert_eq!(production_catalog.preset().wire_name(), "kilo");
+    let catalog = Arc::new(
+        crate::oauth::free_tier::catalog::FreeTierCatalogSync::new(
+            crate::oauth::free_tier::presets::FreeTierPreset::Kilo,
+            crate::oauth::free_tier::catalog::BearerSource::Static(Some(
+                "test-kilo-token".to_string(),
+            )),
+            reqwest::Client::new(),
+            upstream.uri(),
+            "kilo-free".to_string(),
+        ),
+    );
+	catalog.refresh_now().await;
+	assert_eq!(catalog.enabled_models().await.len(), 1);
+	server
+		.state
+		.free_tier_catalogs
+		.write()
+		.expect("free-tier catalog lock poisoned")
+		.push((crate::oauth::free_tier::presets::FreeTierPreset::Kilo, catalog));
+
+    let app = server.build_router();
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let entries: Vec<(String, String)> = json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| {
+            Some((
+                m["id"].as_str()?.to_string(),
+                m["owned_by"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    assert!(
+        entries.contains(&("qwen/qwen3-32b:free".to_string(), "kilo-free".to_string())),
+        "free model present tagged with its provider: {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|(id, _)| id == "anthropic/claude-sonnet-4"),
+        "paid model filtered out of the aggregation: {entries:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&storage_dir);
+}
+
+/// Isolated per-test SQLite paths (temp dir) for the free-tier
+/// catalog reload tests, mirroring the gemini catalog reload tests.
+fn free_tier_reload_test_config(storage_dir: &std::path::Path) -> Config {
+    let mut config = minimal_config();
+    config.logging.database_path = storage_dir.join("logs.db").to_string_lossy().into_owned();
+    config.virtual_keys.database_path =
+        storage_dir.join("keys.db").to_string_lossy().into_owned();
+    config
+}
+
+/// Reload that ADDS a preset provider (previously none) attaches the
+/// catalog sync for it.
+#[tokio::test]
+async fn free_tier_catalog_added_by_reload() {
+    let storage_dir = std::env::temp_dir().join(format!(
+        "obey-gw-free-tier-added-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    let config = free_tier_reload_test_config(&storage_dir);
+
+    let server = GatewayServer::new(config, None).await.unwrap();
+    assert!(server
+        .state
+        .free_tier_catalogs
+        .read()
+        .expect("free-tier catalog lock poisoned")
+        .is_empty());
+
+    let mut reloaded = server.state.config.read().await.clone();
+    reloaded.providers.push(free_tier_catalog_test_provider(
+        "kado-free",
+        "kado",
+        "http://127.0.0.1:9",
+    ));
+    apply_runtime_config_update(&server.state, reloaded)
+        .await
+        .expect("adding a preset provider applies");
+
+    let catalogs = server
+        .state
+        .free_tier_catalogs
+        .read()
+        .expect("free-tier catalog lock poisoned")
+        .clone();
+    assert_eq!(catalogs.len(), 1, "added preset gets a catalog sync");
+    assert_eq!(catalogs[0].0.wire_name(), "kado");
+    assert_eq!(catalogs[0].1.preset().wire_name(), "kado");
+
+    let _ = std::fs::remove_dir_all(&storage_dir);
+}
+
+/// Reload that changes a preset provider's base URL rebuilds its
+/// catalog sync (a different `Arc`); an unrelated reload keeps the
+/// SAME `Arc` so the last-known-good model list survives.
+#[tokio::test]
+async fn free_tier_catalog_rebuilt_on_base_url_change_and_kept_otherwise() {
+    let storage_dir = std::env::temp_dir().join(format!(
+        "obey-gw-free-tier-reload-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    let mut config = free_tier_reload_test_config(&storage_dir);
+    config.providers.push(free_tier_catalog_test_provider(
+        "kado-free",
+        "kado",
+        "http://127.0.0.1:9",
+    ));
+
+    let server = GatewayServer::new(config, None).await.unwrap();
+    let startup_catalog = server.state.free_tier_catalogs
+        .read()
+        .expect("free-tier catalog lock poisoned")[0]
+        .1
+        .clone();
+
+    // Unrelated reload: same identity → same Arc.
+    let mut reloaded = server.state.config.read().await.clone();
+    reloaded.server.request_timeout_seconds += 5;
+    apply_runtime_config_update(&server.state, reloaded)
+        .await
+        .expect("unrelated change applies");
+    let after_unrelated = server.state.free_tier_catalogs
+        .read()
+        .expect("free-tier catalog lock poisoned")[0]
+        .1
+        .clone();
+    assert!(
+        Arc::ptr_eq(&startup_catalog, &after_unrelated),
+        "unrelated reload must keep the existing catalog sync"
+    );
+
+    // base_url change: identity changed → rebuilt Arc.
+    let mut reloaded = server.state.config.read().await.clone();
+    reloaded.providers[1].base_url = Some("http://127.0.0.1:10".to_string());
+    apply_runtime_config_update(&server.state, reloaded)
+        .await
+        .expect("base_url change applies");
+    let after_rebuild = server.state.free_tier_catalogs
+        .read()
+        .expect("free-tier catalog lock poisoned")[0]
+        .1
+        .clone();
+    assert!(
+        !Arc::ptr_eq(&startup_catalog, &after_rebuild),
+        "base_url change must rebuild the catalog sync"
+    );
+    let status = after_rebuild.status().await;
+    assert_eq!(status.model_count, 0, "fresh sync starts with an empty cache");
+
+    let _ = std::fs::remove_dir_all(&storage_dir);
+}
+
+/// Reload that REMOVES the preset provider drops its catalog sync,
+/// and a static-key rotation rebuilds the sync (the bearer source
+/// captured the old key at construction).
+#[tokio::test]
+async fn free_tier_catalog_removed_and_key_rotation_rebuilds() {
+    let storage_dir = std::env::temp_dir().join(format!(
+        "obey-gw-free-tier-remove-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    let mut config = free_tier_reload_test_config(&storage_dir);
+    config.providers.push(free_tier_catalog_test_provider(
+        "kado-free",
+        "kado",
+        "http://127.0.0.1:9",
+    ));
+
+    let server = GatewayServer::new(config, None).await.unwrap();
+    let startup_catalog = server.state.free_tier_catalogs
+        .read()
+        .expect("free-tier catalog lock poisoned")[0]
+        .1
+        .clone();
+
+    // Key rotation: static bearer fingerprint changed → rebuilt Arc.
+    let mut reloaded = server.state.config.read().await.clone();
+    reloaded.providers[1].resolved_api_key = Some("rotated-free-tier-token".to_string());
+    apply_runtime_config_update(&server.state, reloaded)
+        .await
+        .expect("key rotation applies");
+    let after_rotation = server.state.free_tier_catalogs
+        .read()
+        .expect("free-tier catalog lock poisoned")[0]
+        .1
+        .clone();
+    assert!(
+        !Arc::ptr_eq(&startup_catalog, &after_rotation),
+        "static-key rotation must rebuild the catalog sync"
+    );
+
+    // Provider removal: the catalog sync goes away with it.
+    let mut reloaded = server.state.config.read().await.clone();
+    reloaded.providers.remove(1);
+    apply_runtime_config_update(&server.state, reloaded)
+        .await
+        .expect("provider removal applies");
+    assert!(
+        server
+            .state
+            .free_tier_catalogs
+            .read()
+            .expect("free-tier catalog lock poisoned")
+            .is_empty(),
+        "removed preset provider drops its catalog sync"
+    );
+
+    let _ = std::fs::remove_dir_all(&storage_dir);
+}
+
+// ---- gemini-model-catalog-discovery, task 4 gateway wiring ----------
 
     /// Gemini test provider fixture: config-only key, explicit base URL.
     fn gemini_catalog_test_provider(name: &str, base_url: &str) -> Provider {
@@ -6096,6 +6893,7 @@ assert!(text.contains("# TYPE request_log_cleanup_runs_total counter"));
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         }
     }
 

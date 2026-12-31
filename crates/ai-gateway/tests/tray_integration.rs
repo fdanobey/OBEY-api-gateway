@@ -61,6 +61,7 @@ fn test_config() -> Config {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         }],
         model_groups: vec![ModelGroup {
             name: "default".to_string(),

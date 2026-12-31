@@ -16221,11 +16221,13 @@ pub async fn gemini_list_models(
     let copilot_models = gemini_visible_copilot_models(&state, &config).await;
     let gemini_catalog = state.gemini_catalog.read().await;
     let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
-    let all_models = crate::gateway::models_metadata::build_models_entries(
+    let free_tier_models = free_tier_catalog_models(&state, &config).await;
+    let all_models = crate::gateway::models_metadata::build_models_entries_with_free_tier(
         authenticated_key.as_ref(),
         &config,
         &copilot_models,
         &gemini_models,
+        &free_tier_models,
     );
 
     let models: Vec<crate::gemini::GeminiModel> =
@@ -16256,11 +16258,13 @@ pub async fn gemini_get_model(
     let copilot_models = gemini_visible_copilot_models(&state, &config).await;
     let gemini_catalog = state.gemini_catalog.read().await;
     let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
-    let all_models = crate::gateway::models_metadata::build_models_entries(
+    let free_tier_models = free_tier_catalog_models(&state, &config).await;
+    let all_models = crate::gateway::models_metadata::build_models_entries_with_free_tier(
         authenticated_key.as_ref(),
         &config,
         &copilot_models,
         &gemini_models,
+        &free_tier_models,
     );
 
     match all_models.into_iter().find(|m| m.id == model_id) {
@@ -16288,6 +16292,39 @@ async fn gemini_visible_copilot_models(
     } else {
         Vec::new()
     }
+}
+
+/// Free-tier catalog pre-fetch shared by the model-listing handlers
+/// (oauth-free-tier-stacking, task 10; async read kept out of the pure
+/// sync entry builder, mirroring the Copilot pre-fetch above): the FREE
+/// subset of each configured preset's catalog, owner-tagged with the
+/// provider name. The set is read through its lock because hot-reload
+/// rebuilds a preset's sync when its provider identity changes;
+/// presets whose provider left the config stop contributing (same
+/// presence gate as the Copilot catalog).
+async fn free_tier_catalog_models(
+    state: &AppState,
+    config: &crate::config::Config,
+) -> Vec<Model> {
+    let catalogs = state
+        .free_tier_catalogs
+        .read()
+        .expect("free-tier catalog lock poisoned")
+        .clone();
+    let mut models = Vec::new();
+    for (preset, catalog) in &catalogs {
+        let configured = config.providers.iter().any(|p| {
+            p.free_tier_preset
+                .as_deref()
+                .and_then(crate::oauth::free_tier::presets::FreeTierPreset::from_wire)
+                == Some(*preset)
+        });
+        if !configured {
+            continue;
+        }
+        models.extend(catalog.enabled_models().await);
+    }
+    models
 }
 
 /// Gemini catalog pre-fetch shared by the model-listing handlers (async
@@ -21167,23 +21204,28 @@ pub async fn list_models(
         Vec::new()
     };
 
-    // Gemini catalog pre-fetch (async read of the hot-reloadable sync).
-    let gemini_catalog = state.gemini_catalog.read().await;
-    let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
+// Gemini catalog pre-fetch (async read of the hot-reloadable sync).
+let gemini_catalog = state.gemini_catalog.read().await;
+let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
 
-    // Shared entry pipeline (spec models-list-context-metadata):
-    // groups → group models → manual models → NIM fallback → Copilot
-    // catalog → gemini catalog, capacity attached from config, then the
-    // virtual-key model_access visibility filter — one pipeline for the
-    // list and retrieve endpoints.
-    let all_models = crate::gateway::models_metadata::build_models_entries(
-        authenticated_key.as_ref(),
-        &config,
-        &copilot_models,
-        &gemini_models,
-    );
+// Free-tier catalog pre-fetch (oauth-free-tier-stacking, task 10):
+// the FREE subset of each configured preset's catalog.
+let free_tier_models = free_tier_catalog_models(&state, &config).await;
 
-    if anthropic_shape {
+// Shared entry pipeline (spec models-list-context-metadata):
+// groups → group models → manual models → NIM fallback → Copilot
+// catalog → gemini catalog → free-tier catalog, capacity attached from
+// config, then the virtual-key model_access visibility filter — one
+// pipeline for the list and retrieve endpoints.
+let all_models = crate::gateway::models_metadata::build_models_entries_with_free_tier(
+    authenticated_key.as_ref(),
+    &config,
+    &copilot_models,
+    &gemini_models,
+    &free_tier_models,
+);
+
+if anthropic_shape {
         let data: Vec<serde_json::Value> = all_models
             .iter()
             .map(|m| {
@@ -21246,23 +21288,27 @@ pub async fn get_model(
         Vec::new()
     };
 
-    // Gemini catalog pre-fetch (async read of the hot-reloadable sync).
-    let gemini_catalog = state.gemini_catalog.read().await;
-    let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
+// Gemini catalog pre-fetch (async read of the hot-reloadable sync).
+let gemini_catalog = state.gemini_catalog.read().await;
+let gemini_models = gemini_catalog_models(&config, gemini_catalog.as_ref()).await;
 
-    // Shared entry pipeline (spec models-list-context-metadata):
-    // groups → group models → manual models → NIM fallback → Copilot
-    // catalog → gemini catalog, capacity attached from config, then the
-    // virtual-key model_access visibility filter — one pipeline for the
-    // list and retrieve endpoints.
-    let all_models = crate::gateway::models_metadata::build_models_entries(
-        authenticated_key.as_ref(),
-        &config,
-        &copilot_models,
-        &gemini_models,
-    );
+// Free-tier catalog pre-fetch (oauth-free-tier-stacking, task 10).
+let free_tier_models = free_tier_catalog_models(&state, &config).await;
 
-    match all_models.into_iter().find(|m| m.id == model_id) {
+// Shared entry pipeline (spec models-list-context-metadata):
+// groups → group models → manual models → NIM fallback → Copilot
+// catalog → gemini catalog → free-tier catalog, capacity attached,
+// then the virtual-key model_access visibility filter — one pipeline
+// for the list and retrieve endpoints.
+let all_models = crate::gateway::models_metadata::build_models_entries_with_free_tier(
+    authenticated_key.as_ref(),
+    &config,
+    &copilot_models,
+    &gemini_models,
+    &free_tier_models,
+);
+
+match all_models.into_iter().find(|m| m.id == model_id) {
         Some(model) => Json(model).into_response(),
         None => responses_error(
             StatusCode::NOT_FOUND,

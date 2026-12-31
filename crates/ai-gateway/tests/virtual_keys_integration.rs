@@ -126,6 +126,7 @@ fn test_config(mock_uri: &str, enforcement: EnforcementMode, db_path: String) ->
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
             memory: None,
         }],
         model_groups: vec![ModelGroup {

@@ -175,6 +175,15 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/oauth/github-copilot/logout", post(copilot_oauth_logout))
         .route("/oauth/github-copilot/status", get(copilot_oauth_status))
         .route("/oauth/github-copilot/usage", get(copilot_oauth_usage))
+.route("/free-tier/{preset}/usage", get(free_tier_oauth_usage))
+.route("/free-tier/{preset}/login", post(free_tier_oauth_login))
+.route("/free-tier/{preset}/cancel", post(free_tier_oauth_cancel))
+.route("/free-tier/{preset}/logout", post(free_tier_oauth_logout))
+.route("/free-tier/{preset}/status", get(free_tier_oauth_status))
+.route("/free-tier/{preset}/validate", post(free_tier_oauth_validate))
+.route("/free-tier/{preset}/models", get(free_tier_oauth_models))
+.route("/free-tier/stack/preview", post(free_tier_stack_preview))
+.route("/free-tier/stack/apply", post(free_tier_stack_apply))
  .route("/metrics/reset-active", post(reset_active_requests))
         .route("/circuit-breaker/states", get(get_circuit_breaker_states))
         .route("/circuit-breaker/reset", post(reset_circuit_breakers))
@@ -6469,8 +6478,1241 @@ async fn copilot_oauth_usage(State(state): State<AppState>) -> Response {
 }
 
 async fn copilot_usage_handler(usage_tracker: &UsageTracker) -> Response {
-    let snapshot = usage_tracker.snapshot().await;
-    (StatusCode::OK, Json(json!(snapshot))).into_response()
+ let snapshot = usage_tracker.snapshot().await;
+ (StatusCode::OK, Json(json!(snapshot))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Free-tier preset usage endpoint (spec oauth-free-tier-stacking, task 9.1)
+// ---------------------------------------------------------------------------
+//
+// `GET /admin/free-tier/{preset}/usage` serves a per-preset usage snapshot
+// assembled from three authorities:
+// - the preset's per-preset `UsageTracker` (fed from dispatch response
+// headers + quota rejections; windows are ABSENT/null when no upstream
+// header was ever observed — zeros are never fabricated),
+// - `last_quota_rejection()` on the same tracker (reason / at_unix /
+// retry_after_secs; null when none was recorded),
+// - the `Metrics` provider cooldown store, read at query time for the
+// CONFIGURED provider carrying `free_tier_preset == preset` (null when no
+// provider is configured for the preset or no cooldown is active).
+//
+// Safe metadata only: the response is built field-by-field from the
+// tracker snapshot and the cooldown store — no store, manager, or token
+// field is ever read. Read-only GET: no audit emission (Copilot usage
+// precedent).
+
+/// `GET /admin/free-tier/{preset}/usage` — per-preset usage tracker
+/// snapshot JSON (task 9.1). Resolves the preset's tracker through the
+/// registry on `AppState` for ANY preset with a slot (device-oauth and
+/// API-token alike); an unknown preset is a 404 and an unwired gateway
+/// (no master-key path → no registry) or an unregistered preset serves
+/// the documented not-configured envelope.
+async fn free_tier_oauth_usage(
+ State(state): State<AppState>,
+ Path(preset_wire): Path<String>,
+) -> Response {
+ let Some(preset) = crate::oauth::free_tier::presets::FreeTierPreset::from_wire(&preset_wire)
+ else {
+ return free_tier_usage_unknown_preset(&preset_wire);
+ };
+let Some(registry) = state.free_tier_registry.clone() else {
+return free_tier_not_configured();
+};
+// Serves whatever preset has a tracker slot — device-oauth AND
+// API-token presets alike (Req 7.1/8.2/8.3). Not-configured only when
+// the registry is absent or the preset was never given a slot.
+let Some(tracker) = registry.usage_tracker(preset) else {
+return free_tier_not_configured();
+};
+free_tier_usage_handler(&tracker, preset, &state).await
+}
+
+/// Response body builder over an explicitly-passed tracker (unit-testable
+/// without gateway wiring). Reads the cooldown store live; never token
+/// material.
+async fn free_tier_usage_handler(
+ usage_tracker: &UsageTracker,
+ preset: crate::oauth::free_tier::presets::FreeTierPreset,
+ state: &AppState,
+) -> Response {
+ let snapshot = usage_tracker.snapshot().await;
+ let rejection = usage_tracker.last_quota_rejection().await;
+
+ // Cooldown remaining, read at query time from the metrics store for
+ // the configured provider carrying this preset. `null` when no
+ // provider declares the preset (nothing to cool down) or no cooldown
+ // is active.
+ let cooldown_remaining_secs = {
+ let provider_name = {
+ let config = state.config.read().await;
+ config
+ .providers
+ .iter()
+ .find(|p| p.free_tier_preset.as_deref() == Some(preset.wire_name()))
+ .map(|p| p.name.clone())
+ };
+ provider_name
+ .as_deref()
+ .and_then(|name| state.metrics.provider_cooldown_remaining_secs(name))
+ };
+
+ // Windows the tracker has never observed stay null — no fabricated
+ // zeros for never-fed windows (short/weekly pairs + premium).
+ let short = pair_json(&snapshot.short);
+ let weekly = pair_json(&snapshot.weekly);
+ let premium = snapshot
+ .premium
+ .as_ref()
+ .map(|w| serde_json::to_value(w).unwrap_or(serde_json::Value::Null));
+
+ (
+ StatusCode::OK,
+ Json(json!({
+ "preset": preset.wire_name(),
+ "usage": {
+ "short": short,
+ "weekly": weekly,
+ "premium": premium,
+ "updated_at": snapshot.updated_at,
+ },
+ "last_quota_rejection": rejection,
+ "cooldown_remaining_secs": cooldown_remaining_secs,
+ })),
+ )
+ .into_response()
+}
+
+/// Serialize a window pair, downgrading a never-fed pair to null. The
+/// tracker's default `WindowPair` carries all-`None` windows; a pair is
+/// "observed" when ANY of its four window fields holds data.
+fn pair_json(pair: &crate::oauth::usage_tracker::WindowPair) -> serde_json::Value {
+ let observed = pair.requests.limit.is_some()
+ || pair.requests.remaining.is_some()
+ || pair.requests.resets_at.is_some()
+ || pair.tokens.limit.is_some()
+ || pair.tokens.remaining.is_some()
+ || pair.tokens.resets_at.is_some();
+ if observed {
+ serde_json::to_value(pair).unwrap_or(serde_json::Value::Null)
+ } else {
+ serde_json::Value::Null
+ }
+}
+
+/// Shared "free-tier OAuth not configured" response (mirrors the Copilot
+/// family's `configuration_error` envelope).
+fn free_tier_not_configured() -> Response {
+ (
+ StatusCode::INTERNAL_SERVER_ERROR,
+ Json(json!({
+ "error": {
+ "message": "Free-tier OAuth not configured",
+ "type": "configuration_error"
+ }
+ })),
+ )
+ .into_response()
+}
+
+/// Unknown preset wire name in the path.
+fn free_tier_usage_unknown_preset(preset_wire: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": {
+                "message": format!("Unknown free-tier preset: {}", preset_wire),
+                "type": "invalid_request"
+            }
+        })),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Free-tier preset admin route family (spec oauth-free-tier-stacking,
+// task 11)
+// ---------------------------------------------------------------------------
+//
+// `POST /admin/free-tier/{preset}/login|cancel|logout`,
+// `GET /admin/free-tier/{preset}/status|models`, and
+// `POST /admin/free-tier/{preset}/validate` mirror the GitHub Copilot
+// route family: same admin-auth `route_layer` (applied to the whole
+// admin router — unchanged), same JSON envelope style, safe metadata
+// only (never token bytes). Handler bodies are pure functions over an
+// explicitly-passed [`FreeTierAdminState`] bundle (unit-testable
+// without gateway wiring); the axum `State<AppState>` wrappers resolve
+// that bundle via [`free_tier_admin_state`]. An unwired gateway (no
+// master-key path → no registry) serves the documented not-configured
+// envelope, exactly like task 9.1's usage endpoint.
+//
+// `POST /admin/free-tier/stack/preview|apply` implement the model-group
+// stack builder: preview is read-only; apply writes an ORDINARY model
+// group through the same validated config-save pipeline `PUT
+// /admin/config` uses, so the group stays editable/removable via the
+// existing config flows (no new constructs).
+
+/// Bundle of the free-tier surfaces the admin handlers need: the shared
+/// credential registry (login/cancel/logout/session state), the per-
+/// preset catalog syncs, and the live config handle (provider
+/// declarations + priorities for the stack builder).
+pub struct FreeTierAdminState {
+    /// Shared credential registry (same `Arc` dispatch resolves preset
+    /// bearers through). `None` only when the master-key gate never
+    /// wired free-tier OAuth — the bundle is then never constructed.
+    pub registry: Arc<crate::oauth::free_tier::registry::FreeTierCredentialRegistry>,
+    /// Per-preset catalog syncs (same `Arc`s feeding `/v1/models`).
+    pub catalogs: Vec<(
+        crate::oauth::free_tier::presets::FreeTierPreset,
+        Arc<crate::oauth::free_tier::catalog::FreeTierCatalogSync>,
+    )>,
+    /// Live config handle (provider declarations and priorities).
+    pub config: Arc<tokio::sync::RwLock<Config>>,
+}
+
+/// Resolve the free-tier admin bundle from the gateway wiring. `None`
+/// when the registry is absent (no master-key path): callers serve the
+/// documented not-configured envelope.
+fn free_tier_admin_state(state: &AppState) -> Option<FreeTierAdminState> {
+    Some(FreeTierAdminState {
+        registry: state.free_tier_registry.clone()?,
+        catalogs: state
+            .free_tier_catalogs
+            .read()
+            .expect("free-tier catalog lock poisoned")
+            .clone(),
+        config: state.config.clone(),
+    })
+}
+
+/// The catalog sync for `preset`, when one was constructed for it.
+fn free_tier_catalog<'a>(
+    catalogs: &'a [(
+        crate::oauth::free_tier::presets::FreeTierPreset,
+        Arc<crate::oauth::free_tier::catalog::FreeTierCatalogSync>,
+    )],
+    preset: crate::oauth::free_tier::presets::FreeTierPreset,
+) -> Option<&'a Arc<crate::oauth::free_tier::catalog::FreeTierCatalogSync>> {
+    catalogs
+        .iter()
+        .find(|(catalog_preset, _)| *catalog_preset == preset)
+        .map(|(_, catalog)| catalog)
+}
+
+/// Safe login-prompt metadata shared by the login response builders.
+/// `expires_at` is the device-code expiry as a Unix timestamp (derived
+/// from `expires_in`; on a deduped second call it is recomputed from
+/// now, so it can drift up to the age of the in-flight flow).
+fn free_tier_login_response_json(
+    prompt: &crate::oauth::free_tier::registry::FreeTierLoginPrompt,
+    fresh: bool,
+) -> serde_json::Value {
+    json!({
+        "status": if fresh { "started" } else { "in_flight" },
+        "verification_uri": prompt.verification_uri,
+        "user_code": prompt.user_code,
+        "expires_in": prompt.expires_in,
+        "expires_at": now_unix_secs_sat().saturating_add(prompt.expires_in),
+    })
+}
+
+/// 400 envelope for login/cancel against an API-token preset: those
+/// presets authenticate with a static key (validate + config save),
+/// never a device OAuth login.
+fn free_tier_login_not_supported(preset_wire: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": format!(
+                    "free-tier preset '{preset_wire}' authenticates with a static API token; use POST /admin/free-tier/{{preset}}/validate and the normal config save instead of device OAuth login"
+                ),
+                "type": "invalid_request"
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Truncate `text` to at most 256 bytes on a UTF-8 character boundary
+/// and scrub every occurrence of `secret` (when non-empty) from it —
+/// the validate endpoint's error surface (Req: provider errors are
+/// returned verbatim but truncated and secret-free).
+fn free_tier_scrub_and_truncate(text: &str, secret: &str) -> String {
+    let mut scrubbed = text.to_string();
+    if !secret.is_empty() {
+        scrubbed = scrubbed.replace(secret, "[redacted]");
+    }
+    let mut end = scrubbed.len().min(256);
+    while end > 0 && !scrubbed.is_char_boundary(end) {
+        end -= 1;
+    }
+    scrubbed.truncate(end);
+    scrubbed
+}
+
+/// `POST /admin/free-tier/{preset}/login` — start a device-grant login
+/// for a device-oauth preset (kilo, orca-router). Fresh flow →
+/// `{ status: "started", verification_uri, user_code, expires_in,
+/// expires_at }`; a second call while in flight returns the SAME
+/// verification URL + user code with `status: "in_flight"` (dedupe,
+/// handled inside the manager). API-token presets are a 400: they use
+/// validate/save, not device OAuth.
+async fn free_tier_oauth_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(preset_wire): Path<String>,
+) -> Response {
+    let Some(preset) = crate::oauth::free_tier::presets::FreeTierPreset::from_wire(&preset_wire)
+    else {
+        return free_tier_usage_unknown_preset(&preset_wire);
+    };
+    let Some(free_tier) = free_tier_admin_state(&state) else {
+        emit_admin_audit(&headers, "free_tier.login", &preset_wire, "failure");
+        return free_tier_not_configured();
+    };
+    let response = free_tier_login_handler(&free_tier.registry, preset, &preset_wire).await;
+    // Copilot precedent: the login mutation audits success AND failure.
+    emit_admin_audit(
+        &headers,
+        "free_tier.login",
+        &preset_wire,
+        if response.status().is_success() {
+            "success"
+        } else {
+            "failure"
+        },
+    );
+    response
+}
+
+/// Handler body over an explicitly-passed registry (unit-testable
+/// without gateway wiring).
+async fn free_tier_login_handler(
+    registry: &crate::oauth::free_tier::registry::FreeTierCredentialRegistry,
+    preset: crate::oauth::free_tier::presets::FreeTierPreset,
+    preset_wire: &str,
+) -> Response {
+    if preset.auth_kind() != crate::oauth::free_tier::presets::AuthKind::DeviceOauth {
+        return free_tier_login_not_supported(preset_wire);
+    }
+    match registry.start_login(preset).await {
+        Some(Ok(crate::oauth::free_tier::registry::FreeTierLoginStart::Started(prompt))) => (
+            StatusCode::OK,
+            Json(free_tier_login_response_json(&prompt, true)),
+        )
+            .into_response(),
+        Some(Ok(crate::oauth::free_tier::registry::FreeTierLoginStart::InFlight(prompt))) => (
+            StatusCode::OK,
+            Json(free_tier_login_response_json(&prompt, false)),
+        )
+            .into_response(),
+        // Device-oauth preset with no registered manager (unwired
+        // gateway): the documented not-configured envelope.
+        None => free_tier_not_configured(),
+        Some(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": {
+                    "message": format!("Failed to start free-tier device-flow login: {}", e),
+                    "type": "oauth_error"
+                }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /admin/free-tier/{preset}/cancel` — cancel an in-flight
+/// device-grant login (device-oauth presets only). Idempotent:
+/// cancelling with nothing in flight still returns
+/// `{ status: "cancelled" }`.
+async fn free_tier_oauth_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(preset_wire): Path<String>,
+) -> Response {
+    let Some(preset) = crate::oauth::free_tier::presets::FreeTierPreset::from_wire(&preset_wire)
+    else {
+        return free_tier_usage_unknown_preset(&preset_wire);
+    };
+    let Some(free_tier) = free_tier_admin_state(&state) else {
+        emit_admin_audit(&headers, "free_tier.cancel", &preset_wire, "failure");
+        return free_tier_not_configured();
+    };
+    let response = free_tier_cancel_handler(&free_tier.registry, preset, &preset_wire).await;
+    emit_admin_audit(
+        &headers,
+        "free_tier.cancel",
+        &preset_wire,
+        if response.status().is_success() {
+            "success"
+        } else {
+            "failure"
+        },
+    );
+    response
+}
+
+async fn free_tier_cancel_handler(
+    registry: &crate::oauth::free_tier::registry::FreeTierCredentialRegistry,
+    preset: crate::oauth::free_tier::presets::FreeTierPreset,
+    preset_wire: &str,
+) -> Response {
+    if preset.auth_kind() != crate::oauth::free_tier::presets::AuthKind::DeviceOauth {
+        return free_tier_login_not_supported(preset_wire);
+    }
+    registry.cancel_login(preset).await;
+    (StatusCode::OK, Json(json!({ "status": "cancelled" }))).into_response()
+}
+
+/// `POST /admin/free-tier/{preset}/logout` — registry logout: wipe the
+/// credential store, cancel login/refresh tasks and clear the usage
+/// tracker. Works for ALL presets (token presets have nothing to wipe
+/// server-side beyond the tracker — still `{ status: "logged_out" }`).
+async fn free_tier_oauth_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(preset_wire): Path<String>,
+) -> Response {
+    let Some(preset) = crate::oauth::free_tier::presets::FreeTierPreset::from_wire(&preset_wire)
+    else {
+        return free_tier_usage_unknown_preset(&preset_wire);
+    };
+    let Some(free_tier) = free_tier_admin_state(&state) else {
+        emit_admin_audit(&headers, "free_tier.logout", &preset_wire, "failure");
+        return free_tier_not_configured();
+    };
+    let response = free_tier_logout_handler(&free_tier.registry, preset).await;
+    emit_admin_audit(
+        &headers,
+        "free_tier.logout",
+        &preset_wire,
+        if response.status().is_success() {
+            "success"
+        } else {
+            "failure"
+        },
+    );
+    response
+}
+
+async fn free_tier_logout_handler(
+    registry: &crate::oauth::free_tier::registry::FreeTierCredentialRegistry,
+    preset: crate::oauth::free_tier::presets::FreeTierPreset,
+) -> Response {
+    registry.logout(preset).await;
+    (StatusCode::OK, Json(json!({ "status": "logged_out" }))).into_response()
+}
+
+/// `GET /admin/free-tier/{preset}/status` — safe metadata only: the
+/// session state (registry), readiness + expiry, the last-known quota
+/// rejection (tracker), and the catalog status flags (fetch_failed +
+/// missing configured models warning). NEVER token material.
+async fn free_tier_oauth_status(
+    State(state): State<AppState>,
+    Path(preset_wire): Path<String>,
+) -> Response {
+    let Some(preset) = crate::oauth::free_tier::presets::FreeTierPreset::from_wire(&preset_wire)
+    else {
+        return free_tier_usage_unknown_preset(&preset_wire);
+    };
+let Some(free_tier) = free_tier_admin_state(&state) else {
+return free_tier_not_configured();
+};
+let catalog = free_tier_catalog(&free_tier.catalogs, preset);
+// R6 part 2: provider-key state for API-token presets — `None` when
+// no configured provider carries the preset (device-oauth presets
+// always take this branch too, since the registry owns their state).
+let api_token_provider = {
+let config = free_tier.config.read().await;
+config
+.providers
+.iter()
+.find(|p| p.free_tier_preset.as_deref() == Some(preset.wire_name()))
+.map(|p| p.has_api_key_configured())
+};
+free_tier_status_handler(&free_tier.registry, preset, catalog, api_token_provider).await
+}
+
+/// Response body builder over explicitly-passed surfaces
+/// (unit-testable without gateway wiring).
+async fn free_tier_status_handler(
+registry: &crate::oauth::free_tier::registry::FreeTierCredentialRegistry,
+preset: crate::oauth::free_tier::presets::FreeTierPreset,
+catalog: Option<&Arc<crate::oauth::free_tier::catalog::FreeTierCatalogSync>>,
+api_token_provider: Option<bool>,
+) -> Response {
+use crate::oauth::free_tier::registry::FreeTierSessionState;
+let session = registry.session_state(preset).await;
+// R6 part 2: API-token presets (cloudflare-workers-ai, bazaarlink,
+// kado) have no OAuth manager, so the registry reports
+// `NotConfigured` for them no matter what. Their real state is
+// derived from provider-key resolution instead — the config
+// validation's notion of "resolvable" (`has_api_key_configured`):
+// `api_token` when a configured provider carries the preset AND has
+// a resolvable key, `unauthenticated` when it carries the preset
+// without one, `not_configured` when no provider declares it. The
+// registry stays untouched; the UI handles these values already.
+let (state_str, ready, expires_at) = match &session {
+FreeTierSessionState::NotConfigured => match api_token_provider {
+Some(true) => ("api_token", true, None),
+Some(false) => ("unauthenticated", false, None),
+None => ("not_configured", false, None),
+},
+FreeTierSessionState::Unauthenticated => ("unauthenticated", false, None),
+FreeTierSessionState::Pending => ("pending", false, None),
+FreeTierSessionState::Authenticated {
+ready,
+expires_at,
+} => ("authenticated", *ready, *expires_at),
+FreeTierSessionState::NeedsRelogin => ("needs_relogin", false, None),
+FreeTierSessionState::Expired => ("expired", false, None),
+};
+let last_quota_rejection = match registry.usage_tracker(preset) {
+Some(tracker) => serde_json::to_value(tracker.last_quota_rejection().await)
+.unwrap_or(serde_json::Value::Null),
+None => serde_json::Value::Null,
+};
+// Req 2.5/3.3: the manager's last terminal login error (denial,
+// expiry, endpoint failure) as an actionable `error` field. The
+// message is the managers' already-scrubbed text (the device-grant
+// layer runs `scrub_secrets` + truncation before storing it); never
+// a raw upstream body. Cleared on success/cancel/logout.
+let login_error = registry.last_login_error(preset).await;
+    let catalog_json = match catalog {
+        Some(sync) => {
+            let status = sync.status().await;
+            json!({
+                "last_success_at": status.last_success_at,
+                "model_count": status.model_count,
+                "fetch_failed": status.fetch_failed,
+                "last_error": status.last_error,
+                "missing_configured_models": status.missing_configured_models,
+            })
+        }
+        None => serde_json::Value::Null,
+    };
+    (
+        StatusCode::OK,
+Json(json!({
+"preset": preset.wire_name(),
+"state": state_str,
+"ready": ready,
+"expires_at": expires_at,
+"error": login_error,
+"last_quota_rejection": last_quota_rejection,
+"catalog": catalog_json,
+})),
+    )
+        .into_response()
+}
+
+/// Overall deadline for the validate endpoint's outbound probe.
+const FREE_TIER_VALIDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `POST /admin/free-tier/{preset}/validate` body (API-token presets
+/// only). `api_key` is transport-only: it is never logged and never
+/// persisted — the UI saves the key via the normal config pipeline.
+#[derive(serde::Deserialize)]
+struct FreeTierValidateParams {
+    /// The candidate API token, sent as the upstream Bearer.
+    api_key: String,
+    /// Optional base-URL override (the CF account-scoped endpoint).
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+/// Redacted `Debug`: the token never renders, so an accidental `{:?}`
+/// on the params can never leak Bearer material.
+impl std::fmt::Debug for FreeTierValidateParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreeTierValidateParams")
+            .field("api_key", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// `POST /admin/free-tier/{preset}/validate` — server-side probe for
+/// API-token presets (cloudflare-workers-ai, bazaarlink, kado):
+/// `GET {base_url}/models` with `Authorization: Bearer {api_key}` and
+/// a 5 s budget. Success → `{ valid: true, model_count }`; failure →
+/// `{ valid: false, error }` with the provider's error TRUNCATED (256
+/// bytes, UTF-8-safe) and SECRET-SCRUBBED (no api_key bytes). Does
+/// NOT save the key: the UI then saves via the normal config pipeline.
+async fn free_tier_oauth_validate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    Path(preset_wire): Path<String>,
+    Json(params): Json<FreeTierValidateParams>,
+) -> Response {
+    // Credential-in-URL defense (Req 3.1): api_key must travel in the
+    // JSON body only; reject before any outbound work.
+    if let Some(response) = reject_credential_query_params(query.as_deref().unwrap_or("")) {
+        return response;
+    }
+    let Some(preset) = crate::oauth::free_tier::presets::FreeTierPreset::from_wire(&preset_wire)
+    else {
+        return free_tier_usage_unknown_preset(&preset_wire);
+    };
+    let Some(free_tier) = free_tier_admin_state(&state) else {
+        return free_tier_not_configured();
+    };
+    let response = free_tier_validate_handler(&free_tier, preset, &preset_wire, params).await;
+    emit_admin_audit(
+        &headers,
+        "free_tier.validate",
+        &preset_wire,
+        if response.status().is_success() {
+            "success"
+        } else {
+            "failure"
+        },
+    );
+    response
+}
+
+/// Handler body over an explicitly-passed bundle (unit-testable).
+async fn free_tier_validate_handler(
+    free_tier: &FreeTierAdminState,
+    preset: crate::oauth::free_tier::presets::FreeTierPreset,
+    preset_wire: &str,
+    params: FreeTierValidateParams,
+) -> Response {
+    if preset.auth_kind() != crate::oauth::free_tier::presets::AuthKind::ApiToken {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": format!(
+                        "free-tier preset '{preset_wire}' authenticates via device OAuth; use the login endpoint instead of API-token validation"
+                    ),
+                    "type": "invalid_request"
+                }
+            })),
+        )
+            .into_response();
+    }
+    let api_key = params.api_key.trim().to_string();
+    if api_key.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": "api_key must be a non-empty string in the JSON request body",
+                    "type": "invalid_request"
+                }
+            })),
+        )
+            .into_response();
+    }
+    // Base URL: the body override (CF account-scoped endpoint) or the
+    // preset default (CF has none — the override is required there).
+    let base_url = params
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .or_else(|| preset.default_base_url().map(str::to_string));
+let Some(base_url) = base_url else {
+return (
+StatusCode::BAD_REQUEST,
+Json(json!({
+"error": {
+"message": "cloudflare-workers-ai has no default base URL; supply the account-scoped base_url in the request body",
+"type": "invalid_request"
+}
+})),
+)
+.into_response();
+};
+// CF account-scoped shape check (R25): a base_url override must match
+// the same shape config validation enforces
+// (`cloudflare_workers_ai_base_url_ok`) BEFORE any outbound work —
+// the validate probe never becomes a bypass around it.
+if preset == crate::oauth::free_tier::presets::FreeTierPreset::CloudflareWorkersAi
+&& !crate::config::validation::cloudflare_workers_ai_base_url_ok(&base_url)
+{
+return (
+StatusCode::BAD_REQUEST,
+Json(json!({
+"error": {
+"message": format!(
+"base_url must match the account-scoped shape 'https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/v1' required by free_tier_preset 'cloudflare-workers-ai'; got '{}'",
+base_url
+),
+"type": "invalid_request"
+}
+})),
+)
+.into_response();
+}
+let probe_url = format!("{}/models", base_url.trim_end_matches('/'));
+
+// Caller-tier SSRF guard: validate before any outbound work
+// (same discipline as POST /admin/providers/models).
+//
+// Residual risk — DNS-rebinding TOCTOU (R26): the guard resolves the
+// host and checks the address here, but reqwest re-resolves it again
+// at connect time, so a hostile DNS answer could swap to a private
+// address between the check and the connection. Pinning the resolved
+// address would need a custom reqwest resolver (`ClientBuilder::
+// resolve_to_addrs` is per-host and static, and the redirect policy
+// re-resolves on every hop), which is not available with the current
+// dependency set; a new dep is out of scope here. The shared redirect
+// policy below re-validates every hop against the same guard, which
+// bounds the exposure to the single connect-time re-resolution on the
+// initial host. Accepted residual for an admin-caller-tier endpoint
+// behind admin auth + the CSRF gate.
+let outbound_fetch_config = {
+        let config = free_tier.config.read().await;
+        config.security.outbound_fetch.clone()
+    };
+    let guard_target = match reqwest::Url::parse(&probe_url) {
+        Ok(url) => url,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid base_url" })),
+            )
+                .into_response()
+        }
+    };
+    if let Err(error) = crate::security::outbound_fetch::validate_outbound_url(
+        &guard_target,
+        &outbound_fetch_config,
+        &crate::security::outbound_fetch::std_resolve_host,
+    ) {
+        let (host, reason) = error.host_and_reason();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("outbound fetch to host {:?} rejected: {}", host, reason)
+            })),
+        )
+            .into_response();
+    }
+
+    let http = reqwest::Client::builder()
+        .timeout(FREE_TIER_VALIDATE_TIMEOUT)
+        .redirect(crate::security::outbound_fetch::guarded_redirect_policy(
+            outbound_fetch_config,
+            std::sync::Arc::new(crate::security::outbound_fetch::std_resolve_host),
+        ))
+        .build()
+        .unwrap_or_default();
+
+    let probe = http
+        .get(&probe_url)
+        .header(header::AUTHORIZATION, format!("Bearer {}", api_key))
+        .send()
+        .await;
+
+    match probe {
+        Ok(response) => {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            if status.is_success() {
+                let model_count = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("data")
+                            .and_then(|data| data.as_array())
+                            .map(|models| models.len())
+                    })
+                    .unwrap_or(0);
+                return (
+                    StatusCode::OK,
+                    Json(json!({ "valid": true, "model_count": model_count })),
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "valid": false,
+                    "error": free_tier_scrub_and_truncate(
+                        &format!("provider returned HTTP {status}: {body}"),
+                        &api_key,
+                    ),
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => (
+            StatusCode::OK,
+            Json(json!({
+                "valid": false,
+                "error": free_tier_scrub_and_truncate(&format!("probe failed: {error}"), &api_key),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /admin/free-tier/{preset}/models` — the free-model chips
+/// source: enabled models from the catalog sync (may be empty before
+/// the first fetch) plus the catalog status flags.
+async fn free_tier_oauth_models(
+    State(state): State<AppState>,
+    Path(preset_wire): Path<String>,
+) -> Response {
+    let Some(preset) = crate::oauth::free_tier::presets::FreeTierPreset::from_wire(&preset_wire)
+    else {
+        return free_tier_usage_unknown_preset(&preset_wire);
+    };
+    let Some(free_tier) = free_tier_admin_state(&state) else {
+        return free_tier_not_configured();
+    };
+    let catalog = free_tier_catalog(&free_tier.catalogs, preset);
+    free_tier_models_handler(preset, catalog).await
+}
+
+async fn free_tier_models_handler(
+    preset: crate::oauth::free_tier::presets::FreeTierPreset,
+    catalog: Option<&Arc<crate::oauth::free_tier::catalog::FreeTierCatalogSync>>,
+) -> Response {
+    let (models, status_json) = match catalog {
+        Some(sync) => {
+            let models = sync.enabled_models().await;
+            let status = sync.status().await;
+            let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+            let status_json = json!({
+                "last_success_at": status.last_success_at,
+                "model_count": status.model_count,
+                "fetch_failed": status.fetch_failed,
+                "last_error": status.last_error,
+                "missing_configured_models": status.missing_configured_models,
+            });
+            (ids, status_json)
+        }
+        None => (Vec::new(), serde_json::Value::Null),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "preset": preset.wire_name(),
+            "models": models,
+            "catalog": status_json,
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /admin/free-tier/stack/preview|apply` body: optional
+/// per-preset model overrides for the presets whose free model is not
+/// deterministic (CF/Kado serve every model free — the operator picks).
+#[derive(serde::Deserialize, Default)]
+struct FreeTierStackParams {
+    /// Optional model overrides keyed by preset wire name
+    /// (`cloudflare-workers-ai`, `kado`).
+    #[serde(default)]
+    model_overrides: std::collections::HashMap<String, String>,
+}
+
+/// One resolved stack entry: the provider carrying the preset and the
+/// free model the stack routes to.
+#[derive(Debug, Clone)]
+struct FreeTierStackEntry {
+    provider_name: String,
+    preset: crate::oauth::free_tier::presets::FreeTierPreset,
+    model: String,
+}
+
+/// 400 envelope for a stack request with fewer than two authenticated
+/// preset providers — a one-entry "stack" is not a stack.
+fn free_tier_stack_too_small(authenticated: usize) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": format!(
+                    "free-tier stacking requires at least two authenticated free-tier providers; found {authenticated}. Log in or configure more presets first"
+                ),
+                "type": "invalid_request"
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Resolve the stack entries: AUTHENTICATED preset providers (per the
+/// registry session state), ordered by the operator's configured
+/// provider priorities. Free-model resolution per preset: kilo →
+/// `kilo-auto/free`, orca-router → `orcarouter/free`, bazaarlink →
+/// `auto:free`, CF/Kado → override or first catalog chip.
+async fn free_tier_resolve_stack(
+    free_tier: &FreeTierAdminState,
+    overrides: &std::collections::HashMap<String, String>,
+) -> Vec<FreeTierStackEntry> {
+    // Config snapshot: (provider name, preset) for every provider that
+    // declares a preset, in declaration order.
+    let declared: Vec<(String, crate::oauth::free_tier::presets::FreeTierPreset)> = {
+        let config = free_tier.config.read().await;
+        config
+            .providers
+            .iter()
+            .filter_map(|provider| {
+                let preset = provider
+                    .free_tier_preset
+                    .as_deref()
+                    .and_then(crate::oauth::free_tier::presets::FreeTierPreset::from_wire)?;
+                Some((provider.name.clone(), preset))
+            })
+            .collect()
+    };
+    let mut entries = Vec::new();
+    for (provider_name, preset) in declared {
+        let authenticated = matches!(
+            free_tier.registry.session_state(preset).await,
+            crate::oauth::free_tier::registry::FreeTierSessionState::Authenticated { .. }
+        );
+        if !authenticated {
+            continue;
+        }
+        let model = free_tier_stack_model(free_tier, preset, overrides).await;
+        // A preset whose free model could not be resolved (CF/Kado
+        // with no override and an empty catalog) is skipped rather
+        // than routed to a fabricated model.
+        if model.is_empty() {
+            continue;
+        }
+        entries.push(FreeTierStackEntry {
+            provider_name,
+            preset,
+            model,
+        });
+    }
+    entries
+}
+
+/// The free model the stack routes to for `preset`: the deterministic
+/// default for kilo/orca-router/bazaarlink; the operator override or
+/// the first catalog chip for CF/Kado.
+async fn free_tier_stack_model(
+    free_tier: &FreeTierAdminState,
+    preset: crate::oauth::free_tier::presets::FreeTierPreset,
+    overrides: &std::collections::HashMap<String, String>,
+) -> String {
+    let wire = preset.wire_name();
+    match preset {
+        crate::oauth::free_tier::presets::FreeTierPreset::Kilo => "kilo-auto/free".to_string(),
+        crate::oauth::free_tier::presets::FreeTierPreset::OrcaRouter => {
+            "orcarouter/free".to_string()
+        }
+        crate::oauth::free_tier::presets::FreeTierPreset::BazaarLink => "auto:free".to_string(),
+        crate::oauth::free_tier::presets::FreeTierPreset::CloudflareWorkersAi
+        | crate::oauth::free_tier::presets::FreeTierPreset::Kado => {
+            if let Some(model) = overrides
+                .get(wire)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                return model.to_string();
+            }
+            // No override: the first free chip from the catalog sync
+            // (empty pre-fetch — the entry is then filtered out of the
+            // stack instead of routing to a fabricated model).
+            match free_tier_catalog(&free_tier.catalogs, preset) {
+                Some(sync) => {
+                    sync.enabled_models()
+                        .await
+                        .first()
+                        .map(|model| model.id.clone())
+                        .unwrap_or_default()
+                }
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// `POST /admin/free-tier/stack/preview` — read-only preview of the
+/// model group `apply` would write. Fewer than two authenticated preset
+/// providers → 400 with an explanatory message; never writes config.
+async fn free_tier_stack_preview(
+    State(state): State<AppState>,
+    Json(params): Json<FreeTierStackParams>,
+) -> Response {
+    let Some(free_tier) = free_tier_admin_state(&state) else {
+        return free_tier_not_configured();
+    };
+    free_tier_stack_preview_handler(&free_tier, &params).await
+}
+
+async fn free_tier_stack_preview_handler(
+    free_tier: &FreeTierAdminState,
+    params: &FreeTierStackParams,
+) -> Response {
+    let entries = free_tier_resolve_stack(free_tier, &params.model_overrides).await;
+    if entries.len() < 2 {
+        return free_tier_stack_too_small(entries.len());
+    }
+    let models: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "provider": entry.provider_name,
+                "preset": entry.preset.wire_name(),
+                "model": entry.model,
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "group_name": FREE_TIER_STACK_GROUP_NAME,
+            "models": models,
+            "provider_group": free_tier_stack_group_payload(&entries),
+        })),
+    )
+        .into_response()
+}
+
+/// Name of the ordinary model group the stack writes. A fixed, clearly
+/// named group: editable/removable via the existing config flows.
+const FREE_TIER_STACK_GROUP_NAME: &str = "free-tier-stack";
+
+/// Diff-ready provider-group payload: exactly the `ModelGroup` value
+/// `apply` appends/replaces in the config.
+fn free_tier_stack_group_payload(entries: &[FreeTierStackEntry]) -> serde_json::Value {
+    let models: Vec<serde_json::Value> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            json!({
+                "provider": entry.provider_name,
+                "model": entry.model,
+                "priority": index + 1,
+                "cost_per_million_input_tokens": 0.0,
+                "cost_per_million_output_tokens": 0.0,
+            })
+        })
+        .collect();
+    json!({
+        "name": FREE_TIER_STACK_GROUP_NAME,
+        "models": models,
+    })
+}
+
+/// `POST /admin/free-tier/stack/apply` — validate ≥2 authenticated,
+/// then write an ORDINARY model group through the standard validated
+/// config-save pipeline (same steps as `PUT /admin/config`: normalize
+/// → validate → precheck → save → apply). The group is a regular
+/// `model_groups` entry, so it is editable/removable via the existing
+/// flows. Optimistic concurrency (R19): an `X-Obey-Config-Revision`
+/// header from `GET /admin/config` must match the live revision (409
+/// `revision_conflict` otherwise — the same envelope `PUT /admin/config`
+/// serves).
+async fn free_tier_stack_apply(
+State(state): State<AppState>,
+headers: HeaderMap,
+identity: Option<Extension<crate::admin_auth::session::AdminIdentity>>,
+Json(params): Json<FreeTierStackParams>,
+) -> Response {
+let actor = audit_actor(&headers, identity.as_deref());
+let peer_ip = admin_request_peer_ip(&headers);
+let Some(free_tier) = free_tier_admin_state(&state) else {
+emit_admin_audit_as(&actor, peer_ip, "free_tier.stack_apply", "config", "failure");
+return free_tier_not_configured();
+};
+free_tier_stack_apply_handler(&state, &free_tier, &params, &actor, &peer_ip, &headers).await
+}
+
+/// Handler body over explicitly-passed surfaces (unit-testable without
+/// the axum extractor glue). Mirrors the `update_config` save steps.
+async fn free_tier_stack_apply_handler(
+state: &AppState,
+free_tier: &FreeTierAdminState,
+params: &FreeTierStackParams,
+actor: &str,
+peer_ip: &Option<String>,
+headers: &HeaderMap,
+) -> Response {
+// Same write-lock discipline as PUT /admin/config: the read-modify-
+// write below must not interleave with another whole-config save.
+let _write_guard = CONFIG_WRITE_LOCK.lock().await;
+// Whole-config lost-update guard (R19, Req 6.2): checked under the
+// write lock, same as PUT /admin/config, so a concurrent save cannot
+// interleave between the check and the write.
+if let Some(conflict) = config_revision_guard_conflict(state, headers).await {
+emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "failure");
+return conflict;
+}
+let entries = free_tier_resolve_stack(free_tier, &params.model_overrides).await;
+if entries.len() < 2 {
+let response = free_tier_stack_too_small(entries.len());
+emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "failure");
+return response;
+}
+let group = free_tier_stack_group_payload(&entries);
+
+let mut candidate = state.config.read().await.clone();
+    // Replace-or-append by group name: a second apply updates the
+    // ordinary group in place instead of duplicating it.
+    if let Some(existing) = candidate
+        .model_groups
+        .iter_mut()
+        .find(|existing| existing.name == FREE_TIER_STACK_GROUP_NAME)
+    {
+        match serde_json::from_value::<crate::config::ModelGroup>(group.clone()) {
+            Ok(parsed) => *existing = parsed,
+            Err(error) => {
+                emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "failure");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": {
+                            "message": format!("failed to build the stack model group: {error}"),
+                            "type": "internal_error"
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        match serde_json::from_value::<crate::config::ModelGroup>(group.clone()) {
+            Ok(parsed) => candidate.model_groups.push(parsed),
+            Err(error) => {
+                emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "failure");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": {
+                            "message": format!("failed to build the stack model group: {error}"),
+                            "type": "internal_error"
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+// Reuse the standard save pipeline from here on: normalize →
+// validate → precheck → save → apply, with the same audit shape.
+// (The R19 revision check already ran under the write lock above;
+// the lock is held through the save, so the revision cannot move
+// in between.)
+persist_free_tier_stack_config(state, candidate, actor, peer_ip)
+.await
+.unwrap_or_else(|response| response)
+}
+
+/// Persist the stack-mutated config through the same validated steps
+/// `PUT /admin/config` runs. `Err` carries the already-built error
+/// response (audit already emitted for failures). Callers hold
+/// `CONFIG_WRITE_LOCK` across the revision check and this save.
+async fn persist_free_tier_stack_config(
+state: &AppState,
+candidate: Config,
+actor: &str,
+peer_ip: &Option<String>,
+) -> Result<Response, Response> {
+    let mut normalized_config = {
+        let current_config = state.config.read().await.clone();
+        match normalize_config_for_storage(candidate, Some(&current_config)) {
+            Ok(config) => config,
+            Err(error) => {
+                emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "failure");
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "message": error,
+                            "type": "encryption_error"
+                        }
+                    })),
+                )
+                    .into_response());
+            }
+        }
+    };
+    if let Err(errors) = normalized_config.validate() {
+        let msgs: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+        emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "failure");
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": "Configuration validation failed",
+                    "type": "validation_error",
+                    "details": msgs
+                }
+            })),
+        )
+            .into_response());
+    }
+    // Stamp the resolved security mode (Req 1.10), same as every save.
+    normalized_config.admin.security_mode =
+        Some(auth_policy::resolve_admin_security_mode(&normalized_config));
+    if let Err(rejection) = precheck_runtime_config_update(state, &normalized_config).await {
+        emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "failure");
+        return Err(rejection.into_response());
+    }
+    crate::config_history::capture_before_overwrite_by(
+        state,
+        crate::config_history::SnapshotSource::ApiSave,
+        &normalized_config,
+        actor,
+        peer_ip.as_deref(),
+    )
+    .await;
+    let saved_config = {
+        let config_path = state.config_path.clone();
+        let config_to_write = normalized_config.clone();
+        tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u8>>, Config), String> {
+            let prior_file_bytes = std::fs::read(config_path.as_ref()).ok();
+            save_config(config_path.as_ref(), &config_to_write)?;
+            Ok((prior_file_bytes, config_to_write))
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("config save task failed to run: {error}")))
+    };
+    let (prior_file_bytes, normalized_config) = match saved_config {
+        Ok((prior, config)) => (prior, config),
+        Err(e) => {
+            tracing::error!("Failed to write config file: {}", e);
+            emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "failure");
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {
+                        "message": "Failed to write configuration file",
+                        "type": "io_error"
+                    }
+                })),
+            )
+                .into_response());
+        }
+    };
+    if let Err(rejection) = apply_runtime_config_update(state, normalized_config.clone()).await {
+        emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "failure");
+        if is_post_publish_memory_failure(&rejection) {
+            return Err(atomic_apply_partial_response(state, &rejection.message).await);
+        }
+        return Err(atomic_apply_rejected_response(
+            state,
+            prior_file_bytes.as_deref(),
+            &rejection,
+        ));
+    }
+    crate::config_history::record_applied_hash_for_current(state).await;
+    emit_admin_audit_as(actor, peer_ip.clone(), "free_tier.stack_apply", "config", "success");
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "message": "Free-tier stack model group saved",
+            "group_name": FREE_TIER_STACK_GROUP_NAME,
+        })),
+    )
+        .into_response())
 }
 
 /// Shared "Copilot OAuth not configured" response (mirrors the OpenAI
@@ -7052,6 +8294,7 @@ mod tests {
                     codex_model_override: None,
                     instructions_override: None,
                     max_rate_limit_cooldown_seconds: None,
+                    free_tier_preset: None,
                 },
             )
     }
@@ -9329,6 +10572,7 @@ fn test_config_with_auth_env(enabled: bool, user_env: &str, pass_env: &str) -> C
                 codex_model_override: None,
                 instructions_override: None,
                 max_rate_limit_cooldown_seconds: None,
+                free_tier_preset: None,
             }],
             model_groups: vec![ModelGroup {
                 name: "test-group".to_string(),
@@ -10768,14 +12012,73 @@ fn admin_fail_closed_compare_does_not_short_circuit() {
             .unwrap()
             .as_secs()
             .saturating_add(secs)
-    }
+}
 
-    /// POST login (fresh) — shape: `status: "started"`, verification URL,
-    /// user code, `expires_in`, and a derived `expires_at`; the response
-    /// arrives promptly (device-grant round trip only — Req 2.1's 5 s budget)
-    /// and carries no token material (Req 6.4 redaction).
-    #[tokio::test]
-    async fn copilot_admin_login_fresh_shape_and_redaction() {
+/// R6 part 2: API-token presets have no OAuth manager, so the registry
+/// alone always reports `not_configured`. The status handler derives
+/// their state from provider-key resolution: `api_token` (ready) when
+/// the configured provider has a resolvable key, `unauthenticated`
+/// when the provider exists without one, `not_configured` when no
+/// provider carries the preset. Registry untouched.
+#[tokio::test]
+async fn free_tier_status_api_token_preset_derives_state_from_provider_key() {
+use crate::oauth::free_tier::presets::FreeTierPreset;
+let registry = crate::oauth::free_tier::registry::FreeTierCredentialRegistry::new();
+
+// No provider carries the preset.
+let (status, json, _) =
+copilot_response_parts(free_tier_status_handler(&registry, FreeTierPreset::BazaarLink, None, None).await)
+.await;
+assert_eq!(status, StatusCode::OK);
+assert_eq!(json["preset"], "bazaarlink");
+assert_eq!(json["state"], "not_configured", "{json}");
+assert_eq!(json["ready"], false);
+
+// Provider carries the preset but has no resolvable key.
+let (_, json, _) =
+copilot_response_parts(free_tier_status_handler(&registry, FreeTierPreset::BazaarLink, None, Some(false)).await)
+.await;
+assert_eq!(json["state"], "unauthenticated", "{json}");
+assert_eq!(json["ready"], false);
+
+// Provider carries the preset with a resolvable key.
+for preset in [
+FreeTierPreset::CloudflareWorkersAi,
+FreeTierPreset::BazaarLink,
+FreeTierPreset::Kado,
+] {
+let (status, json, _) =
+copilot_response_parts(free_tier_status_handler(&registry, preset, None, Some(true)).await).await;
+assert_eq!(status, StatusCode::OK);
+assert_eq!(json["preset"], preset.wire_name());
+assert_eq!(json["state"], "api_token", "{json}");
+assert_eq!(json["ready"], true);
+assert_eq!(json["expires_at"], serde_json::Value::Null, "{json}");
+}
+}
+
+/// R6 part 2 guard: device-oauth presets without a manager still
+/// report `not_configured` — the provider-key derivation only applies
+/// where the caller resolved an API-token provider (`Some(_)`), which
+/// the route wrapper never produces for a device-oauth preset in a
+/// non-`NotConfigured` registry state. Pin the `None` passthrough.
+#[tokio::test]
+async fn free_tier_status_device_oauth_preset_without_manager_stays_not_configured() {
+use crate::oauth::free_tier::presets::FreeTierPreset;
+let registry = crate::oauth::free_tier::registry::FreeTierCredentialRegistry::new();
+for preset in [FreeTierPreset::Kilo, FreeTierPreset::OrcaRouter] {
+let (_, json, _) =
+copilot_response_parts(free_tier_status_handler(&registry, preset, None, None).await).await;
+assert_eq!(json["state"], "not_configured", "{json}");
+}
+}
+
+/// POST login (fresh) — shape: `status: "started"`, verification URL,
+/// user code, `expires_in`, and a derived `expires_at`; the response
+/// arrives promptly (device-grant round trip only — Req 2.1's 5 s budget)
+/// and carries no token material (Req 6.4 redaction).
+#[tokio::test]
+async fn copilot_admin_login_fresh_shape_and_redaction() {
         let server = wiremock::MockServer::start().await;
         copilot_admin_test_support::mount_device_grant(&server).await;
         let manager = CopilotTokenManager::with_endpoints(

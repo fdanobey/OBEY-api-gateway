@@ -250,6 +250,7 @@ impl ProviderSelectionFixture {
                 codex_model_override: None,
                 instructions_override: None,
                 max_rate_limit_cooldown_seconds: None,
+                free_tier_preset: None,
             })
             .collect()
     }
@@ -742,6 +743,7 @@ fn test_config() -> Config {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         }],
  model_groups: vec![ModelGroup {
  name: "test-group".to_string(),
@@ -1532,6 +1534,7 @@ fn build_cardinality_scenario(scenario: &CardinalityScenario) -> (Arc<RwLock<Con
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         })
         .collect();
 

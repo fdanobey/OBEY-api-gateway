@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::guardrail::GuardrailConfig;
 use crate::memory::MemoryConfigError;
+use crate::oauth::free_tier::presets::{AuthKind, FreeTierPreset};
 use crate::prompt_library::config::PromptLibraryConfigError;
 use crate::secrets;
 use crate::smart_routing::config::MAX_CONTEXT_WINDOW_TOKENS;
@@ -304,6 +305,35 @@ fn webhook_host_is_private_address(host: &str) -> bool {
         Err(_) => false,
     }
             }
+
+/// Wire names accepted for `Provider::free_tier_preset`
+/// (oauth-free-tier-stacking). Kept in sync with
+/// [`FreeTierPreset::from_wire`].
+const FREE_TIER_PRESET_WIRE_NAMES: &str =
+"kilo, orca-router, cloudflare-workers-ai, bazaarlink, kado";
+
+/// Whether a Cloudflare Workers AI `base_url` matches the account-scoped
+/// shape `https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/v1`
+/// exactly (one non-empty account-id path segment, no query, fragment, or
+/// trailing junk). Checked with plain string checks — no new deps.
+pub(crate) fn cloudflare_workers_ai_base_url_ok(url: &str) -> bool {
+const PREFIX: &str = "https://api.cloudflare.com/client/v4/accounts/";
+const SUFFIX: &str = "/ai/v1";
+
+let Some(rest) = url.strip_prefix(PREFIX) else {
+return false;
+};
+let Some(account_id) = rest.strip_suffix(SUFFIX) else {
+return false;
+};
+
+// Exactly one path segment: non-empty, no further separators or other
+// URL syntax that would change the endpoint shape.
+!account_id.is_empty()
+&& !account_id.contains('/')
+&& !account_id.contains('?')
+&& !account_id.contains('#')
+}
 
 /// Whether a decision-provider base URL's transport satisfies the same
 /// rule `SystemOneClient::new` enforces (smart_routing/systemone/
@@ -682,20 +712,41 @@ expected: "a non-blank path to the virtual-key SQLite database".to_string(),
             errors.push(ValidationError::NoProviders);
         }
 
-        // Duplicate provider names collide in the router's name-keyed
-        // client/discovery caches (the first entry would silently win and
-        // receive the second provider's misrouted, credentialed traffic),
-        // so uniqueness is enforced for every provider regardless of type.
-        let mut seen_provider_names = std::collections::HashSet::new();
-        for provider in &self.providers {
-            if !seen_provider_names.insert(provider.name.as_str()) {
-                errors.push(ValidationError::InvalidValue {
-                    field: format!("providers[{}].name", provider.name),
-                    value: provider.name.clone(),
-                    expected: "a unique provider name — duplicate names silently collide in the router's per-name client caches".to_string(),
-                });
-            }
-        }
+// Duplicate provider names collide in the router's name-keyed
+// client/discovery caches (the first entry would silently win and
+// receive the second provider's misrouted, credentialed traffic),
+// so uniqueness is enforced for every provider regardless of type.
+let mut seen_provider_names = std::collections::HashSet::new();
+// R16 (oauth-free-tier-stacking): the SAME free_tier_preset on two
+// providers is rejected here too. Every per-preset surface (OAuth
+// session/manager, usage tracker, catalog sync, cooldown lookup) is
+// keyed by preset, not provider — duplicates would silently share one
+// session and tracker while the registry/catalog take only the first.
+// First declarer wins the slot; each later duplicate names both.
+let mut seen_free_tier_presets: std::collections::HashMap<&str, &str> =
+std::collections::HashMap::new();
+for provider in &self.providers {
+if !seen_provider_names.insert(provider.name.as_str()) {
+errors.push(ValidationError::InvalidValue {
+field: format!("providers[{}].name", provider.name),
+value: provider.name.clone(),
+expected: "a unique provider name — duplicate names silently collide in the router's per-name client caches".to_string(),
+});
+}
+
+if let Some(preset_wire) = provider.free_tier_preset.as_deref() {
+if let Some(first_name) = seen_free_tier_presets.insert(preset_wire, provider.name.as_str()) {
+errors.push(ValidationError::InvalidValue {
+field: format!("providers.{}.free_tier_preset", provider.name),
+value: preset_wire.to_string(),
+expected: format!(
+"a free_tier_preset no other provider declares — preset '{}' is already stacked by provider '{}' (one provider per preset: OAuth session, usage tracker and catalog are keyed by preset)",
+preset_wire, first_name
+),
+});
+}
+}
+}
 
         // Validate provider timeouts and env vars
         for provider in &self.providers {
@@ -855,14 +906,127 @@ expected: "a non-blank path to the virtual-key SQLite database".to_string(),
                             expected: "auth_method 'api-key' requires api_key or api_key_env to be set for github-copilot providers (no credential source — configure a PAT before enabling api-key auth)".to_string(),
                         });
                     }
-                } else if auth_method != "device-oauth" {
-                    errors.push(ValidationError::InvalidValue {
-                        field: format!("providers.{}.auth_method", provider.name),
-                        value: auth_method.to_string(),
-                        expected: "auth_method 'device-oauth' (default) or 'api-key' for provider_type 'github-copilot'".to_string(),
-                    });
-                }
-            }
+} else if auth_method != "device-oauth" {
+errors.push(ValidationError::InvalidValue {
+field: format!("providers.{}.auth_method", provider.name),
+value: auth_method.to_string(),
+expected: "auth_method 'device-oauth' (default) or 'api-key' for provider_type 'github-copilot'".to_string(),
+});
+}
+}
+
+// Feature: oauth-free-tier-stacking, Task 2
+// **Validates: Requirements 1.1, 1.2, 1.3, 1.4, 1.5**
+// free_tier_preset resolution and per-preset auth-kind consistency.
+// The preset's auth kind derives auth_method when the knob is omitted
+// (operators never set it for stacked providers); an explicit
+// mismatching auth_method is an error, never a silent override.
+// The derivation is NOT materialized onto the provider (R2, Option
+// B): no single normalization point covers YAML load, hot reload and
+// the admin save paths alike, so every runtime seam keys off the
+// preset's `auth_kind()` instead of the `auth_method` literal.
+if let Some(preset_wire) = provider.free_tier_preset.as_deref() {
+let field_preset = format!("providers.{}.free_tier_preset", provider.name);
+
+match FreeTierPreset::from_wire(preset_wire) {
+None => errors.push(ValidationError::InvalidValue {
+field: field_preset,
+value: preset_wire.to_string(),
+expected: format!(
+"one of the known free-tier presets ({})",
+FREE_TIER_PRESET_WIRE_NAMES
+),
+}),
+Some(preset) => {
+if provider.provider_type != "openai" {
+errors.push(ValidationError::InvalidValue {
+field: field_preset,
+value: preset_wire.to_string(),
+expected: "free_tier_preset requires provider_type 'openai'".to_string(),
+});
+}
+
+let explicit_auth_method = provider.auth_method.as_deref();
+match preset.auth_kind() {
+AuthKind::DeviceOauth => {
+// Derived default: an omitted auth_method means device-oauth
+// for device-OAuth presets (same treatment the
+// github-copilot hook gives an omitted knob).
+if let Some(method) = explicit_auth_method {
+if method != "device-oauth" {
+errors.push(ValidationError::InvalidValue {
+field: format!("providers.{}.auth_method", provider.name),
+value: method.to_string(),
+expected: format!(
+"auth_method 'device-oauth' (default) for free_tier_preset '{preset_wire}' — device-OAuth presets do not take an API key"
+),
+});
+}
+}
+if provider.api_key_env.is_some() || provider.api_key_encrypted.is_some() {
+errors.push(ValidationError::InvalidValue {
+field: format!("providers.{}.api_key_env", provider.name),
+value: "set".to_string(),
+expected: format!(
+"no api_key_env or api_key_encrypted on free_tier_preset '{preset_wire}' — device-OAuth presets authenticate through the OAuth token store"
+),
+});
+}
+}
+AuthKind::ApiToken => {
+if explicit_auth_method == Some("device-oauth") {
+errors.push(ValidationError::InvalidValue {
+field: format!("providers.{}.auth_method", provider.name),
+value: "device-oauth".to_string(),
+expected: format!(
+"an api-key auth_method for free_tier_preset '{preset_wire}' — API-token presets do not support device-oauth"
+),
+});
+}
+if !provider.has_api_key_configured() {
+errors.push(ValidationError::InvalidValue {
+field: format!("providers.{}.api_key_env", provider.name),
+value: "missing".to_string(),
+expected: format!(
+"a resolvable api_key_env or api_key_encrypted for free_tier_preset '{preset_wire}' (API-token presets require a static token)"
+),
+});
+}
+}
+}
+
+// Cloudflare Workers AI is account-scoped: no default base URL,
+// so the explicit endpoint must match the account-scoped shape.
+if preset == FreeTierPreset::CloudflareWorkersAi {
+let field_base_url = format!("providers.{}.base_url", provider.name);
+match provider.base_url.as_deref() {
+Some(url) if cloudflare_workers_ai_base_url_ok(url) => {}
+Some(url) => errors.push(ValidationError::InvalidValue {
+field: field_base_url,
+value: url.to_string(),
+expected: "the account-scoped shape 'https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/v1' required by free_tier_preset 'cloudflare-workers-ai'".to_string(),
+}),
+None => errors.push(ValidationError::InvalidValue {
+field: field_base_url,
+value: "unset".to_string(),
+expected: "an explicit account-scoped base_url 'https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/v1' (free_tier_preset 'cloudflare-workers-ai' has no default base URL)".to_string(),
+}),
+}
+}
+}
+}
+} else if provider.auth_method.as_deref() == Some("device-oauth")
+&& provider.provider_type == "openai"
+{
+// Requirement 1.3: device-oauth on a plain openai provider is
+// unsupported — it is only meaningful for free-tier presets and
+// the github-copilot provider type.
+errors.push(ValidationError::InvalidValue {
+field: format!("providers.{}.auth_method", provider.name),
+value: "device-oauth".to_string(),
+expected: "auth_method 'device-oauth' on provider_type 'openai' requires a free_tier_preset (kilo or orca-router) — otherwise use 'oauth' or an api-key method".to_string(),
+});
+}
 
             // Codex-specific field validation (Req 10.6)
             let is_codex_capable = provider.auth_method.as_deref() == Some("oauth")
@@ -2548,6 +2712,7 @@ mod property_tests {
                 codex_model_override: None,
                 instructions_override: None,
                 max_rate_limit_cooldown_seconds: None,
+                free_tier_preset: None,
             }],
  model_groups: vec![ModelGroup {
  name: "test-group".to_string(),
@@ -5696,19 +5861,538 @@ model_groups:
         );
     }
 
-    #[test]
-    fn test_github_copilot_default_base_url_applied() {
-        let config = copilot_config(None);
-        assert_eq!(
-            config.providers[0].effective_base_url(),
-            Some(GITHUB_COPILOT_DEFAULT_BASE_URL),
-            "github-copilot without base_url must resolve the default API base"
-        );
-        assert_eq!(
-            GITHUB_COPILOT_DEFAULT_BASE_URL, "https://api.githubcopilot.com",
-            "default Copilot API base constant must match the spec"
-        );
-    }
+#[test]
+fn test_github_copilot_default_base_url_applied() {
+let config = copilot_config(None);
+assert_eq!(
+config.providers[0].effective_base_url(),
+Some(GITHUB_COPILOT_DEFAULT_BASE_URL),
+"github-copilot without base_url must resolve the default API base"
+);
+assert_eq!(
+GITHUB_COPILOT_DEFAULT_BASE_URL, "https://api.githubcopilot.com",
+"default Copilot API base constant must match the spec"
+);
+}
+
+// Feature: oauth-free-tier-stacking, Task 2: free_tier_preset validation
+// and preset default base_url resolution.
+// **Validates: Requirements 1.1, 1.2, 1.3, 1.4, 1.5**
+
+/// Minimal preset-stacked provider on a valid config: openai type, no
+/// base_url, no key, auth_method as given.
+fn free_tier_config(preset: &str, auth_method: Option<&str>) -> Config {
+let mut config = minimal_valid_config();
+config.providers[0].provider_type = "openai".to_string();
+config.providers[0].base_url = None;
+config.providers[0].api_key_env = None;
+config.providers[0].api_key_encrypted = None;
+config.providers[0].auth_method = auth_method.map(str::to_string);
+config.providers[0].free_tier_preset = Some(preset.to_string());
+config
+}
+
+#[test]
+fn test_free_tier_unknown_preset_rejected() {
+for bad in ["unknown", "KILO", "kilo ", ""] {
+let config = free_tier_config(bad, None);
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, value, expected }
+if field == "providers.test-provider.free_tier_preset"
+&& value == bad
+&& expected.contains("kilo")
+&& expected.contains("kado")
+)),
+"unknown free_tier_preset {bad:?} should be rejected naming the allowed set: {errors:?}"
+);
+}
+}
+
+#[test]
+fn test_free_tier_preset_requires_openai_provider_type() {
+let mut config = free_tier_config("kilo", None);
+config.providers[0].provider_type = "anthropic".to_string();
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, .. }
+if field == "providers.test-provider.free_tier_preset"
+)),
+"preset on a non-openai provider_type should be rejected: {errors:?}"
+);
+}
+
+#[test]
+fn test_device_oauth_on_openai_without_preset_rejected() {
+let config = free_tier_config("kilo", Some("device-oauth"));
+let mut plain = config;
+plain.providers[0].free_tier_preset = None;
+let errors = plain.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, value, .. }
+if field == "providers.test-provider.auth_method" && value == "device-oauth"
+)),
+"device-oauth on an openai provider without a preset should be rejected: {errors:?}"
+);
+}
+
+#[test]
+fn test_device_oauth_preset_derives_auth_method_when_omitted() {
+for preset in ["kilo", "orca-router"] {
+let config = free_tier_config(preset, None);
+assert!(
+config.validate().is_ok(),
+"{preset} without auth_method should derive device-oauth and be accepted: {:?}",
+config.validate()
+);
+}
+}
+
+#[test]
+fn test_device_oauth_preset_accepts_explicit_device_oauth() {
+for preset in ["kilo", "orca-router"] {
+let config = free_tier_config(preset, Some("device-oauth"));
+assert!(
+config.validate().is_ok(),
+"{preset} with explicit device-oauth should be accepted: {:?}",
+config.validate()
+);
+}
+}
+
+/// R2 (Option B): a provider written exactly as the docs show —
+/// `free_tier_preset: kilo` and NO `auth_method` — must (a) validate
+/// and (b) be recognizable as a device-oauth preset provider at every
+/// runtime seam, which key off `free_tier_preset` + the preset's
+/// `auth_kind()` (never the `auth_method` literal, since nothing
+/// materializes the derived default onto the provider).
+#[test]
+fn test_device_oauth_preset_without_auth_method_resolves_at_runtime_seams() {
+for (preset, kind) in [
+("kilo", AuthKind::DeviceOauth),
+("orca-router", AuthKind::DeviceOauth),
+("cloudflare-workers-ai", AuthKind::ApiToken),
+("bazaarlink", AuthKind::ApiToken),
+("kado", AuthKind::ApiToken),
+] {
+let config = free_tier_config(preset, None);
+let provider = &config.providers[0];
+assert!(
+provider.auth_method.is_none(),
+"fixture must keep auth_method omitted (the documented shape)"
+);
+// The exact seam predicate used by router.rs: the preset resolves
+// from `free_tier_preset` alone and carries its own auth kind.
+let seam = provider
+.free_tier_preset
+.as_deref()
+.and_then(FreeTierPreset::from_wire)
+.map(|p| p.auth_kind());
+assert_eq!(
+seam,
+Some(kind),
+"{preset} without auth_method must resolve to auth kind {kind:?} at the runtime seams"
+);
+}
+}
+
+/// R16: the SAME free_tier_preset on two providers is rejected, naming
+/// both providers; distinct presets are accepted.
+#[test]
+fn test_duplicate_free_tier_preset_rejected_naming_both_providers() {
+// Matrix over every preset: the rule is preset-agnostic.
+for preset in ["kilo", "orca-router", "cloudflare-workers-ai", "bazaarlink", "kado"] {
+let mut config = free_tier_config(preset, None);
+let mut second = config.providers[0].clone();
+second.name = "preset-dup".to_string();
+// API-token presets need a resolvable key on the duplicate too, or
+// the key rule (not the duplicate rule) would be the only error.
+if FreeTierPreset::from_wire(preset).is_some_and(|p| p.auth_kind() == AuthKind::ApiToken) {
+second.api_key_env = Some("DUP_PRESET_TOKEN".to_string());
+}
+config.providers.push(second.clone());
+if preset == "cloudflare-workers-ai" {
+// Only the CF base-URL shape is under test elsewhere; keep the
+// duplicate rule the single distinguishing error here.
+config.providers[0].base_url = Some(
+"https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1".to_string(),
+);
+second.base_url = config.providers[0].base_url.clone();
+config.providers[1] = second;
+}
+
+let errors = config.validate().unwrap_err();
+let rendered: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+assert!(
+rendered.iter().any(|message| {
+message.contains("providers.preset-dup.free_tier_preset")
+&& message.contains(preset)
+&& message.contains("test-provider")
+}),
+"duplicate {preset} must be rejected naming both providers: {rendered:?}"
+);
+}
+}
+
+/// R16 negative control: DISTINCT presets across providers stay valid.
+#[test]
+fn test_distinct_free_tier_presets_across_providers_are_accepted() {
+let mut config = free_tier_config("kilo", None);
+let mut orca = config.providers[0].clone();
+orca.name = "orca-free".to_string();
+orca.free_tier_preset = Some("orca-router".to_string());
+config.providers.push(orca);
+assert!(
+config.validate().is_ok(),
+"distinct device-oauth presets on distinct providers must be accepted: {:?}",
+config.validate()
+);
+
+// Same for two API-token presets with resolvable keys.
+let mut config = free_tier_config("bazaarlink", None);
+config.providers[0].api_key_env = Some("BAZAARLINK_API_TOKEN".to_string());
+let mut kado = config.providers[0].clone();
+kado.name = "kado-free".to_string();
+kado.free_tier_preset = Some("kado".to_string());
+kado.api_key_env = Some("KADO_API_TOKEN".to_string());
+config.providers.push(kado);
+assert!(
+config.validate().is_ok(),
+"distinct API-token presets on distinct providers must be accepted: {:?}",
+config.validate()
+);
+}
+
+#[test]
+fn test_device_oauth_preset_rejects_mismatching_auth_method() {
+for preset in ["kilo", "orca-router"] {
+for bad in ["api-key", "oauth", "pat"] {
+let config = free_tier_config(preset, Some(bad));
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, value, .. }
+if field == "providers.test-provider.auth_method" && value == bad
+)),
+"{preset} with auth_method {bad:?} should be rejected: {errors:?}"
+);
+}
+}
+}
+
+#[test]
+fn test_device_oauth_preset_rejects_api_key_env() {
+for preset in ["kilo", "orca-router"] {
+let mut config = free_tier_config(preset, None);
+config.providers[0].api_key_env = Some("KILO_API_KEY".to_string());
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, .. }
+if field == "providers.test-provider.api_key_env"
+)),
+"{preset} with api_key_env should be rejected (device-OAuth presets never take a key): {errors:?}"
+);
+}
+}
+
+#[test]
+fn test_device_oauth_preset_rejects_encrypted_api_key() {
+for preset in ["kilo", "orca-router"] {
+let mut config = free_tier_config(preset, None);
+config.providers[0].api_key_encrypted = Some("enc-v1:abc:def".to_string());
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, .. }
+if field == "providers.test-provider.api_key_env"
+)),
+"{preset} with api_key_encrypted should be rejected: {errors:?}"
+);
+}
+}
+
+#[test]
+fn test_api_token_preset_accepts_resolvable_key_without_auth_method() {
+let mut config = free_tier_config("bazaarlink", None);
+// Existing api_key mechanism: an env-var NAME counts as configured
+// (unset at runtime is warn-only for every provider type).
+config.providers[0].api_key_env = Some("BAZAARLINK_API_TOKEN".to_string());
+assert!(
+config.validate().is_ok(),
+"bazaarlink with a resolvable key should be accepted: {:?}",
+config.validate()
+);
+}
+
+#[test]
+fn test_api_token_preset_rejects_device_oauth_auth_method() {
+for preset in ["bazaarlink", "kado"] {
+let mut config = free_tier_config(preset, Some("device-oauth"));
+config.providers[0].api_key_env = Some("PRESET_API_TOKEN".to_string());
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, value, .. }
+if field == "providers.test-provider.auth_method" && value == "device-oauth"
+)),
+"{preset} with auth_method device-oauth should be rejected: {errors:?}"
+);
+}
+}
+
+#[test]
+fn test_api_token_preset_rejects_missing_key() {
+for preset in ["bazaarlink", "kado"] {
+let config = free_tier_config(preset, None);
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, value, .. }
+if field == "providers.test-provider.api_key_env" && value == "missing"
+)),
+"{preset} without a resolvable key should be rejected: {errors:?}"
+);
+}
+}
+
+#[test]
+fn test_cloudflare_workers_ai_requires_explicit_base_url() {
+let mut config = free_tier_config("cloudflare-workers-ai", None);
+config.providers[0].api_key_env = Some("CF_API_TOKEN".to_string());
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, value, .. }
+if field == "providers.test-provider.base_url" && value == "unset"
+)),
+"cloudflare-workers-ai without base_url should be rejected: {errors:?}"
+);
+}
+
+#[test]
+fn test_cloudflare_workers_ai_accepts_account_scoped_base_url() {
+let mut config = free_tier_config("cloudflare-workers-ai", None);
+config.providers[0].api_key_env = Some("CF_API_TOKEN".to_string());
+config.providers[0].base_url = Some(
+"https://api.cloudflare.com/client/v4/accounts/5a1f2b3c4d5e6f7a8b9c0d1e2f3a4b5c/ai/v1".to_string(),
+);
+assert!(
+config.validate().is_ok(),
+"cloudflare-workers-ai with the account-scoped base_url shape should be accepted: {:?}",
+config.validate()
+);
+}
+
+#[test]
+fn test_cloudflare_workers_ai_rejects_wrong_base_url_shape() {
+for bad in [
+"http://api.cloudflare.com/client/v4/accounts/abc123/ai/v1",
+"https://api.cloudflare.com/client/v4/accounts/abc123/ai",
+"https://api.cloudflare.com/client/v4/accounts//ai/v1",
+"https://api.cloudflare.com/client/v4/accounts/a/b/ai/v1",
+"https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1?x=1",
+"https://example.com/client/v4/accounts/abc123/ai/v1",
+] {
+let mut config = free_tier_config("cloudflare-workers-ai", None);
+config.providers[0].api_key_env = Some("CF_API_TOKEN".to_string());
+config.providers[0].base_url = Some(bad.to_string());
+let errors = config.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| matches!(
+e,
+ValidationError::InvalidValue { field, value, .. }
+if field == "providers.test-provider.base_url" && value == bad
+)),
+"cloudflare-workers-ai with base_url {bad:?} should be rejected: {errors:?}"
+);
+}
+}
+
+#[test]
+fn test_free_tier_default_base_url_applied_per_preset() {
+for (preset, default_base) in [
+("kilo", "https://ai-gateway.kilo.ai/api/v1"),
+("orca-router", "https://api.orcarouter.ai/v1"),
+("bazaarlink", "https://api.bazaarlink.ai/v1"),
+("kado", "https://api.kado.so/v1"),
+] {
+let config = free_tier_config(preset, None);
+assert_eq!(
+config.providers[0].effective_base_url(),
+Some(default_base),
+"{preset} without base_url must resolve the preset default"
+);
+}
+}
+
+#[test]
+fn test_free_tier_explicit_base_url_wins_over_preset_default() {
+let mut config = free_tier_config("kilo", None);
+config.providers[0].base_url = Some("https://proxy.example.com/v1".to_string());
+assert_eq!(
+config.providers[0].effective_base_url(),
+Some("https://proxy.example.com/v1"),
+"explicit base_url must win over the preset default"
+);
+}
+
+#[test]
+fn test_cloudflare_workers_ai_has_no_default_base_url() {
+let config = free_tier_config("cloudflare-workers-ai", None);
+assert_eq!(
+config.providers[0].effective_base_url(),
+None,
+"cloudflare-workers-ai is account-scoped and has no preset default base URL"
+);
+}
+
+#[test]
+fn test_free_tier_load_and_hot_reload_validation_matrix() {
+// Req 1.2/4: load (load_and_validate_config) and hot reload
+// (Config::validate on the re-read file) share the same rules.
+let tempdir = tempfile::tempdir().unwrap();
+let path = tempdir.path().join("config.yaml");
+
+    let base_yaml = r#"server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+  - name: "free"
+    type: "openai"
+    {extra_lines}
+model_groups:
+  - name: "default"
+    version_fallback_enabled: false
+    models:
+      - provider: "free"
+        model: "kilo-auto/free"
+        priority: 100
+"#;
+
+// kilo without auth_method loads (device-oauth derived at validation).
+std::fs::write(
+&path,
+base_yaml.replace("{extra_lines}", "free_tier_preset: kilo"),
+)
+.unwrap();
+let config = load_and_validate_config(&path).unwrap();
+assert_eq!(
+config.providers[0].effective_base_url(),
+Some("https://ai-gateway.kilo.ai/api/v1"),
+"loaded kilo provider must resolve the preset default base URL"
+);
+// R2 (Option B): the loaded provider keeps `auth_method` unset — the
+// derived default is NOT materialized — and must still resolve as a
+// device-oauth preset provider at the runtime seams (the exact
+// predicate the router uses; nothing keys off the literal).
+assert_eq!(config.providers[0].auth_method, None);
+let seam = config.providers[0]
+.free_tier_preset
+.as_deref()
+.and_then(FreeTierPreset::from_wire)
+.filter(|preset| preset.auth_kind() == AuthKind::DeviceOauth);
+assert_eq!(
+seam,
+Some(FreeTierPreset::Kilo),
+"loaded docs-shape kilo provider must resolve as device-oauth at the seams"
+);
+
+// Unknown preset fails load and re-validate.
+std::fs::write(
+&path,
+base_yaml.replace("{extra_lines}", "free_tier_preset: nope"),
+)
+.unwrap();
+// R11: assert the SPECIFIC validation message, never bare `is_err()`
+// — an unrelated parse failure would otherwise satisfy the check
+// vacuously.
+let error = load_and_validate_config(&path).unwrap_err();
+assert!(
+error.contains("providers.free.free_tier_preset") && error.contains("nope"),
+"unknown preset must be rejected by the free_tier_preset rule: {error}"
+);
+let reloaded: Config =
+serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+let errors = reloaded.validate().unwrap_err();
+assert!(
+errors.iter().any(|e| e.to_string().contains("providers.free.free_tier_preset")),
+"unknown preset must fail re-validation on the preset rule: {errors:?}"
+);
+
+// cloudflare-workers-ai without the explicit account-scoped
+// base_url fails load.
+std::fs::write(
+&path,
+base_yaml.replace(
+"{extra_lines}",
+"free_tier_preset: cloudflare-workers-ai\n    api_key_env: \"CF_API_TOKEN\"",
+),
+)
+.unwrap();
+let error = load_and_validate_config(&path).unwrap_err();
+assert!(
+error.contains("providers.free.base_url")
+&& error.contains("https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/v1"),
+"missing CF base_url must be rejected by the account-scoped shape rule: {error}"
+);
+
+// cloudflare-workers-ai with the explicit shape loads.
+std::fs::write(
+&path,
+base_yaml.replace(
+"{extra_lines}",
+"free_tier_preset: cloudflare-workers-ai\n    api_key_env: \"CF_API_TOKEN\"\n    base_url: \"https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1\"",
+),
+)
+.unwrap();
+assert!(load_and_validate_config(&path).is_ok());
+
+// bazaarlink without a key fails load.
+std::fs::write(
+&path,
+base_yaml.replace("{extra_lines}", "free_tier_preset: bazaarlink"),
+)
+.unwrap();
+let error = load_and_validate_config(&path).unwrap_err();
+assert!(
+error.contains("providers.free.api_key_env")
+&& error.contains("bazaarlink")
+&& error.contains("static token"),
+"keyless bazaarlink must be rejected by the API-token key rule: {error}"
+);
+
+// kilo with an explicit mismatching auth_method fails load.
+std::fs::write(
+&path,
+base_yaml.replace(
+"{extra_lines}",
+"free_tier_preset: kilo\n    auth_method: api-key",
+),
+)
+.unwrap();
+let error = load_and_validate_config(&path).unwrap_err();
+assert!(
+error.contains("providers.free.auth_method")
+&& error.contains("device-oauth")
+&& error.contains("kilo"),
+"kilo + auth_method api-key must be rejected by the auth-kind rule: {error}"
+);
+}
 
     #[test]
     fn test_unknown_copilot_models_warning_hook() {
@@ -5838,6 +6522,7 @@ model_groups:
                 codex_model_override: None,
                 instructions_override: None,
                 max_rate_limit_cooldown_seconds: None,
+                free_tier_preset: None,
             };
 
             // Serialize to YAML

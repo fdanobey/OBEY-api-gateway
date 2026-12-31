@@ -14,6 +14,7 @@
 pub mod callback;
 pub mod error;
 pub mod flow;
+pub mod free_tier;
 pub mod github_copilot;
 pub mod lifecycle;
 pub mod manager;

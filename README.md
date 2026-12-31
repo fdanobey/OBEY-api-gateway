@@ -345,6 +345,27 @@ Bedrock-specific options:
 
 > **Claude Fable 5 prerequisite:** Before you can invoke Claude Fable 5 through Bedrock, you must opt into data sharing via the AWS Data Retention API by enabling `provider_data_share` on your account. There is no console UI for this at launch — it must be done programmatically (e.g. via the AWS CLI or SDK). This is a one-time, account-level setting; once enabled, the model works through the gateway like any other Bedrock model with no router-side changes needed.
 
+### Free Tier Stacking
+
+The gateway can stack zero-cost inference tiers from five providers behind ordinary `openai`-type entries, selected with `free_tier_preset`. Only Kilo (`kilo`) and OrcaRouter (`orca-router`) offer OAuth — an RFC 8628 device login started from the admin panel; Kilo registers the installation via RFC 7591 dynamic client registration and rotates refresh tokens (scope `kilo-gateway:inference`), while OrcaRouter's device flow mints a long-lived `sk-orca-...` API key that does not expire. Cloudflare Workers AI (`cloudflare-workers-ai`), BazaarLink (`bazaarlink`), and Kado (`kado`) have no OAuth: you paste a dashboard-issued API token into the preset card, the gateway validates it server-side (a probe of the provider's `/models` endpoint) before saving, and it is stored through the existing encrypted `api_key_encrypted` mechanism.
+
+```yaml
+providers:
+- name: "kilo-free"
+  type: "openai"
+  free_tier_preset: "kilo" # OAuth: sign in from the admin panel
+
+- name: "cf-workers-free"
+  type: "openai"
+  free_tier_preset: "cloudflare-workers-ai"
+  base_url: "https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/v1" # required: account-scoped, no default
+  api_key_env: "CF_API_TOKEN"
+```
+
+Default base URLs are applied automatically when `base_url` is unset for `kilo`, `orca-router`, `bazaarlink`, and `kado`; Cloudflare Workers AI requires the account-scoped `base_url` shown above. Free models are discovered automatically (catalog fetch every 24 h, filtered per preset) and appear in `/v1/models` tagged with their provider — there are no hard-coded fallback lists. Quota rejections (HTTP 429, Kilo `rate_limit_exceeded`/`account_quota`, OrcaRouter `free_rate_limited`) cool the preset down — `Retry-After` honored, else 60 s — and fail over without tripping circuit breakers; "Stack free tiers" in the admin panel builds an ordinary `free-tier-stack` model group from your authenticated presets (needs at least two). Quota state on the cards is last-known and reactive only — these providers emit no rate-limit headers, so the gateway shows no numbers it did not observe. Read the data-handling caveats before routing traffic: Kilo free models may train on prompts (NVIDIA trial terms), Kado injects a non-removable sponsor string server-side, and BazaarLink injects an advertising header (shown on the admin cards).
+
+Full setup for each preset, validation rules, admin API reference, and troubleshooting: see the [Free Tier Stacking wiki page](https://github.com/fdanobey/OBEY-api-gateway/wiki/Free-Tier-Stacking).
+
 ### Response Caching
 
 The gateway runs a two-tier response cache for chat completions. Both tiers cache the same key space, so a single entry serves streaming and non-streaming callers.

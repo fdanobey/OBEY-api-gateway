@@ -171,6 +171,7 @@ fn base_config(provider_uri: &str) -> Config {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         }],
         model_groups: vec![ModelGroup {
             name: "structured-group".to_string(),

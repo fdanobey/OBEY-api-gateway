@@ -1508,9 +1508,15 @@ pub struct Router {
     /// Copilot model catalog sync (task 8/9): `enabled_models()` feeds the
     /// `/v1/models` aggregation when a `github-copilot` provider exists.
     copilot_catalog: Option<Arc<crate::oauth::github_copilot::catalog::CopilotCatalogSync>>,
-    /// Copilot usage tracker for `x-ratelimit-*` / premium-request headers
-    /// (Req 7.1/7.2). Shared with the adapter dispatch path.
-    copilot_usage_tracker: Option<Arc<crate::oauth::usage_tracker::UsageTracker>>,
+ /// Copilot usage tracker for `x-ratelimit-*` / premium-request headers
+ /// (Req 7.1/7.2). Shared with the adapter dispatch path.
+ copilot_usage_tracker: Option<Arc<crate::oauth::usage_tracker::UsageTracker>>,
+ /// Free-tier credential registry (oauth-free-tier-stacking, task 8):
+ /// resolves per-preset OAuth bearers (Kilo, OrcaRouter) and answers the
+ /// device-oauth eligibility gate. Attached once at gateway startup,
+ /// /// master-key gated; config hot-reload never reconstructs or clears
+ /// it — same startup-lifetime discipline as `copilot_manager`.
+ free_tier_registry: Option<Arc<crate::oauth::free_tier::registry::FreeTierCredentialRegistry>>,
     /// Shared virtual-key manager (virtual-key-priority-classes, Task 4):
     /// consulted at the ADR 0002 admission gate to resolve the
     /// authenticated key's priority class for the bounded wait. `None` on
@@ -2059,12 +2065,13 @@ let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metri
             degenerate_stream_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
             sticky_cache: Self::sticky_cache_from_config(&cache_aware_routing, &reasoning_compat),
             provider_budget_alerts: None,
-            copilot_manager: None,
-            copilot_catalog: None,
-            copilot_usage_tracker: None,
-        virtual_key_manager: None,
-            decision_clients: Arc::new(DashMap::new()),
-            decision_discovery: Arc::new(DashMap::new()),
+ copilot_manager: None,
+ copilot_catalog: None,
+ copilot_usage_tracker: None,
+ free_tier_registry: None,
+ virtual_key_manager: None,
+ decision_clients: Arc::new(DashMap::new()),
+ decision_discovery: Arc::new(DashMap::new()),
  deprecation_state: None,
  deprecation_emission: None,
  model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
@@ -2072,9 +2079,9 @@ let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metri
  billable_ledgers: Arc::new(DashMap::new()),
  billable_usage_sink: None,
  }
- }
- 
- /// Create a new Router with explicit context configuration
+}
+
+/// Create a new Router with explicit context configuration
  #[allow(dead_code)]
  pub fn with_context_config(
  config: Arc<RwLock<Config>>,
@@ -2124,10 +2131,11 @@ let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metri
             degenerate_stream_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
             sticky_cache: Self::sticky_cache_from_config(&cache_aware_routing, &reasoning_compat),
             provider_budget_alerts: None,
-            copilot_manager: None,
-            copilot_catalog: None,
-            copilot_usage_tracker: None,
-        virtual_key_manager: None,
+ copilot_manager: None,
+ copilot_catalog: None,
+ copilot_usage_tracker: None,
+ free_tier_registry: None,
+ virtual_key_manager: None,
  decision_clients: Arc::new(DashMap::new()),
  decision_discovery: Arc::new(DashMap::new()),
  deprecation_state: None,
@@ -2137,9 +2145,9 @@ let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metri
  billable_ledgers: Arc::new(DashMap::new()),
  billable_usage_sink: None,
  }
- }
- 
- /// Attach the shared [`VirtualKeyManager`] so the ADR 0002 admission
+}
+
+/// Attach the shared [`VirtualKeyManager`] so the ADR 0002 admission
     /// gate can resolve the authenticated key's priority class
     /// (virtual-key-priority-classes, Task 4). Called once at gateway
     /// startup, mirroring [`Self::set_oauth_manager`]; config hot-reload
@@ -2665,15 +2673,28 @@ fn emit_completed_attempt(
         self.copilot_usage_tracker = Some(tracker);
     }
 
-    /// Attach the [`CopilotCatalogSync`](crate::oauth::github_copilot::catalog::CopilotCatalogSync)
-    /// so `/v1/models` can aggregate Copilot entitlement-filtered models
-    /// when a `github-copilot` provider exists (task 8/9 wiring).
-    pub fn set_copilot_catalog(
-        &mut self,
-        catalog: Arc<crate::oauth::github_copilot::catalog::CopilotCatalogSync>,
-    ) {
-        self.copilot_catalog = Some(catalog);
-    }
+/// Attach the [`CopilotCatalogSync`](crate::oauth::github_copilot::catalog::CopilotCatalogSync)
+/// so `/v1/models` can aggregate Copilot entitlement-filtered models
+/// when a `github-copilot` provider exists (task 8/9 wiring).
+pub fn set_copilot_catalog(
+&mut self,
+catalog: Arc<crate::oauth::github_copilot::catalog::CopilotCatalogSync>,
+) {
+self.copilot_catalog = Some(catalog);
+}
+
+/// Attach the [`FreeTierCredentialRegistry`](crate::oauth::free_tier::registry::FreeTierCredentialRegistry)
+/// so providers stacked from a device-oauth free-tier preset
+/// (`auth_method: device-oauth` + `free_tier_preset`) can resolve their
+/// upstream Bearer per dispatch (oauth-free-tier-stacking, task 8).
+/// Called once during gateway startup, master-key gated; hot-reload
+/// preserves it.
+pub fn set_free_tier_registry(
+&mut self,
+registry: Arc<crate::oauth::free_tier::registry::FreeTierCredentialRegistry>,
+) {
+self.free_tier_registry = Some(registry);
+}
 
     /// Attach an [`InstructionsStore`](crate::codex::InstructionsStore) for
     /// Codex providers. Called once during gateway startup.
@@ -8292,12 +8313,12 @@ return Ok(response);
             Self::attach_context_reduction(&mut response, context_reduction.as_ref());
             return Ok(response);
         }
-        // --- End GitHub Copilot dispatch -----------------------------------
+// --- End GitHub Copilot dispatch -----------------------------------
 
-        // OAuth bearer override (Req 6.2): when the provider declares
-        // `auth_method: oauth` and the OAuth manager has a live,
-        // non-expired access token, use it as the outgoing Bearer in place
-        // of any configured api_key.
+// OAuth bearer override (Req 6.2): when the provider declares
+// `auth_method: oauth` and the OAuth manager has a live,
+// non-expired access token, use it as the outgoing Bearer in place
+// of any configured api_key.
         let mut oauth_bearer: Option<String> =
             if provider_cfg.auth_method.as_deref() == Some("oauth") {
                 match &self.oauth_manager {
@@ -8327,18 +8348,21 @@ return Ok(response);
             });
         }
 
-        // Build base URL — strip trailing slash, append /v1 if not present
-        // For Bedrock with API key, use the Bedrock Mantle endpoint (unless custom VPC endpoint)
-        let mut base_url = if provider_cfg.provider_type == "bedrock"
-            && !api_key.is_empty()
-            && !provider_cfg.custom_vpc_endpoint
-        {
-            // Bedrock API key mode: use Bedrock Mantle endpoint (OpenAI-compatible)
-            let region = provider_cfg.region.as_deref().unwrap_or("us-east-1");
-            format!("https://bedrock-mantle.{}.api.aws/v1", region)
-        } else {
-            provider_cfg.base_url.clone().unwrap_or_default()
-        };
+// Build base URL — strip trailing slash, append /v1 if not present
+// For Bedrock with API key, use the Bedrock Mantle endpoint (unless custom VPC endpoint)
+let mut base_url = if provider_cfg.provider_type == "bedrock"
+&& !api_key.is_empty()
+&& !provider_cfg.custom_vpc_endpoint
+{
+// Bedrock API key mode: use Bedrock Mantle endpoint (OpenAI-compatible)
+let region = provider_cfg.region.as_deref().unwrap_or("us-east-1");
+format!("https://bedrock-mantle.{}.api.aws/v1", region)
+} else {
+provider_cfg
+.effective_base_url()
+.unwrap_or_default()
+.to_string()
+};
         base_url = base_url.trim_end_matches('/').to_string();
         if !base_url.ends_with("/v1") {
             base_url.push_str("/v1");
@@ -8372,8 +8396,12 @@ return Ok(response);
             let secs = crate::runtime_limits::effective_request_timeout_seconds(&config);
             (secs > 0).then(|| secs as i64 * 1000)
         };
-        let cache_aware_routing_cfg = config.cache_aware_routing.clone();
-        let configured_base_url = provider_cfg.base_url.clone();
+let cache_aware_routing_cfg = config.cache_aware_routing.clone();
+// Preset-aware base URL (R1): `effective_base_url` resolves the
+// free-tier preset's `default_base_url` when no `base_url` is
+// configured (documented zero-config shape); for providers without a
+// preset it returns `base_url` unchanged.
+let configured_base_url = provider_cfg.effective_base_url().map(str::to_string);
         // Proactive context-overflow enforcement snapshot (context-overflow
         // spec, task 4): per-request read of the `context` knobs — hot-reload
         // applies without a ContextManager rebuild (pattern: check_and_truncate_context).
@@ -8401,10 +8429,64 @@ return Ok(response);
             None
         };
 
-        // Drop config lock before making HTTP calls
-        drop(config);
+// Drop config lock before making HTTP calls
+drop(config);
 
-        let http_client = self.get_or_create_http_client(provider_name, &pool_config)?;
+// Free-tier device-oauth bearer override (oauth-free-tier-stacking,
+// task 8): when the provider's `free_tier_preset` resolves to a known
+// device-OAuth preset, the Bearer comes from the registry's per-preset
+// credential manager — NEVER from a configured api_key (no fallback
+// across auth methods). Resolved AFTER the config guard is dropped:
+// `resolve_bearer` may run an inline Kilo refresh (+ readiness probe),
+// an await that must never stall config readers/writers gateway-wide.
+// R2 (Option B): the device-oauth seams key off the preset's auth
+// kind, not the `auth_method` literal — validation derives device-
+// oauth for kilo/orca-router when the knob is omitted (the documented
+// shape) and no single normalization point covers YAML load, hot
+// reload and admin saves alike.
+// The preset itself is resolved for EVERY provider that declares one
+// (Req 7.1/8.2/8.3): API-token presets ride this same dispatch loop,
+// so their rate-limit headers and quota rejections feed their
+// per-preset usage tracker through the same sites below.
+let free_tier_preset = provider_cfg
+.free_tier_preset
+.as_deref()
+.and_then(crate::oauth::free_tier::presets::FreeTierPreset::from_wire);
+let free_tier_device_oauth = free_tier_preset.is_some_and(|preset| {
+preset.auth_kind() == crate::oauth::free_tier::presets::AuthKind::DeviceOauth
+});
+let mut free_tier_bearer: Option<String> = if free_tier_device_oauth {
+match free_tier_preset {
+Some(preset) => match &self.free_tier_registry {
+Some(registry) => registry.resolve_bearer(preset).await,
+None => None,
+},
+None => None,
+}
+} else {
+None
+};
+// Eligibility for the device-oauth preset path: an unusable session
+// (or missing registry) skips this provider so the outer failover loop
+// advances — mirroring the `oauth` Req 6.3 gate below. A configured
+// api_key must never mask an unauthenticated preset session.
+if free_tier_device_oauth
+&& free_tier_preset.is_some()
+&& free_tier_bearer.is_none()
+{
+debug!(
+provider = provider_name,
+model = %provider_model.model,
+"Free-tier preset session unusable (unauthenticated/expired/needs-relogin), skipping provider"
+);
+return Err(GatewayError::Provider {
+provider: provider_name.to_string(),
+message: "Free-tier preset session not authenticated; no usable bearer".to_string(),
+status_code: Some(401),
+});
+}
+
+let http_client = self.get_or_create_http_client(provider_name, &pool_config)?;
 
         // Build the outgoing request body — override model to the actual provider model name.
         // The gateway buffers the full provider response here either way. By
@@ -8713,9 +8795,14 @@ return Ok(response);
  // flag before `continue`, and the loop exits once
  // `mechanism_budget` is spent.
  let mut mechanism_budget: u32 = MECHANISM_RETRY_ALLOWANCE;
- // One-shot OAuth 401 refresh (F-08/F-32): at most one forced
- // token refresh + re-dispatch per request/provider.
- let mut oauth_refresh_retry_done = false;
+// One-shot OAuth 401 refresh (F-08/F-32): at most one forced
+// token refresh + re-dispatch per request/provider.
+let mut oauth_refresh_retry_done = false;
+// One-shot free-tier 401/403 rescue (oauth-free-tier-stacking,
+// task 8): Kilo gets ONE forced refresh + re-dispatch; the
+// non-refreshable OrcaRouter key gets NO rescue — relogin is flagged
+// and the request fails over immediately (key retained on disk).
+let mut free_tier_rescue_done = false;
  // Marks the NEXT iteration as a mechanism retry: admitted outside
  // the transport retry budget, no backoff, funded by
  // `mechanism_budget` past the transport bound.
@@ -8894,15 +8981,23 @@ return Ok(response);
                 );
             }
 
-            let mut req_builder = http_client
-                .post(&url)
-                .header("Content-Type", "application/json");
+ let mut req_builder = http_client
+ .post(&url)
+ .header("Content-Type", "application/json");
 
-            if let Some(ref bearer) = oauth_bearer {
-                req_builder = req_builder.header("Authorization", format!("Bearer {}", bearer));
-            } else if !api_key.is_empty() {
-                req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
-            }
+// Free-tier preset bearer wins outright for device-oauth preset
+// providers: no api_key fallback exists on that path (the gate above
+// already skipped the provider when the bearer was unresolvable).
+// API-token presets fall through to the ordinary api_key arm.
+if free_tier_device_oauth {
+if let Some(ref bearer) = free_tier_bearer {
+req_builder = req_builder.header("Authorization", format!("Bearer {}", bearer));
+}
+} else if let Some(ref bearer) = oauth_bearer {
+req_builder = req_builder.header("Authorization", format!("Bearer {}", bearer));
+} else if !api_key.is_empty() {
+req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
+}
 
 for (k, v) in &custom_headers {
     if k.eq_ignore_ascii_case(reqwest::header::ACCEPT_ENCODING.as_str()) {
@@ -8965,18 +9060,38 @@ req_builder = req_builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
                     let status_code = status.as_u16();
                     let response_headers = response.headers().clone();
 
-                    // Capture rate-limit headers for OAuth provider usage tracking.
-                    if oauth_bearer.is_some() {
-                        if let Some(tracker) = &self.oauth_usage_tracker {
-                            let tracker = tracker.clone();
-                            let hdrs = response_headers.clone();
-                            tokio::spawn(async move {
-                                tracker.update_from_headers(&hdrs).await;
-                            });
-                        }
-                    }
+ // Capture rate-limit headers for OAuth provider usage tracking.
+ if oauth_bearer.is_some() {
+ if let Some(tracker) = &self.oauth_usage_tracker {
+ let tracker = tracker.clone();
+ let hdrs = response_headers.clone();
+ tokio::spawn(async move {
+ tracker.update_from_headers(&hdrs).await;
+ });
+ }
+ }
 
-                    // Streamed success body: read incrementally so the TTFB
+ // Capture rate-limit headers for the free-tier preset's per-preset
+ // usage tracker (oauth-free-tier-stacking, task 9.1): preset
+ // upstreams ride this same dispatch loop, so their windows come
+ // from the same response headers — never fabricated. Fire-and-
+ // forget like the OAuth feed above; the tracker's epoch guard
+ // drops an update that straddles a logout clear (G6).
+ if let Some(preset) = free_tier_preset {
+ if let Some(tracker) = self
+ .free_tier_registry
+ .as_ref()
+ .and_then(|registry| registry.usage_tracker(preset))
+ {
+ let tracker = tracker.clone();
+ let hdrs = response_headers.clone();
+ tokio::spawn(async move {
+ tracker.update_from_headers(&hdrs).await;
+ });
+ }
+ }
+
+ // Streamed success body: read incrementally so the TTFB
                     // deadline covers the first body chunk and an idle gap is
                     // detected, while a generation that keeps sending bytes
                     // runs up to the total timeout.
@@ -9475,13 +9590,84 @@ return Ok(response);
                         }
                     }
 
-        let err = GatewayError::Provider {
-            provider: provider_name.to_string(),
-            message: format!("HTTP {}: {}", status_code, body_text),
-            status_code: Some(status_code),
-        };
+let err = GatewayError::Provider {
+provider: provider_name.to_string(),
+message: format!("HTTP {}: {}", status_code, body_text),
+status_code: Some(status_code),
+};
 
-        // Runtime model-not-found detection (model-deprecation-alerts
+// Free-tier preset quota classification (oauth-free-tier-stacking,
+// task 9): free-tier upstreams signal exhaustion in provider-specific
+// 4xx envelopes (Kilo `rate_limit_exceeded`/`account_quota`, OrcaRouter
+// `free_rate_limited`) that the generic sniffer below treats as a plain
+// non-retryable 4xx. For a preset provider, `quota::classify` decides
+// BEFORE the mechanism one-shots and the generic handling, so a quota
+// envelope can never be mistaken for a stream-param/image/reasoning
+// shape issue and trigger a same-provider retry (Req 7.1):
+// - RateLimit: the same rate-limit-class semantics as a 429 — cooldown
+// on the store the 429 path uses (upstream Retry-After else the
+// preset default), fail over without a same-provider retry, no
+// breaker failure — via the rate-limit block below.
+// - PromptCap: request-specific limit — fail over immediately with NO
+// cooldown (the provider is healthy; this request was too large for
+// the free tier). Skips the generic rate-limit sniffer so a
+// `free_rate_limited` body cannot cool the provider down.
+// Both quota classes record the last-known state on the preset's
+// usage tracker (registry absent on bare routers → no-op).
+let free_tier_quota_class = if let Some(preset) = free_tier_preset {
+if (400..500).contains(&status_code) {
+let class = crate::oauth::free_tier::quota::classify(
+preset,
+status_code,
+&body_text,
+&response_headers,
+);
+if class != crate::oauth::free_tier::quota::QuotaClass::Other {
+if let Some(tracker) = self
+.free_tier_registry
+.as_ref()
+.and_then(|registry| registry.usage_tracker(preset))
+{
+let reason = if class == crate::oauth::free_tier::quota::QuotaClass::PromptCap {
+crate::oauth::usage_tracker::QuotaRejectionReason::PromptCap
+} else {
+crate::oauth::usage_tracker::QuotaRejectionReason::RateLimit
+};
+// Forward the upstream Retry-After (R17): reuse the quota
+// module's header parsing (integer seconds or HTTP-date) —
+// the same cooldown the rate-limit block below will apply.
+let retry_after_secs =
+crate::oauth::free_tier::quota::cooldown_for(class, &response_headers, preset)
+.map(|cooldown| cooldown.as_secs());
+tracker
+.record_quota_rejection(reason, retry_after_secs)
+.await;
+}
+Some(class)
+} else {
+None
+}
+} else {
+None
+}
+} else {
+None
+};
+if free_tier_quota_class == Some(crate::oauth::free_tier::quota::QuotaClass::PromptCap) {
+// Request-specific prompt cap: no billable work, no cooldown, no
+// breaker failure — straight failover.
+self.mark_last_send_unbilled(active.as_ref());
+warn!(
+provider = provider_name,
+model = %provider_model.model,
+status = status_code,
+"Free-tier preset per-request prompt cap hit, failing over without cooldown"
+);
+record_try(&err, Some("free_tier_prompt_cap"), None, request_start);
+return Err(err);
+}
+
+// Runtime model-not-found detection (model-deprecation-alerts
         // spec, Req 5.1/6.1): a 404/410 with the model-not-found /
         // "does not exist" / "deprecat" signature means the model is
         // gone, not merely misconfigured for this request. Record the
@@ -9552,24 +9738,74 @@ return Ok(response);
  last_error = Some(err);
  continue;
  }
-                                Err(e) => {
-                                    warn!(
-                                        provider = provider_name,
-                                        error = %e,
-                                        "OAuth force-refresh failed after upstream 401, failing over"
-                                    );
-                                    record_try(&err, None, None, request_start);
-                                    return Err(err);
-                                }
-                            }
-                        }
-                    }
+ Err(e) => {
+ warn!(
+ provider = provider_name,
+ error = %e,
+ "OAuth force-refresh failed after upstream 401, failing over"
+ );
+ record_try(&err, None, None, request_start);
+ return Err(err);
+ }
+ }
+ }
+}
 
-                    // Don't retry 4xx errors except 408 (timeout)
-                    // 429 (rate limit) should fail over to next provider, not retry same one
-                    // 503 (service unavailable) signals provider is down — fail over immediately
-                    if status_code >= 400 && status_code < 500 && status_code != 408 {
- // The provider rejected the upstream stream request
+// Free-tier 401/403 rescue (oauth-free-tier-stacking, task 8;
+// Copilot Req 4.3 precedent): a device-oauth preset provider whose
+// bearer was rejected gets at most ONE rescue per request/provider.
+// - Kilo (refreshable): force ONE refresh via the registry and
+//  re-dispatch once with the fresh bearer (a mechanism one-shot on
+//  the F-08/F-32 allowance, debited as a real upstream send by ADR
+//  0002 below). When no fresh bearer is servable the rescue is
+//  exhausted and the request fails over — never with the api_key.
+// - OrcaRouter (non-refreshable static key): NO rescue — flag
+//  relogin (`mark_relogin_required`, key retained on disk), record
+//  the `free_tier_auth_revoked` ledger row, and fail over
+//  immediately.
+if matches!(status_code, 401 | 403)
+&& free_tier_preset.is_some()
+&& !free_tier_rescue_done
+{
+if let Some(preset) = free_tier_preset {
+free_tier_rescue_done = true;
+if let Some(registry) = self.free_tier_registry.as_ref() {
+if registry.force_refresh(preset).await {
+if let Some(fresh) = registry.resolve_bearer(preset).await {
+free_tier_bearer = Some(fresh);
+debug!(
+ provider = provider_name,
+ "Free-tier bearer refreshed after upstream 401/403, retrying request"
+);
+record_try(&err, None, None, request_start);
+skip_next_backoff = true;
+mechanism_retry_next = true;
+last_error = Some(err);
+continue;
+}
+}
+// Non-refreshable preset (OrcaRouter), or the refresh chain is
+// dead: flag relogin — the encrypted key is RETAINED on disk, only
+// dispatch is gated off until the user re-logins.
+registry.mark_relogin_required(preset).await;
+warn!(
+ provider = provider_name,
+ "Free-tier credential rejected upstream; marked relogin-required, failing over"
+);
+}
+ record_try(&err, Some("free_tier_auth_revoked"), None, request_start);
+ if let Some(handle) = &active {
+ handle.set_last_error(&err.to_string());
+ }
+ return Err(err);
+ }
+}
+
+// Don't retry 4xx errors except 408 (timeout)
+// 429 (rate limit) should fail over to next provider, not retry same one
+// 503 (service unavailable) signals provider is down — fail over immediately
+if status_code >= 400 && status_code < 500 && status_code != 408 {
+// The provider rejected the upstream stream request
  // (`stream` / `stream_options`). Retry the same provider
  // once with plain stream:false, without backoff. Fires on
  // 400/404/422 when the body is stream-param shaped
@@ -9707,28 +9943,49 @@ return Ok(response);
                             ),
                                     status_code: Some(status_code),
                                 };
-                                record_try(&strip_err, None, None, request_start);
-                                last_error = Some(strip_err);
-                                continue;
-                            }
-                        }
+record_try(&strip_err, None, None, request_start);
+last_error = Some(strip_err);
+continue;
+}
+}
 
-                        // For rate-limit signals, parse Retry-After /
-                        // retry_after_ms and put the provider in a
-                        // bounded cooldown window so subsequent requests
-                        // skip it via select_provider_order without
-                        // re-issuing.
- if Self::is_rate_limited(status_code, &body_text) {
- // Rejected before generation: this send carries no billable work
- // (task 4), even when the loop retries after a Retry-After wait.
- self.mark_last_send_unbilled(active.as_ref());
- let cooldown = self
- .parse_rate_limit_cooldown(
- provider_name,
- Some(&response_headers),
- &body_text,
- )
- .await;
+// For rate-limit signals, parse Retry-After /
+// retry_after_ms and put the provider in a
+// bounded cooldown window so subsequent requests
+// skip it via select_provider_order without
+// re-issuing.
+if Self::is_rate_limited(status_code, &body_text)
+// A preset quota RateLimit rides this same block: identical
+// cooldown-store + failover semantics, with the cooldown resolved
+// by the quota module (Retry-After else the preset default).
+|| free_tier_quota_class == Some(crate::oauth::free_tier::quota::QuotaClass::RateLimit)
+{
+// Rejected before generation: this send carries no billable work
+// (task 4), even when the loop retries after a Retry-After wait.
+self.mark_last_send_unbilled(active.as_ref());
+// Preset quota RateLimit (task 9): the quota module resolves the
+// cooldown — upstream Retry-After else the preset default.
+let preset_quota_cooldown = match (free_tier_preset, free_tier_quota_class) {
+(Some(preset), Some(crate::oauth::free_tier::quota::QuotaClass::RateLimit)) => {
+crate::oauth::free_tier::quota::cooldown_for(
+crate::oauth::free_tier::quota::QuotaClass::RateLimit,
+&response_headers,
+preset,
+)
+}
+_ => None,
+};
+let cooldown = match preset_quota_cooldown {
+Some(cooldown) => cooldown,
+None => {
+self.parse_rate_limit_cooldown(
+provider_name,
+Some(&response_headers),
+&body_text,
+)
+.await
+}
+};
                             // R4: only a real upstream Retry-After signal may drive the
                             // bounded wait; a hint-less 429 (parser fell back to the
                             // configured default cooldown) fails over per Req 3.1.
@@ -9750,18 +10007,30 @@ return Ok(response);
                             // discipline) and re-acquired after; a saturated
                             // provider surfaces its usual 503 rather than
                             // blocking the wait.
-                            if let Some(wait) = Self::retry_after_wait_duration(
-                                is_primary_candidate,
-                                retry_after_waited,
-                                // R1: rows from a previous dispatch mean this request
-                                // already failed over, so the current dispatch's index 0
-                                // is a fallback, not the primary.
-                                attempt_rows_at_dispatch > 0,
-                                max_retries,
-                                retry_after_max_wait_ms,
-                                cooldown,
-                                cooldown_from_upstream,
-                            ) {
+// Preset quota RateLimit (Req 7.1): fail over WITHOUT the bounded
+// Retry-After wait and WITHOUT a same-provider retry — the free-tier
+// window is exhausted for the whole account, so waiting out one
+// request's Retry-After or re-sending cannot succeed. The cooldown
+// still applies below so routing skips the provider for its duration.
+let preset_quota_rate_limit = free_tier_quota_class
+== Some(crate::oauth::free_tier::quota::QuotaClass::RateLimit);
+let wait = if preset_quota_rate_limit {
+None
+} else {
+Self::retry_after_wait_duration(
+is_primary_candidate,
+retry_after_waited,
+// R1: rows from a previous dispatch mean this request
+// already failed over, so the current dispatch's index 0
+// is a fallback, not the primary.
+attempt_rows_at_dispatch > 0,
+max_retries,
+retry_after_max_wait_ms,
+cooldown,
+cooldown_from_upstream,
+)
+};
+if let Some(wait) = wait {
                                 retry_after_waited = true;
                                 // The cooldown still applies: a second request
                                 // hitting this provider while this one waits must
@@ -9827,13 +10096,20 @@ return Err(err);
                                 deadline,
                             );
 
-                            warn!(
-                                provider = provider_name,
-                                status = status_code,
-                                cooldown_ms = cooldown.as_millis() as u64,
-                                "Rate limited, failing over and cooling down provider"
-                            );
- } else {
+warn!(
+provider = provider_name,
+status = status_code,
+cooldown_ms = cooldown.as_millis() as u64,
+"Rate limited, failing over and cooling down provider"
+);
+// Preset quota RateLimit (Req 7.1): cooldown applied above; fail
+// over immediately — no same-provider retry even when the
+// transport retry budget (`max_retries_per_provider`) allows one.
+if preset_quota_rate_limit {
+record_try(&err, None, None, request_start);
+return Err(err);
+}
+} else {
  warn!(
  provider = provider_name,
  status = status_code,
@@ -11075,29 +11351,98 @@ let mut attempts = Vec::new();
                         ),
                     },
                 };
-                    if let Err(reason) = eligible {
-                        debug!(
-                            provider = %provider_model.provider,
-                            model = %provider_model.model,
-                            reason,
-                            "Copilot session ineligible, skipping provider"
-                        );
-                        Self::push_attempt(
-                            &mut attempts,
-                            active.as_ref(),
-                            ProviderAttempt::new(
-                                provider_model.provider.clone(),
-                                provider_model.model.clone(),
-                                format!("{reason}; skipping per Req 9.2 (no fallback credential)"),
-                                Some(401),
-                            )
-                            .with_duration(start.elapsed())
-                            .with_error_class("copilot_auth_skip"),
-                        );
-                        continue;
-                    }
-                }
-            }
+ if let Err(reason) = eligible {
+ debug!(
+ provider = %provider_model.provider,
+ model = %provider_model.model,
+ reason,
+ "Copilot session ineligible, skipping provider"
+ );
+ Self::push_attempt(
+ &mut attempts,
+ active.as_ref(),
+ ProviderAttempt::new(
+ provider_model.provider.clone(),
+ provider_model.model.clone(),
+ format!("{reason}; skipping per Req 9.2 (no fallback credential)"),
+ Some(401),
+ )
+ .with_duration(start.elapsed())
+ .with_error_class("copilot_auth_skip"),
+ );
+ continue;
+ }
+ }
+}
+
+// Free-tier preset eligibility gate (oauth-free-tier-stacking, task
+// 8): a device-oauth candidate stacked from an OAuth preset whose
+// session is not Authenticated is ineligible — SKIP, not error — so
+// the request fails over to the next candidate without a spurious
+// upstream attempt. Mirrors the Copilot gate above (one ledger row
+// via push_attempt, error_class `free_tier_auth_skip`); a missing
+// registry (no master key at startup) also skips — there is no
+// credential to dispatch with. R2 (Option B): the gate keys off the
+// preset's auth kind, not the `auth_method` literal (omitted knob
+// derives device-oauth for kilo/orca-router).
+{
+let preset = {
+let config = self.config.read().await;
+config
+.providers
+.iter()
+.find(|p| p.name == provider_model.provider)
+.and_then(|p| p.free_tier_preset.as_deref())
+.and_then(crate::oauth::free_tier::presets::FreeTierPreset::from_wire)
+.filter(|preset| {
+preset.auth_kind() == crate::oauth::free_tier::presets::AuthKind::DeviceOauth
+})
+};
+if let Some(preset) = preset {
+let eligible = match &self.free_tier_registry {
+None => Err("no free-tier credential registry attached (gateway started without a master key)"),
+Some(registry) => match registry.session_state(preset).await {
+crate::oauth::free_tier::registry::FreeTierSessionState::Authenticated { .. } => Ok(()),
+crate::oauth::free_tier::registry::FreeTierSessionState::NotConfigured => {
+Err("free-tier preset has no credential manager")
+}
+crate::oauth::free_tier::registry::FreeTierSessionState::Unauthenticated => {
+Err("free-tier preset not logged in")
+}
+crate::oauth::free_tier::registry::FreeTierSessionState::Pending => {
+Err("free-tier preset login in progress")
+}
+crate::oauth::free_tier::registry::FreeTierSessionState::NeedsRelogin => {
+Err("free-tier preset credential rejected (re-login required)")
+}
+crate::oauth::free_tier::registry::FreeTierSessionState::Expired => {
+Err("free-tier preset session expired (re-login required)")
+}
+},
+};
+if let Err(reason) = eligible {
+debug!(
+ provider = %provider_model.provider,
+ model = %provider_model.model,
+ reason,
+ "Free-tier preset session ineligible, skipping provider"
+);
+Self::push_attempt(
+ &mut attempts,
+ active.as_ref(),
+ ProviderAttempt::new(
+ provider_model.provider.clone(),
+ provider_model.model.clone(),
+ format!("{reason}; skipping (no fallback credential)"),
+ Some(401),
+ )
+ .with_duration(start.elapsed())
+ .with_error_class("free_tier_auth_skip"),
+);
+continue;
+}
+}
+}
 
             // Admission gate (ADR 0002): take the token for this candidate's
             // first upstream send. The primary candidate may wait briefly for
@@ -12043,88 +12388,142 @@ response
  self.mark_last_send_unbilled(active.as_ref());
  continue;
  }
-                    // Record failure — except rate-limit-class errors (HTTP 429
-                    // and rate-limit-shaped error-in-200 envelopes). Those are
-                    // governed exclusively by the dedicated upstream cooldown
-                    // applied below (and enforced as a routing gate by
-                    // `select_provider_order` / the defense-in-depth check
-                    // above), so a rate-limited provider is paused without its
-                    // circuit-breaker health also being eroded: three 429s must
-                    // not open the breaker on top of the cooldown.
+// Preset-aware quota classification (oauth-free-tier-stacking, task
+// 9): the dispatch loop already applied quota semantics (cooldown /
+// prompt-cap no-cooldown / tracker recording) before the error left
+// `attempt_with_retry`; here the class only widens the breaker
+// exemption — a preset quota rejection (RateLimit window or the
+// request-specific PromptCap) says nothing about provider health, so
+// it must not erode the circuit breaker. Re-classified from the
+// attempt error's status + body since the class itself is not carried
+// on the error. R2 (Option B): resolved by preset alone — quota
+// classes apply to every preset's auth kind, and an omitted
+// `auth_method` derives from the preset.
+let free_tier_quota_class = {
+let attempt_status = match &e {
+GatewayError::Provider { status_code, .. } => *status_code,
+_ => None,
+};
+let raw_message = match &e {
+GatewayError::Provider { message, .. } => message.clone(),
+_ => e.to_string(),
+};
+let preset = {
+let config = self.config.read().await;
+config
+.providers
+.iter()
+.find(|p| p.name == provider_model.provider)
+.and_then(|p| p.free_tier_preset.as_deref())
+.and_then(crate::oauth::free_tier::presets::FreeTierPreset::from_wire)
+};
+preset
+.map(|preset| {
+// The attempt error prefixes the upstream body with
+// "HTTP <code>: "; the classifier wants the body itself.
+let body = raw_message
+.strip_prefix(&format!("HTTP {}:", attempt_status.unwrap_or(0)))
+.map(|rest| rest.trim_start())
+.unwrap_or(&raw_message);
+crate::oauth::free_tier::quota::classify(
+preset,
+attempt_status.unwrap_or(0),
+body,
+&reqwest::header::HeaderMap::new(),
+)
+})
+.filter(|class| *class != crate::oauth::free_tier::quota::QuotaClass::Other)
+};
+
+// Record failure — except rate-limit-class errors (HTTP 429
+// and rate-limit-shaped error-in-200 envelopes). Those are
+// governed exclusively by the dedicated upstream cooldown
+// applied below (and enforced as a routing gate by
+// `select_provider_order` / the defense-in-depth check
+// above), so a rate-limited provider is paused without its
+// circuit-breaker health also being eroded: three 429s must
+// not open the breaker on top of the cooldown. Preset quota
+// classes (task 9) join the exemption: RateLimit is a quota
+// window, PromptCap is request-specific — neither says the
+// provider is unhealthy.
 if !Self::is_rate_limit_class_error(&e)
 && !retry_policy::is_attestation_class(&e)
+&& free_tier_quota_class.is_none()
 {
 cb.record_failure(Some(start)).await;
 }
 
-                    // Surface the failure reason on the in-flight registry so a
-                    // following retry/failover can show why the model changed.
-                    if let Some(handle) = &active {
-                        handle.set_last_error(&e.to_string());
-                    }
+// Surface the failure reason on the in-flight registry so a
+// following retry/failover can show why the model changed.
+if let Some(handle) = &active {
+handle.set_last_error(&e.to_string());
+}
 
-                    // Extract status code from the error when available
- let attempt_status = match &e {
- GatewayError::Provider { status_code, .. } => *status_code,
- _ => None,
- };
- let raw_message = match &e {
- GatewayError::Provider { message, .. } => message.clone(),
- _ => e.to_string(),
- };
- // Billable-work classification for the attempt-usage event (task 4):
- // a rejected send (rate limit, client 4xx other than 408, request
- // validation) never reached generation and must not become an
- // unknown-usage liability; 5xx, 408, timeouts, and transport errors
- // may have billed upstream and stay billable.
- if Self::is_rate_limit_class_error(&e)
- || matches!(attempt_status, Some(400..=407 | 409..=499))
- {
- self.mark_last_send_unbilled(active.as_ref());
- }
+// Extract status code from the error when available
+let attempt_status = match &e {
+GatewayError::Provider { status_code, .. } => *status_code,
+_ => None,
+};
+let raw_message = match &e {
+GatewayError::Provider { message, .. } => message.clone(),
+_ => e.to_string(),
+};
+// Billable-work classification for the attempt-usage event (task 4):
+// a rejected send (rate limit, client 4xx other than 408, request
+// validation) never reached generation and must not become an
+// unknown-usage liability; 5xx, 408, timeouts, and transport errors
+// may have billed upstream and stay billable.
+if Self::is_rate_limit_class_error(&e)
+|| matches!(attempt_status, Some(400..=407 | 409..=499))
+{
+self.mark_last_send_unbilled(active.as_ref());
+}
 
-                    // Apply upstream rate-limit cooldown for 429 responses
-                    // that arrive without a cooldown already set (i.e., from
-                    // the Codex/OAuth dispatch path which bypasses the
-                    // standard HTTP retry loop's cooldown logic).
-                    if attempt_status == Some(429) {
-                        let rate_limiter = self.get_rate_limiter(&provider_model.provider).await;
-                        let already_cooled = rate_limiter.cooldown_remaining().await.is_some();
-                        if !already_cooled {
-                            // Prefer the reset the 429 body names itself (the
-                            // Codex backend reports `error.resets_at` /
-                            // `resets_in_seconds` for the window that was
-                            // actually hit). Otherwise use the OAuth usage
-                            // tracker's reset window, then the configured default.
-                            let cooldown = if Self::cooldown_from_body(&raw_message).is_some() {
-                                self.parse_rate_limit_cooldown(
-                                    &provider_model.provider,
-                                    None,
-                                    &raw_message,
-                                )
-                                .await
-                            } else if let Some(tracker) = &self.oauth_usage_tracker {
-                                let secs = tracker.fallback_cooldown_secs().await;
-                                match secs {
-                                    Some(s) if s > 0 => Duration::from_secs(s),
-                                    _ => {
-                                        self.parse_rate_limit_cooldown(
-                                            &provider_model.provider,
-                                            None,
-                                            &raw_message,
-                                        )
-                                        .await
-                                    }
-                                }
-                            } else {
-                                self.parse_rate_limit_cooldown(
-                                    &provider_model.provider,
-                                    None,
-                                    &raw_message,
-                                )
-                                .await
-                            };
-                            rate_limiter.apply_cooldown(cooldown).await;
+// Apply upstream rate-limit cooldown for 429 responses
+// that arrive without a cooldown already set (i.e., from
+// the Codex/OAuth dispatch path which bypasses the
+// standard HTTP retry loop's cooldown logic). The preset quota
+// RateLimit path already applied its cooldown (Retry-After else
+// the preset default) inside the dispatch loop before the error
+// escaped, so the `already_cooled` guard skips it here.
+if attempt_status == Some(429) {
+let rate_limiter = self.get_rate_limiter(&provider_model.provider).await;
+let already_cooled = rate_limiter.cooldown_remaining().await.is_some();
+if !already_cooled {
+// Prefer the reset the 429 body names itself (the
+// Codex backend reports `error.resets_at` /
+// `resets_in_seconds` for the window that was
+// actually hit). Otherwise use the OAuth usage
+// tracker's reset window, then the configured default.
+let cooldown = if Self::cooldown_from_body(&raw_message).is_some() {
+self.parse_rate_limit_cooldown(
+&provider_model.provider,
+None,
+&raw_message,
+)
+.await
+} else if let Some(tracker) = &self.oauth_usage_tracker {
+let secs = tracker.fallback_cooldown_secs().await;
+match secs {
+Some(s) if s > 0 => Duration::from_secs(s),
+_ => {
+self.parse_rate_limit_cooldown(
+&provider_model.provider,
+None,
+&raw_message,
+)
+.await
+}
+}
+} else {
+self.parse_rate_limit_cooldown(
+&provider_model.provider,
+None,
+&raw_message,
+)
+.await
+};
+rate_limiter.apply_cooldown(cooldown).await;
                             self.metrics
                                 .record_provider_rate_limit_exhausted(&provider_model.provider);
                             let now_secs = SystemTime::now()
@@ -12145,15 +12544,15 @@ cb.record_failure(Some(start)).await;
                         }
                     }
 
-                    // Don't overwrite a fresh "Pausing until …" message
-                    // that the rate-limit path just set: when this branch
-                    // sees the same 429 the rate-limit code already wrote
-                    // the friendlier countdown text.
-                    let friendly = if attempt_status == Some(429) {
-                        None
-                    } else {
-                        Some(Self::friendly_failure_reason(attempt_status, &raw_message))
-                    };
+// Don't overwrite a fresh "Pausing until …" message
+// that the rate-limit path just set: when this branch
+// sees the same 429 the rate-limit code already wrote
+// the friendlier countdown text.
+let friendly = if attempt_status == Some(429) {
+None
+} else {
+Some(Self::friendly_failure_reason(attempt_status, &raw_message))
+};
                     self.metrics.record_provider_failure_with_reason(
                         &provider_model.provider,
                         friendly,
@@ -15205,40 +15604,85 @@ if is_codex
         // Snapshot config fields for the outgoing pass-through request.
         let api_key = provider_cfg.resolve_api_key().unwrap_or_default();
         let is_oauth_provider = provider_cfg.auth_method.as_deref() == Some("oauth");
-        let provider_type = provider_cfg.provider_type.clone();
-        let configured_base_url = provider_cfg.base_url.clone();
+let provider_type = provider_cfg.provider_type.clone();
+// Preset-aware base URL (R1): `effective_base_url` resolves the
+// free-tier preset's `default_base_url` when no `base_url` is
+// configured (documented zero-config shape); without a preset it
+// returns `base_url` unchanged.
+let configured_base_url = provider_cfg.effective_base_url().map(str::to_string);
         let custom_headers = provider_cfg.effective_custom_headers();
         let pool_config = provider_cfg.connection_pool.clone();
         let ttfb_timeout_secs = provider_cfg.effective_ttfb_timeout(&provider_model.model);
         let ttfb_timeout = Duration::from_secs(ttfb_timeout_secs);
 
-        // OAuth bearer resolution (after dropping the config guard).
-        let oauth_bearer: Option<String> = if is_oauth_provider {
-            match &self.oauth_manager {
-                Some(manager) => manager.get_access_token().await,
-                None => None,
-            }
-        } else {
-            None
-        };
-        // OAuth provider without a usable token ? fall back to the buffered
-        // path so the auth failure surfaces consistently via failover.
-        if is_oauth_provider && oauth_bearer.is_none() {
-        debug!(provider = %provider_model.provider, "OAuth session unusable, using buffered path");
-        drop(concurrency_permit.take());
-        return Ok(StreamingResponse::Buffered(
-            self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
-                .await?,
-        ));
-    }
+// OAuth bearer resolution (after dropping the config guard).
+let oauth_bearer: Option<String> = if is_oauth_provider {
+match &self.oauth_manager {
+Some(manager) => manager.get_access_token().await,
+None => None,
+}
+} else {
+None
+};
+// OAuth provider without a usable token → fall back to the buffered
+// path so the auth failure surfaces consistently via failover.
+if is_oauth_provider && oauth_bearer.is_none() {
+debug!(provider = %provider_model.provider, "OAuth session unusable, using buffered path");
+drop(concurrency_permit.take());
+return Ok(StreamingResponse::Buffered(
+self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+.await?,
+));
+}
 
-        // Base URL normalization — strip trailing '/', ensure '/v1'. Bedrock
-        // never reaches this pass-through path (it takes the buffered gate
-        // above via `|| is_bedrock`), so no Mantle special-case is needed here.
-        let mut base_url = configured_base_url
-            .as_deref()
-            .unwrap_or_default()
-            .to_string();
+// Free-tier device-oauth preset bearer resolution (streaming pass-
+// through arm; mirrors the buffered arm): the Bearer comes from the
+// registry — NEVER from a configured api_key. An unusable session
+// falls back to the buffered path, where the eligibility gate records
+// the `free_tier_auth_skip` row and failover proceeds. The preset is
+// resolved for every declaring provider (API-token presets included)
+// so their tracker sites below stay fed (Req 7.1/8.2/8.3). R2
+// (Option B): the bearer/gate key off the preset's auth kind, not
+// the `auth_method` literal.
+let free_tier_preset = provider_cfg
+.free_tier_preset
+.as_deref()
+.and_then(crate::oauth::free_tier::presets::FreeTierPreset::from_wire);
+let free_tier_device_oauth = free_tier_preset.is_some_and(|preset| {
+preset.auth_kind() == crate::oauth::free_tier::presets::AuthKind::DeviceOauth
+});
+let free_tier_bearer: Option<String> =
+if free_tier_device_oauth {
+match free_tier_preset {
+Some(preset) => match &self.free_tier_registry {
+Some(registry) => registry.resolve_bearer(preset).await,
+None => None,
+},
+None => None,
+}
+} else {
+None
+};
+if free_tier_device_oauth
+&& free_tier_preset.is_some()
+&& free_tier_bearer.is_none()
+{
+debug!(provider = %provider_model.provider, "Free-tier preset session unusable, using buffered path");
+drop(concurrency_permit.take());
+return Ok(StreamingResponse::Buffered(
+self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+.await?,
+));
+}
+
+// Base URL normalization — strip trailing '/', ensure '/v1'. Bedrock
+// never reaches this pass-through path (it takes the buffered gate
+// above via `|| is_bedrock`), so no Mantle special-case is needed here.
+// `configured_base_url` is already preset-aware (effective_base_url).
+let mut base_url = configured_base_url
+.as_deref()
+.unwrap_or_default()
+.to_string();
         base_url = base_url.trim_end_matches('/').to_string();
         if !base_url.ends_with("/v1") {
             base_url.push_str("/v1");
@@ -15560,14 +16004,22 @@ let mut last_dispatched_at: Option<Instant> = None;
                 }
             }
 
-            let mut req_builder = http_client
-                .post(&url)
-                .header("Content-Type", "application/json");
-            if let Some(ref bearer) = oauth_bearer {
-                req_builder = req_builder.header("Authorization", format!("Bearer {}", bearer));
-            } else if !api_key.is_empty() {
-                req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
-            }
+ let mut req_builder = http_client
+ .post(&url)
+ .header("Content-Type", "application/json");
+// Free-tier preset bearer wins outright for device-oauth preset
+// providers (no api_key fallback — the gate above already routed
+// an unresolvable bearer to the buffered path). API-token presets
+// fall through to the ordinary api_key arm.
+if free_tier_device_oauth {
+if let Some(ref bearer) = free_tier_bearer {
+req_builder = req_builder.header("Authorization", format!("Bearer {}", bearer));
+}
+} else if let Some(ref bearer) = oauth_bearer {
+req_builder = req_builder.header("Authorization", format!("Bearer {}", bearer));
+} else if !api_key.is_empty() {
+req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
+}
 for (k, v) in &custom_headers {
     if k.eq_ignore_ascii_case(reqwest::header::ACCEPT_ENCODING.as_str()) {
         continue;
@@ -15682,19 +16134,37 @@ continue;
     }
     };
 
- let status = resp.status();
- if !status.is_success() {
- let status_code = status.as_u16();
- // Billable-work classification (task 4): a rejected streaming send
- // (rate limit, client 4xx) never reached generation; it must not
- // become an unknown-usage liability on the fallback's ledger.
- if Self::is_rate_limited(status_code, "") || (400..500).contains(&status_code) {
- self.mark_last_send_unbilled(active.as_ref());
- }
-                // Capture headers before draining so Retry-After style signals
-                // can feed the cooldown parser.
-                let response_headers = resp.headers().clone();
-                let body_text = resp.text().await.unwrap_or_default();
+let status = resp.status();
+if !status.is_success() {
+let status_code = status.as_u16();
+// Capture headers before draining so Retry-After style signals
+// can feed the cooldown parser.
+let response_headers = resp.headers().clone();
+// Feed the preset UsageTracker windows (R21, mirroring the
+// buffered arm's response-header feed): fire-and-forget; the
+// tracker's epoch guard drops an update that straddles a logout
+// clear (G6). Runs on every pass-through response, success or
+// not — the windows come from the same real upstream headers.
+if let Some(preset) = free_tier_preset {
+if let Some(tracker) = self
+.free_tier_registry
+.as_ref()
+.and_then(|registry| registry.usage_tracker(preset))
+{
+let tracker = tracker.clone();
+let hdrs = response_headers.clone();
+tokio::spawn(async move {
+tracker.update_from_headers(&hdrs).await;
+});
+}
+}
+// Billable-work classification (task 4): a rejected streaming send
+// (rate limit, client 4xx) never reached generation; it must not
+// become an unknown-usage liability on the fallback's ledger.
+if Self::is_rate_limited(status_code, "") || (400..500).contains(&status_code) {
+self.mark_last_send_unbilled(active.as_ref());
+}
+let body_text = resp.text().await.unwrap_or_default();
                 // Every non-success pass-through try is a failed try: record it
                 // once here before any fallback, so 429, context-length,
                 // image and other 4xx retries are visible too. Context-length
@@ -15781,7 +16251,102 @@ continue;
  )
                 .await;
         }
-        if Self::is_rate_limited(status_code, &body_text) {
+// Preset quota classification (R8, oauth-free-tier-stacking task 9;
+// mirrors the buffered arm): free-tier upstreams signal exhaustion in
+// provider-specific 4xx envelopes (Kilo `rate_limit_exceeded` on a
+// 400) that the generic `is_rate_limited` sniffer misses — without
+// this, a Kilo quota 400 falls into the generic 4xx sink below which
+// re-enters route_request WITHOUT excluding the provider, causing a
+// same-provider retry on streaming. RateLimit → cooldown via the
+// quota module (Retry-After else preset default) + tracker record +
+// failover with the provider excluded; PromptCap → tracker record +
+// failover with NO cooldown.
+if let Some(preset) = free_tier_preset {
+let class = crate::oauth::free_tier::quota::classify(
+preset,
+status_code,
+&body_text,
+&response_headers,
+);
+if class != crate::oauth::free_tier::quota::QuotaClass::Other {
+let is_prompt_cap =
+class == crate::oauth::free_tier::quota::QuotaClass::PromptCap;
+if let Some(tracker) = self
+.free_tier_registry
+.as_ref()
+.and_then(|registry| registry.usage_tracker(preset))
+{
+let reason = if is_prompt_cap {
+crate::oauth::usage_tracker::QuotaRejectionReason::PromptCap
+} else {
+crate::oauth::usage_tracker::QuotaRejectionReason::RateLimit
+};
+let retry_after_secs =
+crate::oauth::free_tier::quota::cooldown_for(class, &response_headers, preset)
+.map(|cooldown| cooldown.as_secs());
+tracker
+.record_quota_rejection(reason, retry_after_secs)
+.await;
+}
+if is_prompt_cap {
+warn!(
+provider = %provider_model.provider,
+model = %provider_model.model,
+status = status_code,
+"Free-tier preset per-request prompt cap hit (streaming), failing over without cooldown"
+);
+} else {
+let quota_cooldown = crate::oauth::free_tier::quota::cooldown_for(
+class,
+&response_headers,
+preset,
+)
+.unwrap_or_else(|| {
+Duration::from_secs(crate::oauth::free_tier::quota::DEFAULT_RATE_LIMIT_COOLDOWN_SECS)
+});
+self.get_rate_limiter(&provider_model.provider)
+.await
+.apply_cooldown(quota_cooldown)
+.await;
+self.metrics
+.record_provider_rate_limit_exhausted(&provider_model.provider);
+let now_secs = SystemTime::now()
+.duration_since(UNIX_EPOCH)
+.map(|d| d.as_secs())
+.unwrap_or(0);
+let deadline = now_secs.saturating_add(quota_cooldown.as_secs());
+self.metrics.set_provider_cooldown(
+&provider_model.provider,
+Self::friendly_failure_reason(Some(status_code), &body_text),
+deadline,
+);
+warn!(
+provider = %provider_model.provider,
+status = status_code,
+cooldown_ms = quota_cooldown.as_millis() as u64,
+"Free-tier preset quota exhausted (streaming); cooldown applied, failing over via buffered path"
+);
+}
+drop(concurrency_permit.take());
+let mut excluded = exclude.to_vec();
+let failed_key =
+format!("{}:{}", provider_model.provider, provider_model.model);
+if !excluded.contains(&failed_key) {
+excluded.push(failed_key);
+}
+return Ok(StreamingResponse::Buffered(
+self.route_request_with_exclusions(
+request,
+active.clone(),
+&excluded,
+compression_restore.clone(),
+enforce_zdr,
+)
+.await?,
+));
+}
+}
+if Self::is_rate_limited(status_code, &body_text) {
                     // Rate-limit response on the streaming pass-through: apply
                     // the dedicated upstream cooldown (RateLimiter + durable
                     // metrics store, both consulted by the routing gates) and
@@ -19046,6 +19611,7 @@ secrets: Default::default(),
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
             memory: None,
         }
     }
@@ -24782,6 +25348,7 @@ let response = router
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
             memory: None,
         }];
         let providers = vec![ProviderModel {
@@ -28096,6 +28663,7 @@ fn test_request_output_cap_task_local_scoped() {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
             memory: None,
         };
 
@@ -28285,6 +28853,7 @@ fn test_request_output_cap_task_local_scoped() {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
             memory: None,
         }
     }

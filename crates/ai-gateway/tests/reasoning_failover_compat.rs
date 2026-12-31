@@ -142,6 +142,7 @@ fn provider(name: &str, uri: &str) -> Provider {
         codex_model_override: None,
         instructions_override: None,
         max_rate_limit_cooldown_seconds: None,
+        free_tier_preset: None,
     }
 }
 

@@ -602,6 +602,7 @@ async fn runtime_404_fails_over_and_emits_single_runtime_detection() {
         codex_model_override: None,
         instructions_override: None,
         max_rate_limit_cooldown_seconds: None,
+        free_tier_preset: None,
     });
 config.model_groups[0].models.push(ProviderModel {
     provider: "fallback-provider".to_string(),

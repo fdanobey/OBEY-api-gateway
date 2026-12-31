@@ -7,19 +7,36 @@ use crate::config::{Config, ModelGroup, ProviderModel};
 use crate::providers::Model;
 use crate::virtual_keys::models::AuthenticatedKey;
 
-/// Build the aggregated `/v1/models` entry list: model-group names, per-group
-/// configured models, provider manual models, the NVIDIA NIM built-in
-/// fallback, Copilot catalog models, then gemini catalog models (both
-/// catalogs passed in pre-fetched by the caller because the catalog reads
-/// are async) — all in the existing emission order with the existing
-/// first-seen dedup. Capacity metadata is attached from config, then the
-/// virtual-key `model_access` filter is applied exactly as the list
-/// endpoint has always done.
+/// [`build_models_entries_with_free_tier`] without free-tier catalog
+/// models — the shape the in-file pipeline tests exercise.
+#[cfg(test)]
 pub(super) fn build_models_entries(
     authenticated_key: Option<&AuthenticatedKey>,
     config: &Config,
     copilot_models: &[Model],
     gemini_models: &[Model],
+) -> Vec<Model> {
+    build_models_entries_with_free_tier(
+        authenticated_key,
+        config,
+        copilot_models,
+        gemini_models,
+        &[],
+    )
+}
+
+/// [`build_models_entries`] plus the free-tier catalog models
+/// (oauth-free-tier-stacking, task 10): the FREE subset of each
+/// configured preset's `/models` catalog, pre-fetched by the caller and
+/// owner-tagged with the provider name — merged after the gemini
+/// catalog with the same first-seen dedup (manual/group/Copilot/gemini
+/// entries win on id collision).
+pub(super) fn build_models_entries_with_free_tier(
+    authenticated_key: Option<&AuthenticatedKey>,
+    config: &Config,
+    copilot_models: &[Model],
+    gemini_models: &[Model],
+    free_tier_models: &[Model],
 ) -> Vec<Model> {
     let mut all_models: Vec<Model> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
@@ -100,6 +117,17 @@ pub(super) fn build_models_entries(
     // fetch; never blocks, never errors). Manual/group/Copilot entries
     // win on id collision via the same first-seen dedup.
     for model in gemini_models {
+        if seen_ids.insert(model.id.clone()) {
+            all_models.push(model.clone());
+        }
+    }
+
+    // Free-tier catalog models (oauth-free-tier-stacking, task 10):
+    // the FREE subset of each preset's `/models` catalog,
+    // owner-tagged with the provider name, pre-fetched by the caller
+    // (empty until the first successful fetch). Earlier entries win
+    // on id collision via the same first-seen dedup.
+    for model in free_tier_models {
         if seen_ids.insert(model.id.clone()) {
             all_models.push(model.clone());
         }

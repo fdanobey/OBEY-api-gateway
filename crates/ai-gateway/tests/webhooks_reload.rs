@@ -88,6 +88,7 @@ fn provider_with_budget(uri: &str, limit_usd: f64) -> Provider {
         codex_model_override: None,
         instructions_override: None,
         max_rate_limit_cooldown_seconds: None,
+        free_tier_preset: None,
         memory: None,
     }
 }

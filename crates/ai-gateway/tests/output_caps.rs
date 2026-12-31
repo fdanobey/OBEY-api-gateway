@@ -108,6 +108,7 @@ fn test_config(
         codex_model_override: None,
         instructions_override: None,
         max_rate_limit_cooldown_seconds: None,
+        free_tier_preset: None,
         memory: None,
     };
     if second.is_some() {

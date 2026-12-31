@@ -14,6 +14,9 @@
 //! token-shaped content before constructing an [`OAuthError`] variant.
 
 use crate::secrets::SecretError;
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 /// Placeholder string used anywhere a secret value would otherwise be rendered.
 pub const REDACTED: &str = "<redacted>";
@@ -36,6 +39,38 @@ pub(crate) fn truncate_error_body(body: String) -> String {
     let mut truncated = body;
     truncated.truncate(end);
     truncated
+}
+
+/// Scrub token-shaped values out of an upstream error body before it is
+/// surfaced through an [`OAuthError`] variant.
+///
+/// Replaces two shapes with [`REDACTED`] (the superset shared by the
+/// device-grant client and the free-tier managers):
+///
+/// * `Bearer <token>` — the bearer credential of an echoed `Authorization`
+///   header, kept in `Bearer <redacted>` form so the header is still
+///   recognizable in diagnostics;
+/// * token-keyed values — `access_token`, `refresh_token`, `id_token`,
+///   `device_code`, `client_secret` and `token` (quoted or not, JSON or
+///   form-encoded `key=value`), preserving the key so the error stays
+///   readable.
+pub(crate) fn scrub_secrets(body: &str) -> String {
+    static SCRUB_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SCRUB_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)\bBearer\s+(?P<bearer>[A-Za-z0-9._~+/=-]+)"#,
+            r#"|(?i)(?P<key>"?(?:access_token|refresh_token|id_token|device_code|client_secret|token)"?\s*[:=]\s*"?)(?P<value>[^"\s&,}]+)"#,
+        ))
+        .expect("oauth secret-scrub regex must compile")
+    });
+    re.replace_all(body, |caps: &regex::Captures| {
+        if caps.name("bearer").is_some() {
+            format!("Bearer {REDACTED}")
+        } else {
+            format!("{}{}", &caps["key"], REDACTED)
+        }
+    })
+    .into_owned()
 }
 
 /// All failure modes of the OAuth login, token exchange, refresh, storage, and
@@ -222,4 +257,46 @@ pub enum OAuthError {
     /// rules; it must never contain token material.
     #[error("Copilot token exchange failed with HTTP {status}: {body}")]
     CopilotTokenHttp { status: u16, body: String },
+
+    /// The user denied the authorization request during a provider-neutral
+    /// device grant (terminal `access_denied` per RFC 8628 §3.5).
+    ///
+    /// Actionable guidance: re-run the login and approve the request at the
+    /// verification URL; no further polling will happen for this grant.
+    #[error("device grant was denied; re-run the login and approve the request at the verification URL")]
+    DeviceGrantDenied,
+
+    /// The device code expired before the user completed authorization
+    /// (terminal `expired_token` / `invalid_grant` per RFC 8628 §3.5, or
+    /// the local expiry guard).
+    ///
+    /// Actionable guidance: start a new login; the previous device code is
+    /// no longer accepted by the provider regardless of remaining poll
+    /// budget.
+    #[error("device grant expired before authorization completed; start a new login")]
+    DeviceGrantExpired,
+
+    /// The device-grant login was cancelled (watch channel signalled)
+    /// before reaching a terminal state. Not an error condition on its
+    /// own — surfaced so callers can distinguish deliberate cancellation
+    /// from failures.
+    #[error("device grant cancelled by user")]
+    DeviceGrantCancelled,
+
+    /// Transport-level failure (DNS, TLS, connection reset, issuance
+    /// timeout) during a provider-neutral device-grant request. Polling
+    /// treats these as transient.
+    #[error("device grant network error")]
+    DeviceGrantNetwork(#[source] reqwest::Error),
+
+    /// A provider-neutral device-grant endpoint returned a non-success
+    /// HTTP status, or a success response whose payload was not the
+    /// expected JSON shape (including unrecognized terminal error codes).
+    ///
+    /// `body` is a best-effort truncated, secret-scrubbed snippet of the
+    /// response body (or a parse-failure description), mirroring the
+    /// token-exchange truncation rules; it must never contain token
+    /// material.
+    #[error("device grant HTTP {status}: {body}")]
+    DeviceGrantHttp { status: u16, body: String },
 }

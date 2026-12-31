@@ -153,6 +153,7 @@ pub fn budget_test_config(
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
             memory: None,
         }],
         model_groups: vec![ModelGroup {
@@ -559,6 +560,7 @@ pub fn webhook_test_provider(uri: &str, budget: Option<ProviderBudgetConfig>) ->
  codex_model_override: None,
  instructions_override: None,
  max_rate_limit_cooldown_seconds: None,
+ free_tier_preset: None,
  memory: None,
  }
 }

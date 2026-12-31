@@ -7,6 +7,7 @@ use crate::compression::config::{
 };
 use crate::guardrail::GuardrailConfig;
 use crate::memory::{MemoryConfig, ModelGroupMemoryOverride, ProviderMemoryOverride};
+use crate::oauth::free_tier::presets::FreeTierPreset;
 use crate::prompt_library::PromptLibraryConfig;
 use crate::reasoning_compat::config::{ReasoningFamily, ReasoningParamShape};
 use crate::reasoning_compat::ReasoningCompatConfig;
@@ -1051,6 +1052,13 @@ pub struct Provider {
     /// unset.
     #[serde(default)]
     pub max_rate_limit_cooldown_seconds: Option<u64>,
+
+    /// Free-tier preset this provider is stacked from (wire name of
+    /// `FreeTierPreset`, e.g. `kilo`, `cloudflare-workers-ai`). Resolution
+    /// against the preset table and per-preset validation are handled by the
+    /// free-tier feature — see [`crate::oauth::free_tier`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_tier_preset: Option<String>,
 }
 
 impl Provider {
@@ -1083,18 +1091,25 @@ impl Provider {
         )
     }
 
-    /// Effective base URL (Req 1.1): `github-copilot` providers default
-    /// to [`GITHUB_COPILOT_DEFAULT_BASE_URL`] when no `base_url` is set;
-    /// other providers pass their configured `base_url` through.
-    /// Consumed by the router dispatch task of the
-    /// github-copilot-oauth-provider spec.
-    #[allow(dead_code)]
-    pub fn effective_base_url(&self) -> Option<&str> {
-        self.base_url.as_deref().or(match self.provider_type.as_str() {
-            "github-copilot" => Some(GITHUB_COPILOT_DEFAULT_BASE_URL),
-            _ => None,
-        })
-    }
+/// Effective base URL (Req 1.1): `github-copilot` providers default
+/// to [`GITHUB_COPILOT_DEFAULT_BASE_URL`] when no `base_url` is set;
+/// providers stacked from a free-tier preset (oauth-free-tier-stacking)
+/// default to the preset's `default_base_url` (Cloudflare Workers AI has
+/// none — its account-scoped endpoint must be configured explicitly);
+/// other providers pass their configured `base_url` through.
+/// Consumed by the router dispatch task of the
+/// github-copilot-oauth-provider spec.
+#[allow(dead_code)]
+pub fn effective_base_url(&self) -> Option<&str> {
+self.base_url.as_deref().or(match self.provider_type.as_str() {
+"github-copilot" => Some(GITHUB_COPILOT_DEFAULT_BASE_URL),
+_ => self
+.free_tier_preset
+.as_deref()
+.and_then(FreeTierPreset::from_wire)
+.and_then(|preset| preset.default_base_url()),
+})
+}
 
     /// Resolve the effective total (round-trip) timeout for a given model.
     /// Priority: explicit `total_timeout_seconds` > legacy `timeout_seconds`
@@ -2994,6 +3009,7 @@ model_groups:
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         }
     }
 }
@@ -3044,6 +3060,7 @@ mod runtime_resolution_tests {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         };
 
         assert_eq!(provider.resolve_api_key(), Some("sk-test123".to_string()));
@@ -3090,6 +3107,7 @@ mod runtime_resolution_tests {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         };
 
         assert_eq!(provider.resolve_api_key(), None);
@@ -3140,6 +3158,7 @@ mod runtime_resolution_tests {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         };
 
         let resolved = provider.resolve_custom_headers();
@@ -3190,6 +3209,7 @@ mod runtime_resolution_tests {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         };
 
         // Env substitution applies to the user agent.
@@ -3289,6 +3309,7 @@ mod runtime_resolution_tests {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         };
 
         assert_eq!(
@@ -3336,6 +3357,7 @@ mod runtime_resolution_tests {
             codex_model_override: None,
             instructions_override: None,
             max_rate_limit_cooldown_seconds: None,
+            free_tier_preset: None,
         };
 
         assert!(provider.has_plaintext_api_key_input());

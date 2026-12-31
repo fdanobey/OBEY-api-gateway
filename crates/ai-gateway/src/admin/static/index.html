@@ -168,6 +168,9 @@ padding:.4rem 1rem;font-size:.75rem;color:var(--text-muted);display:flex;justify
 .oauth-state-badge.state-refreshing{background:rgba(13,110,253,.08);color:var(--primary);border:1px solid rgba(13,110,253,.2)}
 .oauth-state-badge.state-pending{background:rgba(13,110,253,.08);color:var(--primary);border:1px solid rgba(13,110,253,.2)}
 .oauth-state-badge.state-error{background:rgba(220,53,69,.08);color:var(--danger);border:1px solid rgba(220,53,69,.25)}
+.oauth-state-badge.state-needs_relogin{background:rgba(255,193,7,.12);color:#8a6d00;border:1px solid rgba(255,193,7,.45)}
+.oauth-state-badge.state-not_configured{background:rgba(108,117,125,.08);color:var(--text-muted);border:1px solid rgba(108,117,125,.18)}
+.oauth-state-badge.state-api_token{background:rgba(25,135,84,.1);color:var(--success);border:1px solid rgba(25,135,84,.25)}
 /* GitHub Copilot provider card + device-code modal (spec github-copilot-oauth-provider, task 11) */
 .copilot-tos-note{font-size:.75rem;color:#856404;background:#fff3cd;border:1px solid #ffeeba;border-radius:var(--radius);padding:.4rem .55rem;margin:.5rem 0 .75rem}
 .copilot-sku{font-size:.75rem;color:var(--text-muted);margin-left:.5rem}
@@ -490,7 +493,37 @@ table.pl-table tbody tr:hover{background:rgba(13,110,253,.04)}
 .sec-banner button{background:transparent;color:#fff;border:1px solid rgba(255,255,255,.7);border-radius:4px;padding:.15rem .6rem;cursor:pointer;font:inherit}
 .sec-banner button:hover{background:rgba(255,255,255,.15)}
 body.sec-banner-active{padding-top:3.2rem}
-</style>
+/* Free Tier cards (spec oauth-free-tier-stacking, Task 12): one card per
+   preset. Reuses .item-card / .oauth-state-badge / .copilot-usage-bar so the
+   section matches the provider and Copilot cards. */
+#free-tier-cards .item-card{margin-bottom:.75rem}
+#free-tier-cards .item-card-header{gap:.75rem}
+.ft-title{font-size:.9rem}
+.ft-auth-kind{font-size:.75rem;color:var(--text-muted);border:1px solid var(--border);border-radius:999px;padding:.1rem .5rem}
+.ft-meta{font-size:.8rem;color:var(--text-muted);margin:.25rem 0}
+.ft-meta a{color:var(--primary)}
+.ft-caveat{font-size:.75rem;color:#856404;background:#fff3cd;border:1px solid #ffeeba;border-radius:var(--radius);padding:.4rem .55rem;margin:.5rem 0}
+.ft-chips{display:flex;flex-wrap:wrap;gap:.35rem;margin:.5rem 0}
+.ft-chip{font-size:.7rem;font-family:monospace;background:var(--bg);border:1px solid var(--border);border-radius:999px;padding:.15rem .5rem;color:var(--text-muted)}
+.ft-chips-empty{font-size:.75rem;color:var(--text-muted);margin:.4rem 0}
+.ft-token-row{display:flex;gap:.5rem;align-items:flex-start;margin-top:.6rem}
+.ft-token-row input{flex:1;padding:.4rem .6rem;border:1px solid var(--border);border-radius:var(--radius);font-size:.8rem;font-family:monospace}
+.ft-quota{font-size:.75rem;color:var(--danger);margin:.5rem 0 0}
+.ft-cooldown{font-size:.75rem;color:#8a6d00;margin:.25rem 0 0}
+.ft-login-error{margin-top:.5rem}
+.ft-usage{margin:.75rem 0;padding:.6rem .75rem;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);font-size:.8rem}
+.ft-msg{margin-top:.6rem}
+#free-tier-stack-dialog{max-width:640px}
+#free-tier-stack-dialog::backdrop{background:rgba(0,0,0,.45)}
+#free-tier-stack-dialog .ft-stack-entries{list-style:none;margin:.75rem 0;padding:0;font-size:.85rem}
+#free-tier-stack-dialog .ft-stack-entries li{padding:.45rem 0;border-bottom:1px solid var(--border)}
+#free-tier-stack-dialog .ft-stack-entries li:last-child{border-bottom:none}
+#free-tier-stack-dialog select{margin-left:.5rem}
+.ft-stack-error{color:var(--danger);font-size:.8rem;margin:.5rem 0}
+.ft-stack-entries{list-style:none;margin:.75rem 0;padding:0;font-size:.85rem}
+.ft-stack-entries li{padding:.45rem 0;border-bottom:1px solid var(--border)}
+.ft-stack-entries li:last-child{border-bottom:none}
+#free-tier-stack-options .form-group{margin-bottom:.5rem}</style>
 </head>
 <body>
 
@@ -936,6 +969,13 @@ IdP when SSO is enabled. -->
   <!-- Providers (Req 13.4) -->
   <section class="page" id="page-providers" role="tabpanel" tabindex="-1" aria-labelledby="tab-providers">
     <h2>Providers</h2>
+    <section aria-labelledby="free-tier-title">
+      <div class="item-card-header">
+        <h3 id="free-tier-title">Free Tier</h3>
+        <button type="button" class="btn btn-secondary" id="free-tier-stack">Stack free tiers</button>
+      </div>
+      <div class="item-list" id="free-tier-cards"></div>
+    </section>
     <div class="item-list" id="providers-list"></div>
     <button class="btn btn-primary" id="add-provider">+ Add Provider</button>
     <template id="tpl-provider">
@@ -1319,7 +1359,22 @@ IdP when SSO is enabled. -->
 <div class="gemini-catalog" role="status"></div>
 </div>
 </template>
-    <!-- GitHub Copilot device-code login modal (spec github-copilot-oauth-provider, task 11) -->
+    <!-- Free Tier stack preview/confirm modal (spec oauth-free-tier-stacking, Task 12).
+     Same vk-modal markup/classes as the other admin dialogs. -->
+<div class="vk-modal-backdrop" id="free-tier-stack-backdrop">
+  <div class="vk-modal" role="dialog" aria-modal="true" aria-labelledby="free-tier-stack-title" id="free-tier-stack-modal">
+    <h3 id="free-tier-stack-title">Stack free tiers</h3>
+    <p class="copilot-device-intro" id="free-tier-stack-intro">Pick a model for presets that serve every model free, then confirm. The ordered entries below become the <strong>free-tier-stack</strong> model group.</p>
+    <div id="free-tier-stack-options"></div>
+    <ol class="ft-stack-entries" id="free-tier-stack-entries"></ol>
+    <div class="oauth-fields-msg ft-stack-error" id="free-tier-stack-error" role="alert" style="display:none"></div>
+    <div class="actions">
+      <button type="button" class="btn btn-secondary" id="free-tier-stack-close">Cancel</button>
+      <button type="button" class="btn btn-primary" id="free-tier-stack-confirm">Confirm</button>
+    </div>
+  </div>
+</div>
+<!-- GitHub Copilot device-code login modal (spec github-copilot-oauth-provider, task 11) -->
       <div class="vk-modal-backdrop" id="copilot-device-backdrop">
         <div class="vk-modal" role="dialog" aria-modal="true" aria-labelledby="copilot-device-title" id="copilot-device-modal">
           <h3 id="copilot-device-title">Sign in with GitHub</h3>
@@ -7664,12 +7719,15 @@ function copilotDeviceShow(loginData) {
 }
 
 function copilotDeviceHide() {
- var bd = document.getElementById('copilot-device-backdrop');
- bd.classList.remove('open');
- if (copilotDevice.timer) { clearInterval(copilotDevice.timer); copilotDevice.timer = null; }
- if (copilotDevice.poll) { clearInterval(copilotDevice.poll); copilotDevice.poll = null; }
- copilotDevice.card = null;
- copilotDevice.lastState = 'pending';
+var bd = document.getElementById('copilot-device-backdrop');
+bd.classList.remove('open');
+if (copilotDevice.timer) { clearInterval(copilotDevice.timer); copilotDevice.timer = null; }
+if (copilotDevice.poll) { clearInterval(copilotDevice.poll); copilotDevice.poll = null; }
+copilotDevice.card = null;
+copilotDevice.lastState = 'pending';
+// Restore the shared modal for the Copilot flow (free-tier logins retitle it).
+document.getElementById('copilot-device-title').textContent = 'Sign in with GitHub';
+copilotDevice.ftPreset = null;
 }
 
 function copilotDeviceSetStatus(text, cls) {
@@ -7795,24 +7853,835 @@ function wireCopilotButtons(card) {
 
 // --- Device-code modal wiring (single instance, bound once) ---
 (function copilotDeviceWire() {
- document.getElementById('copilot-device-copy').addEventListener('click', copilotCopyCode);
- document.getElementById('copilot-device-close').addEventListener('click', function() {
- // Closing the modal keeps the login in flight; user can re-open via Sign in.
- copilotDeviceHide();
- });
- document.getElementById('copilot-device-cancel').addEventListener('click', function() {
- // Cancel the in-flight login on the backend (Req 2.2), then close.
- adminFetch(apiUrl('oauth/github-copilot/cancel'), { method: 'POST' })
- .then(function() {
- copilotDeviceSetStatus('Login cancelled.', 'msg-info');
- setStatus('Copilot login cancelled');
- if (copilotDevice.card) fetchCopilotStatusForCard(copilotDevice.card);
- setTimeout(copilotDeviceHide, 600);
- })
- .catch(function(err) {
- copilotDeviceSetStatus('Cancel failed: ' + err.message, 'msg-error');
- });
- });
+document.getElementById('copilot-device-copy').addEventListener('click', copilotCopyCode);
+document.getElementById('copilot-device-close').addEventListener('click', function() {
+// Closing the modal keeps the login in flight; user can re-open via Sign in.
+copilotDeviceHide();
+});
+document.getElementById('copilot-device-cancel').addEventListener('click', function() {
+// Cancel the in-flight login on the backend (Req 2.2), then close.
+// Free-tier presets (oauth-free-tier-stacking, Task 12) reuse this modal;
+// cancel routes to their own endpoint via copilotDevice.ftPreset.
+var cancelPath = copilotDevice.ftPreset
+? 'free-tier/' + copilotDevice.ftPreset + '/cancel'
+: 'oauth/github-copilot/cancel';
+adminFetch(apiUrl(cancelPath), { method: 'POST' })
+.then(function() {
+copilotDeviceSetStatus('Login cancelled.', 'msg-info');
+setStatus(copilotDevice.ftPreset ? 'Free-tier login cancelled' : 'Copilot login cancelled');
+if (copilotDevice.card) {
+if (copilotDevice.ftPreset) ftFetchStatus({ wire: copilotDevice.ftPreset }, copilotDevice.card);
+else fetchCopilotStatusForCard(copilotDevice.card);
+}
+setTimeout(copilotDeviceHide, 600);
+})
+.catch(function(err) {
+copilotDeviceSetStatus('Cancel failed: ' + err.message, 'msg-error');
+});
+});
+})();
+
+// ===== Free Tier section (spec oauth-free-tier-stacking, Task 12) =====
+// One card per preset (kilo, orca-router, cloudflare-workers-ai, bazaarlink,
+// kado) in the Providers tab. Device presets (kilo, orca-router) reuse the
+// Copilot device modal + helpers; token presets save through the same
+// whole-config PUT pipeline the provider form uses. This section is the
+// SOLE control that sets/clears free_tier_preset — the generic provider
+// form never shows a preset selector.
+var FREE_TIER_PRESETS = [
+{ wire: 'kilo', label: 'Kilo', authKind: 'Device OAuth', baseUrl: 'https://ai-gateway.kilo.ai/api/v1', docs: 'https://kilo.ai/docs', caveat: 'Free models may train on prompts', token: false },
+{ wire: 'orca-router', label: 'Orca Router', authKind: 'Device OAuth', baseUrl: 'https://api.orcarouter.ai/v1', docs: 'https://docs.orcarouter.ai', caveat: null, token: false },
+{ wire: 'cloudflare-workers-ai', label: 'Cloudflare Workers AI', authKind: 'API token', baseUrl: null, docs: 'https://developers.cloudflare.com/workers-ai/', caveat: null, token: true, cf: true },
+{ wire: 'bazaarlink', label: 'BazaarLink', authKind: 'API token', baseUrl: 'https://api.bazaarlink.ai/v1', docs: 'https://bazaarlink.ai', caveat: 'Injects an advertising header', token: true },
+{ wire: 'kado', label: 'Kado', authKind: 'API token', baseUrl: 'https://api.kado.so/v1', docs: 'https://kado.so', caveat: 'Injects a non-removable sponsor string', token: true }
+];
+var FT_CF_BASE_TEMPLATE = 'https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/v1';
+var ftState = { cards: {}, pollTimer: null, validated: {} };
+
+function ftCard(preset) { return ftState.cards[preset.wire] || null; }
+
+/** Base URL to display/save for a preset: stored value wins, else default, else CF template. */
+function ftBaseUrl(preset, card) {
+if (preset.cf) {
+var acct = card ? card.querySelector('.ft-account-id').value.trim() : '';
+return acct ? FT_CF_BASE_TEMPLATE.replace('<account_id>', encodeURIComponent(acct)) : FT_CF_BASE_TEMPLATE;
+}
+return preset.baseUrl;
+}
+
+/** The provider entry this preset maps to in the loaded config, if any. */
+function ftFindProvider(wire) {
+var providers = (config && config.providers) || [];
+for (var i = 0; i < providers.length; i++) {
+if (providers[i].free_tier_preset === wire) return providers[i];
+}
+return null;
+}
+
+function ftRenderCard(preset) {
+var provider = ftFindProvider(preset.wire);
+var card = document.createElement('div');
+card.className = 'item-card';
+card.dataset.ftPreset = preset.wire;
+ftState.cards[preset.wire] = card;
+
+var header = document.createElement('div');
+header.className = 'item-card-header';
+var title = document.createElement('strong');
+title.className = 'ft-title';
+title.textContent = preset.label;
+header.appendChild(title);
+var kind = document.createElement('span');
+kind.className = 'ft-auth-kind';
+kind.textContent = preset.authKind;
+header.appendChild(kind);
+card.appendChild(header);
+
+var baseLine = document.createElement('div');
+baseLine.className = 'ft-meta';
+if (preset.cf) {
+baseLine.textContent = 'Base URL: ' + FT_CF_BASE_TEMPLATE + ' (from account ID below)';
+} else {
+baseLine.textContent = 'Base URL: ' + preset.baseUrl;
+}
+card.appendChild(baseLine);
+
+var docsLine = document.createElement('div');
+docsLine.className = 'ft-meta';
+var docsLink = document.createElement('a');
+docsLink.href = preset.docs;
+docsLink.target = '_blank';
+docsLink.rel = 'noopener';
+docsLink.textContent = 'Documentation';
+docsLine.appendChild(docsLink);
+card.appendChild(docsLine);
+
+if (preset.caveat) {
+var caveat = document.createElement('div');
+caveat.className = 'ft-caveat';
+caveat.textContent = preset.caveat;
+card.appendChild(caveat);
+}
+
+// Status badge + quota/cooldown line (filled by ftRenderStatus).
+var statusRow = document.createElement('div');
+statusRow.className = 'oauth-fields-status';
+var stateLabel = document.createElement('span');
+stateLabel.className = 'oauth-state-label';
+stateLabel.textContent = 'Status:';
+var badge = document.createElement('span');
+badge.className = 'oauth-state-badge state-unauthenticated ft-badge';
+badge.textContent = 'Checking…';
+statusRow.appendChild(stateLabel);
+statusRow.appendChild(badge);
+card.appendChild(statusRow);
+
+// Terminal login error from the status endpoint (role="alert", like the
+// stack error); cleared whenever the state leaves the error states.
+var loginErr = document.createElement('div');
+loginErr.className = 'oauth-fields-msg ft-login-error';
+loginErr.setAttribute('role', 'alert');
+loginErr.style.display = 'none';
+card.appendChild(loginErr);
+
+var quota = document.createElement('div');
+quota.className = 'ft-quota';
+quota.style.display = 'none';
+card.appendChild(quota);
+var cooldown = document.createElement('div');
+cooldown.className = 'ft-cooldown';
+cooldown.style.display = 'none';
+card.appendChild(cooldown);
+
+// Free-model chips (filled by ftRenderModels).
+var chips = document.createElement('div');
+chips.className = 'ft-chips';
+card.appendChild(chips);
+
+// Usage windows — rendered only from non-null usage data, never fabricated.
+var usage = document.createElement('div');
+usage.className = 'ft-usage';
+usage.style.display = 'none';
+card.appendChild(usage);
+
+if (preset.token) {
+var fields = document.createElement('div');
+if (preset.cf) {
+var acctGroup = document.createElement('div');
+acctGroup.className = 'form-group';
+var acctLabel = document.createElement('label');
+acctLabel.htmlFor = 'ft-account-id-' + preset.wire;
+acctLabel.textContent = 'Cloudflare Account ID';
+var acctInput = document.createElement('input');
+acctInput.type = 'text';
+acctInput.id = 'ft-account-id-' + preset.wire;
+acctInput.className = 'ft-account-id';
+acctInput.autocomplete = 'off';
+acctInput.spellcheck = false;
+acctInput.placeholder = 'e.g. 023e105f4ecef8ad9ca31a8372d0c353';
+acctGroup.appendChild(acctLabel);
+acctGroup.appendChild(acctInput);
+fields.appendChild(acctGroup);
+}
+var tokenRow = document.createElement('div');
+tokenRow.className = 'ft-token-row';
+var tokenInput = document.createElement('input');
+tokenInput.type = 'password';
+tokenInput.id = 'ft-api-key-' + preset.wire;
+tokenInput.className = 'ft-api-key';
+tokenInput.autocomplete = 'off';
+tokenInput.spellcheck = false;
+tokenInput.placeholder = provider && provider.api_key_configured ? 'Configured (encrypted) — enter to replace' : 'API token';
+tokenInput.setAttribute('aria-label', preset.label + ' API token');
+tokenRow.appendChild(tokenInput);
+var validateBtn = document.createElement('button');
+validateBtn.type = 'button';
+validateBtn.className = 'btn btn-secondary btn-sm ft-validate';
+validateBtn.textContent = 'Validate';
+tokenRow.appendChild(validateBtn);
+var saveBtn = document.createElement('button');
+saveBtn.type = 'button';
+saveBtn.className = 'btn btn-primary btn-sm ft-save';
+saveBtn.textContent = provider ? 'Update' : 'Save';
+saveBtn.disabled = true;
+tokenRow.appendChild(saveBtn);
+var removeBtn = document.createElement('button');
+removeBtn.type = 'button';
+removeBtn.className = 'btn btn-danger btn-sm ft-remove';
+removeBtn.textContent = 'Remove';
+tokenRow.appendChild(removeBtn);
+fields.appendChild(tokenRow);
+var tokenMsg = document.createElement('div');
+tokenMsg.className = 'oauth-fields-msg ft-msg';
+tokenMsg.style.display = 'none';
+fields.appendChild(tokenMsg);
+card.appendChild(fields);
+validateBtn.addEventListener('click', function() { ftValidateToken(preset, card); });
+saveBtn.addEventListener('click', function() { ftSaveToken(preset, card); });
+removeBtn.addEventListener('click', function() { ftRemovePreset(preset, card); });
+// R29(a): any edit to the token (or the CF account ID, which feeds the
+// validated base URL) invalidates the last validate — Save re-locks
+// until the edited key validates again.
+tokenInput.addEventListener('input', function() { ftInvalidateValidation(preset, card); });
+if (preset.cf) acctInput.addEventListener('input', function() { ftInvalidateValidation(preset, card); });
+} else {
+var actions = document.createElement('div');
+actions.className = 'oauth-fields-actions';
+var loginBtn = document.createElement('button');
+loginBtn.type = 'button';
+loginBtn.className = 'btn btn-primary btn-sm ft-login';
+loginBtn.textContent = 'Sign in';
+actions.appendChild(loginBtn);
+var logoutBtn = document.createElement('button');
+logoutBtn.type = 'button';
+logoutBtn.className = 'btn btn-danger btn-sm ft-logout';
+logoutBtn.style.display = 'none';
+logoutBtn.textContent = 'Logout';
+actions.appendChild(logoutBtn);
+card.appendChild(actions);
+var loginMsg = document.createElement('div');
+loginMsg.className = 'oauth-fields-msg ft-msg';
+loginMsg.style.display = 'none';
+card.appendChild(loginMsg);
+loginBtn.addEventListener('click', function() { ftLogin(preset, card); });
+logoutBtn.addEventListener('click', function() { ftLogout(preset, card); });
+}
+
+document.getElementById('free-tier-cards').appendChild(card);
+ftFetchStatus(preset, card);
+ftFetchModels(preset, card);
+if (preset.token) ftFetchUsage(preset, card);
+return card;
+}
+
+function ftMsg(card, text, cls) {
+var msgEl = card.querySelector('.ft-msg');
+if (!msgEl) return;
+if (!text) { msgEl.style.display = 'none'; msgEl.textContent = ''; return; }
+msgEl.textContent = text;
+msgEl.className = 'oauth-fields-msg ft-msg ' + (cls || 'msg-info');
+msgEl.style.display = 'block';
+}
+
+// Badge class whitelist: the server-supplied `state` never lands in a class
+// string unchecked — unknown values fall back to the generic muted style.
+var FT_BADGE_STATES = ['authenticated', 'unauthenticated', 'pending', 'needs_relogin', 'expired', 'not_configured', 'api_token', 'refreshing', 'error'];
+
+/** Render a /free-tier/{preset}/status payload onto a card. */
+function ftRenderStatus(card, data) {
+var badge = card.querySelector('.ft-badge');
+var state = data.state || 'not_configured';
+badge.textContent = state.replace(/_/g, ' ').replace(/\b\w/g, function(c) { return c.toUpperCase(); });
+badge.className = 'oauth-state-badge ft-badge state-' + (FT_BADGE_STATES.indexOf(state) !== -1 ? state : 'unauthenticated');
+var preset = FREE_TIER_PRESETS.filter(function(p) { return p.wire === card.dataset.ftPreset; })[0];
+var active = state === 'authenticated';
+if (preset && !preset.token) {
+var loginBtn = card.querySelector('.ft-login');
+var logoutBtn = card.querySelector('.ft-logout');
+if (loginBtn) loginBtn.style.display = active ? 'none' : '';
+if (logoutBtn) logoutBtn.style.display = active ? '' : 'none';
+}
+
+// Status `error`: the backend's scrubbed terminal login-error message
+// (e.g. "Sign-in declined..."). Only the error states carry one; any
+// other state clears it so a stale message never outlives the state.
+var loginErrEl = card.querySelector('.ft-login-error');
+if (loginErrEl) {
+var isErrorState = state === 'unauthenticated' || state === 'needs_relogin' || state === 'expired' || state === 'error';
+if (isErrorState && data.error) {
+loginErrEl.textContent = data.error;
+loginErrEl.className = 'oauth-fields-msg ft-login-error msg-error';
+loginErrEl.style.display = 'block';
+} else {
+loginErrEl.textContent = '';
+loginErrEl.style.display = 'none';
+}
+}
+
+var quotaEl = card.querySelector('.ft-quota');
+var rej = data.last_quota_rejection;
+if (rej && rej.reason) {
+var label = 'Last-known quota rejection: ' + rej.reason;
+if (rej.at_unix) label += ' at ' + new Date(rej.at_unix * 1000).toLocaleString();
+if (rej.retry_after_secs) label += ' (retry after ' + copilotFmtDur(rej.retry_after_secs) + ')';
+quotaEl.textContent = label;
+quotaEl.style.display = 'block';
+} else {
+quotaEl.style.display = 'none';
+}
+// R24: no cooldown branch here — the status endpoint never carries
+// `cooldown_remaining_secs` (only /usage does); ftRenderUsage owns it.
+}
+
+function ftFetchStatus(preset, card) {
+fetch(apiUrl('free-tier/' + preset.wire + '/status'))
+.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+.then(function(data) { ftRenderStatus(card, data); })
+.catch(function() {
+var badge = card.querySelector('.ft-badge');
+badge.textContent = 'Unavailable';
+badge.className = 'oauth-state-badge ft-badge state-unauthenticated';
+});
+}
+
+/** Free-model chips from /free-tier/{preset}/models; catalog warnings surface too. */
+function ftRenderModels(card, data) {
+var chips = card.querySelector('.ft-chips');
+chips.innerHTML = ''; /* xss-audit: static — chips built with textContent */
+var models = (data && data.models) || [];
+if (models.length) {
+models.slice(0, 12).forEach(function(id) {
+var chip = document.createElement('span');
+chip.className = 'ft-chip';
+chip.textContent = id;
+chips.appendChild(chip);
+});
+if (models.length > 12) {
+var more = document.createElement('span');
+more.className = 'ft-chip';
+more.textContent = '+' + (models.length - 12) + ' more';
+chips.appendChild(more);
+}
+} else {
+var empty = document.createElement('span');
+empty.className = 'ft-chips-empty';
+empty.textContent = 'No free models published yet';
+chips.appendChild(empty);
+}
+var cat = data && data.catalog;
+if (cat && cat.fetch_failed) {
+var warn = document.createElement('span');
+warn.className = 'ft-chips-empty';
+warn.textContent = 'Model catalog fetch failed' + (cat.last_error ? (': ' + cat.last_error) : '');
+chips.appendChild(warn);
+}
+if (cat && cat.missing_configured_models && cat.missing_configured_models.length) {
+var missing = document.createElement('span');
+missing.className = 'ft-chips-empty';
+missing.textContent = 'Configured models missing from catalog: ' + cat.missing_configured_models.join(', ');
+chips.appendChild(missing);
+}
+}
+
+function ftFetchModels(preset, card) {
+fetch(apiUrl('free-tier/' + preset.wire + '/models'))
+.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+.then(function(data) { ftRenderModels(card, data); })
+.catch(function() { /* chips stay empty */ });
+}
+
+/** Usage windows: rendered ONLY from non-null data (Req: never fabricate). */
+function ftRenderUsage(card, data) {
+var usageEl = card.querySelector('.ft-usage');
+var usage = data && data.usage;
+var windows = [];
+if (usage && usage.short) windows.push({ label: 'Short window', pair: usage.short });
+if (usage && usage.weekly) windows.push({ label: 'Weekly window', pair: usage.weekly });
+if (usage && usage.premium) windows.push({ label: 'Premium requests', pair: usage.premium });
+if (!windows.length) { usageEl.style.display = 'none'; return; }
+usageEl.innerHTML = ''; /* xss-audit: static — rows built with textContent */
+var title = document.createElement('div');
+title.style.cssText = 'font-weight:600;margin-bottom:.4rem;font-size:.8rem';
+title.textContent = 'Usage Limits';
+usageEl.appendChild(title);
+windows.forEach(function(w) {
+var row = document.createElement('div');
+row.style.marginBottom = '.3rem';
+var label = document.createElement('span');
+label.style.cssText = 'color:var(--text-muted);font-size:.75rem';
+label.textContent = w.label + ': ';
+var value = document.createElement('span');
+value.style.fontWeight = '500';
+value.textContent = ftFormatWindow(w.pair);
+row.appendChild(label);
+row.appendChild(value);
+usageEl.appendChild(row);
+});
+if (usage && usage.updated_at) {
+var updated = document.createElement('div');
+updated.style.cssText = 'color:var(--text-muted);font-size:.7rem;margin-top:.3rem';
+updated.textContent = 'Updated ' + new Date(usage.updated_at * 1000).toLocaleString();
+usageEl.appendChild(updated);
+}
+var cooldownEl = data.cooldown_remaining_secs;
+if (cooldownEl) {
+var cd = document.createElement('div');
+cd.className = 'ft-cooldown';
+cd.textContent = 'Upstream cooldown: ' + copilotFmtDur(cooldownEl) + ' remaining';
+usageEl.appendChild(cd);
+}
+usageEl.style.display = 'block';
+}
+
+function ftFormatWindow(win) {
+if (!win) return '—';
+// Reuse the shared formatter for the observed window; both requests
+// and tokens windows share the same shape (limit/remaining/resets_at).
+return formatUsageWindow(win.requests || win.tokens || win);
+}
+
+function ftFetchUsage(preset, card) {
+fetch(apiUrl('free-tier/' + preset.wire + '/usage'))
+.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+.then(function(data) { ftRenderUsage(card, data); })
+.catch(function() { /* usage stays hidden */ });
+}
+
+/**
+ * R5: a signed-in device preset must exist as a provider entry, or it is
+ * unroutable and invisible to the stack builder. Upserts `{ name,
+ * type: 'openai', free_tier_preset, base_url }` (no auth_method: the
+ * admin save pipeline derives device-oauth from the preset; no api_key_*:
+ * the OAuth token store authenticates) through the same whole-config PUT
+ * the token cards use. No-op when a provider already declares the preset.
+ */
+function ftEnsureDeviceProvider(preset) {
+if (ftFindProvider(preset.wire)) return Promise.resolve(false);
+return ftPutConfig(function(cfg) {
+cfg.providers = cfg.providers || [];
+var existing = cfg.providers.filter(function(p) { return p.free_tier_preset === preset.wire; })[0];
+if (existing) return;
+cfg.providers.push({ name: 'free-tier-' + preset.wire, type: 'openai', free_tier_preset: preset.wire, base_url: preset.baseUrl });
+}).then(function() { return true; });
+}
+
+// --- Sign-in (kilo / orca-router): reuse the Copilot device modal helpers ---
+function ftLogin(preset, card) {
+var loginBtn = card.querySelector('.ft-login');
+loginBtn.disabled = true;
+ftMsg(card, null);
+setStatus('Initiating ' + preset.label + ' login…');
+adminFetch(apiUrl('free-tier/' + preset.wire + '/login'), { method: 'POST' })
+.then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+.then(function(res) {
+if (!res.ok) {
+var errText = (res.data && res.data.error && (res.data.error.message || res.data.error.type)) || 'Login failed';
+ftMsg(card, errText, 'msg-error');
+setStatus(preset.label + ' login failed');
+return;
+}
+// Reuse the shared device modal (same markup/classes/countdown/copy).
+document.getElementById('copilot-device-title').textContent = 'Sign in with ' + preset.label;
+copilotDevice.card = card;
+copilotDevice.ftPreset = preset.wire;
+copilotDeviceShow(res.data);
+setStatus(res.data.status === 'in_flight' ? preset.label + ' login already in flight' : preset.label + ' login initiated');
+if (copilotDevice.poll) { clearInterval(copilotDevice.poll); copilotDevice.poll = null; }
+var pollCount = 0;
+copilotDevice.poll = setInterval(function() {
+pollCount++;
+fetch(apiUrl('free-tier/' + preset.wire + '/status'))
+.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+.then(function(data) {
+ftRenderStatus(card, data);
+var state = data.state || 'pending';
+if (state === 'authenticated') {
+if (copilotDevice.poll) { clearInterval(copilotDevice.poll); copilotDevice.poll = null; }
+copilotDeviceSetStatus('Signed in successfully.', 'msg-success');
+setTimeout(copilotDeviceHide, 1200);
+ftFetchModels(preset, card);
+ftEnsureDeviceProvider(preset)
+.then(function(created) {
+// Re-render now that the provider is configured (Save/Remove state, lookup).
+ftRenderStatus(card, data);
+if (created) {
+showToast(preset.label + ' provider added (free-tier-' + preset.wire + ')');
+setStatus(preset.label + ' signed in — provider entry added');
+} else {
+setStatus(preset.label + ' signed in');
+}
+})
+.catch(function(err) {
+ftMsg(card, 'Signed in, but adding the provider entry failed: ' + err.message + ' — add it via Add Provider (free_tier_preset: ' + preset.wire + ')', 'msg-error');
+setStatus(preset.label + ' provider entry not added');
+});
+} else if (state === 'needs_relogin' || state === 'expired') {
+if (copilotDevice.poll) { clearInterval(copilotDevice.poll); copilotDevice.poll = null; }
+copilotDeviceSetStatus('Sign-in ' + state.replace(/_/g, ' ') + '.', 'msg-error');
+}
+})
+.catch(function() { /* transient status errors: keep polling */ });
+if (pollCount > 120) { clearInterval(copilotDevice.poll); copilotDevice.poll = null; }
+}, 3000);
+})
+.catch(function(err) { ftMsg(card, 'Request failed: ' + err.message, 'msg-error'); })
+.finally(function() { loginBtn.disabled = false; });
+}
+
+function ftLogout(preset, card) {
+var logoutBtn = card.querySelector('.ft-logout');
+logoutBtn.disabled = true;
+ftMsg(card, null);
+adminFetch(apiUrl('free-tier/' + preset.wire + '/logout'), { method: 'POST' })
+.then(function() {
+ftMsg(card, 'Signed out.', 'msg-info');
+setStatus(preset.label + ': signed out');
+ftFetchStatus(preset, card);
+})
+.catch(function(err) { ftMsg(card, 'Logout failed: ' + err.message, 'msg-error'); })
+.finally(function() { logoutBtn.disabled = false; });
+}
+
+// --- Add-key presets: validate then save through the existing config pipeline ---
+
+/** Per-preset "the CURRENT input validated" flag: set on validate success,
+ * cleared by any input edit (and before each re-validate). Save requires it. */
+function ftSetValidated(preset, ok) {
+ftState.validated = ftState.validated || {};
+ftState.validated[preset.wire] = !!ok;
+}
+
+function ftIsValidated(preset) {
+return !!(ftState.validated && ftState.validated[preset.wire]);
+}
+
+function ftInvalidateValidation(preset, card) {
+ftSetValidated(preset, false);
+var saveBtn = card.querySelector('.ft-save');
+if (saveBtn) saveBtn.disabled = true;
+}
+
+function ftValidateToken(preset, card) {
+var keyInput = card.querySelector('.ft-api-key');
+var key = keyInput.value.trim();
+if (!key) { ftMsg(card, 'Enter an API token first.', 'msg-error'); return; }
+var validateBtn = card.querySelector('.ft-validate');
+var saveBtn = card.querySelector('.ft-save');
+validateBtn.disabled = true;
+ftSetValidated(preset, false);
+saveBtn.disabled = true;
+ftMsg(card, 'Validating…', 'msg-info');
+var body = { api_key: key };
+if (preset.cf) {
+var acct = card.querySelector('.ft-account-id').value.trim();
+if (!acct) { validateBtn.disabled = false; ftMsg(card, 'Enter a Cloudflare account ID first.', 'msg-error'); return; }
+body.base_url = FT_CF_BASE_TEMPLATE.replace('<account_id>', encodeURIComponent(acct));
+}
+adminFetch(apiUrl('free-tier/' + preset.wire + '/validate'), {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify(body)
+})
+.then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+.then(function(res) {
+if (res.data && res.data.valid) {
+ftMsg(card, 'Valid — ' + res.data.model_count + ' models', 'msg-success');
+ftSetValidated(preset, true);
+saveBtn.disabled = false;
+setStatus(preset.label + ' token validated');
+} else {
+// Server-scrubbed error: render verbatim, never paraphrase.
+var errText = (res.data && res.data.error) || (res.data && res.data.error && res.data.error.message) || 'Validation failed (HTTP ' + (res.ok ? '200' : 'unknown') + ')';
+ftMsg(card, errText, 'msg-error');
+ftSetValidated(preset, false);
+saveBtn.disabled = true;
+setStatus(preset.label + ' token validation failed');
+}
+})
+.catch(function(err) { ftMsg(card, 'Request failed: ' + err.message, 'msg-error'); })
+.finally(function() { validateBtn.disabled = false; });
+}
+
+/**
+* Whole-config PUT carrying the preset provider entry. Mirrors
+* vkSaveEnforcement: GET config, mutate providers, PUT with revision headers.
+* The provider entry shape matches what the generic provider form submits
+* ({ name, type: 'openai', free_tier_preset, base_url, api_key_env }).
+*/
+function ftPutConfig(mutate) {
+var revisionConflict = false;
+return fetch(apiUrl('config'))
+.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); configRevision = r.headers.get('X-Obey-Config-Revision') || configRevision; return r.json(); })
+.then(function(cfg) {
+mutate(cfg);
+var putHeaders = configPutHeaders();
+return adminFetch(apiUrl('config'), { method: 'PUT', headers: putHeaders, body: JSON.stringify(cfg) });
+})
+.then(function(r) {
+return r.text().then(function(text) {
+var data = null;
+try { data = text ? JSON.parse(text) : null; } catch (_) {}
+if (!r.ok) {
+if (isRevisionConflict(r, data)) { revisionConflict = true; }
+throw new Error((data && data.error && ((data.error.details || []).join(' ') || data.error.message)) || text || ('HTTP ' + r.status));
+}
+return data;
+});
+})
+.then(function() {
+// Re-read so the cached config (and every card's provider lookup) reflects the save.
+return fetch(apiUrl('config')).then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then(function(cfg) { config = cfg; populateFromConfig(cfg); });
+})
+.catch(function(err) {
+if (revisionConflict) loadConfig();
+throw err;
+});
+}
+
+function ftSaveToken(preset, card) {
+var keyInput = card.querySelector('.ft-api-key');
+var key = keyInput.value.trim();
+// R29(a): a non-empty key is not enough — the CURRENT input must have
+// passed validate (the flag is cleared on every edit, so an edited key
+// can never ride an earlier validation).
+if (!key || !ftIsValidated(preset)) {
+ftMsg(card, 'Validate the current token before saving.', 'msg-error');
+return;
+}
+var saveBtn = card.querySelector('.ft-save');
+saveBtn.disabled = true;
+setStatus('Saving ' + preset.label + ' provider…');
+var isEnvRef = /^[A-Z_][A-Z0-9_]*$/.test(key);
+var baseUrl = ftBaseUrl(preset, card);
+var envName = isEnvRef ? key : (preset.wire.replace(/-/g, '_').toUpperCase() + '_API_KEY');
+ftPutConfig(function(cfg) {
+cfg.providers = cfg.providers || [];
+var existing = null;
+cfg.providers.forEach(function(p) { if (p.free_tier_preset === preset.wire) existing = p; });
+if (!existing) {
+existing = { name: preset.label.toLowerCase().replace(/\s+/g, '-') + '-free', type: 'openai' };
+cfg.providers.push(existing);
+}
+existing.free_tier_preset = preset.wire;
+existing.type = 'openai';
+existing.base_url = baseUrl;
+existing.api_key_env = envName;
+if (!isEnvRef) {
+// Plaintext tokens ride api_key_env as a literal; the backend's
+// normalize pass encrypts it into api_key_encrypted on save.
+existing.api_key_env = key;
+}
+delete existing.api_key_encrypted;
+existing.api_key_status = 'plaintext';
+existing.api_key_configured = true;
+})
+.then(function() {
+keyInput.value = '';
+keyInput.placeholder = 'Configured (encrypted) — enter to replace';
+ftSetValidated(preset, false);
+card.querySelector('.ft-remove').disabled = false;
+ftMsg(card, preset.label + ' provider saved. The config save resets runtime state (circuit breakers, rate limiters).', 'msg-success');
+showToast(preset.label + ' provider saved');
+setStatus(preset.label + ' provider saved');
+ftFetchStatus(preset, card);
+ftFetchUsage(preset, card);
+refreshConfigRevision();
+})
+.catch(function(err) {
+ftMsg(card, 'Save failed: ' + err.message, 'msg-error');
+showToast('Save failed: ' + err.message, true);
+setStatus('Save failed: ' + err.message);
+})
+.finally(function() { saveBtn.disabled = !ftIsValidated(preset); });
+}
+
+function ftRemovePreset(preset, card) {
+if (!window.confirm('Remove the ' + preset.label + ' free-tier binding from its provider? The provider entry is kept.')) return;
+var removeBtn = card.querySelector('.ft-remove');
+removeBtn.disabled = true;
+setStatus('Removing ' + preset.label + ' provider…');
+ftPutConfig(function(cfg) {
+// Clear the binding, keep the provider entry (operator may still want
+// the base config; the Free Tier card is the sole preset control).
+cfg.providers = (cfg.providers || []).map(function(p) {
+if (p.free_tier_preset === preset.wire) {
+var stripped = JSON.parse(JSON.stringify(p));
+delete stripped.free_tier_preset;
+return stripped;
+}
+return p;
+});
+})
+.then(function() {
+var keyInput = card.querySelector('.ft-api-key');
+keyInput.value = '';
+keyInput.placeholder = 'API token';
+card.querySelector('.ft-save').disabled = true;
+ftMsg(card, preset.label + ' free-tier binding removed. The provider entry was kept.', 'msg-info');
+showToast(preset.label + ' free-tier binding removed');
+setStatus(preset.label + ' free-tier binding removed');
+ftFetchStatus(preset, card);
+})
+.catch(function(err) {
+removeBtn.disabled = false;
+ftMsg(card, 'Remove failed: ' + err.message, 'msg-error');
+showToast('Remove failed: ' + err.message, true);
+});
+}
+
+// --- Stack preview / apply ---
+var ftStackState = { models: {}, groupName: '' };
+
+function ftStackOpen() {
+var bd = document.getElementById('free-tier-stack-backdrop');
+var entriesEl = document.getElementById('free-tier-stack-entries');
+var optionsEl = document.getElementById('free-tier-stack-options');
+var errEl = document.getElementById('free-tier-stack-error');
+errEl.style.display = 'none'; errEl.textContent = '';
+entriesEl.innerHTML = ''; /* xss-audit: static */
+optionsEl.innerHTML = ''; /* xss-audit: static */
+ftStackState.models = {};
+ftStackState.groupName = '';
+setStatus('Previewing free-tier stack…');
+adminFetch(apiUrl('free-tier/stack/preview'), {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ model_overrides: {} })
+})
+.then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+.then(function(res) {
+if (!res.ok) {
+// Server's explanatory message (e.g. fewer than two authenticated presets).
+var msg = (res.data && res.data.error && (res.data.error.message || res.data.error.type)) || 'Stack preview failed (HTTP error)';
+errEl.textContent = msg;
+errEl.style.display = 'block';
+setStatus('Free-tier stack preview failed');
+return;
+}
+ftStackState.groupName = res.data.group_name || 'free-tier-stack';
+document.getElementById('free-tier-stack-intro').textContent = 'Pick a model for presets that serve every model free, then confirm. The ordered entries below become the ' + ftStackState.groupName + ' model group.';
+// Shipped handler returns ordered rows under `models`; accept `entries` too.
+var entries = res.data.models || res.data.entries || [];
+entries.forEach(function(entry, idx) {
+var li = document.createElement('li');
+var provider = entry.provider || entry.provider_name || '';
+var presetWire = entry.preset || '';
+var text = (idx + 1) + '. ' + provider + ' (' + presetWire + ') → ';
+li.textContent = text;
+// CF/Kado serve every model free: dropdown of chips, default first.
+if (presetWire === 'cloudflare-workers-ai' || presetWire === 'kado') {
+var sel = document.createElement('select');
+sel.className = 'ft-stack-model';
+sel.dataset.preset = presetWire;
+var chipSource = ftCard({ wire: presetWire });
+var chips = chipSource ? chipSource.querySelectorAll('.ft-chip') : [];
+var seen = {};
+var added = 0;
+chips.forEach(function(chipEl) {
+var id = chipEl.textContent;
+if (id.indexOf('+') === 0 || seen[id]) return;
+seen[id] = true;
+var opt = document.createElement('option');
+opt.value = id;
+opt.textContent = id;
+sel.appendChild(opt);
+added++;
+});
+if (entry.model && !seen[entry.model]) {
+var opt = document.createElement('option');
+opt.value = entry.model;
+opt.textContent = entry.model;
+sel.insertBefore(opt, sel.firstChild);
+added++;
+}
+if (added) {
+if (entry.model) sel.value = entry.model;
+sel.dataset.preset = presetWire;
+sel.addEventListener('change', function() { ftStackState.models[this.dataset.preset] = this.value; });
+ftStackState.models[presetWire] = sel.value;
+var label = document.createElement('span');
+label.className = 'ft-meta';
+label.textContent = 'Model:';
+li.appendChild(label);
+li.appendChild(sel);
+} else {
+li.appendChild(document.createTextNode(entry.model));
+}
+} else {
+li.appendChild(document.createTextNode(entry.model));
+}
+entriesEl.appendChild(li);
+});
+setStatus('Free-tier stack preview ready');
+bd.classList.add('open');
+})
+.catch(function(err) {
+errEl.textContent = 'Request failed: ' + err.message;
+errEl.style.display = 'block';
+});
+}
+
+function ftStackClose() {
+document.getElementById('free-tier-stack-backdrop').classList.remove('open');
+}
+
+function ftStackConfirm() {
+var confirmBtn = document.getElementById('free-tier-stack-confirm');
+confirmBtn.disabled = true;
+setStatus('Applying free-tier stack…');
+adminFetch(apiUrl('free-tier/stack/apply'), {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ model_overrides: ftStackState.models })
+})
+.then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+.then(function(res) {
+if (!res.ok) {
+var errEl = document.getElementById('free-tier-stack-error');
+var msg = (res.data && res.data.error && (res.data.error.message || res.data.error.type)) || 'Stack apply failed';
+errEl.textContent = msg;
+errEl.style.display = 'block';
+setStatus('Free-tier stack apply failed');
+return;
+}
+ftStackClose();
+showToast('Free-tier stack applied: ' + (res.data.group_name || ftStackState.groupName || 'free-tier-stack'));
+setStatus('Free-tier stack applied');
+loadConfig();
+})
+.catch(function(err) {
+var errEl = document.getElementById('free-tier-stack-error');
+errEl.textContent = 'Request failed: ' + err.message;
+errEl.style.display = 'block';
+})
+.finally(function() { confirmBtn.disabled = false; });
+}
+
+(function ftWire() {
+document.getElementById('free-tier-stack').addEventListener('click', ftStackOpen);
+document.getElementById('free-tier-stack-close').addEventListener('click', ftStackClose);
+document.getElementById('free-tier-stack-confirm').addEventListener('click', ftStackConfirm);
+FREE_TIER_PRESETS.forEach(ftRenderCard);
 })();
 
 // ===== Virtual Keys section (Req 12.1, 12.2, 12.8, 12.9, 12.10) =====

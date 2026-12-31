@@ -77,16 +77,55 @@ pub struct WindowPair {
 ///   - `weekly` — the 7-day weekly window (requests + tokens).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UsageSnapshot {
-    pub short: WindowPair,
-    pub weekly: WindowPair,
-    /// Premium-request allowance (GitHub Copilot `x-copilot-premium-requests-*`
-    /// headers). Percentage-based: `used`/`limit` are percentages of the
-    /// subscription's premium-request allowance, independent of the count-based
-    /// short/weekly windows.
-    #[serde(default)]
-    pub premium: Option<RateLimitWindow>,
-    /// Unix timestamp when this snapshot was last updated.
-    pub updated_at: u64,
+pub short: WindowPair,
+pub weekly: WindowPair,
+/// Premium-request allowance (GitHub Copilot `x-copilot-premium-requests-*`
+/// headers). Percentage-based: `used`/`limit` are percentages of the
+/// subscription's premium-request allowance, independent of the count-based
+/// short/weekly windows.
+#[serde(default)]
+pub premium: Option<RateLimitWindow>,
+/// Last-known quota rejection (free-tier stacking, task 9): the most
+/// recent rate-limit/prompt-cap rejection and when it happened. The
+/// remaining cooldown is NOT stored here — it is read from the metrics
+/// cooldown store at query time. Skipped when empty so existing
+/// snapshot consumers (e.g. the Copilot usage endpoint) keep their
+/// documented key set.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub last_quota_rejection: Option<QuotaRejection>,
+/// Unix timestamp when this snapshot was last updated.
+pub updated_at: u64,
+}
+
+/// Last-known quota rejection on a free-tier preset (serde-safe shape:
+/// reason classification, Unix timestamp, upstream `Retry-After`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaRejection {
+/// `rate_limit` or `prompt_cap`.
+pub reason: String,
+/// When the rejection was observed (Unix seconds).
+pub at_unix: u64,
+/// Upstream `Retry-After` when one was sent, else the applied default.
+pub retry_after_secs: Option<u64>,
+}
+
+/// Reason classification carried by a recorded [`QuotaRejection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaRejectionReason {
+/// Account/window rate limit (cooldown applies).
+RateLimit,
+/// Per-request prompt cap (no cooldown; request-specific).
+PromptCap,
+}
+
+impl QuotaRejectionReason {
+/// Stable wire label for the recorded reason.
+pub fn as_str(&self) -> &'static str {
+match self {
+Self::RateLimit => "rate_limit",
+Self::PromptCap => "prompt_cap",
+}
+}
 }
 
 /// Thread-safe tracker for OpenAI OAuth usage headers.
@@ -151,10 +190,39 @@ impl UsageTracker {
     /// usage") calls this so a stale pre-logout snapshot never lingers for
     /// the next account session. Bumps the epoch so in-flight updates that
     /// captured the pre-clear generation are discarded (G6).
-    pub async fn clear(&self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        *self.state.write().await = UsageSnapshot::default();
-    }
+pub async fn clear(&self) {
+self.epoch.fetch_add(1, Ordering::AcqRel);
+*self.state.write().await = UsageSnapshot::default();
+}
+
+/// Record a quota rejection on a free-tier preset (task 9): stores the
+/// last-known state — reason classification, timestamp, and the
+/// upstream `Retry-After` (or the applied preset default) — so the
+/// admin surface can show why the preset is paused. Cooldown remaining
+/// is deliberately not stored here; the metrics cooldown store is the
+/// single source for that at query time. Dropped when a `clear()`
+/// (logout) raced this update, per the tracker's epoch discipline.
+pub async fn record_quota_rejection(&self, reason: QuotaRejectionReason, retry_after_secs: Option<u64>) {
+let epoch = self.epoch.load(Ordering::Acquire);
+let now = SystemTime::now()
+.duration_since(UNIX_EPOCH)
+.map(|d| d.as_secs())
+.unwrap_or(0);
+let mut state = self.state.write().await;
+if epoch != self.epoch.load(Ordering::Acquire) {
+return;
+}
+state.last_quota_rejection = Some(QuotaRejection {
+reason: reason.as_str().to_string(),
+at_unix: now,
+retry_after_secs,
+});
+}
+
+/// Snapshot of the last-known quota rejection, if any was recorded.
+pub async fn last_quota_rejection(&self) -> Option<QuotaRejection> {
+self.state.read().await.last_quota_rejection.clone()
+}
 
     /// Test-only seam for G6: current generation counter.
     #[cfg(test)]
