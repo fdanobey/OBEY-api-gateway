@@ -326,6 +326,7 @@ table.ac-table td.ac-row-actions{white-space:nowrap}
 .guardrail-details{margin-bottom:1.5rem}
 .guardrail-details>summary,.guardrail-advanced>summary{cursor:pointer;font-weight:600;color:var(--primary);padding:.35rem 0}
 .guardrail-details>summary{font-size:.9rem}
+.ft-disclosure>summary{cursor:pointer;font-weight:600;color:var(--primary);padding:.35rem 0;font-size:1.05rem}
 .guardrail-flow{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;padding:.65rem;margin:.5rem 0 .75rem;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius)}
 .guardrail-flow-step{font-size:.72rem;padding:.3rem .55rem;border-radius:999px;background:var(--surface);border:1px solid var(--border)}
 .guardrail-flow-step.pre{border-color:var(--primary);color:var(--primary)}
@@ -969,13 +970,15 @@ IdP when SSO is enabled. -->
   <!-- Providers (Req 13.4) -->
   <section class="page" id="page-providers" role="tabpanel" tabindex="-1" aria-labelledby="tab-providers">
     <h2>Providers</h2>
-    <section aria-labelledby="free-tier-title">
-      <div class="item-card-header">
-        <h3 id="free-tier-title">Free Tier</h3>
-        <button type="button" class="btn btn-secondary" id="free-tier-stack">Stack free tiers</button>
-      </div>
-      <div class="item-list" id="free-tier-cards"></div>
-    </section>
+<section aria-labelledby="free-tier-title">
+<details class="ft-disclosure" id="free-tier-disclosure">
+<summary id="free-tier-title">Free Tier</summary>
+<div class="item-card-header">
+<button type="button" class="btn btn-secondary" id="free-tier-stack">Stack free tiers</button>
+</div>
+<div class="item-list" id="free-tier-cards"></div>
+</details>
+</section>
     <div class="item-list" id="providers-list"></div>
     <button class="btn btn-primary" id="add-provider">+ Add Provider</button>
     <template id="tpl-provider">
@@ -8681,7 +8684,16 @@ errEl.style.display = 'block';
 document.getElementById('free-tier-stack').addEventListener('click', ftStackOpen);
 document.getElementById('free-tier-stack-close').addEventListener('click', ftStackClose);
 document.getElementById('free-tier-stack-confirm').addEventListener('click', ftStackConfirm);
+// Collapsed by default: render cards lazily on first expand so the five
+// preset cards don't fire status/usage fetches while the section is shut.
+// Cards already rendered (e.g. a preset flow re-opened the section) are kept.
+var disclosure = document.getElementById('free-tier-disclosure');
+var cardsRendered = false;
+disclosure.addEventListener('toggle', function() {
+if (!disclosure.open || cardsRendered) return;
+cardsRendered = true;
 FREE_TIER_PRESETS.forEach(ftRenderCard);
+});
 })();
 
 // ===== Virtual Keys section (Req 12.1, 12.2, 12.8, 12.9, 12.10) =====
