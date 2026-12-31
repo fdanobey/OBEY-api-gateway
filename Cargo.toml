@@ -20,7 +20,7 @@ aws-sdk-kms = { version = "1.138", default-features = false, features = ["defaul
 # Pinned to the deployed Qdrant server minor (1.18.x): the client refuses a
 # minor gap > 1 at startup ("Client version ... not compatible with server
 # version ..."). Bump together with the Qdrant server.
-qdrant-client = "=1.20.0"
+qdrant-client = "=1.21.0"
 rust-embed = { version = "8.5", features = ["compression"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
