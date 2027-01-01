@@ -41,6 +41,7 @@ use crate::providers::bedrock::{
 };
 use crate::providers::{Model, ProviderClient, ProviderResponse, SSEEvent};
 use crate::reasoning_compat::{self, AttemptReport};
+use crate::router::quota_state::Headroom;
 use crate::router::retry_budget::RetryBudgetMap;
 use crate::router::retry_policy::{self, RetryDecision};
 use crate::router::strategy::{order_candidates, StrategyInput};
@@ -1598,6 +1599,13 @@ sticky_cache: StickyCache,
  /// wiring attaches `DurableKeyPolicyAdmission::settle` here). See
  /// [`Self::set_billable_usage_sink`].
  billable_usage_sink: Option<BillableUsageSink>,
+ /// Observational per-provider quota windows parsed from upstream
+ /// rate-limit response headers (quota-aware-routing, Task 4). Like the
+ /// `Metrics` cooldown store it is observational state, NOT routing
+ /// state: `apply_runtime_config_update` deliberately does not clear it
+ /// on hot-reload — a reload is a config change, not a quota observation
+ /// reset, and the next upstream response simply overwrites the entry.
+ quota_state: Arc<crate::router::quota_state::QuotaStateStore>,
 }
 
 /// Callback seam receiving every normalized [`BillableUsage`] event the
@@ -1871,8 +1879,58 @@ pub struct ProviderPassThroughResponse {
 
 #[derive(Clone)]
 struct ProviderPassThroughTarget {
-    provider: Provider,
-    model: ProviderModel,
+provider: Provider,
+model: ProviderModel,
+}
+
+/// Precomputed scalar ordering key for one candidate's quota headroom
+/// (quota-aware-routing, Task 5). Every field is derived once per
+/// candidate before any ordering happens, so the quota pass never
+/// evaluates a pairwise comparator.
+///
+/// - Unknown headroom (`bucket: None`, `demoted: false`): the quota key
+///   has no opinion; the candidate keeps its cost/latency position.
+/// - Known fraction below `reserve_floor` (`demoted: true`): demoted
+///   below unknown candidates — demote-only, never excludes (exclusion
+///   stays with the gates).
+/// - Known fraction at/above the floor: `bucket` is the quantized
+///   fraction (higher = more headroom) and `resets_in_secs` feeds the
+///   same-bucket tiebreak.
+#[derive(Debug, Clone, Copy)]
+struct HeadroomSortKey {
+demoted: bool,
+bucket: Option<u8>,
+resets_in_secs: Option<u64>,
+}
+
+impl HeadroomSortKey {
+fn new(headroom: Option<Headroom>, reserve_floor: f32) -> Self {
+match headroom {
+None => Self {
+demoted: false,
+bucket: None,
+resets_in_secs: None,
+},
+Some(known) if known.fraction < reserve_floor => Self {
+demoted: true,
+bucket: None,
+resets_in_secs: None,
+},
+Some(known) => Self {
+demoted: false,
+bucket: Some(headroom_bucket(known.fraction)),
+resets_in_secs: known.resets_in_secs,
+},
+}
+}
+}
+
+/// Quantize a known headroom fraction into its equivalence bucket
+/// (0..=20 for 0.0..=1.0).
+fn headroom_bucket(fraction: f32) -> u8 {
+(fraction / Router::HEADROOM_EQUIV_BAND)
+.floor()
+.clamp(0.0, 20.0) as u8
 }
 
 impl Router {
@@ -2114,8 +2172,8 @@ let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metri
                 pipeline: Arc::new(CompressionPipeline::from_config(compression_config)),
                 precompressed_manager: None,
             })),
-            compression_events: None,
-            metrics,
+ compression_events: None,
+ metrics: metrics.clone(),
             smart_router: Arc::new(std::sync::RwLock::new(smart_router)),
             memory_system: None,
             oauth_manager: None,
@@ -2140,9 +2198,12 @@ deprecation_state: None,
 deprecation_emission: None,
 model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
 model_group_index: Arc::new(std::sync::RwLock::new(model_group_index)),
-billable_ledgers: Arc::new(DashMap::new()),
-billable_usage_sink: None,
-}
+ billable_ledgers: Arc::new(DashMap::new()),
+ billable_usage_sink: None,
+ quota_state: Arc::new(crate::router::quota_state::QuotaStateStore::new(
+ metrics.clone(),
+ )),
+ }
 }
 
 /// Create a new Router with explicit context configuration
@@ -2181,8 +2242,8 @@ billable_usage_sink: None,
                 pipeline: Arc::new(CompressionPipeline::from_config(compression_config)),
                 precompressed_manager: None,
             })),
-            compression_events: None,
-            metrics,
+ compression_events: None,
+ metrics: metrics.clone(),
             smart_router: Arc::new(std::sync::RwLock::new(smart_router)),
             memory_system: None,
             oauth_manager: None,
@@ -2207,9 +2268,12 @@ deprecation_state: None,
 deprecation_emission: None,
 model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
 model_group_index: Arc::new(std::sync::RwLock::new(model_group_index)),
-billable_ledgers: Arc::new(DashMap::new()),
-billable_usage_sink: None,
-}
+ billable_ledgers: Arc::new(DashMap::new()),
+ billable_usage_sink: None,
+ quota_state: Arc::new(crate::router::quota_state::QuotaStateStore::new(
+ metrics.clone(),
+ )),
+ }
 }
 
 /// Attach the shared [`VirtualKeyManager`] so the ADR 0002 admission
@@ -3980,6 +4044,22 @@ rotation: rotation_offset,
             });
     }
 
+/// Width of one headroom equivalence bucket (quota-aware-routing, Task
+/// 5). Known headroom fractions are quantized into buckets of this
+/// width — `floor(fraction / HEADROOM_EQUIV_BAND)`, clamped to 0..=20
+/// for fractions in 0.0..=1.0 — and candidates whose fractions fall in
+/// the same bucket are considered equivalent: neither wins the fraction
+/// key, and the order falls through to the time-to-reset tiebreak and
+/// then to the existing cost/latency ordering.
+///
+/// Bucketing instead of a pairwise `|a - b| <= band` rule keeps the
+/// quota ordering a total order by construction. A pairwise band rule
+/// plus the demote-only rule is non-transitive (`0.00 ~ 0.06`,
+/// `0.06 ~ 0.12`, but `0.12 < 0.00`), and `slice::sort_by` may panic
+/// with "user-provided comparison function does not correctly implement
+/// a total order" when fed a non-transitive comparator.
+pub const HEADROOM_EQUIV_BAND: f32 = 0.05;
+
 /// Select provider order based on priority, cost, latency, and availability
 ///
 /// Algorithm:
@@ -3989,6 +4069,16 @@ rotation: rotation_offset,
 /// exhaustion is *not* used as a pre-filter — `route_with_failover`
 /// handles that with proper attempt logging so failover is visible.
 /// 3. Sort by priority (ascending - lower priority value = higher priority)
+/// 3b. Within same priority, apply the quota headroom key
+/// (quota-aware-routing, Task 5): both-known candidates order by
+/// headroom fraction bucket DESC, where candidates whose fractions fall
+/// in the same 0.05 bucket (`HEADROOM_EQUIV_BAND`) are considered
+/// equivalent and tiebreak on sooner reset first (reset known on both
+/// sides only); a candidate whose known fraction is below
+/// `quota_aware_routing.reserve_floor` demotes below unknown candidates
+/// (demote-only, never excludes). Unknown headroom keeps the existing
+/// cost/latency position. Disabled flag = zero quota reads; all-unknown
+/// selections keep the cost/latency order.
 /// 4. Within same priority, sort by cost (ascending - lower cost first).
 /// When `cache_aware_routing.enabled` and `cost_sort_hit_rate > 0.0`,
 /// the cost key blends cache-read and uncached input prices at that
@@ -4223,13 +4313,191 @@ self.metrics.provider_request_count(&candidate.provider),
 }
 }
 }
-let input = StrategyInput {
-latency: &latency_snapshot,
-request_counts: &request_counts,
-assumed_hit_rate,
+ let input = StrategyInput {
+ latency: &latency_snapshot,
+ request_counts: &request_counts,
+ assumed_hit_rate,
+ };
+ // Scope the non-`Send` `ThreadRng` so it is dropped before the
+ // config-read await below; otherwise the whole selection future
+ // becomes non-`Send` and breaks `tokio::spawn` callers.
+ let mut ordered = {
+ let mut rng = rand::rng();
+ order_candidates(candidates, &input, strategy, &mut rng)
+ };
+
+// Quota headroom / reset ordering (quota-aware-routing, Task 5). The
+// strategy stage above fixes priority -> cost -> latency; this stable
+// pass inserts the headroom key strictly between priority and cost.
+// The key is PRECOMPUTED per candidate (HeadroomSortKey) so ordering is
+// a total order by construction — no pairwise comparator is evaluated
+// here. The headroom order is applied as an in-place permutation: the
+// candidate slots occupied by the non-opinion group (unknown headroom,
+// or known-above-floor with no reset info) keep their baseline
+// cost/latency order, and the remaining candidates fill the other slots
+// in headroom order (stable). Same `assumed_hit_rate` hoisting
+// discipline: config is read once, copied out, and the lock is
+// dropped before any ordering; exactly one snapshot per selection; a
+// disabled feature — or a group with fewer than two candidates, where
+// no ordering can change — performs ZERO quota reads (the snapshot is
+// never fetched). Only the priority-preserving strategies (`priority`,
+// `round_robin`) get the quota key: `least_used`/`least_latency`/
+// `weighted` deliberately override priority after the baseline stage,
+// a stronger operator choice that headroom must not undo (design
+// D-2, same ranking as the version-fallback re-sort and sticky
+// promotion).
+let strategy_preserves_priority = matches!(
+strategy,
+RoutingStrategy::Priority | RoutingStrategy::RoundRobin
+);
+let quota_headroom = if ordered.len() < 2 {
+None
+} else {
+let config = self.config.read().await;
+let quota_cfg = &config.quota_aware_routing;
+if quota_cfg.enabled && strategy_preserves_priority {
+let now_unix = SystemTime::now()
+.duration_since(UNIX_EPOCH)
+.map(|d| d.as_secs())
+.unwrap_or(0);
+Some((
+self.quota_state
+.snapshot(quota_cfg.staleness_seconds, now_unix),
+quota_cfg.reserve_floor,
+))
+} else {
+None
+}
 };
-let mut rng = rand::rng();
-let mut ordered = order_candidates(candidates, &input, strategy, &mut rng);
+// Baseline (pre-quota) candidate list, captured only when the quota
+// pass runs so the observability comparison below can fire.
+let baseline_candidates: Option<Vec<ProviderModel>> =
+    quota_headroom.as_ref().map(|_| ordered.clone());
+if let Some((snapshot, reserve_floor)) = quota_headroom.as_ref() {
+// One headroom lookup per DISTINCT provider (a provider serving
+// several models in the group shares its quota state).
+let mut headroom_keys: HashMap<String, HeadroomSortKey> =
+HashMap::with_capacity(ordered.len());
+for candidate in &ordered {
+headroom_keys
+.entry(candidate.provider.clone())
+.or_insert_with(|| {
+HeadroomSortKey::new(
+snapshot.headroom(&candidate.provider),
+*reserve_floor,
+)
+});
+}
+// Priority is the dominant key, so the headroom order applies inside
+// each contiguous priority run of the strategy-ordered list. The run
+// is rebuilt WITHOUT a pairwise comparator: the pairwise rules are
+// deliberately NOT transitive (unknown headroom ties with known-healthy
+// headroom, and a missing reset ties with a known reset), so feeding
+// them to `sort_by` could panic with "user-provided comparison function
+// does not correctly implement a total order". Instead the candidates
+// that carry a quota opinion are permuted into the slots of the
+// baseline order:
+//
+// 1. Demoted candidates (known fraction below `reserve_floor`) move to
+//    the END of the run, keeping their baseline relative order —
+//    demote-only, never excludes (exclusion stays with the gates).
+// 2. Among the non-demoted candidates, unknown-headroom candidates
+//    keep their baseline slots (unknown ties with known-healthy, so
+//    cost/latency keeps deciding between them); the known-healthy
+//    candidates fill the remaining slots ordered by headroom bucket
+//    DESC.
+// 3. Within one bucket, candidates that know their reset fill the
+//    reset-known slots soonest-reset-first; candidates without reset
+//    info keep their slots (a missing reset ties instead of sorting
+//    last, so cost/latency keeps deciding).
+//
+// Every sort below keys on plain values plus the pre-quota index, so
+// each is a total order by construction and the permutation is stable.
+let mut run_start = 0usize;
+while run_start < ordered.len() {
+let run_priority = ordered[run_start].priority;
+let mut run_end = run_start + 1;
+while run_end < ordered.len() && ordered[run_end].priority == run_priority {
+run_end += 1;
+}
+
+let mut demoted: Vec<ProviderModel> = Vec::new();
+let mut non_demoted: Vec<ProviderModel> = Vec::new();
+for candidate in &ordered[run_start..run_end] {
+if headroom_keys[&candidate.provider].demoted {
+demoted.push(candidate.clone());
+} else {
+non_demoted.push(candidate.clone());
+}
+}
+
+// `(baseline slot in non_demoted, bucket, resets_in_secs)` for every
+// known-healthy candidate; bucket DESC, stable on the baseline slot.
+let mut healthy: Vec<(usize, u8, Option<u64>)> = non_demoted
+.iter()
+.enumerate()
+.filter_map(|(index, candidate)| {
+let key = &headroom_keys[&candidate.provider];
+key.bucket
+.map(|bucket| (index, bucket, key.resets_in_secs))
+})
+.collect();
+healthy.sort_by(|(slot_a, bucket_a, _), (slot_b, bucket_b, _)| {
+bucket_b.cmp(bucket_a).then_with(|| slot_a.cmp(slot_b))
+});
+// Reset tiebreak inside each bucket-contiguous segment: sooner reset
+// first among candidates that know their reset; unknown-reset
+// candidates keep their segment slots (stable, no cross-variant
+// comparison).
+let mut segment_start = 0usize;
+while segment_start < healthy.len() {
+let segment_bucket = healthy[segment_start].1;
+let mut segment_end = segment_start + 1;
+while segment_end < healthy.len() && healthy[segment_end].1 == segment_bucket {
+segment_end += 1;
+}
+let destinations: Vec<usize> = (segment_start..segment_end)
+.filter(|&index| healthy[index].2.is_some())
+.collect();
+let mut ordered_resets: Vec<(u64, usize, (usize, u8, Option<u64>))> = destinations
+.iter()
+.map(|&index| {
+let secs = healthy[index].2.unwrap_or(0);
+(secs, healthy[index].0, healthy[index])
+})
+.collect();
+ordered_resets.sort_by(
+|(secs_a, slot_a, _), (secs_b, slot_b, _)| {
+secs_a
+.cmp(secs_b)
+.then_with(|| slot_a.cmp(slot_b))
+},
+);
+for (slot, destination) in destinations.into_iter().enumerate() {
+healthy[destination] = ordered_resets[slot].2;
+}
+segment_start = segment_end;
+}
+// Rebuild the run: unknown candidates stay in their non-demoted
+// slots; known-healthy candidates fill theirs in headroom order;
+// demoted candidates go last.
+let mut healthy_iter = healthy.into_iter().map(|(slot, _, _)| non_demoted[slot].clone());
+let mut run: Vec<ProviderModel> = non_demoted
+.iter()
+.enumerate()
+.map(|(index, candidate)| {
+if headroom_keys[&candidate.provider].bucket.is_some() {
+healthy_iter.next().unwrap()
+} else {
+non_demoted[index].clone()
+}
+})
+.collect();
+run.extend(demoted);
+ordered[run_start..run_end].clone_from_slice(&run);
+run_start = run_end;
+}
+}
 
 // Round-robin rotation (strategy-picker-breadth): applies the offset
 // the caller drew once per client request (review F1a). With the
@@ -4257,6 +4525,54 @@ ordered.rotate_left((offset % len as u64) as usize);
 // Stage 4: Version fallback sorting (if enabled)
 if model_group.version_fallback_enabled {
 ordered = self.sort_by_version_fallback(ordered);
+}
+
+// Observability (quota-aware-routing, Task 6, Req 5.1/5.2): fire the
+// counter, the decision-explanation factor, and the debug line ONLY
+// when the FINAL served order differs from what the baseline strategy
+// order would have been WITHOUT quota. The comparison therefore sits
+// AFTER the round-robin rotation and the version re-sort above, and
+// the SAME post-passes are applied to the baseline copy — both can
+// rewrite the order, so a raw pre/post diff would credit quota for a
+// change those passes make (or miss one they undo). Positions are
+// matched by provider:model so repeated providers with several models
+// stay distinct. `baseline_candidates` is `None` (and the metric
+// silent) whenever the quota pass did not run: disabled flag,
+// non-priority-preserving strategy, or fewer than two candidates.
+if let Some(mut baseline) = baseline_candidates {
+if let Some(offset) = rotation_offset.filter(|_| strategy == RoutingStrategy::RoundRobin) {
+if model_group.version_fallback_enabled {
+Self::for_each_version_band(&mut baseline, |band| {
+if band.len() > 1 {
+band.rotate_left((offset % band.len() as u64) as usize);
+}
+});
+} else if baseline.len() > 1 {
+let len = baseline.len();
+baseline.rotate_left((offset % len as u64) as usize);
+}
+}
+if model_group.version_fallback_enabled {
+baseline = self.sort_by_version_fallback(baseline);
+}
+let reordered = ordered
+.iter()
+.zip(baseline.iter())
+.filter(|(pm, base)| {
+format!("{}:{}", pm.provider, pm.model)
+!= format!("{}:{}", base.provider, base.model)
+})
+.count();
+if reordered > 0 {
+self.metrics
+.record_quota_routing_order_changed(&model_group.name);
+debug!(
+group = %model_group.name,
+factor = "quota_headroom",
+reordered,
+"Quota headroom ordering changed the candidate order"
+);
+}
 }
 
 Ok(ordered)
@@ -5694,7 +6010,18 @@ pub async fn record_streaming_success(
         results
     }
 
-    /// Reset per-provider rate limiters for a config hot-reload,
+    /// Admin view of the per-provider quota state (quota-aware-routing,
+/// Task 7): the serialization surface for `GET /admin/quota`. Staleness
+/// is passed per query so a config change applies immediately.
+pub fn quota_admin_view(
+    &self,
+    staleness_secs: u64,
+    now_unix: u64,
+) -> Vec<crate::router::quota_state::ProviderQuotaView> {
+    self.quota_state.admin_view(staleness_secs, now_unix)
+}
+
+/// Reset per-provider rate limiters for a config hot-reload,
     /// WITHOUT re-granting a full burst (routing-failover-remediation
     /// AC 13.2, F-22).
     ///
@@ -6484,29 +6811,50 @@ self.model_slot_cooldowns.clear();
             }
         }
 
-        // Anthropic-style ISO-8601 reset headers.
-        for name in [
-            "anthropic-ratelimit-requests-reset",
-            "anthropic-ratelimit-tokens-reset",
-            "anthropic-ratelimit-input-tokens-reset",
-            "anthropic-ratelimit-output-tokens-reset",
-        ] {
-            if let Some(v) = headers.get(name).and_then(|h| h.to_str().ok()) {
-                if let Ok(when) = chrono::DateTime::parse_from_rfc3339(v.trim()) {
-                    let now = chrono::Utc::now();
-                    let delta = when.with_timezone(&chrono::Utc) - now;
-                    if let Ok(std_dur) = delta.to_std() {
-                        return Some(std_dur);
-                    }
-                    return Some(Duration::from_secs(0));
-                }
-            }
-        }
+	// Anthropic-style reset headers, parsed through the shared quota
+	// header grammar (requests, tokens, input-tokens, output-tokens —
+	// in that preference order). An RFC 3339 reset in the past yields
+	// a zero cooldown rather than falling through to later stages.
+	let now_epoch = chrono::Utc::now().timestamp().max(0) as u64;
+	for parsed in crate::oauth::usage_tracker::parse_quota_windows(headers, now_epoch) {
+		if parsed.family != crate::oauth::usage_tracker::QuotaWindowFamily::Anthropic {
+			continue;
+		}
+		if let Some(resets_at) = parsed.window.resets_at {
+			return Some(Duration::from_secs(resets_at.saturating_sub(now_epoch)));
+		}
+	}
 
-        None
-    }
+ None
+ }
 
-    /// Interpret a header value as either an epoch-seconds timestamp
+ /// Record upstream quota windows for `provider` from response headers
+ /// (quota-aware-routing, Task 4). Synchronous and inline by contract:
+ /// `parse_quota_windows` is pure and `record_windows` takes only short
+ /// per-entry std locks — no spawned task, no await, no lock held across
+ /// one. Called from both dispatch arms at the same points the usage
+ /// trackers are fed. Exhausted state is NOT recorded here; it stays
+ /// derived from the metrics cooldown store at query time.
+ fn record_quota_windows_from_headers(
+ &self,
+ provider: &str,
+ headers: &reqwest::header::HeaderMap,
+ ) {
+ let now_unix = SystemTime::now()
+ .duration_since(UNIX_EPOCH)
+ .map(|d| d.as_secs())
+ .unwrap_or(0);
+ let windows: Vec<crate::oauth::usage_tracker::RateLimitWindow> =
+ crate::oauth::usage_tracker::parse_quota_windows(headers, now_unix)
+ .into_iter()
+ .map(|parsed| parsed.window)
+ .collect();
+ if !windows.is_empty() {
+ self.quota_state.record_windows(provider, windows, now_unix);
+ }
+ }
+
+ /// Interpret a header value as either an epoch-seconds timestamp
     /// (large number), a relative-seconds delta (small number), or a
     /// Go-style duration string (e.g. "6m0s", "4h32m10s"). Returns the
     /// resulting `Duration` from "now" until the reset.
@@ -9248,6 +9596,11 @@ req_builder = req_builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
                     let status = response.status();
                     let status_code = status.as_u16();
                     let response_headers = response.headers().clone();
+
+ // Quota-aware routing (Task 4): record upstream quota windows
+ // from this response's rate-limit headers, synchronously — the
+ // same observation point the usage-tracker feeds below read from.
+ self.record_quota_windows_from_headers(provider_name, &response_headers);
 
  // Capture rate-limit headers for OAuth provider usage tracking.
  if oauth_bearer.is_some() {
@@ -16409,10 +16762,15 @@ replan_rotation,
 )
 .await;
     }
-    };
+ };
 
-let status = resp.status();
-if !status.is_success() {
+ // Quota-aware routing (Task 4): record upstream quota windows from
+ // this response's rate-limit headers on every pass-through response,
+ // success or not — synchronously, before any branch drains the body.
+ self.record_quota_windows_from_headers(&provider_model.provider, resp.headers());
+
+ let status = resp.status();
+ if !status.is_success() {
 let status_code = status.as_u16();
 // Capture headers before draining so Retry-After style signals
 // can feed the cooldown parser.
@@ -17646,27 +18004,32 @@ message: other.to_string(),
 status_code: None,
 },
 })?;
-        let status_code = upstream.status().as_u16();
-        let headers = upstream.headers().clone();
-        // F-10: the body read shares the send's total_timeout budget
-        // (`started` anchors the deadline) and is byte-capped, so a
-        // trickling or oversized upstream cannot hold the slot forever
-        // or grow memory without bound.
-        let bytes = Self::read_pass_through_body_capped(
-            upstream,
-            &provider_name,
-            status_code,
-            tokio::time::Instant::from_std(started) + Duration::from_secs(timeout_seconds),
-            timeout_seconds,
-        )
-        .await?;
+let status_code = upstream.status().as_u16();
+let headers = upstream.headers().clone();
+// Quota-aware routing (Task 4): record upstream quota windows from
+// this response's rate-limit headers — synchronously, before the body
+// read drains the response (same observation point as the buffered
+// and streaming dispatch arms).
+self.record_quota_windows_from_headers(&provider_name, &headers);
+// F-10: the body read shares the send's total_timeout budget
+// (`started` anchors the deadline) and is byte-capped, so a
+// trickling or oversized upstream cannot hold the slot forever
+// or grow memory without bound.
+let bytes = Self::read_pass_through_body_capped(
+upstream,
+&provider_name,
+status_code,
+tokio::time::Instant::from_std(started) + Duration::from_secs(timeout_seconds),
+timeout_seconds,
+)
+.await?;
 
-        Ok(ProviderPassThroughResponse {
-            status: status_code,
-            headers,
-            body: bytes,
-        })
-    }
+Ok(ProviderPassThroughResponse {
+status: status_code,
+headers,
+body: bytes,
+})
+}
 
 async fn pass_through_targets(
 &self,
@@ -17888,20 +18251,24 @@ message: other.to_string(),
 status_code: None,
 },
 })?;
-        let status_code = upstream.status().as_u16();
-        let headers = upstream.headers().clone();
-        // F-10: the body read shares the send's total_timeout budget
-        // (`started` anchors the deadline) and is byte-capped, so a
-        // trickling or oversized upstream cannot hold the slot forever
-        // or grow memory without bound.
-        let bytes = Self::read_pass_through_body_capped(
-            upstream,
-            provider_name,
-            status_code,
-            tokio::time::Instant::from_std(started) + Duration::from_secs(timeout_seconds),
-            timeout_seconds,
-        )
-        .await?;
+let status_code = upstream.status().as_u16();
+let headers = upstream.headers().clone();
+// Quota-aware routing (Task 4): record upstream quota windows from
+// this response's rate-limit headers on every pass-through response,
+// success or not — synchronously, before any branch drains the body.
+self.record_quota_windows_from_headers(provider_name, &headers);
+// F-10: the body read shares the send's total_timeout budget
+// (`started` anchors the deadline) and is byte-capped, so a
+// trickling or oversized upstream cannot hold the slot forever
+// or grow memory without bound.
+let bytes = Self::read_pass_through_body_capped(
+upstream,
+provider_name,
+status_code,
+tokio::time::Instant::from_std(started) + Duration::from_secs(timeout_seconds),
+timeout_seconds,
+)
+.await?;
 
         let circuit_breaker = self
             .get_circuit_breaker(&format!("{}:{}", provider_name, model_name))
@@ -19878,8 +20245,9 @@ mod tests {
             reasoning_models_allowlist: Default::default(),
             codex_search: None,
             web_search: None,
-            cache_aware_routing: Default::default(),
-            reasoning_compat: Default::default(),
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+reasoning_compat: Default::default(),
             webhooks: Default::default(),
             opentelemetry: Default::default(),
             model_deprecations: Default::default(),
@@ -21414,11 +21782,101 @@ assert_eq!(relay.sent(), 2);
             response.extra.get("gateway_cache_read_tokens"),
             Some(&serde_json::json!(80))
         );
-        assert_eq!(
-            response.extra.get("gateway_reasoning_tokens"),
-            Some(&serde_json::json!(12))
-        );
-    }
+ assert_eq!(
+ response.extra.get("gateway_reasoning_tokens"),
+ Some(&serde_json::json!(12))
+ );
+}
+
+/// Quota-aware-routing Task 4: the buffered dispatch arm records
+/// upstream quota windows from the response's rate-limit headers.
+#[tokio::test]
+async fn buffered_dispatch_records_quota_windows_from_response_headers() {
+ use wiremock::matchers::{method, path};
+
+ let server = MockServer::start().await;
+ Mock::given(method("POST"))
+ .and(path("/v1/chat/completions"))
+ .respond_with(
+ ResponseTemplate::new(200)
+ .insert_header("content-type", "application/json")
+ .insert_header("x-ratelimit-limit-requests", "100")
+ .insert_header("x-ratelimit-remaining-requests", "40")
+ .insert_header("x-ratelimit-reset-requests", "60")
+ .set_body_json(completion_response()),
+ )
+ .expect(1)
+ .mount(&server)
+ .await;
+ let mut config = create_test_config();
+ config.retry.max_retries_per_provider = 0;
+ config.providers = vec![test_provider("provider", server.uri())];
+ config.model_groups = vec![test_group(vec![test_model("provider", 1)])];
+ // Force the buffered arm: disable client stream and upstream SSE.
+ config.providers[0].buffered_upstream_streaming = Some(false);
+ let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+ router
+ .route_request(&compression_request(false), None, ToolCompressionRestore::default(), false)
+ .await
+ .unwrap();
+
+ let now_unix = SystemTime::now()
+ .duration_since(UNIX_EPOCH)
+ .unwrap()
+ .as_secs();
+ let snapshot = router.quota_state.snapshot(300, now_unix);
+ let headroom = snapshot
+ .headroom("provider")
+ .expect("quota windows from the buffered arm must be recorded");
+ assert_eq!(headroom.fraction, 0.4);
+ assert_eq!(headroom.resets_in_secs, Some(60));
+}
+
+/// Quota-aware-routing Task 4: the streaming pass-through arm records
+/// upstream quota windows from the response's rate-limit headers too.
+#[tokio::test]
+async fn streaming_pass_through_records_quota_windows_from_response_headers() {
+ use wiremock::matchers::{method, path};
+
+ let server = MockServer::start().await;
+ Mock::given(method("POST"))
+ .and(path("/v1/chat/completions"))
+ .respond_with(
+ ResponseTemplate::new(200)
+ .insert_header("content-type", "text/event-stream")
+ .insert_header("x-ratelimit-limit-tokens", "1000")
+ .insert_header("x-ratelimit-remaining-tokens", "250")
+ .insert_header("x-ratelimit-reset-tokens", "120")
+ .set_body_string("data: [DONE]\n\n"),
+ )
+ .expect(1)
+ .mount(&server)
+ .await;
+ let mut config = create_test_config();
+ config.retry.max_retries_per_provider = 0;
+ config.providers = vec![test_provider("provider", server.uri())];
+ config.model_groups = vec![test_group(vec![test_model("provider", 1)])];
+ let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+ let response = router
+ .route_request_streaming(&compression_request(true), None, ToolCompressionRestore::default(), false)
+ .await
+ .unwrap();
+ assert!(matches!(response, StreamingResponse::PassThrough { .. }));
+
+ let now_unix = SystemTime::now()
+ .duration_since(UNIX_EPOCH)
+ .unwrap()
+ .as_secs();
+ let snapshot = router.quota_state.snapshot(300, now_unix);
+ let headroom = snapshot
+ .headroom("provider")
+ .expect("quota windows from the streaming arm must be recorded");
+ assert_eq!(headroom.fraction, 0.25);
+ assert_eq!(headroom.resets_in_secs, Some(120));
+}
+
 
     /// Two-provider group "test-group": p1 (priority 1, never called) and
     /// p2 (priority 2, streams `STREAMED_TURN_SSE` exactly once).
@@ -30260,7 +30718,619 @@ let response = router
                 response.extra.get("gateway_provider"),
                 Some(&serde_json::json!("copilot-2"))
             );
-            copilot.verify().await;
-        }
-    }
+ copilot.verify().await;
+}
+
+// --------------------------------------------------------------------
+// quota-aware-routing, Task 5: headroom/reset ordering
+// --------------------------------------------------------------------
+
+/// Two-model group ("quota-group", strategy `priority`) with the given
+/// per-provider priorities and costs. Costs are set distinct enough to
+/// make the baseline cost/latency order unambiguous.
+fn quota_routing_group(models: Vec<ProviderModel>) -> ModelGroup {
+ ModelGroup {
+ strategy: Default::default(),
+ name: "quota-group".to_string(),
+ version_fallback_enabled: false,
+ compression: None,
+ structured_output: None,
+ memory: None,
+ max_output_tokens: None,
+ models,
+ }
+}
+
+fn quota_model(provider: &str, priority: u32, cost: f64) -> ProviderModel {
+ let mut model = test_model_named(provider, "upstream-model", priority);
+ model.cost_per_million_input_tokens = cost;
+ model.cost_per_million_output_tokens = cost;
+ model
+}
+
+fn now_unix() -> u64 {
+ SystemTime::now()
+ .duration_since(UNIX_EPOCH)
+ .unwrap()
+ .as_secs()
+}
+
+fn quota_window(limit: u64, remaining: u64, resets_in_secs: u64) -> crate::oauth::usage_tracker::RateLimitWindow {
+ crate::oauth::usage_tracker::RateLimitWindow {
+ limit: Some(limit),
+ remaining: Some(remaining),
+ resets_at: Some(now_unix() + resets_in_secs),
+ is_percentage: false,
+ }
+}
+
+/// Record quota windows for `provider` on `router` (freshness: now).
+fn record_quota(router: &Router, provider: &str, windows: Vec<crate::oauth::usage_tracker::RateLimitWindow>) {
+ router.quota_state.record_windows(provider, windows, now_unix());
+}
+
+#[tokio::test]
+async fn test_quota_ordering_prefers_more_remaining_quota_within_priority() {
+ // Same priority; the costlier provider has more quota. Headroom sits
+ // between priority and cost, so the costlier-but-fresher provider
+ // wins over the cheaper nearly-spent one.
+ let mut config = create_test_config();
+ config.model_groups = vec![quota_routing_group(vec![
+ quota_model("rich", 1, 10.0),
+ quota_model("nearly-spent", 1, 1.0),
+ ])];
+ let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+ record_quota(&router, "rich", vec![quota_window(100, 90, 3600)]);
+ record_quota(&router, "nearly-spent", vec![quota_window(100, 20, 3600)]);
+
+ let group = router.find_model_group("upstream-model").await.unwrap();
+ let order = router.select_provider_order(&group, false).await.unwrap();
+ assert_eq!(provider_names(&order), ["rich", "nearly-spent"]);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_priority_trumps_headroom() {
+ // The higher-priority (lower value) provider has LESS quota; priority
+ // stays the operator's dominant key (design D-2).
+ let mut config = create_test_config();
+ config.model_groups = vec![quota_routing_group(vec![
+ quota_model("high-priority-low-quota", 1, 10.0),
+ quota_model("low-priority-high-quota", 2, 1.0),
+ ])];
+ let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+ record_quota(&router, "high-priority-low-quota", vec![quota_window(100, 5, 3600)]);
+ record_quota(&router, "low-priority-high-quota", vec![quota_window(100, 95, 3600)]);
+
+ let group = router.find_model_group("upstream-model").await.unwrap();
+ let order = router.select_provider_order(&group, false).await.unwrap();
+ assert_eq!(
+ provider_names(&order),
+ ["high-priority-low-quota", "low-priority-high-quota"]
+ );
+}
+
+#[tokio::test]
+async fn test_quota_ordering_stale_is_unknown_and_never_outranks() {
+ // `stale` was recorded long ago (older than the 900s default
+ // staleness horizon) so its headroom is unknown; `fresh` is known
+ // with healthy quota (above the reserve floor, so no demotion).
+ // Both keep the cost order — unknown never outranks known.
+ let mut config = create_test_config();
+ config.model_groups = vec![quota_routing_group(vec![
+ quota_model("stale", 1, 10.0),
+ quota_model("fresh", 1, 1.0),
+ ])];
+ let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+ router.quota_state.record_windows(
+ "stale",
+ vec![quota_window(100, 95, 3600)],
+ now_unix() - 10_000,
+ );
+ record_quota(&router, "fresh", vec![quota_window(100, 90, 3600)]);
+
+ let group = router.find_model_group("upstream-model").await.unwrap();
+ let order = router.select_provider_order(&group, false).await.unwrap();
+ // Cheap "fresh" first (cost key), "stale" treated unknown.
+ assert_eq!(provider_names(&order), ["fresh", "stale"]);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_exhausted_cooldown_fraction_deprioritized() {
+ // An exhausted provider (active cooldown => snapshot fraction 0.0)
+ // is excluded by the hard cooldown gate BEFORE ordering (Req 2.5);
+ // ordering never resurrects it. The gate-visible form of "exhausted"
+ // is a window that reported remaining == 0 with no cooldown: the
+ // snapshot then yields fraction 0.0 through the normal window path
+ // and the headroom key demotes it below a healthy known competitor
+ // within the same priority.
+ let mut config = create_test_config();
+ config.model_groups = vec![quota_routing_group(vec![
+ quota_model("exhausted", 1, 1.0),
+ quota_model("healthy", 1, 10.0),
+ ])];
+ let metrics = test_metrics();
+ let router = Router::new(Arc::new(RwLock::new(config)), metrics.clone());
+ metrics.set_provider_cooldown(
+ "exhausted",
+ "Rate limited by provider".to_string(),
+ now_unix() + 1800,
+ );
+ record_quota(&router, "healthy", vec![quota_window(100, 80, 3600)]);
+
+ let group = router.find_model_group("upstream-model").await.unwrap();
+ // Cooldown gate first: the cooled-down provider is not a candidate.
+ let order = router.select_provider_order(&group, false).await.unwrap();
+ assert_eq!(provider_names(&order), ["healthy"]);
+
+ // Window-derived exhaustion (remaining == 0, cooldown cleared): the
+ // candidate stays in the list and the 0.0 fraction demotes it below
+ // the healthy competitor — demote-only, never excluded.
+ metrics.clear_provider_cooldown("exhausted");
+ record_quota(&router, "exhausted", vec![quota_window(100, 0, 1800)]);
+ let order = router.select_provider_order(&group, false).await.unwrap();
+ assert_eq!(provider_names(&order), ["healthy", "exhausted"]);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_reserve_floor_demotes_only_below_floor() {
+ // 5% remaining < default reserve floor (10%): the known candidate is
+ // demoted below the unknown one, but never excluded.
+ let mut config = create_test_config();
+ config.model_groups = vec![quota_routing_group(vec![
+ quota_model("below-floor", 1, 1.0),
+ quota_model("unknown", 1, 10.0),
+ ])];
+ let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+ record_quota(&router, "below-floor", vec![quota_window(100, 5, 3600)]);
+
+ let group = router.find_model_group("upstream-model").await.unwrap();
+ let order = router.select_provider_order(&group, false).await.unwrap();
+ assert_eq!(provider_names(&order), ["unknown", "below-floor"]);
+ assert_eq!(order.len(), 2, "demotion must never exclude a candidate");
+}
+
+#[tokio::test]
+async fn test_quota_ordering_at_or_above_floor_is_not_demoted() {
+ // Exactly at the reserve floor (10%): NOT demoted — the cheap known
+ // candidate keeps its cost advantage over the unknown one.
+ let mut config = create_test_config();
+ config.model_groups = vec![quota_routing_group(vec![
+ quota_model("at-floor", 1, 1.0),
+ quota_model("unknown", 1, 10.0),
+ ])];
+ let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+ record_quota(&router, "at-floor", vec![quota_window(1000, 100, 3600)]); // 10.0%
+
+ let group = router.find_model_group("upstream-model").await.unwrap();
+ let order = router.select_provider_order(&group, false).await.unwrap();
+ assert_eq!(provider_names(&order), ["at-floor", "unknown"]);
+
+ // Above the floor: also not demoted.
+ let mut config = create_test_config();
+ config.model_groups = vec![quota_routing_group(vec![
+ quota_model("above-floor", 1, 1.0),
+ quota_model("unknown", 1, 10.0),
+ ])];
+ let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+ record_quota(&router, "above-floor", vec![quota_window(1000, 150, 3600)]); // 15%
+
+ let group = router.find_model_group("upstream-model").await.unwrap();
+ let order = router.select_provider_order(&group, false).await.unwrap();
+ assert_eq!(provider_names(&order), ["above-floor", "unknown"]);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_reset_tiebreak_within_equivalence_band() {
+// Fractions in the same 0.05 bucket: the sooner-resetting provider
+// wins the tie even though it is costlier.
+let mut config = create_test_config();
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("slow-reset-costly", 1, 10.0),
+quota_model("fast-reset-cheap", 1, 1.0),
+])];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+record_quota(&router, "slow-reset-costly", vec![quota_window(1000, 500, 7200)]);
+record_quota(&router, "fast-reset-cheap", vec![quota_window(1000, 540, 300)]);
+
+let group = router.find_model_group("upstream-model").await.unwrap();
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["fast-reset-cheap", "slow-reset-costly"]);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_equivalence_band_bucket_boundaries() {
+// Bucket semantics: fractions in the SAME 0.05 bucket are equivalent
+// (reset tiebreak applies); fractions in DIFFERENT buckets order by
+// fraction, cost notwithstanding. 0.10 and 0.14 both quantize to
+// bucket 2, so the sooner reset wins even though it is costlier.
+let mut config = create_test_config();
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("costly-sooner", 1, 10.0),
+quota_model("cheap-later", 1, 1.0),
+])];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+record_quota(&router, "costly-sooner", vec![quota_window(100, 14, 600)]);
+record_quota(&router, "cheap-later", vec![quota_window(100, 10, 1200)]);
+
+let group = router.find_model_group("upstream-model").await.unwrap();
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["costly-sooner", "cheap-later"]);
+
+// 0.10 (bucket 2) vs 0.15 (bucket 3): different buckets, so the
+// higher fraction wins regardless of cost or reset.
+let mut config = create_test_config();
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("costly-more-quota", 1, 10.0),
+quota_model("cheap-less-quota", 1, 1.0),
+])];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+record_quota(&router, "costly-more-quota", vec![quota_window(100, 15, 7200)]);
+record_quota(&router, "cheap-less-quota", vec![quota_window(100, 10, 60)]);
+
+let group = router.find_model_group("upstream-model").await.unwrap();
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["costly-more-quota", "cheap-less-quota"]);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_is_total_order_and_deterministic() {
+// Panic regression (review finding): fractions 0.00 / 0.06 / 0.12
+// are pairwise NON-transitive under the old band rule (0.00 ~ 0.06
+// within band, 0.06 ~ 0.12 within band, but 0.12 beats 0.00), which
+// could make `slice::sort_by` panic with "user-provided comparison
+// function does not correctly implement a total order". The scalar
+// bucket key is a total order by construction; one candidate has
+// unknown headroom to exercise the wildcard path. Three identical
+// calls must not panic and must agree.
+let build = || async {
+let mut config = create_test_config();
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("spent", 1, 1.0),
+quota_model("mid", 1, 2.0),
+quota_model("rich", 1, 3.0),
+quota_model("unknown", 1, 4.0),
+])];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+record_quota(&router, "spent", vec![quota_window(100, 0, 1800)]);
+record_quota(&router, "mid", vec![quota_window(100, 6, 900)]);
+record_quota(&router, "rich", vec![quota_window(100, 12, 300)]);
+let group = router.find_model_group("upstream-model").await.unwrap();
+router
+.select_provider_order(&group, false)
+.await
+.unwrap()
+.into_iter()
+.map(|pm| pm.provider)
+.collect::<Vec<_>>()
+};
+
+let first = build().await;
+let second = build().await;
+let third = build().await;
+assert_eq!(first, second);
+assert_eq!(second, third);
+// rich (0.12, bucket 2) leads; unknown keeps its cost slot ahead of
+// the demoted pair; spent (0.00) and mid (0.06) are both below the
+// 10% reserve floor, so both demote below unknown in baseline
+// (cost) order.
+assert_eq!(first, ["rich", "unknown", "spent", "mid"]);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_missing_reset_ties_instead_of_sorting_last() {
+// Reset tiebreak applies ONLY when both sides know their reset: a
+// candidate without reset info must NOT be treated as worse than one
+// resetting in 30 days. Same bucket, cheap candidate has no reset
+// info => the pair ties and the cost order decides.
+let mut config = create_test_config();
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("costly-known-reset", 1, 10.0),
+quota_model("cheap-no-reset", 1, 1.0),
+])];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+record_quota(
+&router,
+"costly-known-reset",
+vec![crate::oauth::usage_tracker::RateLimitWindow {
+limit: Some(1000),
+remaining: Some(500),
+resets_at: Some(now_unix() + 30 * 24 * 3600),
+is_percentage: false,
+}],
+);
+record_quota(
+&router,
+"cheap-no-reset",
+vec![crate::oauth::usage_tracker::RateLimitWindow {
+limit: Some(1000),
+remaining: Some(540),
+resets_at: None,
+is_percentage: false,
+}],
+);
+
+let group = router.find_model_group("upstream-model").await.unwrap();
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["cheap-no-reset", "costly-known-reset"]);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_falls_through_to_cost_when_both_unknown() {
+ // No quota data at all: behavior identical to the feature disabled —
+ // the cheaper candidate stays first.
+ let mut config = create_test_config();
+ config.model_groups = vec![quota_routing_group(vec![
+ quota_model("expensive", 1, 10.0),
+ quota_model("cheap", 1, 1.0),
+ ])];
+ let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+ let group = router.find_model_group("upstream-model").await.unwrap();
+ let order = router.select_provider_order(&group, false).await.unwrap();
+ assert_eq!(provider_names(&order), ["cheap", "expensive"]);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_disabled_flag_is_byte_identical() {
+// Differential (review finding): seed REAL quota state (fresh windows,
+// differing fractions) so enabled/disabled is not trivially identical.
+// With the feature disabled the order must equal the cost/latency
+// baseline even though quota is recorded; with it enabled the same
+// inputs must produce a DIFFERENT order.
+let build = |enabled: bool| async move {
+let mut config = create_test_config();
+config.quota_aware_routing.enabled = enabled;
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("c", 2, 5.0),
+quota_model("a", 1, 10.0),
+quota_model("b", 1, 1.0),
+])];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+record_quota(&router, "a", vec![quota_window(100, 95, 3600)]);
+record_quota(&router, "b", vec![quota_window(100, 45, 3600)]);
+let group = router.find_model_group("upstream-model").await.unwrap();
+router
+.select_provider_order(&group, false)
+.await
+.unwrap()
+.into_iter()
+.map(|pm| pm.provider)
+.collect::<Vec<_>>()
+};
+
+let enabled_order = build(true).await;
+let disabled_order = build(false).await;
+// Disabled: pure cost/latency baseline.
+assert_eq!(disabled_order, ["b", "a", "c"]);
+// Enabled: recorded quota (a: 95% vs b: 45%) promotes the costlier
+// candidate ahead of the cheaper one.
+assert_eq!(enabled_order, ["a", "b", "c"]);
+assert_ne!(enabled_order, disabled_order);
+}
+
+#[tokio::test]
+async fn test_quota_ordering_disabled_ignores_recorded_quota() {
+// With recorded quota that WOULD reorder under enabled=true, the
+// disabled flag must keep the pure cost order.
+let mut config = create_test_config();
+config.quota_aware_routing.enabled = false;
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("cheap-low-quota", 1, 1.0),
+quota_model("costly-high-quota", 1, 10.0),
+])];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+record_quota(&router, "cheap-low-quota", vec![quota_window(100, 5, 3600)]);
+record_quota(&router, "costly-high-quota", vec![quota_window(100, 95, 3600)]);
+
+let group = router.find_model_group("upstream-model").await.unwrap();
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["cheap-low-quota", "costly-high-quota"]);
+}
+
+/// Spec R2.6: with `version_fallback_enabled`, the version-date re-sort
+/// stays DOMINANT over quota ordering. The newer-dated provider has LOW
+/// headroom and the older has HIGH headroom; the newest must still sort
+/// first — quota reorders only inside the version re-sort's output.
+#[tokio::test]
+async fn test_quota_ordering_version_fallback_stays_dominant_over_headroom() {
+let mut config = create_test_config();
+let mut group = quota_routing_group(vec![
+{
+let mut model = test_model_named("newer-low-quota", "model-2024-06-01", 1);
+model.cost_per_million_input_tokens = 10.0;
+model.cost_per_million_output_tokens = 10.0;
+model
+},
+{
+let mut model = test_model_named("older-high-quota", "model-2024-01-01", 1);
+model.cost_per_million_input_tokens = 10.0;
+model.cost_per_million_output_tokens = 10.0;
+model
+},
+]);
+group.version_fallback_enabled = true;
+config.model_groups = vec![group];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+record_quota(&router, "newer-low-quota", vec![quota_window(100, 5, 3600)]);
+record_quota(&router, "older-high-quota", vec![quota_window(100, 95, 3600)]);
+
+let group = router.find_model_group("model-2024-06-01").await.unwrap();
+// Without the version re-sort the quota key would rank the
+// older-high-quota provider first; with it, newest stays first.
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(
+provider_names(&order),
+["newer-low-quota", "older-high-quota"],
+"version re-sort must stay dominant over quota headroom (R2.6)"
+);
+}
+
+/// Spec R2.7: sticky promotion still wins over quota ordering. The
+/// sticky entry pins the conversation to the LOW-headroom provider;
+/// promotion (applied after `select_provider_order`) must keep it first
+/// despite the other candidate's higher headroom.
+#[tokio::test]
+async fn test_quota_ordering_sticky_promotion_wins_over_headroom() {
+let mut config = create_test_config();
+config.cache_aware_routing.enabled = true;
+config.cache_aware_routing.stickiness_ttl_seconds = 300;
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("sticky-low-quota", 1, 10.0),
+quota_model("fresh-high-quota", 1, 10.0),
+])];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+record_quota(&router, "sticky-low-quota", vec![quota_window(100, 5, 3600)]);
+record_quota(&router, "fresh-high-quota", vec![quota_window(100, 95, 3600)]);
+
+let request = OpenAIRequest {
+model: "quota-group".to_string(),
+messages: vec![Message {
+role: "user".to_string(),
+content: serde_json::json!("sticky over quota"),
+extra: Default::default(),
+}],
+stream: false,
+temperature: None,
+max_tokens: None,
+extra: Default::default(),
+};
+// Pin the conversation prefix to the low-headroom provider.
+let prefix_hash = StickyCache::compute_prefix_hash(&request);
+router.sticky_cache.insert(
+prefix_hash,
+"sticky-low-quota".to_string(),
+"upstream-model".to_string(),
+None,
+);
+
+let group = router.find_model_group("upstream-model").await.unwrap();
+// Sanity: selection alone ranks the fresh provider first (quota key).
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["fresh-high-quota", "sticky-low-quota"]);
+
+// The full routing path promotes the sticky provider back to the head
+// AFTER the quota pass — sticky wins over headroom (R2.7).
+let routed = router
+.resolve_routed_providers(&request, group, None, false, RotationSlot::Draw)
+.await
+.unwrap();
+assert_eq!(
+provider_names(&routed.providers),
+["sticky-low-quota", "fresh-high-quota"],
+"sticky promotion must stay ahead of quota headroom (R2.7)"
+);
+}
+
+// --------------------------------------------------------------------
+// quota-aware-routing, Task 6: quota_routing_total metric +
+// quota_headroom decision-explanation factor
+// --------------------------------------------------------------------
+
+/// Counter + factor increment ONCE per selection whose order the quota
+/// post-pass actually changed — and never for a selection where it did
+/// not (both-unknown ties, disabled feature, single candidate).
+#[tokio::test]
+async fn test_quota_routing_metric_increments_only_on_order_change() {
+let mut config = create_test_config();
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("rich", 1, 10.0),
+quota_model("nearly-spent", 1, 1.0),
+])];
+let metrics = test_metrics();
+let router = Router::new(Arc::new(RwLock::new(config)), metrics.clone());
+// Recorded quota WOULD reorder (rich has 90% headroom vs 20%), but
+// the first two selections below deliberately avoid triggering it.
+let group = router.find_model_group("upstream-model").await.unwrap();
+
+// No quota recorded: both candidates unknown, cost order stands —
+// the quota key tied out, so no counter increment, no factor.
+router.select_provider_order(&group, false).await.unwrap();
+let snapshot = metrics.snapshot();
+assert!(
+snapshot.quota_routing_by_model_group.is_empty(),
+"unchanged order must not increment the counter"
+);
+assert!(
+snapshot.routing_decision_factors.is_empty(),
+"unchanged order must not add the quota_headroom factor"
+);
+
+// Record quota that flips the order: exactly one increment and one
+// factor entry, attributed to the group.
+record_quota(&router, "rich", vec![quota_window(100, 90, 3600)]);
+record_quota(&router, "nearly-spent", vec![quota_window(100, 20, 3600)]);
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["rich", "nearly-spent"]);
+let snapshot = metrics.snapshot();
+assert_eq!(
+snapshot.quota_routing_by_model_group,
+vec![("quota-group".to_string(), 1)]
+);
+assert_eq!(
+snapshot.routing_decision_factors,
+vec![("quota-group".to_string(), "quota_headroom".to_string())]
+);
+
+// A second changed selection accumulates; the factor stays one entry.
+router.select_provider_order(&group, false).await.unwrap();
+let snapshot = metrics.snapshot();
+assert_eq!(
+snapshot.quota_routing_by_model_group,
+vec![("quota-group".to_string(), 2)]
+);
+assert_eq!(snapshot.routing_decision_factors.len(), 1);
+}
+
+/// Within the equivalence band the headroom key ties and the reset
+/// tiebreak decides — when that tiebreak OVERRIDES the cost order it is
+/// a real order change and counts.
+#[tokio::test]
+async fn test_quota_routing_metric_counts_reset_tiebreak_reorder() {
+let mut config = create_test_config();
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("slow-reset-cheap", 1, 1.0),
+quota_model("fast-reset-costly", 1, 10.0),
+])];
+let metrics = test_metrics();
+let router = Router::new(Arc::new(RwLock::new(config)), metrics.clone());
+record_quota(&router, "slow-reset-cheap", vec![quota_window(1000, 500, 7200)]);
+record_quota(&router, "fast-reset-costly", vec![quota_window(1000, 540, 300)]);
+
+let group = router.find_model_group("upstream-model").await.unwrap();
+let order = router.select_provider_order(&group, false).await.unwrap();
+// Cost order was cheap-first; the sooner reset promotes the costly
+// candidate — a genuine quota-driven reorder.
+assert_eq!(provider_names(&order), ["fast-reset-costly", "slow-reset-cheap"]);
+assert_eq!(
+metrics.snapshot().quota_routing_by_model_group,
+vec![("quota-group".to_string(), 1)]
+);
+assert_eq!(
+metrics.snapshot().routing_decision_factors,
+vec![("quota-group".to_string(), "quota_headroom".to_string())]
+);
+}
+
+/// Headroom AGREES with the existing cost order: the post-pass is a
+/// no-op, so the counter stays at zero and no factor is recorded.
+#[tokio::test]
+async fn test_quota_routing_metric_silent_when_headroom_agrees_with_cost() {
+let mut config = create_test_config();
+config.model_groups = vec![quota_routing_group(vec![
+quota_model("cheap-fresh", 1, 1.0),
+quota_model("costly-spent", 1, 10.0),
+])];
+let metrics = test_metrics();
+let router = Router::new(Arc::new(RwLock::new(config)), metrics.clone());
+record_quota(&router, "cheap-fresh", vec![quota_window(100, 90, 3600)]);
+record_quota(&router, "costly-spent", vec![quota_window(100, 20, 3600)]);
+
+let group = router.find_model_group("upstream-model").await.unwrap();
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["cheap-fresh", "costly-spent"]);
+let snapshot = metrics.snapshot();
+assert!(snapshot.quota_routing_by_model_group.is_empty());
+assert!(snapshot.routing_decision_factors.is_empty());
+}
+}
 }

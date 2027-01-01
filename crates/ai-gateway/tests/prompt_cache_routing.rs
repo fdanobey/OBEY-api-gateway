@@ -24,8 +24,9 @@ fn cache_config(cache: CacheAwareRouting) -> Config {
     Config {
         prompt_library: Default::default(),
         security: Default::default(),
-        cache_aware_routing: cache,
-        server: ServerConfig {
+cache_aware_routing: cache,
+quota_aware_routing: Default::default(),
+server: ServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
             request_timeout_seconds: 30,

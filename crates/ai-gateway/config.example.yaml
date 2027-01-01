@@ -551,6 +551,18 @@ tray:
 #   enabled: true
 #   max_escalations: 2
 
+# Quota-aware routing (optional; enabled by default). The gateway records
+# the rate-limit windows each provider reports in response headers
+# (x-ratelimit-*, x-codex-*, anthropic-ratelimit-*, Copilot premium) and
+# orders same-priority candidates by remaining headroom — after priority,
+# before cost/latency. Upstream rate-limit cooldowns and circuit breakers
+# still decide eligibility first. State is observed-from-headers only and
+# kept in memory: a restart forgets it until providers report again.
+# quota_aware_routing:
+# enabled: true # default
+# staleness_seconds: 900 # max age of observed quota state before it is ignored (must be > 0)
+# reserve_floor: 0.10 # fraction of remaining quota below which a provider is demoted (0.0..=1.0)
+
 # Budget-alert webhooks (optional). Absent section or empty endpoints =
 # fully dormant (no enabled flag). Endpoints receive signed webhook
 # deliveries when provider budgets cross the warning threshold, hit

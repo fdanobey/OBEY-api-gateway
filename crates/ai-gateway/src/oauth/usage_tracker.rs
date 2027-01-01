@@ -7,6 +7,12 @@
 //! the same short/weekly snapshot consumed by the admin provider card.
 //! GitHub Copilot responses additionally carry `x-copilot-premium-requests-*`
 //! percentage headers, recorded as a separate premium window in the snapshot.
+//!
+//! [`parse_quota_windows`] is the single shared header grammar for all four
+//! families (standard, Codex, premium, Anthropic): the tracker's
+//! `update_from_*` methods are thin wrappers over it, and the router's
+//! rate-limit cooldown computation consumes its Anthropic windows instead
+//! of re-parsing headers.
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,6 +74,62 @@ impl RateLimitWindow {
 pub struct WindowPair {
     pub requests: RateLimitWindow,
     pub tokens: RateLimitWindow,
+}
+
+/// Which upstream quota window a parsed [`QuotaWindow`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuotaWindowKind {
+    /// Short (~5h) window: `x-ratelimit-*` counts or `x-codex-*`
+    /// percentages, classified by reset distance.
+    Short,
+    /// Weekly (~7d) window: same header families, longer reset distance.
+    Weekly,
+    /// GitHub Copilot `x-copilot-premium-requests-*` percentage window.
+    Premium,
+    /// Anthropic `anthropic-ratelimit-requests-{limit,remaining,reset}`.
+    AnthropicRequests,
+    /// Anthropic `anthropic-ratelimit-tokens-{limit,remaining,reset}`.
+    AnthropicTokens,
+    /// Anthropic `anthropic-ratelimit-input-tokens-reset` (reset only).
+    AnthropicInputTokens,
+    /// Anthropic `anthropic-ratelimit-output-tokens-reset` (reset only).
+    AnthropicOutputTokens,
+}
+
+/// Which response-header grammar a parsed [`QuotaWindow`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuotaWindowFamily {
+    /// OpenAI-style count headers (`x-ratelimit-*`).
+    Standard,
+    /// ChatGPT Codex percentage headers (`x-codex-*`).
+    Codex,
+    /// GitHub Copilot premium-request headers
+    /// (`x-copilot-premium-requests-*`).
+    Premium,
+    /// Anthropic headers (`anthropic-ratelimit-*`).
+    Anthropic,
+}
+
+/// Whether a quota window counts requests or tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuotaResource {
+    Requests,
+    Tokens,
+}
+
+/// One quota window parsed from upstream response headers, tagged with
+/// its header family and slot identity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    /// Response-header grammar this window was parsed from.
+    pub family: QuotaWindowFamily,
+    /// Slot/horizon identity within the family.
+    pub kind: QuotaWindowKind,
+    /// Whether the counts are requests or tokens.
+    pub resource: QuotaResource,
+    /// Limit/remaining/reset payload with the same semantics as the
+    /// tracker snapshot windows.
+    pub window: RateLimitWindow,
 }
 
 /// Snapshot of all tracked rate-limit windows for the OAuth provider.
@@ -175,7 +237,7 @@ impl UsageTracker {
         updated |= update_from_standard_headers(&mut state, headers, now);
         updated |= update_from_premium_headers(&mut state, headers, now);
 
-        if updated {
+	if updated {
             state.updated_at = now;
         }
     }
@@ -265,60 +327,18 @@ fn update_from_codex_headers(
     headers: &reqwest::header::HeaderMap,
     now: u64,
 ) -> bool {
-    let primary = codex_window(headers, "primary", now);
-    let secondary = codex_window(headers, "secondary", now);
-
     let mut updated = false;
-    if let Some(window) = primary {
-        assign_codex_window(state, window, now);
+    for parsed in parse_quota_windows(headers, now) {
+        if parsed.family != QuotaWindowFamily::Codex {
+            continue;
+        }
+        match parsed.kind {
+            QuotaWindowKind::Weekly => state.weekly.requests = parsed.window,
+            _ => state.short.requests = parsed.window,
+        }
         updated = true;
     }
-    if let Some(window) = secondary {
-        assign_codex_window(state, window, now);
-        updated = true;
-    }
-
     updated
-}
-
-fn assign_codex_window(state: &mut UsageSnapshot, window: RateLimitWindow, now: u64) {
-    let is_weekly = window
-        .resets_at
-        .map(|reset| reset.saturating_sub(now) >= WEEKLY_THRESHOLD_SECS)
-        .unwrap_or(false);
-
-    if is_weekly {
-        state.weekly.requests = window;
-    } else {
-        state.short.requests = window;
-    }
-}
-
-fn codex_window(
-    headers: &reqwest::header::HeaderMap,
-    kind: &str,
-    now: u64,
-) -> Option<RateLimitWindow> {
-    let used_percent = header_f64(headers, &format!("x-codex-{kind}-used-percent"));
-    let reset_at =
-        header_u64(headers, &format!("x-codex-{kind}-reset-at")).map(normalize_epoch_seconds);
-
-    if used_percent.is_none() && reset_at.is_none() {
-        return None;
-    }
-
-    let limit = used_percent.map(|_| 100);
-    let remaining = used_percent.map(|used| {
-        let clamped = used.clamp(0.0, 100.0);
-        (100.0 - clamped).round() as u64
-    });
-
-    Some(RateLimitWindow {
-        limit,
-        remaining,
-        resets_at: reset_at.filter(|reset| *reset > now),
-        is_percentage: true,
-    })
 }
 
 fn update_from_standard_headers(
@@ -326,6 +346,85 @@ fn update_from_standard_headers(
     headers: &reqwest::header::HeaderMap,
     now: u64,
 ) -> bool {
+    let mut updated = false;
+    for parsed in parse_quota_windows(headers, now) {
+        if parsed.family != QuotaWindowFamily::Standard {
+            continue;
+        }
+        let pair = match parsed.kind {
+            QuotaWindowKind::Weekly => &mut state.weekly,
+            _ => &mut state.short,
+        };
+        let target = match parsed.resource {
+            QuotaResource::Requests => &mut pair.requests,
+            QuotaResource::Tokens => &mut pair.tokens,
+        };
+        if let Some(value) = parsed.window.limit {
+            target.limit = Some(value);
+        }
+        if let Some(value) = parsed.window.remaining {
+            target.remaining = Some(value);
+        }
+        if let Some(value) = parsed.window.resets_at {
+            target.resets_at = Some(value);
+        }
+        updated = true;
+    }
+    updated
+}
+
+/// Apply GitHub Copilot premium-request windows
+/// (`x-copilot-premium-requests-*`): a percentage window recorded
+/// alongside the count-based windows, replaced wholesale on each update.
+fn update_from_premium_headers(
+    state: &mut UsageSnapshot,
+    headers: &reqwest::header::HeaderMap,
+    now: u64,
+) -> bool {
+    let mut updated = false;
+    for parsed in parse_quota_windows(headers, now) {
+        if parsed.family != QuotaWindowFamily::Premium {
+            continue;
+        }
+        state.premium = Some(parsed.window);
+        updated = true;
+    }
+    updated
+}
+
+/// Parse every recognized quota header family into tagged windows.
+///
+/// Pure: no locks, no I/O — takes the header map plus `now_unix` (used to
+/// anchor relative reset durations and to classify short vs weekly
+/// windows). Emission order: standard (`x-ratelimit-*`), Codex
+/// (`x-codex-*`, primary then secondary), premium
+/// (`x-copilot-premium-requests-*`), then Anthropic
+/// (`anthropic-ratelimit-*`, requests, tokens, input-tokens,
+/// output-tokens). Windows with no present header in their family/slot
+/// are omitted; an empty `Vec` means no quota headers were recognized.
+pub fn parse_quota_windows(
+    headers: &reqwest::header::HeaderMap,
+    now_unix: u64,
+) -> Vec<QuotaWindow> {
+    let mut windows = Vec::new();
+    parse_standard_family(headers, now_unix, &mut windows);
+    parse_codex_family(headers, now_unix, &mut windows);
+    parse_premium_family(headers, now_unix, &mut windows);
+    parse_anthropic_family(headers, &mut windows);
+    windows
+}
+
+/// OpenAI-style count headers (`x-ratelimit-{limit,remaining,reset}-{requests,tokens}`).
+///
+/// Both request and token slots share one classification: the first
+/// parseable reset duration (requests before tokens) decides whether the
+/// fields land in the short or the weekly window, and each slot carries
+/// only the headers that were actually present (field-merge semantics).
+fn parse_standard_family(
+    headers: &reqwest::header::HeaderMap,
+    now_unix: u64,
+    out: &mut Vec<QuotaWindow>,
+) {
     let req_limit = header_u64(headers, "x-ratelimit-limit-requests");
     let req_remaining = header_u64(headers, "x-ratelimit-remaining-requests");
     let req_reset_secs =
@@ -335,81 +434,207 @@ fn update_from_standard_headers(
     let tok_reset_secs =
         header_str(headers, "x-ratelimit-reset-tokens").and_then(parse_reset_duration);
 
-    if req_limit.is_none()
-        && req_remaining.is_none()
-        && req_reset_secs.is_none()
-        && tok_limit.is_none()
-        && tok_remaining.is_none()
-        && tok_reset_secs.is_none()
-    {
-        return false;
-    }
-
-    let classification_secs = req_reset_secs.or(tok_reset_secs).unwrap_or(0);
-    let target = if classification_secs >= WEEKLY_THRESHOLD_SECS {
-        &mut state.weekly
+    let kind = if req_reset_secs.or(tok_reset_secs).unwrap_or(0) >= WEEKLY_THRESHOLD_SECS {
+        QuotaWindowKind::Weekly
     } else {
-        &mut state.short
+        QuotaWindowKind::Short
     };
 
-    if let Some(value) = req_limit {
-        target.requests.limit = Some(value);
-    }
-    if let Some(value) = req_remaining {
-        target.requests.remaining = Some(value);
-    }
-    if let Some(seconds) = req_reset_secs {
-        target.requests.resets_at = Some(now + seconds);
-    }
-    if let Some(value) = tok_limit {
-        target.tokens.limit = Some(value);
-    }
-    if let Some(value) = tok_remaining {
-        target.tokens.remaining = Some(value);
-    }
-    if let Some(seconds) = tok_reset_secs {
-        target.tokens.resets_at = Some(now + seconds);
+    let requests = RateLimitWindow {
+        limit: req_limit,
+        remaining: req_remaining,
+        resets_at: req_reset_secs.map(|secs| now_unix + secs),
+        is_percentage: false,
+    };
+    if requests.limit.is_some() || requests.remaining.is_some() || requests.resets_at.is_some() {
+        out.push(QuotaWindow {
+            family: QuotaWindowFamily::Standard,
+            kind,
+            resource: QuotaResource::Requests,
+            window: requests,
+        });
     }
 
-    true
+    let tokens = RateLimitWindow {
+        limit: tok_limit,
+        remaining: tok_remaining,
+        resets_at: tok_reset_secs.map(|secs| now_unix + secs),
+        is_percentage: false,
+    };
+    if tokens.limit.is_some() || tokens.remaining.is_some() || tokens.resets_at.is_some() {
+        out.push(QuotaWindow {
+            family: QuotaWindowFamily::Standard,
+            kind,
+            resource: QuotaResource::Tokens,
+            window: tokens,
+        });
+    }
 }
 
-/// Parse GitHub Copilot premium-request headers (`x-copilot-premium-requests-*`)
-/// into a percentage window recorded alongside the count-based windows.
+/// ChatGPT Codex percentage headers
+/// (`x-codex-{primary,secondary}-{used-percent,reset-at}`).
 ///
-/// `used` and `limit` are percentages (e.g. used=37, limit=100 means 37% of
-/// the premium-request allowance consumed), so the window is marked
-/// `is_percentage = true`. The reset header follows the same duration
-/// convention as the count-based `x-ratelimit-reset-*` headers (e.g. "1h").
-/// Returns `false` when no premium headers are present, leaving the snapshot
-/// untouched (old serialized payloads without the field keep parsing via
-/// `serde(default)`).
-fn update_from_premium_headers(
-    state: &mut UsageSnapshot,
+/// `used-percent` maps to `limit = 100`, `remaining = 100 - used`
+/// (percentage semantics). `reset-at` is an epoch value that may arrive
+/// in milliseconds and is normalized; resets at or before `now_unix`
+/// are dropped. The reset distance classifies the window as short or
+/// weekly.
+fn parse_codex_family(
     headers: &reqwest::header::HeaderMap,
-    now: u64,
-) -> bool {
+    now_unix: u64,
+    out: &mut Vec<QuotaWindow>,
+) {
+    for slot in ["primary", "secondary"] {
+        let used_percent = header_f64(headers, &format!("x-codex-{slot}-used-percent"));
+        let reset_at = header_u64(headers, &format!("x-codex-{slot}-reset-at"))
+            .map(normalize_epoch_seconds);
+
+        if used_percent.is_none() && reset_at.is_none() {
+            continue;
+        }
+
+        let window = RateLimitWindow {
+            limit: used_percent.map(|_| 100),
+            remaining: used_percent.map(|used| {
+                let clamped = used.clamp(0.0, 100.0);
+                (100.0 - clamped).round() as u64
+            }),
+            resets_at: reset_at.filter(|reset| *reset > now_unix),
+            is_percentage: true,
+        };
+
+        let kind = if window
+            .resets_at
+            .map(|reset| reset.saturating_sub(now_unix) >= WEEKLY_THRESHOLD_SECS)
+            .unwrap_or(false)
+        {
+            QuotaWindowKind::Weekly
+        } else {
+            QuotaWindowKind::Short
+        };
+
+        out.push(QuotaWindow {
+            family: QuotaWindowFamily::Codex,
+            kind,
+            resource: QuotaResource::Requests,
+            window,
+        });
+    }
+}
+
+/// GitHub Copilot premium-request headers
+/// (`x-copilot-premium-requests-{used,limit,reset}`).
+///
+/// `used` and `limit` are percentages (e.g. used=37, limit=100 means 37%
+/// of the premium-request allowance consumed), so the window is marked
+/// `is_percentage = true`. Missing `used`/`limit` default to 0/100.
+fn parse_premium_family(
+    headers: &reqwest::header::HeaderMap,
+    now_unix: u64,
+    out: &mut Vec<QuotaWindow>,
+) {
     let used = header_u64(headers, "x-copilot-premium-requests-used");
     let limit = header_u64(headers, "x-copilot-premium-requests-limit");
     let reset_secs = header_str(headers, "x-copilot-premium-requests-reset")
         .and_then(parse_reset_duration);
 
     if used.is_none() && limit.is_none() && reset_secs.is_none() {
-        return false;
+        return;
     }
 
     let used_pct = used.unwrap_or(0).min(100);
     let limit_pct = limit.unwrap_or(100).min(100).max(1);
     let remaining_pct = limit_pct.saturating_sub(used_pct);
 
-    state.premium = Some(RateLimitWindow {
-        limit: Some(limit_pct),
-        remaining: Some(remaining_pct),
-        resets_at: reset_secs.map(|secs| now + secs),
-        is_percentage: true,
+    out.push(QuotaWindow {
+        family: QuotaWindowFamily::Premium,
+        kind: QuotaWindowKind::Premium,
+        resource: QuotaResource::Requests,
+        window: RateLimitWindow {
+            limit: Some(limit_pct),
+            remaining: Some(remaining_pct),
+            resets_at: reset_secs.map(|secs| now_unix + secs),
+            is_percentage: true,
+        },
     });
+}
 
-    true
+/// Anthropic rate-limit headers
+/// (`anthropic-ratelimit-{requests,tokens}-{limit,remaining,reset}` plus
+/// the reset-only `anthropic-ratelimit-{input,output}-tokens-reset`).
+///
+/// Resets are absolute RFC 3339 timestamps, stored as epoch seconds
+/// without a `> now` filter so cooldown computation can still derive a
+/// zero duration from an already-passed reset. Emission order (requests,
+/// tokens, input-tokens, output-tokens) preserves the router's
+/// first-parseable-reset-wins cooldown preference.
+fn parse_anthropic_family(headers: &reqwest::header::HeaderMap, out: &mut Vec<QuotaWindow>) {
+    for (resource, kind, prefix) in [
+        (
+            QuotaResource::Requests,
+            QuotaWindowKind::AnthropicRequests,
+            "anthropic-ratelimit-requests",
+        ),
+        (
+            QuotaResource::Tokens,
+            QuotaWindowKind::AnthropicTokens,
+            "anthropic-ratelimit-tokens",
+        ),
+    ] {
+        let limit = header_u64(headers, &format!("{prefix}-limit"));
+        let remaining = header_u64(headers, &format!("{prefix}-remaining"));
+        let resets_at = parse_rfc3339_epoch(header_str(headers, &format!("{prefix}-reset")));
+
+        if limit.is_none() && remaining.is_none() && resets_at.is_none() {
+            continue;
+        }
+
+        out.push(QuotaWindow {
+            family: QuotaWindowFamily::Anthropic,
+            kind,
+            resource,
+            window: RateLimitWindow {
+                limit,
+                remaining,
+                resets_at,
+                is_percentage: false,
+            },
+        });
+    }
+
+    for (kind, name) in [
+        (
+            QuotaWindowKind::AnthropicInputTokens,
+            "anthropic-ratelimit-input-tokens-reset",
+        ),
+        (
+            QuotaWindowKind::AnthropicOutputTokens,
+            "anthropic-ratelimit-output-tokens-reset",
+        ),
+    ] {
+        let Some(resets_at) = parse_rfc3339_epoch(header_str(headers, name)) else {
+            continue;
+        };
+        out.push(QuotaWindow {
+            family: QuotaWindowFamily::Anthropic,
+            kind,
+            resource: QuotaResource::Tokens,
+            window: RateLimitWindow {
+                limit: None,
+                remaining: None,
+                resets_at: Some(resets_at),
+                is_percentage: false,
+            },
+        });
+    }
+}
+
+/// Parse an RFC 3339 timestamp header value into absolute Unix epoch
+/// seconds. Returns `None` for missing or malformed values.
+fn parse_rfc3339_epoch(value: Option<&str>) -> Option<u64> {
+    let trimmed = value?.trim();
+    let when = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?;
+    Some(when.timestamp().max(0) as u64)
 }
 
 fn normalize_epoch_seconds(value: u64) -> u64 {
@@ -929,17 +1154,245 @@ async fn test_fresh_update_after_clear_applies() {
         assert_eq!(premium.resets_at, None);
     }
 
-    #[tokio::test]
-    async fn test_premium_requests_snapshot_json_round_trip_without_field() {
-        // Additive JSON shape: an old serialized payload (no `premium` field)
-        // must still deserialize into the snapshot shape via serde(default).
-        let json = serde_json::json!({
-            "short": {"requests": {}, "tokens": {}},
-            "weekly": {"requests": {}, "tokens": {}},
-            "updated_at": 42
-        });
-        let snap: UsageSnapshot = serde_json::from_value(json).expect("old payload parses");
-        assert!(snap.premium.is_none());
-        assert_eq!(snap.updated_at, 42);
+#[tokio::test]
+async fn test_premium_requests_snapshot_json_round_trip_without_field() {
+    // Additive JSON shape: an old serialized payload (no `premium` field)
+    // must still deserialize into the snapshot shape via serde(default).
+    let json = serde_json::json!({
+        "short": {"requests": {}, "tokens": {}},
+        "weekly": {"requests": {}, "tokens": {}},
+        "updated_at": 42
+    });
+    let snap: UsageSnapshot = serde_json::from_value(json).expect("old payload parses");
+    assert!(snap.premium.is_none());
+    assert_eq!(snap.updated_at, 42);
+}
+
+#[test]
+fn test_parse_quota_windows_standard_family() {
+    let now = 1_700_000_000u64;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-limit-requests", "100".parse().unwrap());
+    headers.insert("x-ratelimit-remaining-requests", "40".parse().unwrap());
+    headers.insert("x-ratelimit-reset-requests", "3h30m0s".parse().unwrap());
+    headers.insert("x-ratelimit-limit-tokens", "500".parse().unwrap());
+    headers.insert("x-ratelimit-remaining-tokens", "100".parse().unwrap());
+    headers.insert("x-ratelimit-reset-tokens", "3h30m0s".parse().unwrap());
+
+    let windows = parse_quota_windows(&headers, now);
+    assert_eq!(windows.len(), 2);
+    for w in &windows {
+        assert_eq!(w.family, QuotaWindowFamily::Standard);
+        assert_eq!(w.kind, QuotaWindowKind::Short);
+        assert!(!w.window.is_percentage);
     }
+    let requests = &windows[0];
+    assert_eq!(requests.resource, QuotaResource::Requests);
+    assert_eq!(requests.window.limit, Some(100));
+    assert_eq!(requests.window.remaining, Some(40));
+    assert_eq!(requests.window.resets_at, Some(now + 12_600));
+    let tokens = &windows[1];
+    assert_eq!(tokens.resource, QuotaResource::Tokens);
+    assert_eq!(tokens.window.limit, Some(500));
+    assert_eq!(tokens.window.remaining, Some(100));
+}
+
+#[test]
+fn test_parse_quota_windows_standard_weekly_classification() {
+    let now = 1_700_000_000u64;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-limit-requests", "500".parse().unwrap());
+    headers.insert("x-ratelimit-remaining-requests", "100".parse().unwrap());
+    headers.insert("x-ratelimit-reset-requests", "5d12h0m0s".parse().unwrap());
+
+    let windows = parse_quota_windows(&headers, now);
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].family, QuotaWindowFamily::Standard);
+    assert_eq!(windows[0].kind, QuotaWindowKind::Weekly);
+    assert_eq!(windows[0].resource, QuotaResource::Requests);
+}
+
+#[test]
+fn test_parse_quota_windows_standard_partial_headers_keep_field_merge() {
+    // A lone reset header still yields a window (reset only), matching
+    // the tracker's field-merge update semantics.
+    let now = 1_700_000_000u64;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-reset-requests", "1h".parse().unwrap());
+
+    let windows = parse_quota_windows(&headers, now);
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].window.limit, None);
+    assert_eq!(windows[0].window.remaining, None);
+    assert_eq!(windows[0].window.resets_at, Some(now + 3_600));
+}
+
+#[test]
+fn test_parse_quota_windows_codex_family() {
+    let now = 1_700_000_000u64;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-codex-primary-used-percent", "37.4".parse().unwrap());
+    headers.insert(
+        "x-codex-primary-reset-at",
+        (now + 18_000).to_string().parse().unwrap(),
+    );
+    headers.insert("x-codex-secondary-used-percent", "82".parse().unwrap());
+    headers.insert(
+        "x-codex-secondary-reset-at",
+        (now + 7 * 86_400).to_string().parse().unwrap(),
+    );
+
+    let windows = parse_quota_windows(&headers, now);
+    assert_eq!(windows.len(), 2);
+    let primary = &windows[0];
+    assert_eq!(primary.family, QuotaWindowFamily::Codex);
+    assert_eq!(primary.kind, QuotaWindowKind::Short);
+    assert_eq!(primary.resource, QuotaResource::Requests);
+    assert!(primary.window.is_percentage);
+    assert_eq!(primary.window.limit, Some(100));
+    assert_eq!(primary.window.remaining, Some(63));
+    assert_eq!(primary.window.resets_at, Some(now + 18_000));
+    let secondary = &windows[1];
+    assert_eq!(secondary.kind, QuotaWindowKind::Weekly);
+    assert_eq!(secondary.window.remaining, Some(18));
+    assert_eq!(secondary.window.resets_at, Some(now + 7 * 86_400));
+}
+
+#[test]
+fn test_parse_quota_windows_codex_millisecond_reset_normalized() {
+    let now = 1_700_000_000u64;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-codex-primary-used-percent", "10".parse().unwrap());
+    headers.insert(
+        "x-codex-primary-reset-at",
+        ((now + 3_600) * 1_000).to_string().parse().unwrap(),
+    );
+
+    let windows = parse_quota_windows(&headers, now);
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].window.resets_at, Some(now + 3_600));
+}
+
+#[test]
+fn test_parse_quota_windows_premium_family() {
+    let now = 1_700_000_000u64;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-copilot-premium-requests-used", "37".parse().unwrap());
+    headers.insert("x-copilot-premium-requests-limit", "100".parse().unwrap());
+    headers.insert("x-copilot-premium-requests-reset", "1d12h".parse().unwrap());
+
+    let windows = parse_quota_windows(&headers, now);
+    assert_eq!(windows.len(), 1);
+    let premium = &windows[0];
+    assert_eq!(premium.family, QuotaWindowFamily::Premium);
+    assert_eq!(premium.kind, QuotaWindowKind::Premium);
+    assert_eq!(premium.resource, QuotaResource::Requests);
+    assert!(premium.window.is_percentage);
+    assert_eq!(premium.window.limit, Some(100));
+    assert_eq!(premium.window.remaining, Some(63));
+    assert_eq!(premium.window.resets_at, Some(now + 36 * 3_600));
+}
+
+#[test]
+fn test_parse_quota_windows_anthropic_full_capture() {
+    let reset = "2027-01-01T16:00:00Z";
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("anthropic-ratelimit-requests-limit", "50".parse().unwrap());
+    headers.insert("anthropic-ratelimit-requests-remaining", "49".parse().unwrap());
+    headers.insert("anthropic-ratelimit-requests-reset", reset.parse().unwrap());
+    headers.insert("anthropic-ratelimit-tokens-limit", "10000".parse().unwrap());
+    headers.insert("anthropic-ratelimit-tokens-remaining", "9000".parse().unwrap());
+    headers.insert("anthropic-ratelimit-tokens-reset", reset.parse().unwrap());
+
+    let windows = parse_quota_windows(&headers, 0);
+    assert_eq!(windows.len(), 2);
+
+    let requests = &windows[0];
+    assert_eq!(requests.family, QuotaWindowFamily::Anthropic);
+    assert_eq!(requests.kind, QuotaWindowKind::AnthropicRequests);
+    assert_eq!(requests.resource, QuotaResource::Requests);
+    assert_eq!(requests.window.limit, Some(50));
+    assert_eq!(requests.window.remaining, Some(49));
+    assert_eq!(
+        requests.window.resets_at,
+        Some(chrono::DateTime::parse_from_rfc3339(reset).unwrap().timestamp() as u64)
+    );
+
+    let tokens = &windows[1];
+    assert_eq!(tokens.kind, QuotaWindowKind::AnthropicTokens);
+    assert_eq!(tokens.resource, QuotaResource::Tokens);
+    assert_eq!(tokens.window.limit, Some(10000));
+    assert_eq!(tokens.window.remaining, Some(9000));
+    assert_eq!(tokens.window.resets_at, requests.window.resets_at);
+}
+
+#[test]
+fn test_parse_quota_windows_anthropic_reset_only_variants() {
+    let reset = "2027-01-01T16:00:00Z";
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "anthropic-ratelimit-input-tokens-reset",
+        reset.parse().unwrap(),
+    );
+    headers.insert(
+        "anthropic-ratelimit-output-tokens-reset",
+        reset.parse().unwrap(),
+    );
+
+    let windows = parse_quota_windows(&headers, 0);
+    assert_eq!(windows.len(), 2);
+    let expected = chrono::DateTime::parse_from_rfc3339(reset).unwrap().timestamp() as u64;
+    for w in &windows {
+        assert_eq!(w.family, QuotaWindowFamily::Anthropic);
+        assert_eq!(w.window.limit, None);
+        assert_eq!(w.window.remaining, None);
+        assert_eq!(w.window.resets_at, Some(expected));
+    }
+    assert_eq!(windows[0].kind, QuotaWindowKind::AnthropicInputTokens);
+    assert_eq!(windows[1].kind, QuotaWindowKind::AnthropicOutputTokens);
+}
+
+#[test]
+fn test_parse_quota_windows_anthropic_malformed_reset_is_skipped() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "anthropic-ratelimit-requests-reset",
+        "not-a-timestamp".parse().unwrap(),
+    );
+
+    let windows = parse_quota_windows(&headers, 0);
+    assert!(windows.is_empty());
+}
+
+#[test]
+fn test_parse_quota_windows_empty_and_unrelated_headers() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("content-type", "text/event-stream".parse().unwrap());
+    assert!(parse_quota_windows(&headers, 1_700_000_000).is_empty());
+    assert!(parse_quota_windows(&reqwest::header::HeaderMap::new(), 0).is_empty());
+}
+
+#[test]
+fn test_parse_quota_windows_mixed_families_coexist() {
+let now = 1_700_000_000u64;
+let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-limit-requests", "100".parse().unwrap());
+    headers.insert("x-ratelimit-remaining-requests", "40".parse().unwrap());
+    headers.insert("x-ratelimit-reset-requests", "3h".parse().unwrap());
+    headers.insert("x-codex-primary-used-percent", "37.4".parse().unwrap());
+    headers.insert("x-copilot-premium-requests-used", "25".parse().unwrap());
+    headers.insert("anthropic-ratelimit-requests-limit", "50".parse().unwrap());
+
+    let windows = parse_quota_windows(&headers, now);
+    let families: Vec<_> = windows.iter().map(|w| w.family).collect();
+    assert_eq!(
+        families,
+        vec![
+            QuotaWindowFamily::Standard,
+            QuotaWindowFamily::Codex,
+            QuotaWindowFamily::Premium,
+            QuotaWindowFamily::Anthropic,
+        ]
+    );
+}
 }

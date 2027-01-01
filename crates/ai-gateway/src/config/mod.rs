@@ -152,6 +152,12 @@ pub struct Config {
     /// `prompt-cache-routing` spec.
     #[serde(default)]
     pub cache_aware_routing: CacheAwareRouting,
+    /// Quota-aware routing (provider quota/budget reservation awareness).
+    /// Absent section applies [`QuotaAwareRouting::default`] (enabled with
+    /// 15-minute staleness and 10% reserve floor). See the
+    /// `quota-aware-routing` spec.
+    #[serde(default)]
+    pub quota_aware_routing: QuotaAwareRouting,
     /// Reasoning-state failover compatibility (detect → strip/preserve →
     /// normalize → cost attribution). Absent section applies
     /// [`ReasoningCompatConfig::default`] (enabled). See
@@ -1825,6 +1831,45 @@ fn default_cache_min_tokens() -> u32 {
 
 fn default_cost_sort_hit_rate() -> f64 {
     0.0
+}
+
+/// Quota-aware routing configuration.
+///
+/// Controls whether the router considers provider quota/budget reservation
+/// staleness and reserve floor when selecting a provider. All fields have
+/// defaults so an absent or partial `quota_aware_routing` section keeps
+/// existing configs loading unchanged. See the `quota-aware-routing` spec.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaAwareRouting {
+    /// Master switch. Default: enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Max age in seconds for quota/budget data before it is considered
+    /// stale and ignored. Must be > 0.
+    #[serde(default = "default_quota_staleness_seconds")]
+    pub staleness_seconds: u64,
+    /// Minimum fraction (0.0–1.0) of remaining quota to reserve as a floor;
+    /// providers below this floor are deprioritized. Must be in [0.0, 1.0].
+    #[serde(default = "default_quota_reserve_floor")]
+    pub reserve_floor: f32,
+}
+
+impl Default for QuotaAwareRouting {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            staleness_seconds: default_quota_staleness_seconds(),
+            reserve_floor: default_quota_reserve_floor(),
+        }
+    }
+}
+
+fn default_quota_staleness_seconds() -> u64 {
+    900
+}
+
+fn default_quota_reserve_floor() -> f32 {
+    0.10
 }
 
 /// Prometheus metrics configuration

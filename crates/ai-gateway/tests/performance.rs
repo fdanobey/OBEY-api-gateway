@@ -47,6 +47,8 @@ use ai_gateway::router::router::Router;
 use ai_gateway::router::{CircuitBreaker, LatencyTracker};
 use ai_gateway::smart_routing::config::ClassifierMode;
 use ai_gateway::smart_routing::heuristic::HeuristicScorer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::common;
 
@@ -266,8 +268,9 @@ fn build_router_from_fixture(fixture: &ProviderSelectionFixture) -> Router {
     let mut config = Config {
         prompt_library: Default::default(),
         security: Default::default(),
-        cache_aware_routing: Default::default(),
-        server: ServerConfig {
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+server: ServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
             request_timeout_seconds: 30,
@@ -354,20 +357,263 @@ async fn provider_selection_responsiveness_baseline() {
                 samples.record(start.elapsed());
             }
 
-            let report = samples.report();
-            eprintln!(
-                "provider_selection: candidates={} history={:?} {}",
-                candidate_count, history_coverage, report
-            );
+let report = samples.report();
+eprintln!(
+"provider_selection: candidates={} history={:?} {}",
+candidate_count, history_coverage, report
+);
 
-            assert!(
-                report.median < Duration::from_millis(10),
-                "provider selection median too high for {} candidates: {:?}",
-                candidate_count,
-                report.median
-            );
-        }
-    }
+assert!(
+report.median < Duration::from_millis(10),
+"provider selection median too high for {} candidates: {:?}",
+candidate_count,
+report.median
+);
+}
+}
+}
+
+/// Quota-aware routing selection budget (quota-aware-routing NFR): the
+/// headroom ordering pass must stay inside the same < 10 ms per-selection
+/// overhead budget as the baseline selection above. Eight providers in
+/// one group, quota store pre-populated for all of them the way
+/// production observes it — a real warm-up dispatch whose upstream
+/// response carries `x-ratelimit-*` headers — then the median of 200
+/// `select_provider_order` calls is asserted against the budget.
+///
+/// This test is #[ignore] by default - run with `--ignored` for latency
+/// budgets.
+#[tokio::test]
+#[ignore = "wall-clock selection budget (quota-aware-routing NFR): run perf suite with --ignored"]
+async fn quota_aware_selection_overhead_budget() {
+with_test_timeout("quota_aware_selection_overhead_budget", async {
+const PROVIDERS: usize = 8;
+const WARMUP_ITERATIONS: usize = 10;
+const SAMPLE_ITERATIONS: usize = 200;
+
+// Distinct remaining values give every provider a distinct headroom
+// bucket so the ordering pass does real permutation work.
+let mut upstreams = Vec::new();
+for _ in 0..PROVIDERS {
+upstreams.push(MockServer::start().await);
+}
+
+let mut config = test_config();
+config.quota_aware_routing = ai_gateway::config::QuotaAwareRouting {
+enabled: true,
+..Default::default()
+};
+config.providers = Vec::new();
+let mut models = Vec::new();
+let mut warm_groups = Vec::new();
+for (index, upstream) in upstreams.iter().enumerate() {
+let provider_name = format!("quota-provider-{index}");
+Mock::given(method("POST"))
+.and(path("/v1/chat/completions"))
+.respond_with(
+ResponseTemplate::new(200)
+.set_body_json(serde_json::json!({
+"id": "chatcmpl-quota-perf",
+"object": "chat.completion",
+"created": 1700000000_i64,
+"model": format!("quota-model-{index}"),
+"choices": [{
+"index": 0,
+"message": {"role": "assistant", "content": "ok"},
+"finish_reason": "stop"
+}],
+"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+}))
+.insert_header("x-ratelimit-limit-requests", "100")
+.insert_header(
+"x-ratelimit-remaining-requests",
+(10 + index * 10).to_string(),
+)
+.insert_header("x-ratelimit-reset-requests", "3600s"),
+)
+.mount(upstream)
+.await;
+
+config.providers.push(Provider {
+name: provider_name.clone(),
+provider_type: "openai".to_string(),
+base_url: Some(upstream.uri()),
+api_key_env: None,
+api_key_encrypted: None,
+api_secret_env: None,
+api_secret_encrypted: None,
+auth_method: None,
+resolved_api_key: None,
+resolved_api_secret: None,
+region: None,
+timeout_seconds: 30,
+ttfb_timeout_seconds: None,
+total_timeout_seconds: None,
+buffered_upstream_streaming: None,
+disable_parallel_tool_calls: false,
+zero_data_retention: false,
+rate_limit_max_wait_ms: None,
+max_connections: 10,
+rate_limit_per_minute: 0,
+custom_headers: Default::default(),
+user_agent: None,
+connection_pool: ProviderConnectionPoolConfig::default(),
+budget: None,
+manual_models: vec![],
+global_inference_profile: false,
+cross_region_inference: false,
+custom_vpc_endpoint: false,
+prompt_caching: false,
+compression: None,
+memory: None,
+reasoning: true,
+codex_base_url_override: None,
+codex_model_override: None,
+instructions_override: None,
+max_rate_limit_cooldown_seconds: None,
+free_tier_preset: None,
+});
+models.push(ProviderModel {
+weight: 1,
+provider: provider_name.clone(),
+model: "quota-model".to_string(),
+cost_per_million_input_tokens: 10.0,
+cost_per_million_output_tokens: 30.0,
+priority: 100,
+structured_output_passthrough: None,
+tier: None,
+context_window: 0,
+specializations: vec![],
+cache_min_tokens: None,
+cache_support: None,
+cost_per_million_cache_read_input_tokens: None,
+cost_per_million_cache_creation_input_tokens: None,
+cost_per_million_reasoning_tokens: None,
+reasoning_family: None,
+reasoning_parameter: None,
+accepted_efforts: None,
+deprecation_date: None,
+replacement_model: None,
+});
+// Warm group per provider (unique model names keep group resolution
+// unambiguous), same fixture layout as quota_aware_routing.rs.
+warm_groups.push(ModelGroup {
+strategy: Default::default(),
+name: format!("warm-{provider_name}"),
+version_fallback_enabled: false,
+compression: None,
+memory: None,
+structured_output: None,
+max_output_tokens: None,
+models: vec![ProviderModel {
+weight: 1,
+provider: provider_name,
+model: format!("warm-quota-model-{index}"),
+cost_per_million_input_tokens: 10.0,
+cost_per_million_output_tokens: 30.0,
+priority: 100,
+structured_output_passthrough: None,
+tier: None,
+context_window: 0,
+specializations: vec![],
+cache_min_tokens: None,
+cache_support: None,
+cost_per_million_cache_read_input_tokens: None,
+cost_per_million_cache_creation_input_tokens: None,
+cost_per_million_reasoning_tokens: None,
+reasoning_family: None,
+reasoning_parameter: None,
+accepted_efforts: None,
+deprecation_date: None,
+replacement_model: None,
+}],
+});
+}
+let mut model_groups = vec![ModelGroup {
+strategy: Default::default(),
+name: "quota-group".to_string(),
+version_fallback_enabled: false,
+compression: None,
+memory: None,
+structured_output: None,
+max_output_tokens: None,
+models,
+}];
+model_groups.extend(warm_groups);
+config.model_groups = model_groups;
+
+common::isolate_databases(&mut config);
+let server = GatewayServer::new(config, None).await.unwrap();
+
+// Populate the quota store the way production does: one real dispatch
+// per provider against its warm group, recording the windows from the
+// upstream response headers.
+let app = server.build_router();
+for index in 0..PROVIDERS {
+let req = Request::post("/v1/chat/completions")
+.header("content-type", "application/json")
+.body(Body::from(
+serde_json::to_string(&serde_json::json!({
+"model": format!("warm-quota-model-{index}"),
+"messages": [{"role": "user", "content": "hello"}]
+}))
+.unwrap(),
+))
+.unwrap();
+let resp = app.clone().oneshot(req).await.unwrap();
+assert_eq!(
+resp.status(),
+StatusCode::OK,
+"warm-up dispatch for quota-provider-{index} must succeed"
+);
+}
+
+let group = server
+.state
+.config
+.read()
+.await
+.model_groups
+.iter()
+.find(|g| g.name == "quota-group")
+.cloned()
+.expect("quota-group must be configured");
+
+for _ in 0..WARMUP_ITERATIONS {
+let _ = std::hint::black_box(
+server
+.state
+.router
+.select_provider_order(&group, false)
+.await
+.unwrap(),
+);
+}
+
+let mut samples = ResponsivenessSampleSet::new();
+for _ in 0..SAMPLE_ITERATIONS {
+let start = Instant::now();
+let _ = std::hint::black_box(
+server
+.state
+.router
+.select_provider_order(&group, false)
+.await
+.unwrap(),
+);
+samples.record(start.elapsed());
+}
+
+let report = samples.report();
+eprintln!("quota_aware_selection: providers={PROVIDERS} {report}");
+
+assert!(
+report.median < Duration::from_millis(10),
+"quota-aware selection median too high for {PROVIDERS} providers: {:?} (same < 10 ms budget as the baseline selection)",
+report.median
+);
+})
+.await;
 }
 
 #[test]
@@ -700,8 +946,9 @@ fn test_config() -> Config {
     Config {
         prompt_library: Default::default(),
         security: Default::default(),
-        cache_aware_routing: Default::default(),
-        server: ServerConfig {
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+server: ServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
             request_timeout_seconds: 30,
@@ -1591,8 +1838,9 @@ fn build_cardinality_scenario(scenario: &CardinalityScenario) -> (Arc<RwLock<Con
     let mut config = Config {
         prompt_library: Default::default(),
         security: Default::default(),
-        cache_aware_routing: Default::default(),
-        server: ServerConfig {
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+server: ServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
             request_timeout_seconds: 30,

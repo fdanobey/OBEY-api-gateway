@@ -136,6 +136,16 @@ pub struct Metrics {
     /// Req 6.4): a failed-over request succeeded on a different provider
     /// than its sticky pin. Plain global counter — no ledger rows.
     sticky_repins_total: AtomicU64,
+ /// Quota-state record failures (quota-aware-routing, Task 2): quota
+ /// window observations dropped because a per-provider entry lock was
+ /// poisoned. Record path is best-effort and never fatal.
+ quota_state_record_failures_total: AtomicU64,
+ /// Quota-routing order changes, keyed by bounded model group
+ /// (quota-aware-routing, Task 6): selections where the quota headroom
+ /// post-pass actually CHANGED the candidate order. The `reason` label
+ /// is fixed (`order_changed`), so the map key is the model group alone
+ /// — same labeled-counter shape as the tool-compression skip counters.
+ quota_routing_total: Arc<DashMap<String, AtomicU64>>,
     /// Stream-resume journal observability (streaming-resume, Req 9.1):
     /// entries opened, events journaled, replays served, replays that
     /// hit the expired-window (410) path, aggregate-ceiling rejections,
@@ -671,6 +681,24 @@ pub struct MetricsSnapshot {
     /// that succeeded on a different provider than their sticky pin.
     #[serde(default)]
     pub sticky_repins_total: u64,
+ /// Quota-state record failures since startup (quota-aware-routing,
+ /// Task 2): quota window observations dropped due to poisoned
+ /// per-provider entry locks.
+ #[serde(default)]
+ pub quota_state_record_failures_total: u64,
+ /// Quota-routing order changes since startup (quota-aware-routing,
+ /// Task 6): per model group, the number of selections where the
+ /// quota headroom post-pass actually changed the candidate order
+ /// (`quota_routing_total{model_group=..., reason="order_changed"}`).
+ #[serde(default)]
+ pub quota_routing_by_model_group: Vec<(String, u64)>,
+ /// Routing-decision explanation factors observed since startup
+ /// (quota-aware-routing, Task 6, Req 5.1): `(model_group, factor)`
+ /// pairs naming WHICH routing inputs changed the order for that
+ /// group. Today the only factor is `quota_headroom`, present exactly
+ /// when the quota post-pass reordered that group's candidates.
+ #[serde(default)]
+ pub routing_decision_factors: Vec<(String, String)>,
     /// Streaming-resume journal observability (streaming-resume, Req 9.1):
     /// entries created, events journaled, replays served, expired-window
     /// replays, aggregate-ceiling rejections, and current live entries.
@@ -1157,7 +1185,9 @@ impl Metrics {
             rate_limit_exhaustions_by_provider: Arc::new(DashMap::new()),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
-            sticky_repins_total: AtomicU64::new(0),
+ sticky_repins_total: AtomicU64::new(0),
+ quota_state_record_failures_total: AtomicU64::new(0),
+ quota_routing_total: Arc::new(DashMap::new()),
             stream_resume_entries_created_total: AtomicU64::new(0),
             stream_resume_events_journaled_total: AtomicU64::new(0),
             stream_resume_replays_served_total: AtomicU64::new(0),
@@ -2969,8 +2999,9 @@ pub fn record_output_cap_applied(&self, trace_id: &str) {
         );
     }
 
-    pub fn write_compression_prometheus(&self, out: &mut String) {
-        self.write_smart_routing_prometheus(out);
+pub fn write_compression_prometheus(&self, out: &mut String) {
+self.write_smart_routing_prometheus(out);
+self.write_quota_routing_prometheus(out);
         if !self.compression_tokens_saved.is_empty() {
             let mut rows: Vec<(CompressionMetricKey, u64)> = self
                 .compression_tokens_saved
@@ -3088,6 +3119,33 @@ pub fn record_output_cap_applied(&self, trace_id: &str) {
         self.sticky_repins_total.fetch_add(1, Ordering::Relaxed);
     }
 
+/// Record a dropped quota-state window observation (quota-aware-routing,
+/// Task 2): the per-provider entry lock was poisoned, so the record
+/// was best-effort skipped instead of panicking.
+#[inline]
+pub fn record_quota_state_record_failure(&self) {
+self.quota_state_record_failures_total
+.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a quota-routing order change (quota-aware-routing, Task 6,
+/// Req 5.2): one increment per selection where the quota headroom
+/// post-pass actually CHANGED the candidate order, keyed by the bounded
+/// model group. The Prometheus `reason` label is fixed to
+/// `order_changed` at render time, so callers never pass a reason and
+/// label cardinality stays at model_group × 1.
+#[inline]
+pub fn record_quota_routing_order_changed(&self, model_group: &str) {
+let key = bounded_label(model_group, MAX_COMPRESSION_PROVIDER_LABEL_LEN);
+saturating_atomic_add(
+self.quota_routing_total
+.entry(key)
+.or_insert_with(|| AtomicU64::new(0))
+.value(),
+1,
+);
+}
+
     /// Stream-resume journal hooks (streaming-resume, Req 9.1). Called by
     /// `StreamJournal` through the `set_metrics` seam; every method is a
     /// plain atomic op so the journal never blocks or fails on metrics.
@@ -3195,6 +3253,31 @@ self.master_key_rotations_success_total
 pub fn record_master_key_rotation_conflict(&self) {
 self.master_key_rotation_conflicts_total
 .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Append the quota-routing counter in Prometheus text format
+/// (quota-aware-routing, Task 6, Req 5.2). Sparse like the tool-compression
+/// counters: nothing is rendered until the first order change, and the
+/// `reason` label is fixed to `order_changed`.
+pub fn write_quota_routing_prometheus(&self, out: &mut String) {
+if self.quota_routing_total.is_empty() {
+return;
+}
+let mut rows: Vec<(String, u64)> = self
+.quota_routing_total
+.iter()
+.map(|e| (e.key().clone(), e.value().load(Ordering::Relaxed)))
+.collect();
+rows.sort_by(|a, b| a.0.cmp(&b.0));
+out.push_str("# HELP obey_api_quota_routing_total Selections where quota headroom ordering changed the candidate order\n");
+out.push_str("# TYPE obey_api_quota_routing_total counter\n");
+for (model_group, value) in &rows {
+out.push_str(&format!(
+"obey_api_quota_routing_total{{model_group=\"{}\",reason=\"order_changed\"}} {}\n",
+escape_prometheus_label(model_group),
+value
+));
+}
 }
 
 /// Append the master-key rotation counters in Prometheus text format
@@ -3410,7 +3493,28 @@ pub fn snapshot(&self) -> MetricsSnapshot {
             unknown_cost_by_provider,
             rate_limit_exhaustions_by_provider,
             cache_hit_rate,
-            sticky_repins_total: self.sticky_repins_total.load(Ordering::Relaxed),
+ sticky_repins_total: self.sticky_repins_total.load(Ordering::Relaxed),
+ quota_state_record_failures_total: self
+.quota_state_record_failures_total
+.load(Ordering::Relaxed),
+ quota_routing_by_model_group: {
+let mut rows: Vec<(String, u64)> = self
+.quota_routing_total
+.iter()
+.map(|entry| (entry.key().clone(), entry.value().load(Ordering::Relaxed)))
+.collect();
+rows.sort_by(|a, b| a.0.cmp(&b.0));
+rows
+},
+ routing_decision_factors: {
+let mut rows: Vec<(String, String)> = self
+.quota_routing_total
+.iter()
+.map(|entry| (entry.key().clone(), "quota_headroom".to_string()))
+.collect();
+rows.sort_by(|a, b| a.0.cmp(&b.0));
+rows
+},
             stream_resume_entries_created_total: self
                 .stream_resume_entries_created_total
                 .load(Ordering::Relaxed),
@@ -4908,15 +5012,88 @@ fn compression_timeouts_counter_separates_partial_from_none() {
 
 #[test]
 fn test_tool_compression_disabled_counters_empty_when_unused() {
-    let metrics = Metrics::new();
+let metrics = Metrics::new();
 
-    assert!(metrics.tool_compression_skipped_disabled_total.is_empty());
-    assert!(metrics.tool_compression_tools_restored_total.is_empty());
+assert!(metrics.tool_compression_skipped_disabled_total.is_empty());
+assert!(metrics.tool_compression_tools_restored_total.is_empty());
 
-    let mut out = String::new();
-    metrics.write_tool_compression_prometheus(&mut out);
-    assert!(!out.contains("skipped_disabled"));
-    assert!(!out.contains("tools_restored"));
+let mut out = String::new();
+metrics.write_tool_compression_prometheus(&mut out);
+assert!(!out.contains("skipped_disabled"));
+assert!(!out.contains("tools_restored"));
+}
+
+#[test]
+fn test_quota_routing_counter_records_and_renders() {
+let metrics = Metrics::new();
+
+metrics.record_quota_routing_order_changed("quota-group");
+metrics.record_quota_routing_order_changed("quota-group");
+metrics.record_quota_routing_order_changed("other-group");
+
+let mut out = String::new();
+metrics.write_quota_routing_prometheus(&mut out);
+
+assert!(out.contains("# TYPE obey_api_quota_routing_total counter"));
+assert!(out.contains(
+"obey_api_quota_routing_total{model_group=\"other-group\",reason=\"order_changed\"} 1"
+));
+assert!(out.contains(
+"obey_api_quota_routing_total{model_group=\"quota-group\",reason=\"order_changed\"} 2"
+));
+
+let snapshot = metrics.snapshot();
+assert_eq!(
+snapshot.quota_routing_by_model_group,
+vec![
+("other-group".to_string(), 1),
+("quota-group".to_string(), 2)
+]
+);
+// The decision-explanation factor mirrors the counter: one
+// `quota_headroom` entry per group that ever reordered.
+assert_eq!(
+snapshot.routing_decision_factors,
+vec![
+("other-group".to_string(), "quota_headroom".to_string()),
+("quota-group".to_string(), "quota_headroom".to_string())
+]
+);
+}
+
+#[test]
+fn test_quota_routing_counter_bounds_long_labels() {
+let metrics = Metrics::new();
+
+let long_group = "g".repeat(MAX_COMPRESSION_PROVIDER_LABEL_LEN + 20);
+metrics.record_quota_routing_order_changed(&long_group);
+
+let bounded = "g".repeat(MAX_COMPRESSION_PROVIDER_LABEL_LEN);
+let snapshot = metrics.snapshot();
+assert_eq!(
+snapshot.quota_routing_by_model_group,
+vec![(bounded.clone(), 1)]
+);
+
+let mut out = String::new();
+metrics.write_quota_routing_prometheus(&mut out);
+assert!(out.contains(&format!(
+"obey_api_quota_routing_total{{model_group=\"{bounded}\",reason=\"order_changed\"}} 1"
+)));
+}
+
+#[test]
+fn test_quota_routing_counter_empty_when_unused() {
+let metrics = Metrics::new();
+
+let mut out = String::new();
+metrics.write_quota_routing_prometheus(&mut out);
+assert!(out.is_empty());
+assert!(!out.contains("quota_routing"));
+
+let snapshot = metrics.snapshot();
+assert!(snapshot.quota_routing_by_model_group.is_empty());
+assert!(snapshot.routing_decision_factors.is_empty());
 }
 
 #[test]

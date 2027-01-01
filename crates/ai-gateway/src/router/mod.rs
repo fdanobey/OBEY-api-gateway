@@ -4,6 +4,7 @@ pub mod circuit_breaker;
 pub mod latency_tracker;
 pub mod model_slots;
 pub mod output_caps;
+pub mod quota_state;
 pub mod rate_limiter;
 pub mod retry_budget;
 pub mod retry_policy;

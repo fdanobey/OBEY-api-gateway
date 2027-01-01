@@ -89,6 +89,21 @@ font-size:.875rem;font-weight:500;cursor:pointer;transition:background .15s}
 .prov-budget-live[hidden]{display:none}
 .prov-budget-reset-btn[hidden]{display:none}
 .prov-budget-live-text.prov-budget-exhausted{color:var(--danger);font-weight:600}
+/* Provider quota windows (quota-aware-routing, Task 8) */
+.prov-quota{margin-bottom:.6rem;font-size:.8rem}
+.prov-quota[hidden]{display:none}
+.prov-quota-display{position:relative;display:inline-block;max-width:100%;padding:.4rem .55rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg);cursor:default}
+.prov-quota-display:focus-visible{outline:2px solid var(--primary);outline-offset:1px}
+.prov-quota-title{font-weight:600;font-size:.75rem;margin-bottom:.2rem}
+.prov-quota-source{font-weight:400;color:var(--text-muted)}
+.prov-quota-row{display:flex;gap:.4rem;flex-wrap:wrap}
+.prov-quota-window{font-weight:500}
+.prov-quota-row.prov-quota-stale .prov-quota-window-value{color:var(--text-muted)}
+.prov-quota-window-reset{color:var(--text-muted)}
+.prov-quota-exhausted{color:var(--danger);font-weight:600}
+.prov-quota-nodata{color:var(--text-muted)}
+.prov-quota-tooltip{display:none;position:absolute;left:0;top:calc(100% + .35rem);z-index:50;width:min(320px,80vw);padding:.5rem .6rem;background:var(--nav-bg);color:var(--nav-text);border-radius:var(--radius);box-shadow:var(--shadow);font-size:.75rem;font-weight:400;line-height:1.45;pointer-events:none}
+.prov-quota-display:hover .prov-quota-tooltip,.prov-quota-display:focus-visible .prov-quota-tooltip,.prov-quota-display:focus .prov-quota-tooltip{display:block}
   .secret-status{margin-top:.35rem;font-size:.75rem;padding:.4rem .55rem;border-radius:var(--radius);border:1px solid var(--border)}
   .secret-status.status-encrypted{background:rgba(25,135,84,.08);border-color:rgba(25,135,84,.25);color:var(--success)}
   .secret-status.status-plaintext{background:rgba(220,53,69,.08);border-color:rgba(220,53,69,.25);color:var(--danger)}
@@ -989,7 +1004,10 @@ IdP when SSO is enabled. -->
 <strong class="provider-title">New Provider</strong><span class="prov-zdr-badge" hidden>ZDR</span>
 <button class="btn btn-danger btn-sm remove-provider">Remove</button>
 </div>
-        <div class="form-row">
+<div class="prov-quota" hidden>
+<div class="prov-quota-display" tabindex="0" role="group" aria-label="Provider quota windows"></div>
+</div>
+<div class="form-row">
           <div class="form-group">
             <label>Name</label>
             <input type="text" class="prov-name" placeholder="my-openai" autocomplete="off">
@@ -1750,6 +1768,27 @@ IdP when SSO is enabled. -->
 <input type="number" id="car-hit-rate" value="0" min="0" max="1" step="0.05" aria-describedby="car-hit-rate-error">
 <div class="hint">Assumed cache hit rate (0–1) used when sorting providers by cost; 0 keeps uncached pricing</div>
 <div class="error" id="car-hit-rate-error" role="alert"></div>
+</div>
+</div>
+</fieldset>
+<fieldset><legend>Quota-Aware Routing</legend>
+<div class="hint" style="margin-bottom:.75rem">Deprioritizes providers whose remaining upstream quota (from rate-limit response headers) falls below the reserve floor. Fresh quota data only: entries older than the staleness window are ignored. Applies on the next provider selection after save; no restart needed.</div>
+<div class="form-check">
+<input type="checkbox" id="qar-enabled">
+<label for="qar-enabled">Enable Quota-Aware Routing</label>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label for="qar-staleness">Staleness Window (seconds)</label>
+<input type="number" id="qar-staleness" value="900" min="1" step="1" aria-describedby="qar-staleness-error">
+<div class="hint">Quota observations older than this are treated as stale and ignored. Must be at least 1. Default: 900 (15m).</div>
+<div class="error" id="qar-staleness-error" role="alert"></div>
+</div>
+<div class="form-group">
+<label for="qar-reserve-floor">Reserve Floor (0–1)</label>
+<input type="number" id="qar-reserve-floor" value="0.1" min="0" max="1" step="0.05" aria-describedby="qar-reserve-floor-error">
+<div class="hint">Minimum fraction of remaining quota to keep in reserve; providers below it are deprioritized. Default: 0.1 (10%).</div>
+<div class="error" id="qar-reserve-floor-error" role="alert"></div>
 </div>
 </div>
 </fieldset>
@@ -4405,7 +4444,7 @@ if (pageId === 'cost-reports') { crOnOpen(); }
 if (pageId === 'updates') { updLoad(); }
 if (pageId === 'prompts') { plOnOpen(); }
  if (pageId === 'circuit-breaker') { loadCircuitBreakerStates(); }
- if (pageId === 'providers') { refreshProvBudgetsBulk(); refreshCopilotStatuses(); }
+ if (pageId === 'providers') { refreshProvBudgetsBulk(); refreshProvQuotas(); refreshCopilotStatuses(); }
 if (pageId === 'server') { chLoad(); }
 if (pageId === 'access-control') { acOnOpen(); mkLoad(); }
 if (pageId === 'audit') { acAuditLoad(); }
@@ -5084,9 +5123,14 @@ if (parseInt(document.getElementById('retry-after-max-wait').value, 10) > 60000)
 	if (parseFloat(document.getElementById('retry-jitter-ratio').value) > 1) { showError(document.getElementById('retry-jitter-ratio'), 'Jitter ratio must be between 0 and 1'); ok = false; }
 	if (!validateNonNegativeInt(document.getElementById('car-ttl'), 'Stickiness TTL')) ok = false;
 	if (!validateNonNegativeInt(document.getElementById('car-default-min-tokens'), 'Default cache min tokens')) ok = false;
- var carHitRate = parseFloat(document.getElementById('car-hit-rate').value);
- if (isNaN(carHitRate) || carHitRate < 0 || carHitRate > 1) { showError(document.getElementById('car-hit-rate'), 'Hit rate must be between 0 and 1'); ok = false; }
- else { clearError(document.getElementById('car-hit-rate')); }
+var carHitRate = parseFloat(document.getElementById('car-hit-rate').value);
+if (isNaN(carHitRate) || carHitRate < 0 || carHitRate > 1) { showError(document.getElementById('car-hit-rate'), 'Hit rate must be between 0 and 1'); ok = false; }
+else { clearError(document.getElementById('car-hit-rate')); }
+if (!validateNonNegativeInt(document.getElementById('qar-staleness'), 'Staleness window')) ok = false;
+if (Number(document.getElementById('qar-staleness').value) < 1) { showError(document.getElementById('qar-staleness'), 'Staleness window must be at least 1 second'); ok = false; }
+var qarFloor = parseFloat(document.getElementById('qar-reserve-floor').value);
+if (isNaN(qarFloor) || qarFloor < 0 || qarFloor > 1) { showError(document.getElementById('qar-reserve-floor'), 'Reserve floor must be between 0 and 1'); ok = false; }
+else { clearError(document.getElementById('qar-reserve-floor')); }
  if (!validateReasoningCompat()) ok = false;
  return ok;
 }
@@ -6786,6 +6830,9 @@ if (badge) { badge.className = 'oauth-state-badge state-unauthenticated'; badge.
  var ws=cfg.web_search||{}; document.getElementById('web-search-enabled').checked=ws.enabled!==false&&!!ws.backend; document.getElementById('web-search-backend').value=ws.backend||''; document.getElementById('web-search-api-key-env').value=ws.api_key_env||''; document.getElementById('web-search-base-url').value=ws.base_url||''; document.getElementById('web-search-timeout').value=ws.timeout_seconds||15; document.getElementById('web-search-iterations').value=ws.max_iterations||5; document.getElementById('web-search-output-chat').checked=ws.output_to_chat!==false;
     var ec=cfg.exact_cache||{}; document.getElementById('ecache-enabled').checked=ec.enabled!==false; document.getElementById('ecache-max-entries').value=ec.max_entries||5000; document.getElementById('ecache-ttl').value=ec.ttl_seconds!=null?ec.ttl_seconds:3600; document.getElementById('ecache-temp-threshold').value=ec.temperature_threshold!=null?ec.temperature_threshold:0.15;
     provList.innerHTML=''; /* xss-audit: static */ if(cfg.providers){cfg.providers.forEach(function(p){addProviderCard(p);});}
+// Hydrate the per-card quota rows once the cards exist (initial load and
+// post-save re-populate both land here).
+refreshProvQuotas();
 // Top-level gemini_catalog (the backend serves the sync for the FIRST
 // gemini provider) backs the card status when no per-provider value
 // rode in with the provider entry (gemini-model-catalog-discovery, Task 6).
@@ -6793,6 +6840,7 @@ if(cfg.gemini_catalog){var firstGemini=Array.from(document.querySelectorAll('#pr
     grpList.innerHTML=''; /* xss-audit: static */ if(cfg.model_groups){cfg.model_groups.forEach(function(g){addGroupCard(g);});}
     if(cfg.retry){document.getElementById('retry-max').value=cfg.retry.max_retries_per_provider||1; document.getElementById('retry-backoff').value=(cfg.retry.backoff_sequence_seconds&&cfg.retry.backoff_sequence_seconds[0])||1; if(cfg.retry.backoff_sequence_seconds&&cfg.retry.backoff_sequence_seconds.length>1&&cfg.retry.backoff_sequence_seconds[0]){document.getElementById('retry-multiplier').value=(cfg.retry.backoff_sequence_seconds[1]/cfg.retry.backoff_sequence_seconds[0]).toFixed(2).replace(/\.00$/,'');}else{document.getElementById('retry-multiplier').value=2;} document.getElementById('retry-backoff').dataset.derivedFrom=document.getElementById('retry-backoff').value; document.getElementById('retry-multiplier').dataset.derivedFrom=document.getElementById('retry-multiplier').value; document.getElementById('retry-jitter-enabled').value=cfg.retry.jitter_enabled===false?'false':'true'; document.getElementById('retry-jitter-ratio').value=cfg.retry.jitter_ratio!=null?cfg.retry.jitter_ratio:0.2; populateNonNegativeInt('retry-after-max-wait',cfg.retry.upstream_retry_after_max_wait_ms,0); populateNonNegativeInt('retry-max-cooldown',cfg.retry.max_rate_limit_cooldown_seconds,86400); populateNonNegativeInt('retry-default-cooldown',cfg.retry.default_rate_limit_cooldown_seconds,30);}
     var car=cfg.cache_aware_routing||{};document.getElementById('car-enabled').checked=!!car.enabled;document.getElementById('car-ttl').value=car.stickiness_ttl_seconds!=null?car.stickiness_ttl_seconds:300;document.getElementById('car-default-min-tokens').value=car.default_cache_min_tokens!=null?car.default_cache_min_tokens:1024;document.getElementById('car-hit-rate').value=car.cost_sort_hit_rate!=null?car.cost_sort_hit_rate:0;
+var qar=cfg.quota_aware_routing||{};document.getElementById('qar-enabled').checked=qar.enabled!==false;document.getElementById('qar-staleness').value=qar.staleness_seconds!=null?qar.staleness_seconds:900;document.getElementById('qar-reserve-floor').value=qar.reserve_floor!=null?qar.reserve_floor:0.1;
 populateReasoningCompat(cfg.reasoning_compat);
 if(cfg.cors){document.getElementById('cors-enabled').checked=!!cfg.cors.enabled; document.getElementById('cors-allow-credentials').checked=!!cfg.cors.allow_credentials; document.getElementById('cors-origins').value=(cfg.cors.allowed_origins||[]).join(', '); document.getElementById('cors-methods').value=(cfg.cors.allowed_methods||[]).join(', '); document.getElementById('cors-headers').value=(cfg.cors.allowed_headers||[]).join(', ');}
     if(cfg.circuit_breaker){document.getElementById('cb-threshold').value=cfg.circuit_breaker.failure_threshold||1; document.getElementById('cb-initial-backoff').value=(cfg.circuit_breaker.backoff_sequence_seconds&&cfg.circuit_breaker.backoff_sequence_seconds[0])||5; document.getElementById('cb-max-backoff').value=(cfg.circuit_breaker.backoff_sequence_seconds&&cfg.circuit_breaker.backoff_sequence_seconds[cfg.circuit_breaker.backoff_sequence_seconds.length-1])||300; if(cfg.circuit_breaker.backoff_sequence_seconds&&cfg.circuit_breaker.backoff_sequence_seconds.length>1&&cfg.circuit_breaker.backoff_sequence_seconds[0]){document.getElementById('cb-multiplier').value=(cfg.circuit_breaker.backoff_sequence_seconds[1]/cfg.circuit_breaker.backoff_sequence_seconds[0]).toFixed(2).replace(/\.00$/,'');}else{document.getElementById('cb-multiplier').value=2;} document.getElementById('cb-initial-backoff').dataset.derivedFrom=document.getElementById('cb-initial-backoff').value; document.getElementById('cb-max-backoff').dataset.derivedFrom=document.getElementById('cb-max-backoff').value; document.getElementById('cb-multiplier').dataset.derivedFrom=document.getElementById('cb-multiplier').value;}
@@ -7045,6 +7093,7 @@ if(retryBackoff===retryDerivedBackoff&&retryMultiplier===retryDerivedMultiplier)
 }
 cfg.retry={max_retries_per_provider:retryMax,backoff_sequence_seconds:retrySequence,jitter_enabled:document.getElementById('retry-jitter-enabled').value==='true',jitter_ratio:parseFloat(document.getElementById('retry-jitter-ratio').value),upstream_retry_after_max_wait_ms:collectNonNegativeInt('retry-after-max-wait',0),max_rate_limit_cooldown_seconds:collectNonNegativeInt('retry-max-cooldown',86400),default_rate_limit_cooldown_seconds:collectNonNegativeInt('retry-default-cooldown',30)};
 cfg.cache_aware_routing={enabled:document.getElementById('car-enabled').checked,stickiness_ttl_seconds:Math.max(0,parseInt(document.getElementById('car-ttl').value,10)||0),default_cache_min_tokens:Math.max(0,parseInt(document.getElementById('car-default-min-tokens').value,10)||0),cost_sort_hit_rate:Math.min(1,Math.max(0,parseFloat(document.getElementById('car-hit-rate').value)||0))};
+cfg.quota_aware_routing={enabled:document.getElementById('qar-enabled').checked,staleness_seconds:Math.max(1,parseInt(document.getElementById('qar-staleness').value,10)||900),reserve_floor:Math.min(1,Math.max(0,parseFloat(document.getElementById('qar-reserve-floor').value)))};
 cfg.reasoning_compat=collectReasoningCompat();
     cfg.cors=(cfg.cors&&typeof cfg.cors==='object')?cfg.cors:{};cfg.cors.enabled=document.getElementById('cors-enabled').checked;cfg.cors.allow_credentials=document.getElementById('cors-allow-credentials').checked;cfg.cors.allowed_origins=document.getElementById('cors-origins').value.split(',').map(function(s){return s.trim();}).filter(Boolean);cfg.cors.allowed_methods=document.getElementById('cors-methods').value.split(',').map(function(s){return s.trim();}).filter(Boolean);cfg.cors.allowed_headers=document.getElementById('cors-headers').value.split(',').map(function(s){return s.trim();}).filter(Boolean);
     cfg.circuit_breaker=cfg.circuit_breaker||{}; cfg.circuit_breaker.failure_threshold=parseInt(document.getElementById('cb-threshold').value,10); cfg.circuit_breaker.success_threshold=cfg.circuit_breaker.success_threshold||1; var cbInitial=parseInt(document.getElementById('cb-initial-backoff').value,10); var cbMultiplier=parseFloat(document.getElementById('cb-multiplier').value||'2'); var cbMax=parseInt(document.getElementById('cb-max-backoff').value,10); var cbSequence=[cbInitial,Math.round(cbInitial*cbMultiplier),Math.round(cbMax/2),cbMax].filter(function(v,i,arr){return Number.isFinite(v)&&v>0&&(i===0||v!==arr[i-1]);});
@@ -7390,6 +7439,179 @@ showToast('Failed to reset budget: ' + err.message, true);
 });
 }
 });
+}
+
+// ===== Provider quota windows (quota-aware-routing, Task 8) =====
+
+/** Label a quota window from the server-provided `resource` and `kind`
+ * (e.g. "requests · short window"). Falls back to the bare kind or a
+ * generic "window" only for unexpected shapes. */
+function provQuotaWindowLabel(window) {
+ var resource = (window && typeof window.resource === 'string') ? window.resource : '';
+ var kind = (window && typeof window.kind === 'string') ? window.kind : '';
+ if (resource && kind) return resource + ' · ' + kind.replace(/_/g, ' ') + ' window';
+ if (kind) return kind.replace(/_/g, ' ') + ' window';
+ if (resource) return resource + ' window';
+ return 'window';
+}
+
+/** Human name for a server-provided window kind, for tooltips. */
+function provQuotaKindName(kind) {
+ var names = {
+ short: 'short (~5h) window',
+ weekly: 'weekly (~7d) window',
+ premium: 'premium-request allowance window',
+ anthropic_requests: 'Anthropic request window',
+ anthropic_tokens: 'Anthropic token window',
+ anthropic_input_tokens: 'Anthropic input-token window',
+ anthropic_output_tokens: 'Anthropic output-token window'
+ };
+ return names[kind] || (kind ? kind.replace(/_/g, ' ') + ' window' : 'window');
+}
+
+/** "37%" for percentage windows, "123 / 1000" otherwise; "—" when partial. */
+function provQuotaWindowValue(window) {
+	var limit = window.limit, remaining = window.remaining;
+	if (window.is_percentage) {
+		return (remaining != null) ? remaining + '%' : '—';
+	}
+	if (limit == null || remaining == null) return '—';
+	return remaining + ' / ' + limit;
+}
+
+/** Countdown text for a window reset; "resets soon" under 60s. */
+function provQuotaResetCountdown(resetsAt) {
+	if (typeof resetsAt !== 'number') return '';
+	var secs = resetsAt - Math.floor(Date.now() / 1000);
+	if (secs <= 0) return 'resets now';
+	if (secs < 60) return 'resets soon';
+	if (secs < 3600) return 'resets in ' + Math.ceil(secs / 60) + 'm';
+	var h = Math.floor(secs / 3600);
+	var m = Math.round((secs % 3600) / 60);
+	if (secs < 86400) return 'resets in ' + h + 'h' + (m > 0 ? ' ' + m + 'm' : '');
+	var d = Math.floor(secs / 86400);
+	h = Math.round((secs % 86400) / 3600);
+	return 'resets in ' + d + 'd' + (h > 0 ? ' ' + h + 'h' : '');
+}
+
+/** Render one provider card's quota display from a GET quota entry.
+ * All dynamic text lands via textContent; the tooltip is DOM-built. */
+function renderProvQuota(card, entry) {
+ var wrap = card.querySelector('.prov-quota');
+ var display = card.querySelector('.prov-quota-display');
+ if (!wrap || !display) return;
+ display.textContent = '';
+ if (!entry || !entry.provider) {
+ wrap.hidden = true;
+ return;
+ }
+ var stale = !!entry.stale;
+ var hasWindows = Array.isArray(entry.windows) && entry.windows.length > 0;
+ var hasCooldown = typeof entry.exhausted_until === 'number';
+ var unavailable = !!entry.unavailable;
+ var title = document.createElement('div');
+ title.className = 'prov-quota-title';
+ title.textContent = 'Quota';
+ display.appendChild(title);
+ if (unavailable) {
+ var un = document.createElement('span');
+ un.className = 'prov-quota-nodata';
+ un.textContent = 'quota unavailable';
+ display.appendChild(un);
+ } else if (!hasWindows && !hasCooldown) {
+		var none = document.createElement('span');
+		none.className = 'prov-quota-nodata';
+		none.textContent = 'no quota data';
+		display.appendChild(none);
+	} else {
+		var source = document.createElement('div');
+		source.className = 'prov-quota-source';
+		source.textContent = 'from upstream headers' + (stale ? ' (stale)' : '');
+		display.appendChild(source);
+		if (Array.isArray(entry.windows)) {
+			entry.windows.forEach(function(w) {
+				var row = document.createElement('div');
+				row.className = 'prov-quota-row' + (stale ? ' prov-quota-stale' : '');
+				var label = document.createElement('span');
+				label.className = 'prov-quota-window';
+				label.textContent = provQuotaWindowLabel(w) + ':';
+				var value = document.createElement('span');
+				value.className = 'prov-quota-window-value';
+				value.textContent = provQuotaWindowValue(w);
+				row.appendChild(label);
+				row.appendChild(value);
+ var countdown = provQuotaResetCountdown(w && w.resets_at);
+ if (countdown) {
+ var reset = document.createElement('span');
+ reset.className = 'prov-quota-window-reset';
+ reset.textContent = countdown;
+ row.appendChild(reset);
+ }
+ // Per-row tooltip names the window semantics from the same
+ // server-provided fields (resource + kind) as the label.
+ row.title = provQuotaKindName(w && w.kind) + ' tracking ' +
+ ((w && w.resource) || 'usage') + '; values come from upstream rate-limit response headers.';
+ display.appendChild(row);
+			});
+		}
+		if (hasCooldown) {
+			var ex = document.createElement('div');
+			ex.className = 'prov-quota-row';
+			var exSpan = document.createElement('span');
+			exSpan.className = 'prov-quota-exhausted';
+			exSpan.textContent = 'quota exhausted';
+			var exReset = provQuotaResetCountdown(entry.exhausted_until);
+			if (exReset) { exSpan.textContent += ' \u00b7 ' + exReset; }
+			ex.appendChild(exSpan);
+			display.appendChild(ex);
+		}
+	}
+ // Tooltip: window semantics + observation time (hover and keyboard focus).
+ var tip = document.createElement('div');
+ tip.className = 'prov-quota-tooltip';
+ tip.setAttribute('role', 'tooltip');
+ var semantics = document.createElement('div');
+ semantics.textContent = (unavailable
+ ? 'Quota state could not be loaded from GET /admin/quota. This is a read failure, not an exhausted quota — routing is unaffected.'
+ : 'Each window is labeled with its resource (requests or tokens) and kind (short, weekly, premium, or an Anthropic window) as reported by upstream rate-limit response headers. Percentage-based windows (e.g. Codex) show the remaining percent.');
+ tip.appendChild(semantics);
+	var obs = document.createElement('div');
+	var observed = (typeof entry.observed_at_unix === 'number')
+		? new Date(entry.observed_at_unix * 1000).toLocaleString()
+		: 'unknown';
+	obs.textContent = 'Observed ' + observed + (stale ? ' \u00b7 stale (older than the staleness window, ignored by routing)' : '');
+	tip.appendChild(obs);
+	display.appendChild(tip);
+	wrap.hidden = false;
+}
+
+/** Fetch GET /admin/quota and hydrate every provider card's quota rows.
+ * Providers with no observed state render the explicit "no quota data"
+ * state; a fetch failure renders an explicit "quota unavailable" state
+ * (never fabricated zeros, never silently hidden). Hiding is reserved
+ * for unexpected shapes only. */
+function refreshProvQuotas() {
+ var cards = document.querySelectorAll('#providers-list .item-card');
+ if (!cards.length) return;
+ adminFetch(apiUrl('quota'))
+ .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+ .then(function(data) {
+ var byProv = {};
+ ((data && data.providers) || []).forEach(function(p) { if (p && p.provider) byProv[p.provider] = p; });
+ cards.forEach(function(card) {
+ var nameEl = card.querySelector('.prov-name');
+ var name = nameEl ? nameEl.value.trim() : '';
+ renderProvQuota(card, name ? (byProv[name] || { provider: name, windows: [] }) : null);
+ });
+ })
+ .catch(function() {
+ // Quota endpoint unavailable — say so instead of hiding the rows.
+ cards.forEach(function(card) {
+ var nameEl = card.querySelector('.prov-name');
+ var name = nameEl ? nameEl.value.trim() : '';
+ renderProvQuota(card, name ? { provider: name, windows: [], unavailable: true } : null);
+ });
+ });
 }
 
 function formatUsageWindow(window) {

@@ -233,6 +233,67 @@ Pinned and bypassed requests log no decision line. A buffered request logs its l
 
 ---
 
+## Quota-Aware Routing
+
+Providers report remaining quota in their rate-limit response headers. Quota-aware routing reads those headers and uses the remaining headroom to order same-priority candidates, so a provider that is close to its limit is tried after one that has room left. It is enabled by default.
+
+### Where the Quota State Comes From
+
+The gateway records the windows each provider reports on its responses:
+
+| Header family | Reported by |
+|---------------|-------------|
+| `x-ratelimit-*` | OpenAI-style count windows (limit / remaining / reset) |
+| `x-codex-*` | ChatGPT Codex percentage windows (`used-percent`) |
+| `anthropic-ratelimit-*` | Anthropic request and token windows, including reset-only input/output token headers |
+| `x-copilot-premium-requests-*` | GitHub Copilot premium-request allowance (separate percentage window) |
+
+Per provider, the gateway keeps the observed windows, the derived headroom fraction (`0.0` = exhausted), the time the binding window lifts, and the moment the state was last observed. An active upstream rate-limit cooldown also pins the fraction to `0.0` until the cooldown expires.
+
+### Ordering
+
+Quota headroom is one key in the candidate ordering, applied after priority and before cost/latency:
+
+1. `priority` (lower = higher priority) — unchanged, still the dominant key
+2. **quota headroom fraction, descending** — only when both candidates have fresh state and their fractions differ by more than 0.05; within that band they count as equal
+3. cost / latency — the existing ordering
+
+Two refinements:
+
+- **Reset-window tiebreak** — inside the 0.05 equivalence band, the candidate whose binding window resets sooner is tried first, so a nearly-exhausted provider gets traffic again as early as possible.
+- **Reserve floor (demote-only)** — a candidate with fresh state whose fraction is below `reserve_floor` (default 10%) is demoted below candidates with unknown or stale state. The floor never promotes anyone; it only pushes low-quota providers down. A provider above the floor is never demoted for having a lower fraction than an unknown one.
+
+The upstream cooldown gate stays the hard authority: a provider in a rate-limit cooldown, or with an open circuit breaker, is skipped outright regardless of its recorded headroom. Quota ordering only arranges the candidates that are still eligible.
+
+Each time the headroom pass actually changes a group's candidate order, the `obey_api_quota_routing_total{model_group="...",reason="order_changed"}` counter increments and the router logs the decision with `factor=quota_headroom`. Failed state writes increment `quota_state_record_failures_total` instead of interrupting the request.
+
+### Configuration
+
+Top-level block; every field has a default, so an absent or partial section keeps existing configs loading unchanged:
+
+```yaml
+quota_aware_routing:
+enabled: true # default
+staleness_seconds: 900 # max age of observed quota state before it is ignored
+reserve_floor: 0.10 # fraction of remaining quota below which a provider is demoted
+```
+
+Validation rejects `staleness_seconds: 0` and any `reserve_floor` outside `0.0..=1.0`.
+
+### Admin Panel
+
+- **Provider cards** — a quota row per provider showing the observed windows and remaining headroom, with a tooltip explaining the source and freshness of the numbers.
+- **Routing settings** — controls for `enabled`, `staleness_seconds`, and `reserve_floor`.
+- **`GET /admin/quota`** — per-provider state as JSON: recorded windows, `exhausted_until`, `stale`, and `source` (`"upstream_headers"`).
+
+### What the State Does Not Know
+
+- **Observed from headers only.** The gateway never invents or estimates quota numbers. A provider that sends no rate-limit headers has no quota state and is never reordered by headroom.
+- **Staleness window.** State older than `staleness_seconds` (default 900) is ignored, and its provider is treated as unknown until fresh headers arrive.
+- **Restart forgets state.** Quota state lives in memory; a gateway restart starts from empty state and the first responses from each provider repopulate it.
+
+---
+
 ## Routing Strategies
 
 Each model group has a `strategy` field that selects how providers are ordered within the group when several are eligible. An absent `strategy` means `priority`. Every strategy starts from the same baseline ordering — priority ascending, then cost ascending (latency breaks ties within a ±10% cost band) — and applies its own refinement on top. Health gating (circuit breakers, rate-limit cooldowns, context-window limits) runs before the strategy and is identical for all five.

@@ -45,13 +45,14 @@ fn compat_config(compat: ReasoningCompatConfig, max_retries: u32) -> Config {
     Config {
         prompt_library: Default::default(),
         security: Default::default(),
-        cache_aware_routing: CacheAwareRouting {
-            enabled: false,
-            stickiness_ttl_seconds: 300,
-            default_cache_min_tokens: 1,
-            cost_sort_hit_rate: 0.8,
-        },
-        reasoning_compat: compat,
+cache_aware_routing: CacheAwareRouting {
+enabled: false,
+stickiness_ttl_seconds: 300,
+default_cache_min_tokens: 1,
+cost_sort_hit_rate: 0.8,
+},
+quota_aware_routing: Default::default(),
+reasoning_compat: compat,
         server: ServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,

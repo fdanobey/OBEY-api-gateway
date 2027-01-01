@@ -1374,6 +1374,23 @@ prefix stickiness is disabled and routing uses normal priority/cost/latency sort
             );
         }
 
+        // Validate quota-aware routing (quota-aware-routing spec, Task 1).
+        // An absent section deserializes to enabled defaults and is valid.
+        if self.quota_aware_routing.staleness_seconds == 0 {
+            errors.push(ValidationError::InvalidValue {
+                field: "quota_aware_routing.staleness_seconds".to_string(),
+                value: self.quota_aware_routing.staleness_seconds.to_string(),
+                expected: "a positive integer (> 0 seconds)".to_string(),
+            });
+        }
+        if !(0.0..=1.0).contains(&self.quota_aware_routing.reserve_floor) {
+            errors.push(ValidationError::InvalidValue {
+                field: "quota_aware_routing.reserve_floor".to_string(),
+                value: self.quota_aware_routing.reserve_floor.to_string(),
+                expected: "a number between 0.0 and 1.0".to_string(),
+            });
+        }
+
         // Validate reasoning_compat (reasoning-failover-compat spec, Task 6
         // wiring): effort-map completeness/budget floors and per_provider
         // override keys referencing configured providers. Runs on load and
@@ -2785,6 +2802,7 @@ mod property_tests {
             codex_search: None,
             web_search: None,
             cache_aware_routing: Default::default(),
+            quota_aware_routing: Default::default(),
             reasoning_compat: Default::default(),
             webhooks: Default::default(),
             opentelemetry: Default::default(),
@@ -2871,6 +2889,48 @@ secrets: Default::default(),
         config.cache_aware_routing.enabled = true;
         config.cache_aware_routing.stickiness_ttl_seconds = 0;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn absent_quota_aware_routing_section_is_valid() {
+        // Defaults from an absent section: enabled, staleness 900, floor 0.10.
+        let config = minimal_valid_config();
+        assert!(config.quota_aware_routing.enabled);
+        assert_eq!(config.quota_aware_routing.staleness_seconds, 900);
+        assert!((config.quota_aware_routing.reserve_floor - 0.10).abs() < f32::EPSILON);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn quota_aware_routing_zero_staleness_is_rejected() {
+        let mut config = minimal_valid_config();
+        config.quota_aware_routing.staleness_seconds = 0;
+        let errors = config.validate().unwrap_err();
+        assert!(
+            errors.iter().any(|error| matches!(
+                error,
+                ValidationError::InvalidValue { field, .. }
+                if field == "quota_aware_routing.staleness_seconds"
+            )),
+            "staleness_seconds 0 should be rejected"
+        );
+    }
+
+    #[test]
+    fn quota_aware_routing_reserve_floor_out_of_range_is_rejected() {
+        for floor in [-0.1f32, 1.1] {
+            let mut config = minimal_valid_config();
+            config.quota_aware_routing.reserve_floor = floor;
+            let errors = config.validate().unwrap_err();
+            assert!(
+                errors.iter().any(|error| matches!(
+                    error,
+                    ValidationError::InvalidValue { field, .. }
+                    if field == "quota_aware_routing.reserve_floor"
+                )),
+                "reserve_floor {floor} should be rejected"
+            );
+        }
     }
 
     // retry-failover-core-overhaul, Task 6: Retry-After wait bound.

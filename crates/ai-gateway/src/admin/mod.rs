@@ -185,8 +185,9 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
 .route("/free-tier/stack/preview", post(free_tier_stack_preview))
 .route("/free-tier/stack/apply", post(free_tier_stack_apply))
  .route("/metrics/reset-active", post(reset_active_requests))
-        .route("/circuit-breaker/states", get(get_circuit_breaker_states))
-        .route("/circuit-breaker/reset", post(reset_circuit_breakers))
+    .route("/circuit-breaker/states", get(get_circuit_breaker_states))
+    .route("/circuit-breaker/reset", post(reset_circuit_breakers))
+    .route("/quota", get(get_quota_state))
         .route(
             "/secrets/rotate-key",
             post(rotate_master_key_handler),
@@ -3811,6 +3812,25 @@ async fn reset_active_requests(
  .collect();
  (StatusCode::OK, Json(json!({ "states": entries }))).into_response()
  }
+
+/// GET /admin/quota — per-provider quota state (quota-aware-routing,
+/// Task 7; Reqs 4.2, 4.3).
+///
+/// Read-only view of the upstream rate-limit windows recorded per
+/// provider: numeric quota metadata and timestamps only — never secrets
+/// or raw header values (`ProviderQuotaView` is serde-safe by
+/// construction). Staleness is copied out of the config read guard and
+/// the guard is dropped before the store read, so a config change
+/// applies on the next request with no store rebuild.
+async fn get_quota_state(State(state): State<AppState>) -> Response {
+    let staleness_secs = {
+        let config = state.config.read().await;
+        config.quota_aware_routing.staleness_seconds
+    };
+    let now_unix = now_unix_secs_sat();
+    let views = state.router.quota_admin_view(staleness_secs, now_unix);
+    (StatusCode::OK, Json(json!({ "providers": views }))).into_response()
+}
 
 /// GET /admin/web-search/status — provider-agnostic web search readiness
 /// (spec provider-agnostic-web-search-injection, Req 6.2).
@@ -8357,8 +8377,9 @@ mod tests {
                 arb_model_group(pname).prop_map(move |group| Config {
                     prompt_library: Default::default(),
                     security: Default::default(),
-                    cache_aware_routing: Default::default(),
-                    server: server.clone(),
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+server: server.clone(),
                     tls: None,
                     admin: AdminConfig::default(),
                     dashboard: DashboardConfig::default(),
@@ -10685,9 +10706,10 @@ fn test_config_with_auth_env(enabled: bool, user_env: &str, pass_env: &str) -> C
         let mut config = Config {
             prompt_library: Default::default(),
             security: Default::default(),
-            cache_aware_routing: Default::default(),
-            server: ServerConfig {
-                host: "127.0.0.1".to_string(),
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+server: ServerConfig {
+host: "127.0.0.1".to_string(),
                 port: 0,
                 request_timeout_seconds: 30,
                 max_request_size_mb: 10,
