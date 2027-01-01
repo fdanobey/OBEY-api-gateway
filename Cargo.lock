@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "ai-gateway"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "argon2",
