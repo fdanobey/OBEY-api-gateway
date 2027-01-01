@@ -378,6 +378,7 @@ mod tests {
         accepted_efforts: Option<Vec<String>>,
     ) -> ProviderModel {
         ProviderModel {
+            weight: 1,
             provider: "test".to_string(),
             model: model.to_string(),
             cost_per_million_input_tokens: 3.0,

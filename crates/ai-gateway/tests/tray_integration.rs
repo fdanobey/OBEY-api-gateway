@@ -64,6 +64,7 @@ fn test_config() -> Config {
             free_tier_preset: None,
         }],
         model_groups: vec![ModelGroup {
+            strategy: Default::default(),
             name: "default".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -71,6 +72,7 @@ fn test_config() -> Config {
             memory: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 provider: "test-provider".to_string(),
                 model: "gpt-4".to_string(),
                 cost_per_million_input_tokens: 0.0,

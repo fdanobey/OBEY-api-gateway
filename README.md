@@ -1556,6 +1556,10 @@ All `/v1/*` endpoints are OpenAI-compatible. Requests include an `x-trace-id` re
 6. On failure, the gateway retries with the next provider in the list
 7. If a context-length error is detected, the gateway truncates and retries automatically
 
+### Routing Strategies
+
+Each model group accepts a `strategy` field that selects how providers within the group are ordered after health gates (circuit breakers, rate-limit cooldowns, deprecation holds, model-slot admission) have filtered the candidates: `priority` (default, priority → cost → latency), `round_robin`, `least_used`, `weighted` (per-provider `weight`, default 1, range 1–1000), or `least_latency`. Full semantics, config, and admin-UI notes: [Routing & Failover wiki page](https://github.com/fdanobey/OBEY-api-gateway/wiki/Routing-and-Failover).
+
 ### Circuit Breaker
 
 Each provider has an independent circuit breaker. After `failure_threshold` consecutive failures, the circuit opens and the provider is temporarily removed from rotation. Backoff follows a configurable sequence (e.g. 5s → 10s → 20s → 40s → 300s). Circuit breakers reset on config hot-reload.

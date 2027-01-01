@@ -1192,6 +1192,7 @@ mod tests {
 
     fn candidate(name: &str, context_window: u32, tier: SmartRoutingTier) -> ProviderModel {
         ProviderModel {
+            weight: 1,
             cache_support: None,
             cache_min_tokens: None,
             cost_per_million_cache_read_input_tokens: None,
@@ -1220,6 +1221,7 @@ mod tests {
         specializations: Vec<TaskType>,
     ) -> ProviderModel {
         ProviderModel {
+            weight: 1,
             cache_support: None,
             cache_min_tokens: None,
             cost_per_million_cache_read_input_tokens: None,
@@ -1288,6 +1290,7 @@ mod tests {
 
     fn group(models: Vec<ProviderModel>) -> ModelGroup {
         ModelGroup {
+            strategy: Default::default(),
             name: "group".to_string(),
             version_fallback_enabled: false,
             compression: None,

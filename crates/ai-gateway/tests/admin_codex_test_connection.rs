@@ -71,6 +71,7 @@ fn codex_test_config() -> Config {
             memory: None,
         }],
         model_groups: vec![ModelGroup {
+            strategy: Default::default(),
             name: "codex-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -78,6 +79,7 @@ fn codex_test_config() -> Config {
             memory: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 provider: "codex-provider".to_string(),
                 model: "gpt-4.1-nano".to_string(),
                 cost_per_million_input_tokens: 30.0,

@@ -802,6 +802,7 @@ mod tests {
         shape: Option<ReasoningParamShape>,
     ) -> ProviderModel {
         ProviderModel {
+            weight: 1,
             provider: "test-provider".to_string(),
             model: model.to_string(),
             cost_per_million_input_tokens: 0.0,

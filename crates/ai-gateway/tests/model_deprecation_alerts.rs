@@ -605,6 +605,7 @@ async fn runtime_404_fails_over_and_emits_single_runtime_detection() {
         free_tier_preset: None,
     });
 config.model_groups[0].models.push(ProviderModel {
+    weight: 1,
     provider: "fallback-provider".to_string(),
     model: MODEL_ID.to_string(),
         cost_per_million_input_tokens: 30.0,

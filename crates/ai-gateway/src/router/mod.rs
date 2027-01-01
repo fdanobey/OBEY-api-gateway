@@ -9,6 +9,7 @@ pub mod retry_budget;
 pub mod retry_policy;
 pub mod router;
 pub mod sticky_cache;
+pub mod strategy;
 pub mod trace_id;
 
 pub use circuit_breaker::CircuitBreaker;

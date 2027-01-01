@@ -771,6 +771,7 @@ mod tests {
 
     fn model(input_price: f64, output_price: f64) -> ProviderModel {
         ProviderModel {
+            weight: 1,
             cache_support: None,
             cache_min_tokens: None,
             cost_per_million_cache_read_input_tokens: None,
@@ -1047,6 +1048,7 @@ mod tests {
         let controller = BudgetController::load(directory.path().join("budget.json")).unwrap();
         let request = request();
         let group = ModelGroup {
+            strategy: Default::default(),
             name: "group".to_owned(),
             version_fallback_enabled: false,
             compression: None,

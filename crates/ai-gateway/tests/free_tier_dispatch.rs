@@ -125,6 +125,7 @@ fn preset_provider(name: &str, base_url: String, preset: &str) -> Provider {
 
 fn test_model_named(provider: &str, model: &str, priority: u32) -> ProviderModel {
  ProviderModel {
+ weight: 1,
  provider: provider.to_string(),
  model: model.to_string(),
  cost_per_million_input_tokens: 0.0,
@@ -149,6 +150,7 @@ fn test_model_named(provider: &str, model: &str, priority: u32) -> ProviderModel
 
 fn test_group(models: Vec<ProviderModel>) -> ModelGroup {
  ModelGroup {
+ strategy: Default::default(),
  name: "test-group".to_string(),
  version_fallback_enabled: false,
  compression: None,

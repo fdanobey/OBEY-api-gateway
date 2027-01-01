@@ -89,6 +89,7 @@ fn provider() -> Provider {
 
 fn group_model(model: &str, context_window: u32) -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: "p".to_string(),
         model: model.to_string(),
         cost_per_million_input_tokens: 30.0,
@@ -137,6 +138,7 @@ fn base_config(enforcement: EnforcementMode) -> Config {
         }],
         model_groups: vec![
             ModelGroup {
+                strategy: Default::default(),
                 name: CAP_GROUP.to_string(),
                 version_fallback_enabled: false,
                 compression: None,
@@ -149,6 +151,7 @@ fn base_config(enforcement: EnforcementMode) -> Config {
                 ],
             },
             ModelGroup {
+                strategy: Default::default(),
                 name: PLAIN_GROUP.to_string(),
                 version_fallback_enabled: false,
                 compression: None,

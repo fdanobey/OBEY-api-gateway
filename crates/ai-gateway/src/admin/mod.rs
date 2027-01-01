@@ -8307,6 +8307,7 @@ mod tests {
             1u32..=1000u32,
         )
             .prop_map(move |(model, cost_in, cost_out, priority)| ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,
@@ -8336,6 +8337,7 @@ mod tests {
             prop::collection::vec(arb_provider_model(provider_name), 1..=3),
         )
  .prop_map(|(name, vf, models)| ModelGroup {
+ strategy: Default::default(),
  name,
  version_fallback_enabled: vf,
  compression: None,
@@ -9529,10 +9531,181 @@ fn import_alias_bomb_expansion_cap_rejects_oversized_expansion() {
                 saved.providers[0].api_key_encrypted.as_deref().unwrap()
             )
             .unwrap(),
-            "sk-round-trip-stored-dummy"
+    "sk-round-trip-stored-dummy"
+    );
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+// --- Routing strategy / model weight persistence (strategy-picker-breadth, Task 6) ---
+
+/// Build a server whose config file lives in a unique temp dir, with the
+/// shared fixture's group/model names (group "test-group", provider "test",
+/// model "gpt-4") so the strategy/weight PUT tests address known paths.
+async fn routing_strategy_admin_server() -> (
+    crate::gateway::GatewayServer,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let config_dir = std::env::temp_dir().join(format!(
+        "obey-admin-routing-strategy-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_path = config_dir.join("config.yaml");
+    let mut initial = test_config_with_auth(false);
+    // PUT validates the full config; the shared fixture's port 0 does not pass.
+    initial.server.port = 8080;
+    // Unique live DB paths so concurrent tests never contend.
+    initial.logging.database_path = config_dir.join("logs.db").to_string_lossy().into_owned();
+    initial.virtual_keys.database_path =
+        config_dir.join("keys.db").to_string_lossy().into_owned();
+    let server = crate::gateway::GatewayServer::new(initial, Some(config_path.clone()))
+        .await
+        .unwrap();
+    (server, config_path, config_dir)
+}
+
+async fn routing_strategy_admin_get_config(server: &crate::gateway::GatewayServer) -> serde_json::Value {
+    let response = tower::ServiceExt::oneshot(
+        server.build_router(),
+        axum::http::Request::builder()
+            .uri("/admin/config")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    smart_routing_response_json(response).await
+}
+
+#[tokio::test]
+async fn routing_strategy_admin_put_persists_all_five_strategies_and_weight() {
+    let (server, config_path, config_dir) = routing_strategy_admin_server().await;
+
+    for (name, expected) in [
+        ("priority", RoutingStrategy::Priority),
+        ("round_robin", RoutingStrategy::RoundRobin),
+        ("least_used", RoutingStrategy::LeastUsed),
+        ("weighted", RoutingStrategy::Weighted),
+        ("least_latency", RoutingStrategy::LeastLatency),
+    ] {
+        let mut config = routing_strategy_admin_get_config(&server).await;
+        config["model_groups"][0]["strategy"] = serde_json::json!(name);
+        // Weight rides along on every strategy; it is only consulted by
+        // `weighted`, but the bound is validated unconditionally.
+        config["model_groups"][0]["models"][0]["weight"] = serde_json::json!(7);
+
+        let response = tower::ServiceExt::oneshot(
+            server.build_router(),
+            smart_routing_json_request("PUT", "/admin/config", config),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let body = smart_routing_response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "PUT with strategy {name} failed: {body}");
+
+        // Live config took the typed strategy and weight...
+        let live = server.state.config.read().await;
+        assert_eq!(
+            live.model_groups[0].strategy,
+            expected,
+            "live config lost strategy {name}"
+        );
+        assert_eq!(live.model_groups[0].models[0].weight, 7, "live config lost weight");
+        drop(live);
+
+        // ...the persisted YAML round-trips both through serde...
+        let saved: Config =
+            serde_yaml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            saved.model_groups[0].strategy,
+            expected,
+            "persisted YAML lost strategy {name}"
+        );
+        assert_eq!(saved.model_groups[0].models[0].weight, 7, "persisted YAML lost weight");
+
+        // ...and a fresh GET reports the same values (admin UI round trip).
+        let reloaded = routing_strategy_admin_get_config(&server).await;
+        assert_eq!(
+            reloaded["model_groups"][0]["strategy"],
+            name,
+            "GET after PUT must report the saved strategy"
+        );
+        assert_eq!(reloaded["model_groups"][0]["models"][0]["weight"], 7);
+    }
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[tokio::test]
+async fn routing_strategy_admin_put_rejects_out_of_range_weight_with_field_path() {
+    let (server, config_path, config_dir) = routing_strategy_admin_server().await;
+
+    // Seed a valid save first so the on-disk baseline exists and a later
+    // rejected PUT can be proven not to touch it (`GatewayServer::new`
+    // does not write the YAML until the first save).
+    let seed = routing_strategy_admin_get_config(&server).await;
+    let response = tower::ServiceExt::oneshot(
+        server.build_router(),
+        smart_routing_json_request("PUT", "/admin/config", seed),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let body = smart_routing_response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "seed PUT failed: {body}");
+    let seed_bytes = std::fs::read(&config_path).unwrap();
+
+    for bad_weight in [0_u32, 1001] {
+        let mut config = routing_strategy_admin_get_config(&server).await;
+        config["model_groups"][0]["strategy"] = serde_json::json!("weighted");
+        config["model_groups"][0]["models"][0]["weight"] = serde_json::json!(bad_weight);
+
+        let response = tower::ServiceExt::oneshot(
+            server.build_router(),
+            smart_routing_json_request("PUT", "/admin/config", config),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let body = smart_routing_response_json(response).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "weight {bad_weight} must be rejected: {body}"
+        );
+        assert_eq!(body["error"]["type"], "validation_error");
+        // Field-scoped error naming the exact group/model path.
+        let expected_field = "model_groups.test-group.models.gpt-4.weight";
+        let details = body["error"]["details"]
+            .as_array()
+            .unwrap_or_else(|| panic!("validation details must be an array: {body}"));
+        assert!(
+            details.iter().any(|detail| {
+                detail
+                    .as_str()
+                    .is_some_and(|message| message.contains(expected_field))
+            }),
+            "error must name the field path {expected_field} for weight {bad_weight}: {body}"
         );
 
-let _ = std::fs::remove_dir_all(&config_dir);
+        // A rejected PUT leaves the persisted YAML byte-identical and the
+        // live weight at the default (not the rejected value).
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            seed_bytes,
+            "rejected PUT must not persist weight {bad_weight}"
+        );
+        let live = server.state.config.read().await;
+        assert_eq!(live.model_groups[0].models[0].weight, 1);
+        assert_eq!(live.model_groups[0].strategy, RoutingStrategy::Priority);
+        drop(live);
+    }
+
+    let _ = std::fs::remove_dir_all(&config_dir);
 }
 
 #[tokio::test]
@@ -10575,6 +10748,7 @@ fn test_config_with_auth_env(enabled: bool, user_env: &str, pass_env: &str) -> C
                 free_tier_preset: None,
             }],
             model_groups: vec![ModelGroup {
+                strategy: Default::default(),
                 name: "test-group".to_string(),
                 version_fallback_enabled: false,
                 compression: None,
@@ -10582,6 +10756,7 @@ fn test_config_with_auth_env(enabled: bool, user_env: &str, pass_env: &str) -> C
                 memory: None,
                 max_output_tokens: None,
                 models: vec![ProviderModel {
+                    weight: 1,
                     cache_support: None,
                     cache_min_tokens: None,
                     cost_per_million_cache_read_input_tokens: None,

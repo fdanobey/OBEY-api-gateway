@@ -1524,6 +1524,20 @@ errors.push(ValidationError::Raw(msg));
                     });
                 }
 
+                // Weight bound (strategy-picker-breadth, Req 2.4): validated
+                // unconditionally so a bad value is caught even when the
+                // group strategy is not `weighted`.
+                if !(1..=1000).contains(&model.weight) {
+                    errors.push(ValidationError::InvalidValue {
+                        field: format!(
+                            "model_groups.{}.models.{}.weight",
+                            group.name, model.model
+                        ),
+                        value: model.weight.to_string(),
+                        expected: "an integer between 1 and 1000".to_string(),
+                    });
+                }
+
                 if let Some(PromptCacheSupport::Explicit { max_breakpoints }) = &model.cache_support
                 {
                     if !(1..=4).contains(max_breakpoints) {
@@ -2715,6 +2729,7 @@ mod property_tests {
                 free_tier_preset: None,
             }],
  model_groups: vec![ModelGroup {
+ strategy: Default::default(),
  name: "test-group".to_string(),
  version_fallback_enabled: false,
  compression: None,
@@ -2722,6 +2737,7 @@ mod property_tests {
  structured_output: None,
  max_output_tokens: None,
  models: vec![ProviderModel {
+                    weight: 1,
                     provider: "test-provider".to_string(),
                     model: "gpt-4".to_string(),
                     cost_per_million_input_tokens: 10.0,
@@ -8412,5 +8428,179 @@ model_groups:
         first.model_groups[0].max_output_tokens,
         second.model_groups[0].max_output_tokens
     );
+}
+
+// --- Model weight bounds (strategy-picker-breadth, Req 2.4) ---
+
+#[test]
+fn model_group_weight_bounds_1_to_1000_enforced_unconditionally() {
+let base_yaml = r#"server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+  - name: "openai"
+    type: "openai"
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "sk-test-12345678901234567890"
+    timeout_seconds: 30
+model_groups:
+  - name: "default"
+    version_fallback_enabled: false
+    "#;
+
+// weight: 1 passes (lower bound).
+let one: Config = serde_yaml::from_str(&format!(
+"{base_yaml}strategy: priority\n    models:\n      - provider: \"openai\"\n        model: \"gpt-4\"\n        weight: 1\n"
+))
+.unwrap();
+assert!(one.validate().is_ok());
+
+// weight: 1000 passes (upper bound).
+let thousand: Config = serde_yaml::from_str(&format!(
+"{base_yaml}strategy: priority\n    models:\n      - provider: \"openai\"\n        model: \"gpt-4\"\n        weight: 1000\n"
+))
+.unwrap();
+assert!(thousand.validate().is_ok());
+
+// weight: 0 fails with the field path and value.
+let zero: Config = serde_yaml::from_str(&format!(
+"{base_yaml}strategy: priority\n    models:\n      - provider: \"openai\"\n        model: \"gpt-4\"\n        weight: 0\n"
+))
+.unwrap();
+let errors = zero.validate().unwrap_err();
+assert!(errors.iter().any(|error| matches!(
+error,
+ValidationError::InvalidValue { field, value, expected }
+if field == "model_groups.default.models.gpt-4.weight"
+&& value == "0"
+&& expected == "an integer between 1 and 1000"
+)));
+
+// weight: 1001 fails with the field path and value.
+let thousand_one: Config = serde_yaml::from_str(&format!(
+"{base_yaml}strategy: priority\n    models:\n      - provider: \"openai\"\n        model: \"gpt-4\"\n        weight: 1001\n"
+))
+.unwrap();
+let errors = thousand_one.validate().unwrap_err();
+assert!(errors.iter().any(|error| matches!(
+error,
+ValidationError::InvalidValue { field, value, expected }
+if field == "model_groups.default.models.gpt-4.weight"
+&& value == "1001"
+&& expected == "an integer between 1 and 1000"
+)));
+}
+
+/// Req 2.4, review G5: `weight` must be a positive integer. Negative and
+/// fractional values deserialize (u32 serde accepts neither, so they are
+/// rejected at the YAML layer) and a bare string is rejected likewise —
+/// none of them may ever reach the config struct.
+#[test]
+fn model_group_weight_rejects_negative_fractional_and_string_values() {
+let base_yaml = r#"server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+  - name: "openai"
+    type: "openai"
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "sk-test-12345678901234567890"
+    timeout_seconds: 30
+model_groups:
+  - name: "default"
+    version_fallback_enabled: false
+    strategy: weighted
+    models:
+      - provider: "openai"
+        model: "gpt-4"
+        weight: "#;
+
+// weight: -1 is rejected at deserialize time (u32 field).
+let negative: Result<Config, _> =
+serde_yaml::from_str(&format!("{base_yaml}-1\n"));
+assert!(
+negative.is_err(),
+"negative weight must fail YAML deserialization"
+);
+
+// weight: 1.5 is rejected at deserialize time (u32 field).
+let fractional: Result<Config, _> =
+serde_yaml::from_str(&format!("{base_yaml}1.5\n"));
+assert!(
+fractional.is_err(),
+"fractional weight must fail YAML deserialization"
+);
+
+// weight: "2" (a quoted string) is rejected at deserialize time.
+let string: Result<Config, _> =
+serde_yaml::from_str(&format!("{base_yaml}\"2\"\n"));
+assert!(
+string.is_err(),
+"string weight must fail YAML deserialization"
+);
+}
+
+#[test]
+fn model_group_unknown_strategy_rejected_at_deserialization() {
+    let base_yaml = r#"server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+  - name: "openai"
+    type: "openai"
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "sk-test-12345678901234567890"
+    timeout_seconds: 30
+model_groups:
+  - name: "default"
+    version_fallback_enabled: false
+    strategy: banana
+    models:
+      - provider: "openai"
+        model: "gpt-4"
+"#;
+
+    let result: Result<Config, _> = serde_yaml::from_str(base_yaml);
+    assert!(result.is_err());
+    let message = result.err().unwrap().to_string();
+    assert!(
+        message.contains("banana"),
+        "expected serde error to name the bad value 'banana': {message}"
+    );
+    assert!(
+        message.contains("round_robin"),
+        "expected serde error to list accepted variants including 'round_robin': {message}"
+    );
+}
+
+#[test]
+fn model_group_strategy_absent_defaults_to_priority() {
+    let base_yaml = r#"server:
+  host: "127.0.0.1"
+  port: 8080
+  request_timeout_seconds: 30
+  max_request_size_mb: 10
+providers:
+  - name: "openai"
+    type: "openai"
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "sk-test-12345678901234567890"
+    timeout_seconds: 30
+model_groups:
+  - name: "default"
+    version_fallback_enabled: false
+    models:
+      - provider: "openai"
+        model: "gpt-4"
+"#;
+
+    let config: Config = serde_yaml::from_str(base_yaml).unwrap();
+    assert_eq!(config.model_groups[0].strategy, RoutingStrategy::Priority);
 }
 }

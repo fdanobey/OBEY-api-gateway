@@ -183,6 +183,7 @@ mod tests {
 
     fn model(name: &str, context_window: u32, tier: SmartRoutingTier) -> ProviderModel {
         ProviderModel {
+            weight: 1,
             cache_support: None,
             cache_min_tokens: None,
             cost_per_million_cache_read_input_tokens: None,

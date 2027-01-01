@@ -618,8 +618,8 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                     .active_requests
                     .sweep_stale(std::time::Duration::from_secs(timeout_secs.saturating_mul(2)));
 
-                let snapshot = build_dashboard_snapshot(&state).await;
-                let msg = serde_json::json!({"type": "metrics", "data": snapshot});
+			let snapshot = build_dashboard_payload(&state).await;
+			let msg = serde_json::json!({"type": "metrics", "data": snapshot});
                 if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                     break;
                 }
@@ -738,7 +738,7 @@ async fn memory_snapshot_handler(State(state): State<AppState>) -> impl IntoResp
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
-    Json(build_dashboard_snapshot(&state).await)
+	Json(build_dashboard_payload(&state).await)
 }
 
 async fn logs_handler(
@@ -1014,7 +1014,51 @@ async fn build_dashboard_snapshot(state: &AppState) -> crate::metrics::MetricsSn
             Vec::new()
         }
     };
-    snapshot
+	snapshot
+}
+
+/// strategy-picker-breadth, Task 8: dashboard-facing wrapper around
+/// [`crate::metrics::MetricsSnapshot`] that adds config-derived context
+/// the metrics layer doesn't own: each model group's active routing
+/// strategy (snake_case, keyed by group name). `#[serde(flatten)]`
+/// keeps every existing snapshot key in place — the added
+/// `group_strategies` key is purely additive for dashboard consumers.
+#[derive(Debug, Serialize)]
+struct DashboardSnapshotPayload {
+	#[serde(flatten)]
+	metrics: crate::metrics::MetricsSnapshot,
+	group_strategies: std::collections::BTreeMap<String, String>,
+}
+
+/// Snake_case label of a routing strategy (strategy-picker-breadth).
+/// Delegates to `RoutingStrategy::as_str` — the single source of truth
+/// shared with the `routing_strategy` structured log line.
+fn strategy_label(strategy: crate::config::RoutingStrategy) -> String {
+strategy.as_str().to_string()
+}
+
+/// Snapshot plus per-group routing strategies for the Provider Health
+/// view (strategy-picker-breadth, Task 8).
+async fn build_dashboard_payload(state: &AppState) -> DashboardSnapshotPayload {
+let metrics = build_dashboard_snapshot(state).await;
+// Copy the strategies out and drop the config read guard before
+// returning — nothing is awaited while the guard is alive.
+// Duplicate group names resolve FIRST-entry-wins, matching the router's
+// `find_model_group` (review G9): a `collect()` into the map would keep
+// the last entry and disagree with where requests actually route.
+let mut group_strategies = std::collections::BTreeMap::new();
+{
+let config = state.config.read().await;
+for group in &config.model_groups {
+group_strategies
+.entry(group.name.clone())
+.or_insert_with(|| strategy_label(group.strategy));
+}
+}
+DashboardSnapshotPayload {
+metrics,
+group_strategies,
+}
 }
 
 /// Forecast enrichment timeout: a slow trailing-ledger read degrades to
@@ -1745,6 +1789,7 @@ mod tests {
                 free_tier_preset: None,
             }],
             model_groups: vec![ModelGroup {
+                strategy: Default::default(),
                 name: "default".to_string(),
                 version_fallback_enabled: false,
                 compression: None,
@@ -1752,6 +1797,7 @@ mod tests {
                 memory: None,
                 max_output_tokens: None,
                 models: vec![ProviderModel {
+                    weight: 1,
                     cache_support: None,
                     cache_min_tokens: None,
                     cost_per_million_cache_read_input_tokens: None,
@@ -2066,11 +2112,62 @@ secrets: Default::default(),
         let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
             .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(json["circuit_breaker_states"]
-            .as_array()
-            .is_some_and(|arr| !arr.is_empty()));
-    }
+	let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+	assert!(json["circuit_breaker_states"]
+		.as_array()
+		.is_some_and(|arr| !arr.is_empty()));
+}
+
+/// strategy-picker-breadth, Task 8: the dashboard payload carries each
+/// model group's active routing strategy as an additive
+/// `group_strategies` map (group name -> snake_case strategy) next to
+/// the unchanged metrics keys.
+#[tokio::test]
+async fn dashboard_metrics_payload_includes_group_strategies() {
+let mut config = test_config();
+config.model_groups[0].strategy = crate::config::RoutingStrategy::RoundRobin;
+// Duplicate group names must resolve first-entry-wins (review G9),
+// matching the router's `find_model_group`; the config layer permits
+// duplicates, so the payload must not silently report the last one.
+let mut duplicate = config.model_groups[0].clone();
+duplicate.strategy = crate::config::RoutingStrategy::Weighted;
+config.model_groups.push(duplicate);
+// Isolated temp directory (review G4): sibling tests derive webhooks.db
+// from the logs DB path, so a unique directory per test keeps every
+// store isolated instead of touching the shared default SQLite paths.
+let directory = tempfile::tempdir().unwrap();
+config.logging.database_path = directory
+.path()
+.join("logs.db")
+.to_string_lossy()
+.into_owned();
+let server = GatewayServer::new(config, None).await.unwrap();
+
+	let response = server
+		.build_router()
+		.oneshot(
+			Request::get("/dashboard/metrics")
+				.body(Body::empty())
+				.unwrap(),
+		)
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::OK);
+
+	let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+		.await
+		.unwrap();
+let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+assert_eq!(
+json["group_strategies"]["default"],
+serde_json::json!("round_robin"),
+"first entry must win for duplicate group names: {json}"
+);
+assert!(
+json.get("provider_health").is_some(),
+"flattened snapshot keys must survive: {json}"
+);
+}
 
     #[tokio::test]
     async fn dashboard_logs_filters_by_compression_level_and_provider() {

@@ -1129,6 +1129,7 @@ mod tests {
 
     fn model_group() -> ModelGroup {
         ModelGroup {
+            strategy: Default::default(),
             name: "logical-group".to_owned(),
             version_fallback_enabled: false,
             compression: None,
@@ -1136,6 +1137,7 @@ mod tests {
             structured_output: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,

@@ -178,6 +178,7 @@ mod tests {
                 free_tier_preset: None,
             }],
             model_groups: vec![ModelGroup {
+                strategy: Default::default(),
                 name: "test-group".to_string(),
                 version_fallback_enabled: false,
                 memory: None,
@@ -185,6 +186,7 @@ mod tests {
                 structured_output: None,
                 max_output_tokens: None,
                 models: vec![ProviderModel {
+                    weight: 1,
                     provider: "test".to_string(),
                     model: "gpt-4".to_string(),
                     cost_per_million_input_tokens: 0.0,

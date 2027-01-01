@@ -254,6 +254,7 @@ fn corrupted_fixture_fails_schema_validation() {
 /// the only source of reasoning metadata.
 fn catalog_model(model: &str) -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: "catalog-provider".to_string(),
         model: model.to_string(),
         priority: 1,
@@ -479,6 +480,7 @@ fn provider(name: &str, uri: &str) -> Provider {
 
 fn group(name: &str, models: Vec<ProviderModel>) -> ModelGroup {
     ModelGroup {
+        strategy: Default::default(),
         name: name.to_string(),
         version_fallback_enabled: false,
         compression: None,

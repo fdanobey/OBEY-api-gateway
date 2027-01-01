@@ -86,6 +86,7 @@ fn test_config() -> Config {
             free_tier_preset: None,
         }],
         model_groups: vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -93,6 +94,7 @@ fn test_config() -> Config {
             structured_output: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,
@@ -462,12 +464,14 @@ fn failover_config(primary_uri: &str, backup_uri: &str) -> Config {
             provider: "primary".to_string(),
             model: "gpt-4".to_string(),
             priority: 100,
+            weight: 1,
             ..cfg.model_groups[0].models[0].clone()
         },
         ProviderModel {
             provider: "backup".to_string(),
             model: "gpt-4".to_string(),
             priority: 200,
+            weight: 1,
             ..cfg.model_groups[0].models[0].clone()
         },
     ];

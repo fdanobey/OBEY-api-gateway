@@ -104,6 +104,7 @@ fn two_provider_config(primary_uri: &str, backup_uri: &str, guardrails: Guardrai
             provider_named("backup", backup_uri),
         ],
         model_groups: vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -112,6 +113,7 @@ fn two_provider_config(primary_uri: &str, backup_uri: &str, guardrails: Guardrai
             max_output_tokens: None,
             models: vec![
                 ProviderModel {
+                    weight: 1,
                     cache_support: None,
                     cache_min_tokens: None,
                     cost_per_million_cache_read_input_tokens: None,
@@ -133,6 +135,7 @@ fn two_provider_config(primary_uri: &str, backup_uri: &str, guardrails: Guardrai
                     replacement_model: None,
                 },
                 ProviderModel {
+                    weight: 1,
                     cache_support: None,
                     cache_min_tokens: None,
                     cost_per_million_cache_read_input_tokens: None,

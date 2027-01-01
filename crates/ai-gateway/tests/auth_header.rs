@@ -105,6 +105,7 @@ fn auth_header_config(upstream_uri: &str) -> Config {
     common::isolate_databases(&mut config);
     config.providers = vec![test_provider("auth-header-provider", upstream_uri.to_string())];
     config.model_groups = vec![ai_gateway::config::ModelGroup {
+        strategy: Default::default(),
         name: "auth-header-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -112,6 +113,7 @@ fn auth_header_config(upstream_uri: &str) -> Config {
         memory: None,
         max_output_tokens: None,
         models: vec![ai_gateway::config::ProviderModel {
+            weight: 1,
             provider: "auth-header-provider".to_string(),
             model: "upstream-model".to_string(),
             cost_per_million_input_tokens: 0.0,

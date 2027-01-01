@@ -481,6 +481,7 @@ structured_output:
             ..StructuredOutputOverride::default()
         });
         group.models.push(ProviderModel {
+            weight: 1,
             cache_support: None,
             cache_min_tokens: None,
             cost_per_million_cache_read_input_tokens: None,

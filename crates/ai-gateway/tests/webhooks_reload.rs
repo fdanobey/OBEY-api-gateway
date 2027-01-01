@@ -96,6 +96,7 @@ fn provider_with_budget(uri: &str, limit_usd: f64) -> Provider {
 /// $1/M input, $2/M output → 1M prompt + 1M completion = $3.00 per call.
 fn expensive_model() -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: PROVIDER_NAME.to_string(),
         model: "gpt-test".to_string(),
         cost_per_million_input_tokens: 1.0,
@@ -278,6 +279,7 @@ async fn valid_reload_swaps_endpoint_set_for_new_events() {
     // Manual window so spend never rolls over mid-test; $5 limit.
     config.providers = vec![provider_with_budget(&upstream.uri(), 5.0)];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -358,6 +360,7 @@ async fn reload_keeps_fired_state_no_duplicate_within_window() {
     // the router never budget-skips — #10 lands exactly at $30.
     config.providers = vec![provider_with_budget(&upstream.uri(), 30.0)];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -478,6 +481,7 @@ async fn dormant_to_active_reload_activates_provider_evaluation() {
     config.providers = vec![provider_with_budget(&upstream.uri(), 30.0)];
 
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -562,6 +566,7 @@ async fn invalid_reload_payload_keeps_old_endpoint_set() {
     config.providers = vec![provider_with_budget(&upstream.uri(), 30.0)];
 
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,

@@ -110,6 +110,7 @@ mod request_outcome_logging;
 mod responses_endpoints;
 mod responses_property_tests;
 mod responses_translation;
+mod routing_strategy;
 mod secrets_demo_paths;
 mod served_model_attestation;
 mod structured_output_integration;

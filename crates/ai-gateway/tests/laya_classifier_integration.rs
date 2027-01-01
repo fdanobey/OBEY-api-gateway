@@ -334,6 +334,7 @@ async fn laya_classifier_high_answer_confidence_produces_decision() {
         extra: Default::default(),
     };
     let model_group = ai_gateway::config::ModelGroup {
+        strategy: Default::default(),
         name: "group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -387,6 +388,7 @@ async fn laya_classifier_low_answer_confidence_falls_back() {
         extra: Default::default(),
     };
     let model_group = ai_gateway::config::ModelGroup {
+        strategy: Default::default(),
         name: "group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -439,6 +441,7 @@ async fn laya_classifier_low_confidence_blend_policy_flags_blended_output() {
         extra: Default::default(),
     };
     let model_group = ai_gateway::config::ModelGroup {
+        strategy: Default::default(),
         name: "group".to_string(),
         version_fallback_enabled: false,
         compression: None,

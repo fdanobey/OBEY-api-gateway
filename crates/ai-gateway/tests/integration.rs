@@ -70,6 +70,7 @@ fn test_config() -> Config {
             free_tier_preset: None,
         }],
         model_groups: vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -77,6 +78,7 @@ fn test_config() -> Config {
             structured_output: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,
@@ -2048,6 +2050,7 @@ fn streaming_failover_config(primary_uri: &str, backup_uri: &str) -> Config {
     };
     cfg.providers = vec![primary, backup];
     cfg.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "gpt-4-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -2056,6 +2059,7 @@ fn streaming_failover_config(primary_uri: &str, backup_uri: &str) -> Config {
         max_output_tokens: None,
         models: vec![
             ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,
@@ -2077,6 +2081,7 @@ fn streaming_failover_config(primary_uri: &str, backup_uri: &str) -> Config {
                 replacement_model: None,
             },
             ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,
@@ -2683,6 +2688,7 @@ fn relay_failover_config(primary_uri: &str, backup_uri: &str) -> Config {
     };
     cfg.providers = vec![primary, backup];
     cfg.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "gpt-4-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -2691,6 +2697,7 @@ fn relay_failover_config(primary_uri: &str, backup_uri: &str) -> Config {
         max_output_tokens: None,
         models: vec![
             ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,
@@ -2712,6 +2719,7 @@ fn relay_failover_config(primary_uri: &str, backup_uri: &str) -> Config {
                 replacement_model: None,
             },
             ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,
@@ -3365,6 +3373,7 @@ fn truncation_config(primary_uri: &str, backup_uri: &str, retry_on_truncation: b
     };
     cfg.providers = vec![primary, backup];
     cfg.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "gpt-4-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -3373,6 +3382,7 @@ fn truncation_config(primary_uri: &str, backup_uri: &str, retry_on_truncation: b
         max_output_tokens: None,
         models: vec![
             ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,
@@ -3394,6 +3404,7 @@ fn truncation_config(primary_uri: &str, backup_uri: &str, retry_on_truncation: b
                 replacement_model: None,
             },
             ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,

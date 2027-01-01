@@ -233,6 +233,49 @@ Pinned and bypassed requests log no decision line. A buffered request logs its l
 
 ---
 
+## Routing Strategies
+
+Each model group has a `strategy` field that selects how providers are ordered within the group when several are eligible. An absent `strategy` means `priority`. Every strategy starts from the same baseline ordering — priority ascending, then cost ascending (latency breaks ties within a ±10% cost band) — and applies its own refinement on top. Health gating (circuit breakers, rate-limit cooldowns, context-window limits) runs before the strategy and is identical for all five.
+
+```yaml
+model_groups:
+- name: "gpt-4-group"
+  strategy: weighted # priority (default) | round_robin | least_used | weighted | least_latency
+  models:
+  - provider: "openai"
+    model: "gpt-4"
+    priority: 1
+    weight: 3 # 1..=1000, default 1; only read by `weighted`
+```
+
+| Strategy | Ordering |
+|----------|----------|
+| `priority` | Baseline order as-is: priority → cost → latency. The default; byte-identical to the behavior before the `strategy` field existed. |
+| `round_robin` | Baseline order, rotated by one slot per dispatched request. The per-group counter advances only on real dispatches, never on admin/preview lookups. |
+| `least_used` | Baseline order, then ascending completed+failed request count; ties keep baseline order and a provider with no history counts as 0 (most preferred). |
+| `weighted` | Baseline order, then a weighted draw without replacement: each pick is proportional to the candidate's `weight`, the picked candidate is removed, and the draw order is final (no secondary reorder). |
+| `least_latency` | Baseline order, then ascending tracked latency. Latency is the per-provider EMA; a provider with no history gets the median of all tracked providers (100 ms when nothing is tracked). |
+
+### Weight Bound
+
+`weight` is validated unconditionally — a value outside 1..=1000 is rejected even when the group's strategy is not `weighted` — with the field-scoped error `model_groups.<group>.models.<model>.weight`. The bound applies to the YAML file and to the admin API alike; a rejected admin save leaves the persisted file untouched.
+
+### Per-Provider Keying Caveat
+
+`least_used` counts requests per **provider**, not per provider:model. A provider serving several models in one group shares a single count, so two entries that differ only by model name compare equal under `least_used` and fall back to baseline order.
+
+### Reset on Reload and Restart
+
+Rotation counters (round_robin) and the sticky cache are cleared on every config hot-reload, so rotation restarts from the head of the group's baseline order. Usage history (`least_used`) and latency EMAs (`least_latency`) live in the metrics store and are not cleared by a reload; a process restart resets all of them.
+
+### Sticky Cache-Affinity Promotion
+
+When cache-aware sticky routing is enabled and the conversation prefix was last served by a provider still eligible for this request, that provider is promoted to the head of the list **after** the strategy has ordered it. Promotion therefore takes precedence over rotation and every other strategy refinement for that request; the strategy only determines the order the remaining candidates are tried in.
+
+A non-priority strategy logs one content-free INFO line (`routing_strategy`) at the first upstream dispatch of each request, naming the group, strategy, and dispatched provider:model. `priority` never logs this line.
+
+---
+
 ## Context Window Management
 
 When a request exceeds a model's context window limit, the gateway automatically truncates messages to fit rather than failing with a context-length error. This ensures requests always have a chance of succeeding even with large conversation histories.

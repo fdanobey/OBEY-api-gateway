@@ -748,6 +748,7 @@ mod tests {
 
     fn test_model_group() -> crate::config::ModelGroup {
         crate::config::ModelGroup {
+            strategy: Default::default(),
             name: "group".to_string(),
             version_fallback_enabled: false,
             compression: None,

@@ -183,6 +183,7 @@ fn test_provider(name: &str, base_url: String, preset: &str) -> Provider {
 
 fn test_model(provider: &str, model: &str, priority: u32) -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: provider.to_string(),
         model: model.to_string(),
         cost_per_million_input_tokens: 0.0,
@@ -223,6 +224,7 @@ fn two_preset_config(kilo_base: String, orca_base: String) -> Config {
         test_provider("orca-free", orca_base, "orca-router"),
     ];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "starter".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -649,6 +651,7 @@ let mut token_provider: Provider = serde_json::from_str(
 token_provider.auth_method = None;
 config.providers = vec![token_provider];
 config.model_groups = vec![ModelGroup {
+strategy: Default::default(),
 name: "starter".to_string(),
 version_fallback_enabled: false,
 compression: None,

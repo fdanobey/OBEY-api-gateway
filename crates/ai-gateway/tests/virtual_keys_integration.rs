@@ -130,6 +130,7 @@ fn test_config(mock_uri: &str, enforcement: EnforcementMode, db_path: String) ->
             memory: None,
         }],
         model_groups: vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -137,6 +138,7 @@ fn test_config(mock_uri: &str, enforcement: EnforcementMode, db_path: String) ->
             memory: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,

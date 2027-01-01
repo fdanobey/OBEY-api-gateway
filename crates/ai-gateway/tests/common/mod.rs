@@ -157,6 +157,7 @@ pub fn budget_test_config(
             memory: None,
         }],
         model_groups: vec![ModelGroup {
+            strategy: Default::default(),
             name: "budget-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -164,6 +165,7 @@ pub fn budget_test_config(
             memory: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 provider: "budget-provider".to_string(),
                 model: "gpt-4.1-nano".to_string(),
                 cost_per_million_input_tokens: 30.0,
@@ -465,6 +467,7 @@ pub const WEBHOOK_TEST_PROVIDER: &str = "budget-provider";
 /// call through the `budget-group` model group.
 pub fn webhook_expensive_model() -> ProviderModel {
  ProviderModel {
+ weight: 1,
  provider: WEBHOOK_TEST_PROVIDER.to_string(),
  model: "gpt-test".to_string(),
  cost_per_million_input_tokens: 1.0,
@@ -491,6 +494,7 @@ pub fn webhook_expensive_model() -> ProviderModel {
 /// `budget-group` (both files previously duplicated this builder).
 pub fn webhook_with_expensive_group(config: &mut Config) {
  config.model_groups = vec![ModelGroup {
+ strategy: Default::default(),
  name: "budget-group".to_string(),
  version_fallback_enabled: false,
  compression: None,

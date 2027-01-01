@@ -309,6 +309,7 @@ prop_compose! {
 
 fn make_provider_model(model: &str, family: ReasoningFamily) -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: "test-provider".to_string(),
         model: model.to_string(),
         cost_per_million_input_tokens: 1.0,
@@ -338,6 +339,7 @@ fn make_provider_model_with_reasoning_price(
     reasoning_price: Option<f64>,
 ) -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: "test-provider".to_string(),
         model: model.to_string(),
         cost_per_million_input_tokens: 1.0,
@@ -841,6 +843,7 @@ fn adaptive_target_with_budget_spec_emits_adaptive() {
 #[test]
 fn cost_uses_output_price_when_reasoning_unset() {
     let model = ProviderModel {
+        weight: 1,
         provider: "test".to_string(),
         model: "test-model".to_string(),
         cost_per_million_input_tokens: 1.0,

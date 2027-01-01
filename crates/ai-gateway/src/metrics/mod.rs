@@ -1795,8 +1795,20 @@ master_key_rotation_conflicts_total: AtomicU64::new(0),
         previous
     }
 
-    /// Record successful provider request
-    pub fn record_provider_success(&self, provider: &str, duration_ms: u64) {
+/// Completed+failed request count for a provider (strategy-picker-breadth
+/// `least_used` key). `0` when the provider has no recorded history.
+/// Keyed per provider, not per provider:model — the health store's
+/// existing keying — so a provider serving several models in one group
+/// shares its count.
+pub fn provider_request_count(&self, provider: &str) -> u64 {
+self.provider_health
+.get(provider)
+.map(|health| health.total_requests.load(Ordering::Relaxed))
+.unwrap_or(0)
+}
+
+/// Record successful provider request
+pub fn record_provider_success(&self, provider: &str, duration_ms: u64) {
         let health = self
             .provider_health
             .entry(provider.to_string())

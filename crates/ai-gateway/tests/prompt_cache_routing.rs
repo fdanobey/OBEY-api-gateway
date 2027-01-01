@@ -141,6 +141,7 @@ fn model(
     cache_support: Option<PromptCacheSupport>,
 ) -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: provider_name.to_string(),
         model: model_name.to_string(),
         priority,
@@ -244,6 +245,7 @@ async fn same_prefix_requests_stick_to_serving_provider() {
         provider("backup", &backup.uri()),
     ];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "cache-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -325,6 +327,7 @@ async fn cache_aware_cost_sort_prefers_read_discounted_provider() {
         provider("flat", &flat.uri()),
     ];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "cache-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -371,6 +374,7 @@ async fn disabled_cache_sort_keeps_base_price_order() {
         provider("flat", &flat.uri()),
     ];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "cache-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -417,6 +421,7 @@ async fn explicit_cache_provider_receives_breakpoint_markers() {
     let mut config = cache_config(cache_aware(true));
     config.providers = vec![provider("anthropic-ish", &upstream.uri())];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "cache-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -464,6 +469,7 @@ async fn automatic_provider_gets_no_markers_and_discounted_cost() {
     let mut config = cache_config(cache_aware(true));
     config.providers = vec![provider("openai-ish", &upstream.uri())];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "cache-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -530,6 +536,7 @@ async fn metrics_snapshot_contains_cache_telemetry() {
     let mut config = cache_config(cache_aware(true));
     config.providers = vec![provider("anthropic-ish", &upstream.uri())];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "cache-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -589,6 +596,7 @@ async fn sqlite_request_log_persists_cache_fields() {
     let mut config = cache_config(cache_aware(true));
     config.providers = vec![provider("anthropic-ish", &upstream.uri())];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "cache-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -673,6 +681,7 @@ async fn successful_failover_repins_sticky_entry_and_increments_counter() {
         provider("backup", &backup.uri()),
     ];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "cache-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -777,6 +786,7 @@ async fn same_provider_success_does_not_increment_repin_counter() {
     let mut config = cache_config(cache_aware(true));
     config.providers = vec![provider("solo", &upstream.uri())];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "cache-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -824,6 +834,7 @@ async fn sticky_repin_writes_no_extra_ledger_rows() {
             provider("backup", &backup.uri()),
         ];
         config.model_groups = vec![ModelGroup {
+            strategy: Default::default(),
             name: "cache-group".to_string(),
             version_fallback_enabled: false,
             compression: None,

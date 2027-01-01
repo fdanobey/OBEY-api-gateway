@@ -166,6 +166,7 @@ fn reasoning_model(
     reasoning_price: Option<f64>,
 ) -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: provider_name.to_string(),
         model: model_name.to_string(),
         priority,
@@ -190,6 +191,7 @@ fn reasoning_model(
 
 fn group(name: &str, models: Vec<ProviderModel>) -> ModelGroup {
     ModelGroup {
+        strategy: Default::default(),
         name: name.to_string(),
         version_fallback_enabled: false,
         compression: None,

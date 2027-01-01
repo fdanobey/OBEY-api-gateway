@@ -244,10 +244,11 @@ body.sec-banner-active{padding-top:3.2rem}
 <div class="empty" id="alerts-empty">No budget alerts yet</div>
 </section>
 
-  <!-- Provider Health (Req 16.6, 16.7, 31.1-31.9) -->
-  <section class="section" id="sec-providers" role="tabpanel" aria-labelledby="tab-providers">
-    <h2 class="section-title">Provider Health</h2>
-    <div class="table-wrap">
+<!-- Provider Health (Req 16.6, 16.7, 31.1-31.9) -->
+<section class="section" id="sec-providers" role="tabpanel" aria-labelledby="tab-providers">
+<h2 class="section-title">Provider Health</h2>
+<p class="section-note" id="group-strategies-note" hidden></p>
+<div class="table-wrap">
       <table id="provider-table" aria-label="Provider health status">
         <thead>
           <tr>
@@ -903,6 +904,28 @@ providerData = providers||[];
 var budgets = budgetStatus||{};
 providerData.forEach(function(p){ p.budgetStatus = budgets[p.provider]||null; });
 sortAndRenderProviders();
+}
+
+// --- Model group strategies (strategy-picker-breadth, Task 8) ---
+// Renders the snapshot's server-derived `group_strategies` map (group
+// name -> snake_case routing strategy) as one muted line above the
+// provider table. Hidden while no groups are configured.
+function renderGroupStrategies(groupStrategies){
+var note = $('group-strategies-note');
+if(!groupStrategies){
+note.hidden = true;
+return;
+}
+var names = Object.keys(groupStrategies);
+if(!names.length){
+note.hidden = true;
+return;
+}
+names.sort();
+note.textContent = 'Model group strategies: ' + names.map(function(name){
+return name+' ('+groupStrategies[name]+')';
+}).join(', ');
+note.hidden = false;
 }
 
 // --- Recent budget alerts (budget-alerts-unified-webhooks, Task 9) ---
@@ -1698,6 +1721,7 @@ tbody.appendChild(row);
 if(msg.type==='metrics'&&msg.data){
 renderMetrics(msg.data);
 renderProviders(msg.data.provider_health, msg.data.budget_status_by_provider);
+renderGroupStrategies(msg.data.group_strategies);
 renderVkBudgets(msg.data.budget_status_by_virtual_key);
 renderBudgetAlerts(msg.data.recent_budget_alerts);
 renderCircuitBreakers(msg.data.circuit_breaker_states);
@@ -1770,6 +1794,7 @@ fetch(dashboardBasePath+'/errors?limit=25&include_bodies=false')
 .then(function(data){
 renderMetrics(data);
 renderProviders(data.provider_health, data.budget_status_by_provider);
+renderGroupStrategies(data.group_strategies);
 renderVkBudgets(data.budget_status_by_virtual_key);
 renderBudgetAlerts(data.recent_budget_alerts);
 renderCircuitBreakers(data.circuit_breaker_states);

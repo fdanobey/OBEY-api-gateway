@@ -157,6 +157,7 @@ impl ProviderSelectionFixture {
                     }
                 };
                 ProviderModel {
+                    weight: 1,
                     cache_support: None,
                     cache_min_tokens: None,
                     cost_per_million_cache_read_input_tokens: None,
@@ -181,6 +182,7 @@ impl ProviderSelectionFixture {
             .collect();
 
         ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -475,6 +477,7 @@ async fn provider_order_matches_reference_policy_fixed_scenarios() {
     }
 
     let mk = |provider: &str, model: &str, input: f64, output: f64, priority: u32| ProviderModel {
+        weight: 1,
         cache_support: None,
         cache_min_tokens: None,
         cost_per_million_cache_read_input_tokens: None,
@@ -586,6 +589,7 @@ async fn provider_order_matches_reference_policy_fixed_scenarios() {
         }
 
         let model_group = ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: scenario.version_fallback,
             compression: None,
@@ -634,6 +638,7 @@ async fn provider_order_matches_reference_policy_generated_scenarios() {
             .map(|i| {
                 let input = 5.0 + (next() % 100) as f64;
                 ProviderModel {
+                    weight: 1,
                     cache_support: None,
                     cache_min_tokens: None,
                     cost_per_million_cache_read_input_tokens: None,
@@ -669,6 +674,7 @@ async fn provider_order_matches_reference_policy_generated_scenarios() {
 
         let version_fallback = round % 2 == 0;
         let model_group = ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: version_fallback,
             compression: None,
@@ -746,6 +752,7 @@ fn test_config() -> Config {
             free_tier_preset: None,
         }],
  model_groups: vec![ModelGroup {
+ strategy: Default::default(),
  name: "test-group".to_string(),
  version_fallback_enabled: false,
  compression: None,
@@ -753,6 +760,7 @@ fn test_config() -> Config {
  structured_output: None,
  max_output_tokens: None,
  models: vec![ProviderModel {
+ weight: 1,
  cache_support: None,
  cache_min_tokens: None,
  cost_per_million_cache_read_input_tokens: None,
@@ -1542,6 +1550,7 @@ fn build_cardinality_scenario(scenario: &CardinalityScenario) -> (Arc<RwLock<Con
         .map(|g| {
             let models = (0..scenario.models_per_group)
                 .map(|m| ProviderModel {
+                    weight: 1,
                     cache_support: None,
                     cache_min_tokens: None,
                     cost_per_million_cache_read_input_tokens: None,
@@ -1567,6 +1576,7 @@ fn build_cardinality_scenario(scenario: &CardinalityScenario) -> (Arc<RwLock<Con
                 })
                 .collect();
             ModelGroup {
+                strategy: Default::default(),
                 name: format!("group-{}", g),
                 version_fallback_enabled: false,
                 compression: None,

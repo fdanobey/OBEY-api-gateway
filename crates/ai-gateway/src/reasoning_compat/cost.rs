@@ -106,6 +106,7 @@ mod tests {
 
     fn model(output: f64, reasoning: Option<f64>) -> ProviderModel {
         ProviderModel {
+            weight: 1,
             provider: "test-provider".to_string(),
             model: "test-model".to_string(),
             cost_per_million_input_tokens: 3.0,

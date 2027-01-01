@@ -1361,12 +1361,50 @@ pub struct ProviderBudgetConfig {
     pub alert_threshold_percent: Option<u8>,
 }
 
+/// Per-model-group routing strategy selector (strategy-picker-breadth).
+/// Chooses how providers are picked within a model group when several
+/// are eligible. Defaults to `priority` (today's Priority -> Cost ->
+/// Latency ordering).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStrategy {
+    Priority,
+    RoundRobin,
+    LeastUsed,
+    Weighted,
+    LeastLatency,
+}
+
+impl RoutingStrategy {
+    /// Snake_case name matching the serde representation; used by the
+    /// `routing_strategy` structured log line.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Priority => "priority",
+            Self::RoundRobin => "round_robin",
+            Self::LeastUsed => "least_used",
+            Self::Weighted => "weighted",
+            Self::LeastLatency => "least_latency",
+        }
+    }
+}
+
+impl Default for RoutingStrategy {
+    fn default() -> Self {
+        Self::Priority
+    }
+}
+
 /// Model group configuration
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelGroup {
     pub name: String,
     #[serde(default)]
     pub version_fallback_enabled: bool,
+    /// Per-model-group routing strategy (strategy-picker-breadth).
+    /// Absent `strategy` deserializes as `priority`.
+    #[serde(default)]
+    pub strategy: RoutingStrategy,
     /// Optional model-group token compression override.
     #[serde(default)]
     pub compression: Option<ModelGroupCompressionOverride>,
@@ -1394,6 +1432,10 @@ pub struct ProviderModel {
     pub cost_per_million_output_tokens: f64,
     #[serde(default = "default_priority")]
     pub priority: u32,
+    /// Relative draw probability for the `weighted` strategy. Valid range
+    /// 1..=1000, enforced in validation.
+    #[serde(default = "default_model_weight")]
+    pub weight: u32,
     /// Explicitly enable or disable native structured-output passthrough for
     /// this provider/model entry. `None` defers to higher-level policy.
     #[serde(default)]
@@ -1455,6 +1497,10 @@ pub struct ProviderModel {
 
 fn default_priority() -> u32 {
     100
+}
+
+fn default_model_weight() -> u32 {
+    1
 }
 
 impl ProviderModel {
@@ -2815,6 +2861,7 @@ mod accepted_efforts_config_tests {
 
     fn base_model() -> ProviderModel {
         ProviderModel {
+            weight: 1,
             provider: "openai".to_string(),
             model: "gpt-5.2".to_string(),
             cost_per_million_input_tokens: 1.0,
@@ -2841,6 +2888,7 @@ mod accepted_efforts_config_tests {
     fn accepted_efforts_round_trips_when_set() {
         let model = ProviderModel {
             accepted_efforts: Some(vec!["high".to_string(), "max".to_string()]),
+            weight: 1,
             ..base_model()
         };
         let serialized = serde_yaml::to_string(&model).unwrap();
@@ -2853,12 +2901,47 @@ mod accepted_efforts_config_tests {
         );
     }
 
+#[test]
+fn accepted_efforts_omitted_when_none() {
+    let serialized = serde_yaml::to_string(&base_model()).unwrap();
+    assert!(!serialized.contains("accepted_efforts"));
+    let deserialized: ProviderModel = serde_yaml::from_str(&serialized).unwrap();
+    assert!(deserialized.accepted_efforts.is_none());
+}
+}
+
+// strategy-picker-breadth, Task 1: RoutingStrategy serde round-trips
+#[cfg(test)]
+mod routing_strategy_config_tests {
+    use super::*;
+
     #[test]
-    fn accepted_efforts_omitted_when_none() {
-        let serialized = serde_yaml::to_string(&base_model()).unwrap();
-        assert!(!serialized.contains("accepted_efforts"));
-        let deserialized: ProviderModel = serde_yaml::from_str(&serialized).unwrap();
-        assert!(deserialized.accepted_efforts.is_none());
+    fn routing_strategy_round_trips_all_snake_case_names() {
+        for (name, expected) in [
+            ("priority", RoutingStrategy::Priority),
+            ("round_robin", RoutingStrategy::RoundRobin),
+            ("least_used", RoutingStrategy::LeastUsed),
+            ("weighted", RoutingStrategy::Weighted),
+            ("least_latency", RoutingStrategy::LeastLatency),
+        ] {
+            let parsed: RoutingStrategy = serde_yaml::from_str(name).unwrap();
+            assert_eq!(parsed, expected);
+            let serialized = serde_yaml::to_string(&expected).unwrap();
+            assert_eq!(serialized.trim(), name);
+        }
+    }
+
+    #[test]
+    fn routing_strategy_defaults_to_priority() {
+        assert_eq!(
+            RoutingStrategy::default(),
+            RoutingStrategy::Priority
+        );
+        let group: ModelGroup = serde_yaml::from_str(
+            "name: g\nmodels:\n- provider: openai\n  model: gpt-4o\n",
+        )
+        .unwrap();
+        assert_eq!(group.strategy, RoutingStrategy::Priority);
     }
 }
 

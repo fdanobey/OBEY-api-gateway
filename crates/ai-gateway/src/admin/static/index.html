@@ -98,16 +98,18 @@ font-size:.875rem;font-weight:500;cursor:pointer;transition:background .15s}
 
   /* Drag-and-drop for model rows */
   .models-container .form-row{position:relative;transition:transform .15s ease,box-shadow .15s ease;
-  display:grid;grid-template-columns:auto auto minmax(100px,1fr) minmax(120px,2.5fr) auto auto auto;gap:.5rem;align-items:end;
-  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:.75rem;margin-bottom:.5rem}
-  .models-container .form-row .mdl-priority{display:none}
+ display:grid;grid-template-columns:auto auto minmax(100px,1fr) minmax(120px,2.5fr) auto auto auto auto;gap:.5rem;align-items:end;
+ background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:.75rem;margin-bottom:.5rem}
+ .models-container .form-row .mdl-priority{display:none}
+ .models-container .form-row .mdl-weight-group[hidden]{display:none}
+ .models-container .form-row > .mdl-weight-group{max-width:90px}
 .models-container .form-row .mdl-cache-details{grid-column:1 / -1}
 .models-container .form-row .mdl-reasoning-details{grid-column:1 / -1}
 .models-container .form-row .mdl-smart-routing-details{grid-column:1 / -1}
 .models-container .form-row .mdl-smart-routing-details .mdl-tier{min-width:200px}
 .models-container .form-row .mdl-smart-routing-details .mdl-context-window{min-width:160px}
 .models-container .form-row .mdl-deprecation-details{grid-column:1 / -1}
-.models-container .form-row > .remove-model{grid-column:7;grid-row:1}
+ .models-container .form-row > .remove-model{grid-column:8;grid-row:1}
 .mdl-cache-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:.5rem;margin-top:.5rem}
 .mdl-cache-bp-group[hidden]{display:none}
   .models-container .form-row.draggable{cursor:grab}
@@ -1424,15 +1426,28 @@ IdP when SSO is enabled. -->
             <input type="text" class="grp-name" placeholder="gpt4-equivalent" autocomplete="off">
           </div>
         <div class="form-group">
-          <div class="form-check" style="margin-top:1.4rem">
-            <input type="checkbox" class="grp-version-fallback">
-            <label>Enable Version Fallback</label>
-          </div>
-        </div>
-        </div>
-        <div class="form-row">
-        <div class="form-group">
-          <label>Max output tokens</label>
+<div class="form-check" style="margin-top:1.4rem">
+<input type="checkbox" class="grp-version-fallback">
+<label>Enable Version Fallback</label>
+</div>
+</div>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label>Routing Strategy</label>
+<select class="grp-strategy">
+<option value="priority" title="Try models in priority order (first to last). Default.">Priority</option>
+<option value="round_robin" title="Cycle through models in rotation on each request.">Round Robin</option>
+<option value="least_used" title="Prefers the provider with the fewest completed and failed attempts since startup.">Least Used</option>
+<option value="weighted" title="Distribute requests using per-model weight values.">Weighted</option>
+<option value="least_latency" title="Pick the model with the lowest observed latency.">Least Latency</option>
+</select>
+<div class="hint">With a non-priority strategy the per-model <code>priority</code> field stops acting as the primary sort key &mdash; it only survives inside the baseline tie-break/rotation skeleton.</div>
+</div>
+</div>
+<div class="form-row">
+<div class="form-group">
+<label>Max output tokens</label>
           <input type="number" class="grp-max-output-tokens" min="1" step="1" placeholder="Unlimited">
           <div class="hint">Per-request output-token cap. Blank = unlimited.</div>
           <div class="error" role="alert"></div>
@@ -1520,6 +1535,11 @@ IdP when SSO is enabled. -->
 <div class="form-group" style="margin:0">
 <label>Cost Out ($/M tok)</label>
 <input type="number" class="mdl-cost-out" value="0" min="0" step="0.01">
+</div>
+<div class="form-group mdl-weight-group" style="margin:0">
+<label>Weight</label>
+<input type="number" class="mdl-weight" value="1" min="1" max="1000" step="1">
+<div class="error" role="alert"></div>
 </div>
 <details class="mdl-cache-details">
 <summary>Prompt-Cache Settings</summary>
@@ -4963,8 +4983,26 @@ if (codexUrlIn && codexUrlIn.value.trim() && !validateUrl(codexUrlIn, 'Codex bas
 			var cacheBpIn = row.querySelector('.mdl-cache-max-bp');
 			if (provIn && !validateRequired(provIn, 'Provider')) ok = false;
 			if (mdlIn && !validateRequired(mdlIn, 'Model')) ok = false;
-			if (costIn && !validateNonNegativeNum(costIn, 'Cost in')) ok = false;
-			if (costOut && !validateNonNegativeNum(costOut, 'Cost out')) ok = false;
+ if (costIn && !validateNonNegativeNum(costIn, 'Cost in')) ok = false;
+ if (costOut && !validateNonNegativeNum(costOut, 'Cost out')) ok = false;
+var weightIn = row.querySelector('.mdl-weight');
+if (weightIn) {
+if (weightIn.value === '') { clearError(weightIn); }
+else {
+// Strict integer parse: parseInt alone would silently truncate
+// "1.5" to 1 and "1e2" to 1, letting a non-integer weight through.
+var weightVal = /^\d+$/.test(weightIn.value.trim()) ? parseInt(weightIn.value, 10) : NaN;
+if (isNaN(weightVal) || weightVal < 1 || weightVal > 1000) {
+showError(weightIn, 'Weight must be an integer between 1 and 1000');
+// The weight cell is hidden unless the group strategy is weighted;
+// reveal it so the inline error is actually visible (review G6c).
+var weightGroup = row.querySelector('.mdl-weight-group');
+if (weightGroup) { weightGroup.hidden = false; }
+ok = false;
+}
+else { clearError(weightIn); }
+}
+}
 			if (cacheReadIn) {
 				if (cacheReadIn.value !== '' && !validateNonNegativeNum(cacheReadIn, 'Cache read price')) ok = false;
 				else if (cacheReadIn.value === '') clearError(cacheReadIn);
@@ -6173,9 +6211,13 @@ models.forEach(function(m) {
 var clone = mdlTpl.content.cloneNode(true);
 var row = clone.querySelector('.form-row');
 wireCardLabelIds(row, 'mdl');
+var parentCard = container.closest ? container.closest('.item-card') : null;
+var cardStrategy = parentCard ? (parentCard.querySelector('.grp-strategy') || {}).value : 'priority';
+row.querySelector('.mdl-weight-group').hidden = cardStrategy !== 'weighted';
 	if (data) {
-		row.querySelector('.mdl-cost-in').value = data.cost_per_million_input_tokens || 0;
-		row.querySelector('.mdl-cost-out').value = data.cost_per_million_output_tokens || 0;
+row.querySelector('.mdl-cost-in').value = data.cost_per_million_input_tokens || 0;
+row.querySelector('.mdl-cost-out').value = data.cost_per_million_output_tokens || 0;
+row.querySelector('.mdl-weight').value = (data.weight != null) ? data.weight : 1;
 		row.querySelector('.mdl-cache-read').value = data.cost_per_million_cache_read_input_tokens != null ? data.cost_per_million_cache_read_input_tokens : '';
 		row.querySelector('.mdl-cache-write').value = data.cost_per_million_cache_creation_input_tokens != null ? data.cost_per_million_cache_creation_input_tokens : '';
  row.querySelector('.mdl-cache-min-tokens').value = data.cache_min_tokens != null ? data.cache_min_tokens : '';
@@ -6288,14 +6330,25 @@ if (provSel) {
     });
   }
 
-  function addGroupCard(data) {
+  // Weight inputs only apply to the `weighted` strategy; hide them otherwise.
+// The stored weight value is never cleared by toggling (strip-preservation
+// is handled in collectConfig via the original-model deep copy).
+function updateWeightVisibility(card, strategy) {
+var show = strategy === 'weighted';
+card.querySelectorAll('.models-container .mdl-weight-group').forEach(function(group) {
+group.hidden = !show;
+});
+}
+
+function addGroupCard(data) {
     var clone = grpTpl.content.cloneNode(true);
     var card = clone.querySelector('.item-card');
     var nameInput = card.querySelector('.grp-name');
     var titleEl = card.querySelector('.group-title');
     setupCompressionOverrideIds(card, 'grp');
 wireCardLabelIds(card, 'grp');
-    if (data) { nameInput.value = data.name || ''; titleEl.textContent = data.name || 'New Group'; card.querySelector('.grp-version-fallback').checked = !!data.version_fallback_enabled; card.querySelector('.grp-max-output-tokens').value = (data.max_output_tokens != null) ? data.max_output_tokens : ''; }
+    if (data) { nameInput.value = data.name || ''; titleEl.textContent = data.name || 'New Group'; card.querySelector('.grp-version-fallback').checked = !!data.version_fallback_enabled; card.querySelector('.grp-max-output-tokens').value = (data.max_output_tokens != null) ? data.max_output_tokens : ''; var grpStrategy = data.strategy || 'priority'; card.querySelector('.grp-strategy').value = grpStrategy; updateWeightVisibility(card, grpStrategy); }
+card.querySelector('.grp-strategy').addEventListener('change', function() { updateWeightVisibility(card, this.value); });
 populateCompressionOverride(card, data && data.compression, 'grp');
 wireCompressionOverride(card, 'grp');
 populateGroupAdvanced(card, data);
@@ -6975,7 +7028,7 @@ delete cfg.web_search;
     var originalProviders = (config && config.providers) || [];
     cfg.providers=[]; document.querySelectorAll('#providers-list .item-card').forEach(function(card,providerIndex){var ttfbVal=card.querySelector('.prov-ttfb-timeout').value.trim();var totalVal=card.querySelector('.prov-total-timeout').value.trim();var originalProvider=findOriginalByName(originalProviders,card.querySelector('.prov-name').value.trim(),providerIndex);var p=originalProvider?JSON.parse(JSON.stringify(originalProvider)):{};Object.assign(p,{name:card.querySelector('.prov-name').value.trim(),type:card.querySelector('.prov-type').value,base_url:card.querySelector('.prov-url').value.trim(),api_key_env:card.querySelector('.prov-key-env').value.trim()||null,api_key_status:card.dataset.apiKeyStatus||'missing',api_key_configured:card.dataset.apiKeyConfigured==='true',timeout_seconds:parseInt(card.querySelector('.prov-timeout').value,10),ttfb_timeout_seconds:ttfbVal?parseInt(ttfbVal,10):null,total_timeout_seconds:totalVal?parseInt(totalVal,10):null,buffered_upstream_streaming:card.querySelector('.prov-buffered-upstream-streaming').checked,disable_parallel_tool_calls:card.querySelector('.prov-disable-parallel-tool-calls').checked,zero_data_retention:card.querySelector('.prov-zdr').checked,rate_limit_per_minute:parseInt(card.querySelector('.prov-rate').value,10),rate_limit_max_wait_ms:(function(v){return v?parseInt(v,10):null;})(card.querySelector('.prov-rate-max-wait').value.trim()),max_connections:parseInt(card.querySelector('.prov-max-conn').value,10),connection_pool:{max_idle_per_host:parseInt(card.querySelector('.prov-pool-max-idle').value,10),idle_timeout_seconds:parseInt(card.querySelector('.prov-pool-idle-timeout').value,10)}});var r=card.querySelector('.prov-region').value.trim();if(r)p.region=r;if(p.type==='bedrock'){var bedrockRegion=r||'us-east-1';p.base_url='https://bedrock-mantle.'+bedrockRegion+'.api.aws/v1';if(!p.region)p.region=bedrockRegion;}var budgetLimit=card.querySelector('.prov-budget-limit').value.trim();if(budgetLimit){p.budget={limit_usd:parseFloat(budgetLimit),reset_policy:card.querySelector('.prov-budget-reset').value};var budgetThreshold=card.querySelector('.prov-budget-threshold').value.trim();if(budgetThreshold)p.budget.alert_threshold_percent=parseInt(budgetThreshold,10);}else delete p.budget;var mm=card.querySelector('.prov-manual-models').value.split('\n').map(function(s){return s.trim();}).filter(Boolean);if(mm.length)p.manual_models=mm;else delete p.manual_models;if(p.type==='bedrock'){p.global_inference_profile=card.querySelector('.prov-global-inference').checked;p.cross_region_inference=card.querySelector('.prov-cross-region').checked;p.prompt_caching=card.querySelector('.prov-prompt-caching').checked;p.custom_vpc_endpoint=card.querySelector('.prov-custom-vpc').checked;p.reasoning=card.querySelector('.prov-reasoning').checked;}if(p.type==='openai_oauth'){p.type='openai';p.auth_method='oauth';p.base_url='https://api.openai.com/v1';p.api_key_env=null;}if(p.type==='github-copilot'){p.auth_method=card.querySelector('.prov-copilot-auth-method')?card.querySelector('.prov-copilot-auth-method').value:'device-oauth';if(p.auth_method==='device-oauth'){p.api_key_env=null;}if(!p.base_url)p.base_url=null;}var uaVal=card.querySelector('.prov-user-agent').value.trim();if(uaVal)p.user_agent=uaVal;else delete p.user_agent;var hdrMap={};card.querySelectorAll('.prov-header-row').forEach(function(row){var hk=row.querySelector('.prov-header-name').value.trim();var hv=row.querySelector('.prov-header-value').value;if(hk)hdrMap[hk]=hv;});if(Object.keys(hdrMap).length)p.custom_headers=hdrMap;else delete p.custom_headers;collectProviderAdvanced(card,p);p.compression=collectCompressionOverride(card,'prov');if(p.compression===null)delete p.compression;cfg.providers.push(p);});
     var originalGroups = (config && config.model_groups) || [];
-    cfg.model_groups=[]; document.querySelectorAll('#groups-list .item-card').forEach(function(card,groupIndex){var originalGroup=findOriginalByName(originalGroups,card.querySelector('.grp-name').value.trim(),groupIndex);var g=originalGroup?JSON.parse(JSON.stringify(originalGroup)):{};var grpMaxOut=card.querySelector('.grp-max-output-tokens').value.trim();Object.assign(g,{name:card.querySelector('.grp-name').value.trim(),version_fallback_enabled:card.querySelector('.grp-version-fallback').checked,max_output_tokens:grpMaxOut?parseInt(grpMaxOut,10):null,compression:collectCompressionOverride(card,'grp'),models:[]});if(g.max_output_tokens===null)delete g.max_output_tokens;if(g.compression===null)delete g.compression;collectGroupAdvanced(card,g);card.querySelectorAll('.models-container > .form-row').forEach(function(row,modelIndex){var originalModel=(originalGroup&&originalGroup.models&&originalGroup.models[modelIndex])||{};var m=JSON.parse(JSON.stringify(originalModel));Object.assign(m,{provider:(row.querySelector('.mdl-provider')||{}).value||'',model:(row.querySelector('.mdl-name')||{}).value||'',priority:parseInt((row.querySelector('.mdl-priority')||{}).value||'100',10),cost_per_million_input_tokens:parseFloat((row.querySelector('.mdl-cost-in')||{}).value||'0'),cost_per_million_output_tokens:parseFloat((row.querySelector('.mdl-cost-out')||{}).value||'0')});var mdlDepDateVal=(row.querySelector('.mdl-deprecation-date')||{}).value;var mdlReplacementVal=(row.querySelector('.mdl-replacement-model')||{}).value;m.deprecation_date=mdlDepDateVal&&mdlDepDateVal.trim()!==''?mdlDepDateVal.trim():null;m.replacement_model=mdlReplacementVal&&mdlReplacementVal.trim()!==''?mdlReplacementVal.trim():null;var mdlCacheReadVal=(row.querySelector('.mdl-cache-read')||{}).value;var mdlCacheWriteVal=(row.querySelector('.mdl-cache-write')||{}).value;var mdlCacheMinVal=(row.querySelector('.mdl-cache-min-tokens')||{}).value;var mdlCacheSupportVal=(row.querySelector('.mdl-cache-support')||{}).value||'none';m.cost_per_million_cache_read_input_tokens=mdlCacheReadVal!==''?parseFloat(mdlCacheReadVal):null;m.cost_per_million_cache_creation_input_tokens=mdlCacheWriteVal!==''?parseFloat(mdlCacheWriteVal):null;m.cache_min_tokens=mdlCacheMinVal!==''?parseInt(mdlCacheMinVal,10):null;m.cache_support=mdlCacheSupportVal==='explicit'?{type:'explicit',max_breakpoints:parseInt((row.querySelector('.mdl-cache-max-bp')||{}).value||'4',10)}:(mdlCacheSupportVal==='automatic'?{type:'automatic'}:null);var mdlReasoningFamilyVal=(row.querySelector('.mdl-reasoning-family')||{}).value||'';var mdlReasoningParamVal=(row.querySelector('.mdl-reasoning-param')||{}).value||'';var mdlReasoningCostVal=(row.querySelector('.mdl-reasoning-cost')||{}).value;m.reasoning_family=mdlReasoningFamilyVal!==''?mdlReasoningFamilyVal:null;m.reasoning_parameter=mdlReasoningParamVal!==''?mdlReasoningParamVal:null;m.cost_per_million_reasoning_tokens=mdlReasoningCostVal!==''?parseFloat(mdlReasoningCostVal):null;var mdlAcceptedEffortsVal=parseAcceptedEfforts((row.querySelector('.mdl-accepted-efforts')||{}).value||'');if(mdlAcceptedEffortsVal.length){m.accepted_efforts=mdlAcceptedEffortsVal;}else{delete m.accepted_efforts;}var mdlTierVal=(row.querySelector('.mdl-tier')||{}).value||'';m.tier=mdlTierVal!==''?mdlTierVal:null;var mdlContextVal=(row.querySelector('.mdl-context-window')||{}).value;m.context_window=mdlContextVal!==''&&mdlContextVal!=null?parseInt(mdlContextVal,10):0;m.specializations=Array.prototype.map.call(row.querySelectorAll('.mdl-spec:checked'),function(cb){return cb.value;});g.models.push(m);});cfg.model_groups.push(g);});
+    cfg.model_groups=[]; document.querySelectorAll('#groups-list .item-card').forEach(function(card,groupIndex){var originalGroup=findOriginalByName(originalGroups,card.querySelector('.grp-name').value.trim(),groupIndex);var g=originalGroup?JSON.parse(JSON.stringify(originalGroup)):{};var grpMaxOut=card.querySelector('.grp-max-output-tokens').value.trim();Object.assign(g,{name:card.querySelector('.grp-name').value.trim(),strategy:card.querySelector('.grp-strategy').value||'priority',version_fallback_enabled:card.querySelector('.grp-version-fallback').checked,max_output_tokens:grpMaxOut?parseInt(grpMaxOut,10):null,compression:collectCompressionOverride(card,'grp'),models:[]});if(g.max_output_tokens===null)delete g.max_output_tokens;if(g.compression===null)delete g.compression;collectGroupAdvanced(card,g);card.querySelectorAll('.models-container > .form-row').forEach(function(row,modelIndex){var providerName=(row.querySelector('.mdl-provider')||{}).value||'';var modelName=(row.querySelector('.mdl-name')||{}).value||'';var originalModel=(originalGroup&&originalGroup.models&&originalGroup.models[modelIndex])||{};var m=JSON.parse(JSON.stringify(originalModel));Object.assign(m,{provider:providerName,model:modelName,priority:parseInt((row.querySelector('.mdl-priority')||{}).value||'100',10),cost_per_million_input_tokens:parseFloat((row.querySelector('.mdl-cost-in')||{}).value||'0'),cost_per_million_output_tokens:parseFloat((row.querySelector('.mdl-cost-out')||{}).value||'0')});var mdlWeightVal=(row.querySelector('.mdl-weight')||{}).value;var mdlWeightRaw=mdlWeightVal&&mdlWeightVal.trim()!==''?mdlWeightVal.trim():'';var mdlWeight=/^\d+$/.test(mdlWeightRaw)?parseInt(mdlWeightRaw,10):NaN;if(!isNaN(mdlWeight)&&mdlWeight>=1&&mdlWeight<=1000){m.weight=mdlWeight;}else{var identityModel=null;if(originalGroup&&originalGroup.models){identityModel=originalGroup.models.find(function(om){return om.provider===providerName&&om.model===modelName;})||null;}if(identityModel&&identityModel.weight!=null){m.weight=identityModel.weight;}else{delete m.weight;}}var mdlDepDateVal=(row.querySelector('.mdl-deprecation-date')||{}).value;var mdlReplacementVal=(row.querySelector('.mdl-replacement-model')||{}).value;m.deprecation_date=mdlDepDateVal&&mdlDepDateVal.trim()!==''?mdlDepDateVal.trim():null;m.replacement_model=mdlReplacementVal&&mdlReplacementVal.trim()!==''?mdlReplacementVal.trim():null;var mdlCacheReadVal=(row.querySelector('.mdl-cache-read')||{}).value;var mdlCacheWriteVal=(row.querySelector('.mdl-cache-write')||{}).value;var mdlCacheMinVal=(row.querySelector('.mdl-cache-min-tokens')||{}).value;var mdlCacheSupportVal=(row.querySelector('.mdl-cache-support')||{}).value||'none';m.cost_per_million_cache_read_input_tokens=mdlCacheReadVal!==''?parseFloat(mdlCacheReadVal):null;m.cost_per_million_cache_creation_input_tokens=mdlCacheWriteVal!==''?parseFloat(mdlCacheWriteVal):null;m.cache_min_tokens=mdlCacheMinVal!==''?parseInt(mdlCacheMinVal,10):null;m.cache_support=mdlCacheSupportVal==='explicit'?{type:'explicit',max_breakpoints:parseInt((row.querySelector('.mdl-cache-max-bp')||{}).value||'4',10)}:(mdlCacheSupportVal==='automatic'?{type:'automatic'}:null);var mdlReasoningFamilyVal=(row.querySelector('.mdl-reasoning-family')||{}).value||'';var mdlReasoningParamVal=(row.querySelector('.mdl-reasoning-param')||{}).value||'';var mdlReasoningCostVal=(row.querySelector('.mdl-reasoning-cost')||{}).value;m.reasoning_family=mdlReasoningFamilyVal!==''?mdlReasoningFamilyVal:null;m.reasoning_parameter=mdlReasoningParamVal!==''?mdlReasoningParamVal:null;m.cost_per_million_reasoning_tokens=mdlReasoningCostVal!==''?parseFloat(mdlReasoningCostVal):null;var mdlAcceptedEffortsVal=parseAcceptedEfforts((row.querySelector('.mdl-accepted-efforts')||{}).value||'');if(mdlAcceptedEffortsVal.length){m.accepted_efforts=mdlAcceptedEffortsVal;}else{delete m.accepted_efforts;}var mdlTierVal=(row.querySelector('.mdl-tier')||{}).value||'';m.tier=mdlTierVal!==''?mdlTierVal:null;var mdlContextVal=(row.querySelector('.mdl-context-window')||{}).value;m.context_window=mdlContextVal!==''&&mdlContextVal!=null?parseInt(mdlContextVal,10):0;m.specializations=Array.prototype.map.call(row.querySelectorAll('.mdl-spec:checked'),function(cb){return cb.value;});g.models.push(m);});cfg.model_groups.push(g);});
 var retryMax=parseInt(document.getElementById('retry-max').value,10);
 var retryBackoff=parseFloat(document.getElementById('retry-backoff').value);
 var retryMultiplier=parseFloat(document.getElementById('retry-multiplier').value);
@@ -7063,13 +7116,44 @@ if(!validateAllPages()){setStatus('Validation failed — fix highlighted errors'
     var putHeaders = configPutHeaders();
     var revisionConflict = false;
     return adminFetch(apiUrl('config'),{method:'PUT',headers:putHeaders,body:JSON.stringify(cfg),signal:controller.signal})
-    .then(function(r){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}if(!r.ok){if(isRevisionConflict(r,data)){revisionConflict=true;}throw new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));}return data;});})
-    .then(function(data){if(data&&data.memory_revision){cfg.memory_revision=data.memory_revision;}delete cfg.memory_reload_error;config=cfg;populateFromConfig(cfg);setStatus('Configuration saved');showToast('Configuration saved to file. Applying the config reset runtime state: circuit breakers, rate limiters, retry budgets and the sticky cache were cleared.');refreshWebSearchReadiness();memRefreshAfterSave();refreshConfigRevision();})
-    .catch(function(err){var message=err.name==='AbortError'?'request timed out after 15 seconds':err.message;setStatus('Save failed: '+message);showToast('Save failed: '+message,true);if(revisionConflict){loadConfig();}})
- .finally(function(){clearTimeout(timeoutId);});
+.then(function(r){return r.text().then(function(text){var data=null;try{data=text?JSON.parse(text):null;}catch(_){}if(!r.ok){if(isRevisionConflict(r,data)){revisionConflict=true;}var err=new Error((data&&data.error&&((data.error.details||[]).join(' ')||data.error.message))||text||('HTTP '+r.status));err.details=(data&&data.error&&data.error.details)||null;throw err;}return data;});})
+.then(function(data){if(data&&data.memory_revision){cfg.memory_revision=data.memory_revision;}delete cfg.memory_reload_error;config=cfg;populateFromConfig(cfg);setStatus('Configuration saved');showToast('Configuration saved to file. Applying the config reset runtime state: circuit breakers, rate limiters, retry budgets and the sticky cache were cleared.');refreshWebSearchReadiness();memRefreshAfterSave();refreshConfigRevision();})
+.catch(function(err){var message=err.name==='AbortError'?'request timed out after 15 seconds':err.message;setStatus('Save failed: '+message);showToast('Save failed: '+message,true);if(revisionConflict){loadConfig();}else{surfaceConfigFieldErrors(err&&err.details);}})
+.finally(function(){clearTimeout(timeoutId);});
 }
 
-  function withBusyButton(btn, promise) {
+// Map server-side validation details (e.g. "Invalid value for field
+// 'model_groups.<group>.models.<model>.weight': ...") back onto the
+// matching control so the error is visible next to the field itself.
+function surfaceConfigFieldErrors(details) {
+if (!Array.isArray(details)) { return; }
+document.querySelectorAll('#groups-list .item-card').forEach(function(card) {
+var groupName = (card.querySelector('.grp-name') || {}).value || '';
+card.querySelectorAll('.models-container > .form-row').forEach(function(row) {
+var weightIn = row.querySelector('.mdl-weight');
+if (!weightIn) { return; }
+var modelName = (row.querySelector('.mdl-name') || {}).value || '';
+// Limitation (review G6d): the server field path carries no provider
+// segment, so this key is group+model only. Two providers serving the
+// same model in one group both get the inline error; acceptable until
+// the validation error gains a provider component.
+var field = 'model_groups.' + groupName + '.models.' + modelName + '.weight';
+var hit = details.some(function(d) { return typeof d === 'string' && d.indexOf("'" + field + "'") !== -1; });
+if (hit) {
+var msg = details.filter(function(d) { return typeof d === 'string' && d.indexOf("'" + field + "'") !== -1; }).join(' ');
+showError(weightIn, msg);
+// Reveal the weight cell even when the group is not on the weighted
+// strategy so the inline error is actually visible.
+var group = row.querySelector('.mdl-weight-group');
+if (group) { group.hidden = false; }
+} else {
+clearError(weightIn);
+}
+});
+});
+}
+
+function withBusyButton(btn, promise) {
 if (!btn) { return promise; }
 btn.disabled = true;
 return Promise.resolve(promise)

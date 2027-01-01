@@ -28,6 +28,7 @@ fn pm_with_efforts(
 ) -> ProviderModel {
     ProviderModel {
         accepted_efforts,
+        weight: 1,
         ..pm("test", model, None, shape)
     }
 }
@@ -98,6 +99,7 @@ fn pm(
     shape: Option<ReasoningParamShape>,
 ) -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: provider.to_string(),
         model: model.to_string(),
         cost_per_million_input_tokens: 3.0,

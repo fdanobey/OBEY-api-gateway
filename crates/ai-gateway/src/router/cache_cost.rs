@@ -174,6 +174,7 @@ mod tests {
         cache_creation: Option<f64>,
     ) -> ProviderModel {
         ProviderModel {
+            weight: 1,
             provider: "test-provider".to_string(),
             model: "test-model".to_string(),
             cost_per_million_input_tokens: input,

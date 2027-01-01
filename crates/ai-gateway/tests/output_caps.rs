@@ -131,6 +131,7 @@ fn test_config(
         cors: CorsConfig::default(),
         providers: vec![provider],
         model_groups: vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -138,6 +139,7 @@ fn test_config(
             memory: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,

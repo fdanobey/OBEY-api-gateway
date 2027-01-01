@@ -3530,6 +3530,7 @@ state.router.clear_circuit_breakers();
 state.router.clear_rate_limiters().await;
 state.router.clear_retry_budgets();
 state.router.clear_sticky_cache();
+state.router.clear_rotation_counters();
 state.router.clear_http_clients();
 state.router.reset_web_search_coordinator().await;
 state.router.clear_model_capabilities();
@@ -3982,6 +3983,7 @@ mod tests {
                 free_tier_preset: None,
             }],
             model_groups: vec![ModelGroup {
+                strategy: Default::default(),
                 name: "test-group".to_string(),
                 version_fallback_enabled: false,
                 memory: None,
@@ -3989,6 +3991,7 @@ mod tests {
                 structured_output: None,
                 max_output_tokens: None,
                 models: vec![ProviderModel {
+                    weight: 1,
                     cache_support: None,
                     cache_min_tokens: None,
                     cost_per_million_cache_read_input_tokens: None,
@@ -5296,6 +5299,7 @@ let _ = std::fs::remove_dir_all(&storage_dir);
                                    .or_insert_with(|| prov_name.clone());
 
                                models.push(ProviderModel {
+                                   weight: 1,
                                    cache_support: None,
                                    cache_min_tokens: None,
                                    cost_per_million_cache_read_input_tokens: None,
@@ -5319,6 +5323,7 @@ let _ = std::fs::remove_dir_all(&storage_dir);
                            }
 
  model_groups.push(ModelGroup {
+ strategy: Default::default(),
  name: format!("group-{}", g),
  version_fallback_enabled: false,
  memory: None,
@@ -5942,6 +5947,7 @@ secrets: Default::default(),
                                free_tier_preset: None,
                            }],
  model_groups: vec![ModelGroup {
+ strategy: Default::default(),
  name: format!("group-{}", provider_suffix),
  version_fallback_enabled: false,
  memory: None,
@@ -5949,6 +5955,7 @@ secrets: Default::default(),
  structured_output: None,
  max_output_tokens: None,
  models: vec![ProviderModel {
+                                   weight: 1,
                                    cache_support: None,
                                    cache_min_tokens: None,
                                    cost_per_million_cache_read_input_tokens: None,

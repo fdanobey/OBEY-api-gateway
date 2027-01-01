@@ -8,8 +8,8 @@ use crate::compression::{
     CompressiblePayload, CompressionContext,
 };
 use crate::config::{
-    CacheAwareRouting, Config, ContextConfig, ModelGroup, PromptCacheSupport, Provider,
-    ProviderModel,
+CacheAwareRouting, Config, ContextConfig, ModelGroup, PromptCacheSupport, Provider,
+ProviderModel, RoutingStrategy,
 };
 use crate::context::overflow::{
     BudgetCheck, ContextBudgetGate, ContextOverflowPolicy, ContextReductionStrategy,
@@ -43,6 +43,7 @@ use crate::providers::{Model, ProviderClient, ProviderResponse, SSEEvent};
 use crate::reasoning_compat::{self, AttemptReport};
 use crate::router::retry_budget::RetryBudgetMap;
 use crate::router::retry_policy::{self, RetryDecision};
+use crate::router::strategy::{order_candidates, StrategyInput};
 use crate::smart_routing::budget_controller::BudgetController;
 use crate::smart_routing::systemone::client::{SystemOneCallError, SystemOneClient};
 use crate::smart_routing::systemone::discovery::{DiscoveryError, ModelDiscovery, ModelsFetcher};
@@ -55,9 +56,10 @@ use crate::smart_routing::{
 use crate::virtual_keys::{BillableUsage, UsageOutcome, UsageSource};
 use dashmap::DashMap;
 use futures::stream::Stream;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -1493,8 +1495,25 @@ pub struct Router {
     /// Prompt-cache sticky routing affinity (prefix hash → last successful
     /// provider/model, TTL-bounded). Zero-TTL when cache-aware routing is
     /// disabled, so lookups always miss (Req 1.4, prompt-cache-routing spec).
-    sticky_cache: StickyCache,
-    /// Provider-budget alert hook (budget-alerts-unified-webhooks, Task 5):
+sticky_cache: StickyCache,
+/// Per-group round_robin rotation counter (strategy-picker-breadth).
+/// Keyed by model-group name; the value is the next rotation offset.
+/// Lazily created on the first rotating dispatch for a group and
+/// cleared on config hot-reload (`clear_rotation_counters`), mirroring
+/// the sticky-cache reset — a reload is the operator's reset seam for
+/// routing-affinity state. Advanced at most once per client request
+/// (`resolve_routed_providers` draws the offset the whole request
+/// reuses), never by preview or administrative `select_provider_order`
+/// calls.
+///
+/// Accepted race (review F6): an in-flight request that resolved its
+/// plan before a hot-reload can still call `next_rotation_offset` on
+/// the old group snapshot after `clear_rotation_counters` ran,
+/// repopulating the map with one stale advance. Bounded to one slot
+/// per in-flight request and reset again by the next reload, so not
+/// worth a generation counter to prevent.
+    rotation_counters: Arc<DashMap<String, Arc<AtomicU64>>>,
+/// Provider-budget alert hook (budget-alerts-unified-webhooks, Task 5):
     /// threshold evaluation + `budget.reset` events for provider scopes.
     /// `None` until gateway startup wires it (built-once notifier); every
     /// call rides an existing off-path spawn (Req 1.10 — zero synchronous
@@ -1682,16 +1701,35 @@ pub enum StreamingResponse {
 
 /// Attempt order plus Smart Routing context resolved for one request.
 struct RoutedProviders {
-    /// Group used for compression/failover (models = tier candidates when
-    /// Smart Routing applied).
-    model_group: ModelGroup,
-    /// Health-gated attempt order: tier candidates (sticky-promoted), then
-    /// context-safe overflow.
-    providers: Vec<ProviderModel>,
-    decision: Option<crate::smart_routing::tier::RoutingDecision>,
-    bypassed: bool,
-    /// Decision-log facts; default when Smart Routing did not plan.
-    diagnostics: RoutingDiagnostics,
+/// Group used for compression/failover (models = tier candidates when
+/// Smart Routing applied).
+model_group: ModelGroup,
+/// Health-gated attempt order: tier candidates (sticky-promoted), then
+/// context-safe overflow.
+providers: Vec<ProviderModel>,
+decision: Option<crate::smart_routing::tier::RoutingDecision>,
+bypassed: bool,
+/// Decision-log facts; default when Smart Routing did not plan.
+diagnostics: RoutingDiagnostics,
+/// Round-robin offset this plan consumed (`None` for non-`round_robin`
+/// groups). A re-plan of the same client request (the streaming ->
+/// buffered re-entry) reuses it via [`RotationSlot::Reuse`] instead of
+/// drawing a second slot.
+rotation: Option<u64>,
+}
+
+/// Which round-robin rotation slot a routing plan uses
+/// (strategy-picker-breadth, review F1a). The group counter advances
+/// exactly once per client request, where the request's first plan is
+/// built; every re-plan of that request reuses the drawn offset.
+#[derive(Clone, Copy)]
+pub(crate) enum RotationSlot {
+/// First plan of the request: draw the group's next offset
+/// (`round_robin` groups only).
+Draw,
+/// Re-plan of the same request: reuse the first plan's
+/// [`RoutedProviders::rotation`]; never advances the counter.
+Reuse(Option<u64>),
 }
 
 /// Content-free fields of the per-request `Smart routing decision` INFO line
@@ -1763,10 +1801,35 @@ impl SmartRoutingDecisionLog {
             overflow = self.overflow,
             context_filtered = self.context_filtered,
             escalated = self.escalated,
-            classifier_latency_ms = self.classifier_latency_ms,
-            "Smart routing decision"
-        );
+        classifier_latency_ms = self.classifier_latency_ms,
+        "Smart routing decision"
+    );
+}
+}
+
+/// Emit the per-request `routing_strategy` INFO line for the FIRST
+/// upstream attempt of a request routed under a non-priority strategy
+/// (strategy-picker-breadth, Task 5). Content-free fields only: the
+/// model group, the strategy, and the dispatched provider:model — no
+/// request/response text, no user identifiers, no trace id. `priority`
+/// is the default path and never logs, so the line only appears when an
+/// operator opted a group into another strategy.
+fn emit_routing_strategy_log(
+    group: &str,
+    strategy: RoutingStrategy,
+    provider: &str,
+    model: &str,
+) {
+    if strategy == RoutingStrategy::Priority {
+        return;
     }
+    info!(
+        group = %group,
+        strategy = %strategy.as_str(),
+        provider = %provider,
+        model = %model,
+        "routing_strategy"
+    );
 }
 
 /// Smart Routing forces buffer-and-replay only when Streaming Reliability
@@ -2063,22 +2126,23 @@ let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metri
             web_search_coordinator: Arc::new(crate::web_search::coordinator::WebSearchCoordinator::new()),
             xml_tool_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
             degenerate_stream_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
-            sticky_cache: Self::sticky_cache_from_config(&cache_aware_routing, &reasoning_compat),
-            provider_budget_alerts: None,
- copilot_manager: None,
- copilot_catalog: None,
- copilot_usage_tracker: None,
- free_tier_registry: None,
- virtual_key_manager: None,
- decision_clients: Arc::new(DashMap::new()),
- decision_discovery: Arc::new(DashMap::new()),
- deprecation_state: None,
- deprecation_emission: None,
- model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
- model_group_index: Arc::new(std::sync::RwLock::new(model_group_index)),
- billable_ledgers: Arc::new(DashMap::new()),
- billable_usage_sink: None,
- }
+sticky_cache: Self::sticky_cache_from_config(&cache_aware_routing, &reasoning_compat),
+rotation_counters: Arc::new(DashMap::new()),
+provider_budget_alerts: None,
+copilot_manager: None,
+copilot_catalog: None,
+copilot_usage_tracker: None,
+free_tier_registry: None,
+virtual_key_manager: None,
+decision_clients: Arc::new(DashMap::new()),
+decision_discovery: Arc::new(DashMap::new()),
+deprecation_state: None,
+deprecation_emission: None,
+model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
+model_group_index: Arc::new(std::sync::RwLock::new(model_group_index)),
+billable_ledgers: Arc::new(DashMap::new()),
+billable_usage_sink: None,
+}
 }
 
 /// Create a new Router with explicit context configuration
@@ -2129,22 +2193,23 @@ let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metri
             web_search_coordinator: Arc::new(crate::web_search::coordinator::WebSearchCoordinator::new()),
             xml_tool_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
             degenerate_stream_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
-            sticky_cache: Self::sticky_cache_from_config(&cache_aware_routing, &reasoning_compat),
-            provider_budget_alerts: None,
- copilot_manager: None,
- copilot_catalog: None,
- copilot_usage_tracker: None,
- free_tier_registry: None,
- virtual_key_manager: None,
- decision_clients: Arc::new(DashMap::new()),
- decision_discovery: Arc::new(DashMap::new()),
- deprecation_state: None,
- deprecation_emission: None,
- model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
- model_group_index: Arc::new(std::sync::RwLock::new(model_group_index)),
- billable_ledgers: Arc::new(DashMap::new()),
- billable_usage_sink: None,
- }
+sticky_cache: Self::sticky_cache_from_config(&cache_aware_routing, &reasoning_compat),
+rotation_counters: Arc::new(DashMap::new()),
+provider_budget_alerts: None,
+copilot_manager: None,
+copilot_catalog: None,
+copilot_usage_tracker: None,
+free_tier_registry: None,
+virtual_key_manager: None,
+decision_clients: Arc::new(DashMap::new()),
+decision_discovery: Arc::new(DashMap::new()),
+deprecation_state: None,
+deprecation_emission: None,
+model_slot_cooldowns: Arc::new(ModelSlotCooldowns::default()),
+model_group_index: Arc::new(std::sync::RwLock::new(model_group_index)),
+billable_ledgers: Arc::new(DashMap::new()),
+billable_usage_sink: None,
+}
 }
 
 /// Attach the shared [`VirtualKeyManager`] so the ADR 0002 admission
@@ -3718,19 +3783,32 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
     /// streaming share this so ordering cannot drift).
     ///
     /// When Smart Routing applies, the tier-selected candidates come first,
-    /// followed by the plan's context-safe overflow (untiered models, other
-    /// tiers, non-specialists) as a soft tier fallback. Both lists are
-    /// health-gated and sorted by [`Self::select_provider_order`]; sticky
-    /// promotion applies only within the tier list so an overflow model is
-    /// never promoted ahead of tier candidates. Entries are de-duplicated by
-    /// `provider:model`.
-    async fn resolve_routed_providers(
-        &self,
-        request: &OpenAIRequest,
-        model_group: ModelGroup,
-        active: Option<&ActiveRequestHandle>,
-        enforce_zdr: bool,
-    ) -> Result<RoutedProviders, GatewayError> {
+/// followed by the plan's context-safe overflow (untiered models, other
+/// tiers, non-specialists) as a soft tier fallback. Both lists are
+/// health-gated; the tier list is sorted by the group's full strategy
+/// (incl. round-robin rotation per `rotation`), while the overflow
+/// append list keeps its pre-feature append semantics: baseline
+/// Priority -> Cost -> Latency order only, never rotated or redrawn
+/// (review F2; the version re-sort is kept because overflow went
+/// through `select_provider_order` before this feature too). Sticky
+/// promotion applies only within the tier list so an overflow model is
+/// never promoted ahead of tier candidates. Entries are de-duplicated
+/// by `provider:model`.
+///
+/// `rotation` (review F1a): a client request's FIRST plan draws the
+/// group's round-robin slot ([`RotationSlot::Draw`]); a re-plan of the
+/// same request (the streaming -> buffered re-entry) passes
+/// [`RotationSlot::Reuse`] with the first plan's offset so it consumes
+/// no second slot. The drawn offset is returned in
+/// [`RoutedProviders::rotation`] for exactly that purpose.
+async fn resolve_routed_providers(
+&self,
+request: &OpenAIRequest,
+model_group: ModelGroup,
+active: Option<&ActiveRequestHandle>,
+enforce_zdr: bool,
+rotation: RotationSlot,
+) -> Result<RoutedProviders, GatewayError> {
         // Smart-routing planning (classification, internal semantic cache,
         // budget, tier selection) runs BEFORE the first attempt and can include
         // embedding/LLM-backed classification calls: surface the wait while it
@@ -3764,29 +3842,50 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
                 ),
             };
 
-    let mut providers = self.select_provider_order(&tier_group, enforce_zdr).await?;
-    // Cache-aware sticky routing (Req 1.2): promote the provider that
-    // last served this conversation prefix to the head of the list.
-    // Applied after `select_provider_order`'s health gates so an
-    // unhealthy sticky provider falls through to normal routing.
-    self.promote_sticky_provider(request, &mut providers).await;
+// Round-robin slot (review F1a): the request's first plan draws the
+// group's next offset once; a re-plan reuses that offset. Admission
+// skips inside the dispatch loop still count as a dispatch-path
+// rotation (spec: "advance only on real dispatch" separates dispatch
+// calls from preview lookups) — the counter stays advanced even when
+// every candidate is skipped before the first send.
+let rotation_offset = match rotation {
+RotationSlot::Draw if model_group.strategy == RoutingStrategy::RoundRobin => {
+Some(self.next_rotation_offset(&model_group.name))
+}
+RotationSlot::Reuse(offset) => offset,
+_ => None,
+};
 
-    if !overflow.is_empty() {
-        let mut overflow_group = model_group.clone();
-        overflow_group.models = overflow;
-        let extra = self
-            .select_provider_order(&overflow_group, enforce_zdr)
-            .await?;
-            let mut seen: HashSet<String> = providers
-                .iter()
-                .map(|pm| format!("{}:{}", pm.provider, pm.model))
-                .collect();
-            providers.extend(
-                extra
-                    .into_iter()
-                    .filter(|pm| seen.insert(format!("{}:{}", pm.provider, pm.model))),
-            );
-        }
+let mut providers = self
+.select_provider_order_at_rotation(&tier_group, enforce_zdr, rotation_offset)
+.await?;
+// Cache-aware sticky routing (Req 1.2): promote the provider that
+// last served this conversation prefix to the head of the list.
+// Applied after `select_provider_order`'s health gates so an
+// unhealthy sticky provider falls through to normal routing.
+self.promote_sticky_provider(request, &mut providers).await;
+
+if !overflow.is_empty() {
+// Overflow keeps its append semantics (review F2): baseline order
+// (plus the version re-sort, which overflow had before this feature
+// through `select_provider_order`), never the group's strategy
+// refinement or rotation.
+let mut overflow_group = model_group.clone();
+overflow_group.models = overflow;
+overflow_group.strategy = RoutingStrategy::Priority;
+let extra = self
+.select_provider_order(&overflow_group, enforce_zdr)
+.await?;
+let mut seen: HashSet<String> = providers
+.iter()
+.map(|pm| format!("{}:{}", pm.provider, pm.model))
+.collect();
+providers.extend(
+extra
+.into_iter()
+.filter(|pm| seen.insert(format!("{}:{}", pm.provider, pm.model))),
+);
+}
 
     // Proactive context routing (US-2/US-7, task 4.3): when a
     // reduction-tolerant policy is active, models the smart-routing
@@ -3850,14 +3949,15 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
             }
         }
 
-        Ok(RoutedProviders {
-            model_group: tier_group,
-            providers,
-            decision,
-            bypassed,
-            diagnostics,
-        })
-    }
+Ok(RoutedProviders {
+model_group: tier_group,
+providers,
+decision,
+bypassed,
+diagnostics,
+rotation: rotation_offset,
+})
+}
 
     /// Record the Smart Routing decision metric (no new labels).
     fn record_smart_routing_decision_metric(
@@ -3880,30 +3980,59 @@ Self::resolve_model_group_with_index(&index, &config, model).cloned()
             });
     }
 
-    /// Select provider order based on priority, cost, latency, and availability
-    ///
-    /// Algorithm:
-    /// 1. Filter out providers whose circuit breaker is open
-    /// 2. Filter out providers in an upstream-driven rate-limit cooldown
-    ///    (set by a recent 429 / `Retry-After`). Internal token-bucket
-    ///    exhaustion is *not* used as a pre-filter — `route_with_failover`
-    ///    handles that with proper attempt logging so failover is visible.
-    /// 3. Sort by priority (ascending - lower priority value = higher priority)
-    /// 4. Within same priority, sort by cost (ascending - lower cost first).
-    ///    When `cache_aware_routing.enabled` and `cost_sort_hit_rate > 0.0`,
-    ///    the cost key blends cache-read and uncached input prices at that
-    ///    assumed hit rate (Req 3.1); otherwise it is the uncached cost.
-    /// 5. Within similar costs (±10%), sort by latency (ascending - lower latency first)
-    /// 6. If version_fallback_enabled, re-sort the whole candidate list by
-    ///    version date (descending - newer first). This is intentionally the
-    ///    DOMINANT key, overriding priority/cost/latency: the newest dated
-    ///    model is preferred even over a lower-priority (or cheaper) undated
-    ///    model, and undated models keep their relative order after all
-    ///    dated ones. See `test_version_fallback_sorting`.
+/// Select provider order based on priority, cost, latency, and availability
+///
+/// Algorithm:
+/// 1. Filter out providers whose circuit breaker is open
+/// 2. Filter out providers in an upstream-driven rate-limit cooldown
+/// (set by a recent 429 / `Retry-After`). Internal token-bucket
+/// exhaustion is *not* used as a pre-filter — `route_with_failover`
+/// handles that with proper attempt logging so failover is visible.
+/// 3. Sort by priority (ascending - lower priority value = higher priority)
+/// 4. Within same priority, sort by cost (ascending - lower cost first).
+/// When `cache_aware_routing.enabled` and `cost_sort_hit_rate > 0.0`,
+/// the cost key blends cache-read and uncached input prices at that
+/// assumed hit rate (Req 3.1); otherwise it is the uncached cost.
+/// 5. Within similar costs (±10%), sort by latency (ascending - lower latency first)
+/// 6. If version_fallback_enabled, re-sort the whole candidate list by
+/// version date (descending - newer first). This is intentionally the
+/// DOMINANT key, overriding priority/cost/latency: the newest dated
+/// model is preferred even over a lower-priority (or cheaper) undated
+/// model, and undated models keep their relative order after all
+/// dated ones. See `test_version_fallback_sorting`.
+///
+/// Stages 3-5 ordering is delegated to [`crate::router::strategy`]
+/// (strategy-picker-breadth): the baseline comparator there is this
+/// exact Priority -> Cost -> Latency sort, and the group's `strategy`
+/// field selects an optional refinement (`least_used`, `weighted`,
+/// `least_latency`). `round_robin` only fixes the underlying sequence;
+/// the rotation itself is applied by
+/// [`Self::select_provider_order_at_rotation`] when the caller supplies
+/// a drawn offset. This wrapper never rotates, so every preview /
+/// administrative call site keeps its existing behavior and never
+/// advances a counter.
 pub async fn select_provider_order(
-    &self,
-    model_group: &ModelGroup,
-    enforce_zdr: bool,
+&self,
+model_group: &ModelGroup,
+enforce_zdr: bool,
+) -> Result<Vec<ProviderModel>, GatewayError> {
+self.select_provider_order_at_rotation(model_group, enforce_zdr, None)
+.await
+}
+
+/// [`Self::select_provider_order`] with an explicit round-robin
+/// rotation offset (strategy-picker-breadth, review F1a). `None` is
+/// behavior-identical to the public wrapper. `Some(offset)` applies a
+/// previously drawn offset (`offset % len` positions) to the
+/// strategy-ordered list of a `round_robin` group; the counter itself
+/// is advanced exactly once per client request by the caller (see
+/// `resolve_routed_providers`), never here. Every other strategy
+/// ignores the offset.
+async fn select_provider_order_at_rotation(
+&self,
+model_group: &ModelGroup,
+enforce_zdr: bool,
+rotation_offset: Option<u64>,
 ) -> Result<Vec<ProviderModel>, GatewayError> {
     // Spec fail-closed-zdr-enforcement, Task 4: when the client demanded
     // zero-data-retention routing, an unattested provider is a policy
@@ -4033,9 +4162,9 @@ let deprecation_ok = self
 		}
 	}
     }
-    let mut candidates = filtered;
+let candidates = filtered;
 
-    // Fail-closed ZDR (spec fail-closed-zdr-enforcement, Req 3): every
+// Fail-closed ZDR (spec fail-closed-zdr-enforcement, Req 3): every
     // attested candidate was gated off (or none attested at all). Surface
     // the typed error instead of the misleading "No available providers"
     // 400 — never fall through to a retaining provider.
@@ -4070,53 +4199,82 @@ let deprecation_ok = self
             }
         };
 
-        // Stage 3: Sort by priority, cost, and latency
-        candidates.sort_by(|a, b| {
-            // First: sort by priority (ascending)
-            match a.priority.cmp(&b.priority) {
-                std::cmp::Ordering::Equal => {
-                    // Second: sort by total cost (ascending). With an assumed
-                    // cache hit rate this blends cache-read and uncached
-                    // input pricing; without one it falls back to the
-                    // uncached `total_cost()`.
-                    let cost_a = match assumed_hit_rate {
-                        Some(hit_rate) => a.total_cost_with_hit_rate(Some(hit_rate)),
-                        None => a.total_cost(),
-                    };
-                    let cost_b = match assumed_hit_rate {
-                        Some(hit_rate) => b.total_cost_with_hit_rate(Some(hit_rate)),
-                        None => b.total_cost(),
-                    };
+// Stage 3-5: strategy ordering (strategy-picker-breadth). The baseline
+// comparator (priority -> cost -> latency, with the cache-aware cost
+// key above) now lives in `router::strategy::baseline_order`; the
+// group's `strategy` picks an optional refinement on top of it.
+// `Priority` (the default) is byte-identical to the previous inline
+// sort. Per-provider request counts feed `least_used` and are built
+// only for that strategy (one metrics read per DISTINCT provider — a
+// provider serving several models in the group shares its count,
+// matching the health store's per-provider keying); every other
+// strategy passes an empty map and skips the work. The RNG is created
+// once per call for `weighted`.
+let strategy = model_group.strategy;
+let mut request_counts: HashMap<String, u64> = HashMap::new();
+if strategy == RoutingStrategy::LeastUsed {
+request_counts.reserve(candidates.len());
+for candidate in &candidates {
+if !request_counts.contains_key(&candidate.provider) {
+request_counts.insert(
+candidate.provider.clone(),
+self.metrics.provider_request_count(&candidate.provider),
+);
+}
+}
+}
+let input = StrategyInput {
+latency: &latency_snapshot,
+request_counts: &request_counts,
+assumed_hit_rate,
+};
+let mut rng = rand::rng();
+let mut ordered = order_candidates(candidates, &input, strategy, &mut rng);
 
-                    // Check if costs are within 10% of each other
-                    let cost_diff = (cost_a - cost_b).abs();
-                    let cost_threshold = cost_a.min(cost_b) * 0.1;
-
-                    if cost_diff <= cost_threshold {
-                        // Costs are similar, sort by latency
-                        // Use immutable snapshot instead of querying mutable tracker
-                        let latency_a = latency_snapshot.get_latency(&a.provider);
-                        let latency_b = latency_snapshot.get_latency(&b.provider);
-                        latency_a
-                            .partial_cmp(&latency_b)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    } else {
-                        // Costs are different, sort by cost
-                        cost_a
-                            .partial_cmp(&cost_b)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    }
-                }
-                other => other,
-            }
-        });
+// Round-robin rotation (strategy-picker-breadth): applies the offset
+// the caller drew once per client request (review F1a). With the
+// version fallback enabled the rotation happens INSIDE equal-version
+// bands (review F3): the flat list is grouped by version-date key and
+// each band rotates by `offset % band_len`, so a band of older models
+// occupying some rotation offsets cannot skew the per-band turn order
+// (a flat rotate followed by the version re-sort gives unequal turns).
+// Applied BEFORE the (stable) version re-sort below; contiguous bands
+// survive the stable sort, so version dominance is preserved either
+// way. Without the version fallback the whole list rotates as before.
+if let Some(offset) = rotation_offset.filter(|_| strategy == RoutingStrategy::RoundRobin) {
+if model_group.version_fallback_enabled {
+Self::for_each_version_band(&mut ordered, |band| {
+if band.len() > 1 {
+band.rotate_left((offset % band.len() as u64) as usize);
+}
+});
+} else if ordered.len() > 1 {
+let len = ordered.len();
+ordered.rotate_left((offset % len as u64) as usize);
+}
+}
 
 // Stage 4: Version fallback sorting (if enabled)
 if model_group.version_fallback_enabled {
-candidates = self.sort_by_version_fallback(candidates);
+ordered = self.sort_by_version_fallback(ordered);
 }
 
-Ok(candidates)
+Ok(ordered)
+}
+
+/// Advance and return the round-robin rotation counter for `group`
+/// (strategy-picker-breadth). Lazily creates the per-group counter on
+/// first use — same DashMap entry pattern as `get_rate_limiter`; the
+/// shard guard is dropped before the atomic update and there is no
+/// await on this path.
+fn next_rotation_offset(&self, group: &str) -> u64 {
+let counter = self
+.rotation_counters
+.entry(group.to_string())
+.or_insert_with(|| Arc::new(AtomicU64::new(0)))
+.value()
+.clone();
+counter.fetch_add(1, Ordering::Relaxed)
 }
 
     /// Whether sticky/affinity routing is active right now: the cache-aware
@@ -4374,7 +4532,31 @@ Ok(candidates)
         (0, 0, 0) // No version found
     }
 
-    /// True when a dispatch error is rate-limit-class: an HTTP 429, or an
+    /// Split `candidates` into mutable slices of equal version-date key
+    /// (strategy-picker-breadth, review F3), in list order. Used to rotate
+    /// a round-robin offset WITHIN version bands: after the strategy
+    /// ordering the list is not yet version-sorted, so bands may repeat
+    /// (e.g. undated candidates interleaved with dated ones); the caller
+    /// rotates every equal-key run, and the subsequent stable version
+    /// re-sort keeps the rotated order inside each band.
+    fn for_each_version_band(
+        candidates: &mut [ProviderModel],
+        mut apply: impl FnMut(&mut [ProviderModel]),
+    ) {
+        let mut rest = candidates;
+        while !rest.is_empty() {
+            let key = Self::extract_version_date(&rest[0].model);
+            let len = rest
+                .iter()
+                .position(|candidate| Self::extract_version_date(&candidate.model) != key)
+                .unwrap_or(rest.len());
+            let (band, tail) = rest.split_at_mut(len);
+            apply(band);
+            rest = tail;
+        }
+    }
+
+/// True when a dispatch error is rate-limit-class: an HTTP 429, or an
     /// error-in-200 envelope promoted to 429, or any 200/4xx body carrying a
     /// recognizable rate-limit/quota marker.
     ///
@@ -5577,9 +5759,16 @@ pub async fn record_streaming_success(
 
     /// Clear all sticky-routing affinity entries (used during config
     /// reload, mirroring the circuit-breaker / rate-limiter resets).
-    pub fn clear_sticky_cache(&self) {
-        self.sticky_cache.clear();
-    }
+pub fn clear_sticky_cache(&self) {
+self.sticky_cache.clear();
+}
+
+/// Clear all per-group round_robin rotation counters (used during
+/// config reload, mirroring the sticky-cache reset above): rotation
+/// restarts from the head of the group's baseline order.
+pub fn clear_rotation_counters(&self) {
+self.rotation_counters.clear();
+}
 
     /// Sweeps expired prefix-affinity entries (maintenance complement to
     /// the lazy TTL eviction in `StickyCache::get`; called periodically
@@ -10281,15 +10470,16 @@ last_error = Some(err);
     /// fallback never re-sends to the provider that just failed (mirrors the
     /// 429 path). When no other entry is available, `failure` is returned.
 async fn passthrough_fallback_excluding(
-    &self,
-    request: &OpenAIRequest,
-    exclude: &[String],
-    active: Option<ActiveRequestHandle>,
-    provider_model: &ProviderModel,
-    failure: GatewayError,
-    dispatched_at: Option<Instant>,
-    compression_restore: ToolCompressionRestore,
-    enforce_zdr: bool,
+&self,
+request: &OpenAIRequest,
+exclude: &[String],
+active: Option<ActiveRequestHandle>,
+provider_model: &ProviderModel,
+failure: GatewayError,
+dispatched_at: Option<Instant>,
+compression_restore: ToolCompressionRestore,
+enforce_zdr: bool,
+rotation: RotationSlot,
 ) -> Result<StreamingResponse, GatewayError> {
  let reason = match &failure {
  GatewayError::Provider {
@@ -10314,17 +10504,18 @@ async fn passthrough_fallback_excluding(
         if !excluded.contains(&failed_key) {
             excluded.push(failed_key);
         }
-    match self
-        .route_request_with_exclusions(
-            request,
-            active,
-            &excluded,
-            compression_restore,
-            enforce_zdr,
-        )
-        .await
-    {
-            Ok(response) => Ok(StreamingResponse::Buffered(response)),
+match self
+.route_request_with_exclusions(
+request,
+active,
+&excluded,
+compression_restore,
+enforce_zdr,
+rotation,
+)
+.await
+{
+Ok(response) => Ok(StreamingResponse::Buffered(response)),
             // Nothing left to fail over to: surface this provider's failure
             // instead of a misleading "no providers" 400.
             Err(GatewayError::InvalidRequest(message))
@@ -11186,9 +11377,15 @@ let mut attempts = Vec::new();
             .collect();
         drop(config);
 
-        let mut candidates = providers.into_iter().enumerate();
-        let mut forced_reduce_attempted = false;
-        loop {
+let mut candidates = providers.into_iter().enumerate();
+let mut forced_reduce_attempted = false;
+// One-shot guard for the `routing_strategy` INFO line (strategy-
+// picker-breadth, Task 5): logged right before the first actual
+// upstream send of the request, never at ordering time and never
+// gated on the attempts ledger (review F5), so sticky promotion,
+// failover, or pre-send skip rows cannot suppress or misname the line.
+let mut routing_strategy_logged = false;
+loop {
             let (candidate_index, provider_model, force_context_reduce) = match candidates.next() {
                 Some((index, model)) => (index, model, false),
                 None if !forced_reduce_attempted
@@ -11537,17 +11734,33 @@ continue;
             // first attempt of the whole request uses the initial phase (Primary,
             // or Cascade when re-routed by smart routing); subsequent providers
             // entered after a failure are failovers.
-            if let Some(handle) = &active {
-                attempt_counter += 1;
-                let phase = if attempts.is_empty() {
-                    initial_phase
-                } else {
-                    ActivePhase::Failover
-                };
-                handle.set_target(&provider_model.provider, &provider_model.model, phase);
-                handle.set_attempt(attempt_counter);
-            }
-            let ledger_before = active.as_ref().map_or(0, |h| h.failed_attempt_count());
+if let Some(handle) = &active {
+attempt_counter += 1;
+let phase = if attempts.is_empty() {
+initial_phase
+} else {
+ActivePhase::Failover
+};
+handle.set_target(&provider_model.provider, &provider_model.model, phase);
+handle.set_attempt(attempt_counter);
+}
+// First actual send of the request under a non-priority strategy:
+// emit the content-free `routing_strategy` line naming the
+// provider:model actually being dispatched. Gated on this function-
+// local flag alone (review F5): budget/breaker/admission skips push
+// ledger rows before any send, so an attempts-ledger gate would
+// suppress the line for the real first send; the flag still fires it
+// exactly once per call.
+if !routing_strategy_logged {
+routing_strategy_logged = true;
+emit_routing_strategy_log(
+&model_group.name,
+model_group.strategy,
+&provider_model.provider,
+&provider_model.model,
+);
+}
+let ledger_before = active.as_ref().map_or(0, |h| h.failed_attempt_count());
             // Primary-candidate flag for the bounded Retry-After wait (Req
             // 3.1-3.3): only the first candidate this request dispatches to
             // may wait. The forced-reduce fallback (candidate_index =
@@ -14894,14 +15107,36 @@ before - outgoing.extra.len()
     ///
     /// Requirements: 2.1, 30.1, 30.2
 pub async fn route_request(
-    &self,
-    request: &OpenAIRequest,
-    active: Option<ActiveRequestHandle>,
-    compression_restore: ToolCompressionRestore,
-    enforce_zdr: bool,
+&self,
+request: &OpenAIRequest,
+active: Option<ActiveRequestHandle>,
+compression_restore: ToolCompressionRestore,
+enforce_zdr: bool,
 ) -> Result<OpenAIResponse, GatewayError> {
-    self.route_request_with_exclusions(request, active, &[], compression_restore, enforce_zdr)
-        .await
+self.route_request_with_exclusions(
+request,
+active,
+&[],
+compression_restore,
+enforce_zdr,
+RotationSlot::Draw,
+)
+.await
+}
+
+/// [`Self::route_request`] with an explicit round-robin slot: the
+/// streaming -> buffered re-entry passes the offset its first plan drew
+/// (review F1a) so the re-plan does not consume a second slot.
+async fn route_request_at_rotation(
+&self,
+request: &OpenAIRequest,
+active: Option<ActiveRequestHandle>,
+compression_restore: ToolCompressionRestore,
+enforce_zdr: bool,
+rotation: RotationSlot,
+) -> Result<OpenAIResponse, GatewayError> {
+self.route_request_with_exclusions(request, active, &[], compression_restore, enforce_zdr, rotation)
+.await
 }
 
     /// Routes `request` to exactly one `provider`/`model`, used when the
@@ -14926,11 +15161,13 @@ pub async fn route_request_pinned(
                     .find(|pm| pm.provider == provider && pm.model == model)
                     .map(|pm| ModelGroup {
                         models: vec![pm.clone()],
+                        strategy: Default::default(),
                         ..group.clone()
                     })
             })
         };
         let group = group.unwrap_or_else(|| ModelGroup {
+            strategy: Default::default(),
             name: format!("{provider}/{model}"),
             version_fallback_enabled: false,
             compression: None,
@@ -14938,6 +15175,7 @@ pub async fn route_request_pinned(
             structured_output: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 provider: provider.to_string(),
                 model: model.to_string(),
                 cost_per_million_input_tokens: 0.0,
@@ -14999,31 +15237,38 @@ pub async fn route_request_pinned(
  outcome
 }
 
-    /// Like [`Self::route_request`], but removes any `provider:model` entry
-    /// listed in `exclude` from the initial failover chain. Used by the
-    /// streaming pass-through path so a provider that just returned a
-    /// rate-limit response is not immediately retried by the buffered
-    /// fallback: the applied cooldown also gates selection, but the explicit
-    /// exclusion makes the guarantee airtight even when the parsed cooldown
-    /// window is near zero. Smart-routing cascade escalation re-derives its
-    /// own candidates and is not filtered.
+/// Like [`Self::route_request`], but removes any `provider:model` entry
+/// listed in `exclude` from the initial failover chain. Used by the
+/// streaming pass-through path so a provider that just returned a
+/// rate-limit response is not immediately retried by the buffered
+/// fallback: the applied cooldown also gates selection, but the explicit
+/// exclusion makes the guarantee airtight even when the parsed cooldown
+/// window is near zero. Smart-routing cascade escalation re-derives its
+/// own candidates and is not filtered.
+///
+/// `rotation` (review F1a): the streaming -> buffered re-entry passes
+/// the offset its first plan drew ([`RotationSlot::Reuse`]) so the
+/// re-plan does not consume a second round-robin slot; fresh callers
+/// pass [`RotationSlot::Draw`].
 pub(crate) async fn route_request_with_exclusions(
-    &self,
-    request: &OpenAIRequest,
-    active: Option<ActiveRequestHandle>,
-    exclude: &[String],
-    compression_restore: ToolCompressionRestore,
-    enforce_zdr: bool,
+&self,
+request: &OpenAIRequest,
+active: Option<ActiveRequestHandle>,
+exclude: &[String],
+compression_restore: ToolCompressionRestore,
+enforce_zdr: bool,
+rotation: RotationSlot,
 ) -> Result<OpenAIResponse, GatewayError> {
-    let (outcome, resolved_group) = self
-        .route_request_with_exclusions_inner(
-            request,
-            active.clone(),
-            exclude,
-            compression_restore,
-            enforce_zdr,
-        )
-        .await;
+let (outcome, resolved_group) = self
+.route_request_with_exclusions_inner(
+request,
+active.clone(),
+exclude,
+compression_restore,
+enforce_zdr,
+rotation,
+)
+.await;
 // Billable ledger lifecycle (task 4): this is the buffered request's
 // terminal outcome (including the smart-routing escalation cascade
 // inside the inner call). Sends that did billable work but were not
@@ -15046,12 +15291,13 @@ outcome
 /// group name it resolved (empty/`None` when resolution failed before
 /// a group was found).
 async fn route_request_with_exclusions_inner(
-    &self,
-    request: &OpenAIRequest,
-    active: Option<ActiveRequestHandle>,
-    exclude: &[String],
-    compression_restore: ToolCompressionRestore,
-    enforce_zdr: bool,
+&self,
+request: &OpenAIRequest,
+active: Option<ActiveRequestHandle>,
+exclude: &[String],
+compression_restore: ToolCompressionRestore,
+enforce_zdr: bool,
+rotation: RotationSlot,
 ) -> (Result<OpenAIResponse, GatewayError>, Option<String>) {
 let prepared_request = request.clone();
 
@@ -15067,15 +15313,25 @@ handle.set_group(&model_group.name);
 
 // Provider order: Smart Routing tier candidates (sticky-promoted),
 // then context-safe overflow; plain health-gated order otherwise.
+// Round-robin slot (review F1a): a streaming -> buffered re-entry
+// passes the offset its first plan already drew, so the re-plan
+// reuses it instead of consuming a second slot.
 let RoutedProviders {
 model_group,
 providers,
 decision: mut routing_decision,
 bypassed: routing_bypassed,
 diagnostics: routing_diagnostics,
+rotation: _,
 } = match self
-    .resolve_routed_providers(&prepared_request, model_group, active.as_ref(), enforce_zdr)
-    .await
+.resolve_routed_providers(
+&prepared_request,
+model_group,
+active.as_ref(),
+enforce_zdr,
+rotation,
+)
+.await
 {
 Ok(routed) => routed,
 Err(error) => return (Err(error), None),
@@ -15365,16 +15621,27 @@ pub async fn route_request_streaming_excluding(
             handle.set_group(&model_group.name);
         }
         // Same ordering as the buffered path: Smart Routing tier candidates
-        // (sticky-promoted) then context-safe overflow.
-        let RoutedProviders {
-            model_group,
-            providers,
-            decision: routing_decision,
-            bypassed: routing_bypassed,
-            diagnostics: routing_diagnostics,
+// (sticky-promoted) then context-safe overflow. This is the client
+// request's first plan, so it draws the round-robin slot; every
+// buffered re-entry below reuses it (review F1a).
+let RoutedProviders {
+model_group,
+providers,
+decision: routing_decision,
+bypassed: routing_bypassed,
+diagnostics: routing_diagnostics,
+rotation,
 } = self
-    .resolve_routed_providers(&prepared_request, model_group, active.as_ref(), enforce_zdr)
-    .await?;
+.resolve_routed_providers(
+&prepared_request,
+model_group,
+active.as_ref(),
+enforce_zdr,
+RotationSlot::Draw,
+)
+.await?;
+// Slot the re-plan reuses (`None` for non-round_robin groups).
+let replan_rotation = RotationSlot::Reuse(rotation);
 if providers.is_empty() {
 return Err(GatewayError::InvalidRequest(
 "No available providers for model".to_string(),
@@ -15390,8 +15657,14 @@ smart_routing_applied,
 "Streaming pass-through disabled or Smart Routing without Streaming Reliability, using buffered path"
 );
 return Ok(StreamingResponse::Buffered(
-self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
-    .await?,
+self.route_request_at_rotation(
+request,
+active.clone(),
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await?,
 ));
 }
 
@@ -15461,14 +15734,14 @@ self.route_request(request, active.clone(), compression_restore.clone(), enforce
             let Some((provider_model, provider_cfg)) = chosen_without_capacity else {
                 debug!("No eligible pass-through provider, using buffered path");
                 return Ok(StreamingResponse::Buffered(
-                    self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                    self.route_request_at_rotation(request, active.clone(), compression_restore.clone(), enforce_zdr, replan_rotation)
                         .await?,
                 ));
             };
             debug!(provider = %provider_model.provider, model = %provider_model.model, "Waiting for provider concurrency before buffered dispatch");
             drop(provider_cfg);
             return Ok(StreamingResponse::Buffered(
-                self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                self.route_request_at_rotation(request, active.clone(), compression_restore.clone(), enforce_zdr, replan_rotation)
                     .await?,
             ));
         }
@@ -15506,7 +15779,7 @@ if search_routing_active {
             );
             drop(concurrency_permit.take());
             return Ok(StreamingResponse::Buffered(
-                self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                self.route_request_at_rotation(request, active.clone(), compression_restore.clone(), enforce_zdr, replan_rotation)
                     .await?,
             ));
         }
@@ -15596,7 +15869,7 @@ if is_codex
             debug!(provider = %provider_model.provider, "Provider needs transformation or is Codex, using buffered path with full failover");
             drop(concurrency_permit.take());
             return Ok(StreamingResponse::Buffered(
-                self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+                self.route_request_at_rotation(request, active.clone(), compression_restore.clone(), enforce_zdr, replan_rotation)
                     .await?,
             ));
         }
@@ -15630,7 +15903,7 @@ if is_oauth_provider && oauth_bearer.is_none() {
 debug!(provider = %provider_model.provider, "OAuth session unusable, using buffered path");
 drop(concurrency_permit.take());
 return Ok(StreamingResponse::Buffered(
-self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+self.route_request_at_rotation(request, active.clone(), compression_restore.clone(), enforce_zdr, replan_rotation)
 .await?,
 ));
 }
@@ -15670,7 +15943,7 @@ if free_tier_device_oauth
 debug!(provider = %provider_model.provider, "Free-tier preset session unusable, using buffered path");
 drop(concurrency_permit.take());
 return Ok(StreamingResponse::Buffered(
-self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+self.route_request_at_rotation(request, active.clone(), compression_restore.clone(), enforce_zdr, replan_rotation)
 .await?,
 ));
 }
@@ -15806,19 +16079,20 @@ let mut base_url = configured_base_url
                     && u64::from(check.estimate) * 100
                         > u64::from(check.budget)
                             * u64::from(context_config.summarize_trigger_percent);
-            if !check.fits || summarize {
-                drop(concurrency_permit.take());
-                return Ok(StreamingResponse::Buffered(
-                    self.route_request_with_exclusions(
-                        request,
-                        active,
-                        exclude,
-                        compression_restore.clone(),
-                        enforce_zdr,
-                    )
-                    .await?,
-                ));
-            }
+if !check.fits || summarize {
+drop(concurrency_permit.take());
+return Ok(StreamingResponse::Buffered(
+self.route_request_with_exclusions(
+request,
+active,
+exclude,
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await?,
+));
+}
             }
         }
         let rate_limiter = self.get_rate_limiter(&provider_model.provider).await;
@@ -15826,19 +16100,20 @@ let mut base_url = configured_base_url
             warn!(provider = %provider_model.provider, "Rate limit exhausted before streaming dispatch, using buffered path");
             self.metrics
                 .record_provider_rate_limit_exhausted(&provider_model.provider);
-        drop(concurrency_permit.take());
-        return Ok(StreamingResponse::Buffered(
-            self.route_request_with_exclusions(
-                request,
-                active,
-                exclude,
-                compression_restore.clone(),
-                enforce_zdr,
-            )
-            .await?,
-        ));
-    }
-    let http_client = self.get_or_create_http_client(&provider_model.provider, &pool_config)?;
+drop(concurrency_permit.take());
+return Ok(StreamingResponse::Buffered(
+self.route_request_with_exclusions(
+request,
+active,
+exclude,
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await?,
+));
+}
+let http_client = self.get_or_create_http_client(&provider_model.provider, &pool_config)?;
 
         // Retry policy inputs (retry-failover-core-overhaul, Task 4): same
         // sources as the buffered dispatch loop (max_retries_per_provider,
@@ -16091,6 +16366,7 @@ err,
 last_dispatched_at,
 compression_restore.clone(),
 enforce_zdr,
+replan_rotation,
 )
 .await;
 }
@@ -16126,11 +16402,12 @@ continue;
                 active,
                 &provider_model,
                 err,
-                last_dispatched_at,
-                compression_restore.clone(),
-             enforce_zdr,
- )
-            .await;
+last_dispatched_at,
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await;
     }
     };
 
@@ -16215,17 +16492,18 @@ let body_text = resp.text().await.unwrap_or_default();
             }
             drop(concurrency_permit.take());
             return self
-                .passthrough_fallback_excluding(
-                    request,
-                    exclude,
-                    active,
-                    &provider_model,
-                    err,
-                    last_dispatched_at,
-                    compression_restore.clone(),
-                 enforce_zdr,
- )
-                .await;
+.passthrough_fallback_excluding(
+request,
+exclude,
+active,
+&provider_model,
+err,
+last_dispatched_at,
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await;
         }
         // DevPass `model_slots_exceeded` (streaming arm): cool down this
         // provider:model only and fall back with it excluded. The ledger row
@@ -16239,17 +16517,18 @@ let body_text = resp.text().await.unwrap_or_default();
             );
             drop(concurrency_permit.take());
             return self
-                .passthrough_fallback_excluding(
-                    request,
-                    exclude,
-                    active,
-                    &provider_model,
-                    err,
-                    last_dispatched_at,
-                    compression_restore.clone(),
-                 enforce_zdr,
- )
-                .await;
+.passthrough_fallback_excluding(
+request,
+exclude,
+active,
+&provider_model,
+err,
+last_dispatched_at,
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await;
         }
 // Preset quota classification (R8, oauth-free-tier-stacking task 9;
 // mirrors the buffered arm): free-tier upstreams signal exhaustion in
@@ -16341,6 +16620,7 @@ active.clone(),
 &excluded,
 compression_restore.clone(),
 enforce_zdr,
+replan_rotation,
 )
 .await?,
 ));
@@ -16463,18 +16743,19 @@ if Self::is_rate_limited(status_code, &body_text) {
                     if !excluded.contains(&failed_key) {
                         excluded.push(failed_key);
                     }
-            return Ok(StreamingResponse::Buffered(
-                self.route_request_with_exclusions(
-                    request,
-                    active.clone(),
-                    &excluded,
-                    compression_restore.clone(),
-                    enforce_zdr,
-                )
-                .await?,
-            ));
-        }
-                // Non-rate-limit failure: the body was drained above so the
+return Ok(StreamingResponse::Buffered(
+self.route_request_with_exclusions(
+request,
+active.clone(),
+&excluded,
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await?,
+));
+}
+// Non-rate-limit failure: the body was drained above so the
                 // connection can be reused; fall back to the buffered path
                 // which has full multi-provider failover.
                 // Context-length errors: attempt truncation before falling back.
@@ -16495,14 +16776,15 @@ if Self::is_rate_limited(status_code, &body_text) {
                                 "Context-length error on streaming pass-through, truncated request and retrying via buffered path"
                             );
                 drop(concurrency_permit.take());
-                return Ok(StreamingResponse::Buffered(
-                    self.route_request(
-                        &truncated_request,
-                        active.clone(),
-                        compression_restore.clone(),
-                        enforce_zdr,
-                    )
-                    .await?,
+return Ok(StreamingResponse::Buffered(
+self.route_request_at_rotation(
+&truncated_request,
+active.clone(),
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await?,
                 ));
             }
                         Err(e) => {
@@ -16557,14 +16839,15 @@ if Self::is_rate_limited(status_code, &body_text) {
                             "Provider rejected image inputs (streaming) — stripped images and retrying via buffered path"
                         );
                 drop(concurrency_permit.take());
-                return Ok(StreamingResponse::Buffered(
-                    self.route_request(
-                        &stripped_request,
-                        active.clone(),
-                        compression_restore.clone(),
-                        enforce_zdr,
-                    )
-                    .await?,
+return Ok(StreamingResponse::Buffered(
+self.route_request_at_rotation(
+&stripped_request,
+active.clone(),
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await?,
                 ));
             }
                 }
@@ -16590,22 +16873,23 @@ if Self::is_rate_limited(status_code, &body_text) {
             warn!(provider = %provider_model.provider, status = status_code, "Provider returned server error (streaming), falling back to buffered path without this provider");
             drop(concurrency_permit.take());
             return self
-                .passthrough_fallback_excluding(
-                    request,
-                    exclude,
-                    active,
-                    &provider_model,
-                    err,
-                    last_dispatched_at,
-                    compression_restore.clone(),
-                 enforce_zdr,
- )
-                .await;
+.passthrough_fallback_excluding(
+request,
+exclude,
+active,
+&provider_model,
+err,
+last_dispatched_at,
+compression_restore.clone(),
+enforce_zdr,
+replan_rotation,
+)
+.await;
         }
         warn!(provider = %provider_model.provider, status = status_code, "Provider returned non-success status (streaming), falling back to buffered path with full failover");
         drop(concurrency_permit.take());
         return Ok(StreamingResponse::Buffered(
-            self.route_request(request, active.clone(), compression_restore.clone(), enforce_zdr)
+            self.route_request_at_rotation(request, active.clone(), compression_restore.clone(), enforce_zdr, replan_rotation)
                 .await?,
         ));
     }
@@ -16631,7 +16915,7 @@ if Self::is_rate_limited(status_code, &body_text) {
                 );
                 drop(concurrency_permit.take());
                 return self
-                    .passthrough_fallback_excluding(request, exclude, active, &provider_model, err, last_dispatched_at, compression_restore.clone(), enforce_zdr)
+                    .passthrough_fallback_excluding(request, exclude, active, &provider_model, err, last_dispatched_at, compression_restore.clone(), enforce_zdr, replan_rotation)
                     .await;
             }
         };
@@ -16703,33 +16987,54 @@ fn pass_through_failed_attempt(
 }
 
 pub async fn route_provider_pass_through(
-    &self,
-    endpoint: ProviderPassThroughEndpoint,
-    requested_model: &str,
-    content_type: &str,
-    body: Vec<u8>,
-    active: Option<&ActiveRequestHandle>,
+&self,
+endpoint: ProviderPassThroughEndpoint,
+requested_model: &str,
+content_type: &str,
+body: Vec<u8>,
+active: Option<&ActiveRequestHandle>,
 ) -> Result<ProviderPassThroughResponse, GatewayError> {
-    let targets = self.pass_through_targets(endpoint, requested_model).await?;
-    let mut attempts = Vec::new();
+let targets = self.pass_through_targets(endpoint, requested_model).await?;
+let mut attempts = Vec::new();
+// One-shot `routing_strategy` line for the pass-through doors (review
+// F4): emitted right before the first upstream send under a
+// non-priority strategy, mirroring the buffered/streaming dispatch
+// paths. The strategy comes from the resolved group via the target
+// list's own group; a non-round_robin refinement never rotates, so
+// read it from the first target's group directly.
+let strategy = self
+.find_model_group(requested_model)
+.await
+.map(|group| group.strategy)
+.unwrap_or(RoutingStrategy::Priority);
+let mut routing_strategy_logged = false;
 
-    for target in targets {
-        let started = std::time::Instant::now();
-        if let Some(handle) = active {
-            handle.set_target(
-                &target.provider.name,
-                &target.model.model,
-                if attempts.is_empty() {
-                    ActivePhase::Primary
-                } else {
-                    ActivePhase::Failover
-                },
-            );
-        }
-        match self
-            .send_provider_pass_through(endpoint, &target, content_type, body.clone(), active)
-            .await
-        {
+for target in targets {
+let started = std::time::Instant::now();
+if let Some(handle) = active {
+handle.set_target(
+&target.provider.name,
+&target.model.model,
+if attempts.is_empty() {
+ActivePhase::Primary
+} else {
+ActivePhase::Failover
+},
+);
+}
+if !routing_strategy_logged {
+routing_strategy_logged = true;
+emit_routing_strategy_log(
+requested_model,
+strategy,
+&target.provider.name,
+&target.model.model,
+);
+}
+match self
+.send_provider_pass_through(endpoint, &target, content_type, body.clone(), active)
+.await
+{
             Ok(response) if (200..300).contains(&response.status) => return Ok(response),
             Ok(response) => {
                 // F-13: a non-2xx upstream answer is a failed try, never a
@@ -17363,61 +17668,73 @@ status_code: None,
         })
     }
 
-    async fn pass_through_targets(
-        &self,
-        endpoint: ProviderPassThroughEndpoint,
-        requested_model: &str,
-    ) -> Result<Vec<ProviderPassThroughTarget>, GatewayError> {
-    let model_group = self.find_model_group(requested_model).await?;
-    // ZDR enforcement is not yet threaded to the raw pass-through doors;
-    // they keep today's candidate pool (spec fail-closed-zdr-enforcement
-    // scopes enforcement to the four front doors).
-    let candidates = self.select_provider_order(&model_group, false).await?;
-        if candidates.is_empty() {
-            return Err(GatewayError::AllProvidersFailed(AggregatedError::new(
-                model_group
-                    .models
-                    .iter()
-                    .map(|model| {
-                        ProviderAttempt::new(
-                            model.provider.clone(),
-                            model.model.clone(),
-                            "Provider unavailable due to circuit breaker or rate-limit cooldown"
-                                .to_string(),
-                            Some(503),
-                        )
-                    })
-                    .collect(),
-            )));
-        }
+async fn pass_through_targets(
+&self,
+endpoint: ProviderPassThroughEndpoint,
+requested_model: &str,
+) -> Result<Vec<ProviderPassThroughTarget>, GatewayError> {
+let model_group = self.find_model_group(requested_model).await?;
+// ZDR enforcement is not yet threaded to the raw pass-through doors;
+// they keep today's candidate pool (spec fail-closed-zdr-enforcement
+// scopes enforcement to the four front doors).
+let candidates = self.select_provider_order(&model_group, false).await?;
+if candidates.is_empty() {
+return Err(GatewayError::AllProvidersFailed(AggregatedError::new(
+model_group
+.models
+.iter()
+.map(|model| {
+ProviderAttempt::new(
+model.provider.clone(),
+model.model.clone(),
+"Provider unavailable due to circuit breaker or rate-limit cooldown"
+.to_string(),
+Some(503),
+)
+})
+.collect(),
+)));
+}
 
-        let config = self.config.read().await;
-        let targets = candidates
-            .into_iter()
-            .filter(|candidate| {
-                requested_model == model_group.name || requested_model == candidate.model
-            })
-            .filter_map(|model| {
-                config
-                    .providers
-                    .iter()
-                    .find(|provider| provider.name == model.provider)
-                    .cloned()
-                    .map(|provider| ProviderPassThroughTarget { provider, model })
-            })
-            .filter(|target| {
-                Self::provider_supports_endpoint(&target.provider.provider_type, endpoint)
-            })
-            .collect::<Vec<_>>();
+let config = self.config.read().await;
+let mut targets: Vec<ProviderPassThroughTarget> = candidates
+.into_iter()
+.filter(|candidate| {
+requested_model == model_group.name || requested_model == candidate.model
+})
+.filter_map(|model| {
+config
+.providers
+.iter()
+.find(|provider| provider.name == model.provider)
+.cloned()
+.map(|provider| ProviderPassThroughTarget { provider, model })
+})
+.filter(|target| {
+Self::provider_supports_endpoint(&target.provider.provider_type, endpoint)
+})
+.collect();
+drop(config);
 
-        if targets.is_empty() {
-            return Err(GatewayError::InvalidRequest(format!(
-                "No configured provider supports '{}' for model '{}'",
-                endpoint.path(),
-                requested_model
-            )));
-        }
-        Ok(targets)
+if targets.is_empty() {
+return Err(GatewayError::InvalidRequest(format!(
+"No configured provider supports '{}' for model '{}'",
+endpoint.path(),
+requested_model
+)));
+}
+// Round-robin rotation (review F4): the pass-through doors use the
+// preview ordering above (never rotated) and filter by the requested
+// model first, so the rotation is applied HERE, on the endpoint-
+// filtered list — rotating before the filter could spend the slot on
+// candidates this door can never serve. One slot per call, only for
+// `round_robin` groups, only when something will actually be sent.
+if model_group.strategy == RoutingStrategy::RoundRobin && targets.len() > 1 {
+let offset = self.next_rotation_offset(&model_group.name);
+let len = targets.len();
+targets.rotate_left((offset % len as u64) as usize);
+}
+Ok(targets)
     }
 
     fn provider_supports_endpoint(
@@ -17679,11 +17996,11 @@ body: bytes.to_vec(),
             return Self::rewrite_multipart_model(content_type, body, target_model);
         }
 
-        Err(GatewayError::InvalidRequest(format!(
-            "Unsupported pass-through content type '{}'",
-            content_type
-        )))
-    }
+ Err(GatewayError::InvalidRequest(format!(
+ "Unsupported pass-through content type '{}'",
+ content_type
+ )))
+}
 
     fn rewrite_multipart_model(
         content_type: &str,
@@ -19622,6 +19939,7 @@ secrets: Default::default(),
 
     pub(super) fn test_model_named(provider: &str, model: &str, priority: u32) -> ProviderModel {
         ProviderModel {
+            weight: 1,
             provider: provider.to_string(),
             model: model.to_string(),
             cost_per_million_input_tokens: 0.0,
@@ -19646,6 +19964,7 @@ secrets: Default::default(),
 
     pub(super) fn test_group(models: Vec<ProviderModel>) -> ModelGroup {
         ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -19864,6 +20183,7 @@ secrets: Default::default(),
                 auto_threshold_tokens: Some(0),
                 caveman_output: Some(false),
             }),
+            strategy: Default::default(),
             ..group
         };
 
@@ -24451,6 +24771,7 @@ let result = router
     async fn test_find_model_group_success() {
         let mut config = create_test_config();
         config.model_groups = vec![ModelGroup {
+            strategy: Default::default(),
             name: "gpt-4-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -24459,6 +24780,7 @@ let result = router
             max_output_tokens: None,
 
             models: vec![ProviderModel {
+                weight: 1,
                 provider: "openai".to_string(),
                 model: "gpt-4".to_string(),
                 cost_per_million_input_tokens: 10.0,
@@ -24501,6 +24823,7 @@ let result = router
     async fn test_select_provider_order_by_priority() {
         let mut config = create_test_config();
         config.model_groups = vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -24509,6 +24832,7 @@ let result = router
             max_output_tokens: None,
             models: vec![
                 ProviderModel {
+                    weight: 1,
                     provider: "provider-low-priority".to_string(),
                     model: "model-1".to_string(),
                     cost_per_million_input_tokens: 10.0,
@@ -24530,6 +24854,7 @@ let result = router
                     replacement_model: None,
                 },
                 ProviderModel {
+                    weight: 1,
                     provider: "provider-high-priority".to_string(),
                     model: "model-2".to_string(),
                     cost_per_million_input_tokens: 10.0,
@@ -24566,6 +24891,7 @@ let result = router
     async fn test_select_provider_order_by_cost() {
         let mut config = create_test_config();
         config.model_groups = vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -24574,6 +24900,7 @@ let result = router
             max_output_tokens: None,
             models: vec![
                 ProviderModel {
+                    weight: 1,
                     provider: "expensive-provider".to_string(),
                     model: "model-1".to_string(),
                     cost_per_million_input_tokens: 20.0,
@@ -24595,6 +24922,7 @@ let result = router
                     replacement_model: None,
                 },
                 ProviderModel {
+                    weight: 1,
                     provider: "cheap-provider".to_string(),
                     model: "model-2".to_string(),
                     cost_per_million_input_tokens: 5.0,
@@ -24631,6 +24959,7 @@ let result = router
     async fn test_select_provider_order_by_latency() {
         let mut config = create_test_config();
         config.model_groups = vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -24639,6 +24968,7 @@ let result = router
             max_output_tokens: None,
             models: vec![
                 ProviderModel {
+                    weight: 1,
                     provider: "slow-provider".to_string(),
                     model: "model-1".to_string(),
                     cost_per_million_input_tokens: 10.0,
@@ -24660,6 +24990,7 @@ let result = router
                     replacement_model: None,
                 },
                 ProviderModel {
+                    weight: 1,
                     provider: "fast-provider".to_string(),
                     model: "model-2".to_string(),
                     cost_per_million_input_tokens: 10.5,
@@ -24806,7 +25137,7 @@ assert!(router
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
 
         let routed = router
-            .resolve_routed_providers(&smart_routing_request(false), group, None, false)
+            .resolve_routed_providers(&smart_routing_request(false), group, None, false, RotationSlot::Draw)
             .await
             .unwrap();
         let order: Vec<&str> = routed
@@ -24814,16 +25145,46 @@ assert!(router
             .iter()
             .map(|pm| pm.provider.as_str())
             .collect();
-        assert_eq!(order, vec!["tier", "cheap", "backup"]);
-        assert!(routed.decision.is_some());
-        assert!(!routed.bypassed);
-        // Failover group stays the tier-selected set (decision tier unchanged).
-        assert_eq!(routed.model_group.models.len(), 1);
-        assert_eq!(
-            (routed.diagnostics.candidates, routed.diagnostics.overflow),
-            (1, 2)
-        );
-    }
+assert_eq!(order, vec!["tier", "cheap", "backup"]);
+assert!(routed.decision.is_some());
+assert!(!routed.bypassed);
+// Failover group stays the tier-selected set (decision tier unchanged).
+assert_eq!(routed.model_group.models.len(), 1);
+assert_eq!(
+(routed.diagnostics.candidates, routed.diagnostics.overflow),
+(1, 2)
+);
+}
+
+/// Review F2: the overflow append list keeps its pre-feature baseline
+/// (priority) order even when the group strategy would reorder it.
+/// `round_robin` only fixes the tier list's sequence; overflow is
+/// never rotated or redrawn.
+#[tokio::test]
+async fn smart_routing_overflow_keeps_baseline_order_under_round_robin() {
+let mut config = smart_routing_config();
+let mut group = test_group(vec![
+sr_model("alpha", "m-alpha", 5, None, 200_000),
+sr_model("beta", "m-beta", 1, POWERFUL, 200_000),
+sr_model("gamma", "m-gamma", 10, None, 200_000),
+]);
+group.strategy = RoutingStrategy::RoundRobin;
+config.model_groups = vec![group.clone()];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+let routed = router
+.resolve_routed_providers(&smart_routing_request(false), group, None, false, RotationSlot::Draw)
+.await
+.unwrap();
+let order: Vec<&str> = routed
+.providers
+.iter()
+.map(|pm| pm.provider.as_str())
+.collect();
+// Tier candidate first (rotation is a no-op on a single tier
+// candidate); overflow appended in baseline priority order.
+assert_eq!(order, vec!["beta", "alpha", "gamma"]);
+}
 
     #[test]
     fn smart_routing_decision_log_fields_are_rounded_and_labeled() {
@@ -24889,7 +25250,7 @@ assert!(router
         let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
 
         let routed = router
-            .resolve_routed_providers(&smart_routing_request(false), group, None, false)
+            .resolve_routed_providers(&smart_routing_request(false), group, None, false, RotationSlot::Draw)
             .await
             .unwrap();
         let order: Vec<&str> = routed
@@ -25116,6 +25477,7 @@ let response = router
     async fn test_version_fallback_sorting() {
         let mut config = create_test_config();
         config.model_groups = vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: true,
             compression: None,
@@ -25124,6 +25486,7 @@ let response = router
             max_output_tokens: None,
             models: vec![
                 ProviderModel {
+                    weight: 1,
                     provider: "provider-1".to_string(),
                     model: "gpt-4-turbo-2024-01-25".to_string(),
                     cost_per_million_input_tokens: 10.0,
@@ -25145,6 +25508,7 @@ let response = router
                     replacement_model: None,
                 },
                 ProviderModel {
+                    weight: 1,
                     provider: "provider-2".to_string(),
                     model: "gpt-4-turbo-2024-04-09".to_string(),
                     cost_per_million_input_tokens: 10.0,
@@ -25166,6 +25530,7 @@ let response = router
                     replacement_model: None,
                 },
                 ProviderModel {
+                    weight: 1,
                     provider: "provider-3".to_string(),
                     model: "gpt-4-turbo".to_string(),
                     cost_per_million_input_tokens: 10.0,
@@ -25352,6 +25717,7 @@ let response = router
             memory: None,
         }];
         let providers = vec![ProviderModel {
+            weight: 1,
             provider: "budgeted-provider".to_string(),
             model: "test-model".to_string(),
             cost_per_million_input_tokens: 0.0,
@@ -25373,6 +25739,7 @@ let response = router
             replacement_model: None,
         }];
         config.model_groups = vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -27882,6 +28249,7 @@ mod property_tests {
         )
             .prop_map(|(provider, model, input_cost, output_cost, priority)| {
                 ProviderModel {
+                    weight: 1,
                     provider,
                     model,
                     cost_per_million_input_tokens: input_cost,
@@ -27913,6 +28281,7 @@ mod property_tests {
             prop::collection::vec(provider_model_strategy(), 1..10),
         )
             .prop_map(|(name, version_fallback, models)| ModelGroup {
+                strategy: Default::default(),
                 name,
                 version_fallback_enabled: version_fallback,
                 compression: None,
@@ -28059,6 +28428,7 @@ mod property_tests {
     fn test_model_group_validation_missing_fields() {
         // Test with empty provider
         let invalid_group = ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -28066,6 +28436,7 @@ mod property_tests {
             memory: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 provider: "".to_string(), // Invalid: empty provider
                 model: "gpt-4".to_string(),
                 cost_per_million_input_tokens: 10.0,
@@ -28097,6 +28468,7 @@ mod property_tests {
 
         // Test with empty model
         let invalid_group2 = ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -28104,6 +28476,7 @@ mod property_tests {
             memory: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 provider: "openai".to_string(),
                 model: "".to_string(), // Invalid: empty model
                 cost_per_million_input_tokens: 10.0,
@@ -28670,6 +29043,7 @@ fn test_request_output_cap_task_local_scoped() {
         config.providers = vec![make_provider("primary"), make_provider("backup")];
 
         let group = ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -28678,6 +29052,7 @@ fn test_request_output_cap_task_local_scoped() {
             max_output_tokens: None,
             models: vec![
                 ProviderModel {
+                    weight: 1,
                     provider: "primary".to_string(),
                     model: "model-1".to_string(),
                     cost_per_million_input_tokens: 10.0,
@@ -28699,6 +29074,7 @@ fn test_request_output_cap_task_local_scoped() {
                     replacement_model: None,
                 },
                 ProviderModel {
+                    weight: 1,
                     provider: "backup".to_string(),
                     model: "model-1".to_string(),
                     cost_per_million_input_tokens: 11.0,
@@ -28807,14 +29183,443 @@ fn test_request_output_cap_task_local_scoped() {
         assert_eq!(order[0].provider, "backup");
 
         // Sanity: clearing the metrics cooldown restores eligibility.
-        metrics.clear_provider_cooldown("primary");
-        let order = router.select_provider_order(&group, false).await.unwrap();
-        assert_eq!(order.len(), 2);
-    }
+metrics.clear_provider_cooldown("primary");
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(order.len(), 2);
+}
 
-    // --------------------------------------------------------------------
-    // provider_needs_transformation (task 5.1, Requirements: 3.8)
-    // --------------------------------------------------------------------
+// --------------------------------------------------------------------
+// strategy-picker-breadth, Task 4: strategy wiring + rotation state
+// --------------------------------------------------------------------
+
+/// Three-candidate group with distinct priorities (so the baseline
+/// order is fully determined) and a selectable strategy.
+fn build_strategy_group(strategy: RoutingStrategy) -> (Config, ModelGroup) {
+let mut config = create_test_config();
+
+let make_provider = |name: &str| crate::config::Provider {
+name: name.to_string(),
+provider_type: "openai".to_string(),
+base_url: Some("http://localhost:1234".to_string()),
+api_key_env: None,
+api_key_encrypted: None,
+api_secret_env: None,
+api_secret_encrypted: None,
+auth_method: None,
+resolved_api_key: None,
+resolved_api_secret: None,
+region: None,
+timeout_seconds: 30,
+ttfb_timeout_seconds: None,
+total_timeout_seconds: None,
+buffered_upstream_streaming: None,
+disable_parallel_tool_calls: false,
+zero_data_retention: false,
+rate_limit_max_wait_ms: None,
+max_connections: 10,
+rate_limit_per_minute: 0,
+custom_headers: Default::default(),
+user_agent: None,
+connection_pool: crate::config::ProviderConnectionPoolConfig::default(),
+budget: None,
+manual_models: vec![],
+global_inference_profile: false,
+cross_region_inference: false,
+prompt_caching: false,
+compression: None,
+reasoning: false,
+custom_vpc_endpoint: false,
+codex_base_url_override: None,
+codex_model_override: None,
+instructions_override: None,
+max_rate_limit_cooldown_seconds: None,
+free_tier_preset: None,
+memory: None,
+};
+
+config.providers = vec![
+make_provider("alpha"),
+make_provider("beta"),
+make_provider("gamma"),
+];
+
+let model = |provider: &str, priority: u32| ProviderModel {
+weight: 1,
+provider: provider.to_string(),
+model: "model-1".to_string(),
+cost_per_million_input_tokens: 10.0,
+cost_per_million_output_tokens: 30.0,
+priority,
+structured_output_passthrough: None,
+tier: None,
+context_window: 0,
+specializations: vec![],
+cache_min_tokens: None,
+cache_support: None,
+cost_per_million_cache_read_input_tokens: None,
+cost_per_million_cache_creation_input_tokens: None,
+cost_per_million_reasoning_tokens: None,
+reasoning_family: None,
+reasoning_parameter: None,
+accepted_efforts: None,
+deprecation_date: None,
+replacement_model: None,
+};
+
+let group = ModelGroup {
+strategy,
+name: "rotation-group".to_string(),
+version_fallback_enabled: false,
+compression: None,
+structured_output: None,
+memory: None,
+max_output_tokens: None,
+models: vec![model("alpha", 1), model("beta", 2), model("gamma", 3)],
+};
+config.model_groups = vec![group.clone()];
+(config, group)
+}
+
+fn provider_names(order: &[ProviderModel]) -> Vec<&str> {
+order.iter().map(|pm| pm.provider.as_str()).collect()
+}
+
+#[tokio::test]
+async fn test_rotation_round_robin_rotates_on_real_dispatch() {
+let (config, group) = build_strategy_group(RoutingStrategy::RoundRobin);
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+// Three sequential dispatch-grade calls rotate the baseline order by
+// 0, 1, 2 positions — the head advances through every candidate. The
+// counter advances once per call (draw + apply are separate steps; a
+// re-plan would reuse the drawn offset).
+let first = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+assert_eq!(provider_names(&first), ["alpha", "beta", "gamma"]);
+
+let second = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+assert_eq!(provider_names(&second), ["beta", "gamma", "alpha"]);
+
+let third = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+assert_eq!(provider_names(&third), ["gamma", "alpha", "beta"]);
+
+// Fourth dispatch wraps back to the head (counter % len).
+let fourth = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+assert_eq!(provider_names(&fourth), ["alpha", "beta", "gamma"]);
+}
+
+#[tokio::test]
+async fn test_rotation_preview_calls_do_not_advance_counter() {
+let (config, group) = build_strategy_group(RoutingStrategy::RoundRobin);
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+// Preview / administrative calls never rotate and never advance the
+// counter: N calls all return the unrotated baseline order.
+for _ in 0..5 {
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["alpha", "beta", "gamma"]);
+}
+
+// The next real dispatch still starts at rotation 0.
+let dispatched = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+assert_eq!(provider_names(&dispatched), ["alpha", "beta", "gamma"]);
+
+// ...and the one after that advanced to rotation 1.
+let dispatched = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+assert_eq!(provider_names(&dispatched), ["beta", "gamma", "alpha"]);
+}
+
+#[tokio::test]
+async fn test_rotation_least_used_prefers_provider_without_history() {
+let (config, group) = build_strategy_group(RoutingStrategy::LeastUsed);
+let metrics = test_metrics();
+let router = Router::new(Arc::new(RwLock::new(config)), metrics.clone());
+
+// Provider alpha (highest priority) has served 3 requests; beta and
+// gamma have no history. least_used must order both ahead of alpha.
+for _ in 0..3 {
+metrics.record_provider_success("alpha", 10);
+}
+
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["beta", "gamma", "alpha"]);
+}
+
+#[tokio::test]
+async fn test_rotation_weighted_respects_dominant_version_fallback() {
+let (mut config, mut group) = build_strategy_group(RoutingStrategy::Weighted);
+group.version_fallback_enabled = true;
+group.models[0].model = "model-2024-01-01".to_string(); // alpha
+group.models[1].model = "model-2024-06-01".to_string(); // beta
+group.models[2].model = "model-2024-03-01".to_string(); // gamma
+config.model_groups = vec![group.clone()];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+// The version re-sort stays DOMINANT over the weighted draw: the
+// newest dated candidate (beta, 2024-06-01) stays first across many
+// randomized iterations, and the full order is version-descending.
+for _ in 0..25 {
+let order = router.select_provider_order(&group, false).await.unwrap();
+assert_eq!(provider_names(&order), ["beta", "gamma", "alpha"]);
+}
+}
+
+#[tokio::test]
+async fn test_rotation_round_robin_stays_inside_version_bands() {
+let (mut config, mut group) = build_strategy_group(RoutingStrategy::RoundRobin);
+group.version_fallback_enabled = true;
+group.models[0].model = "model-2024-01-01".to_string(); // alpha
+group.models[1].model = "model-2024-06-01".to_string(); // beta
+group.models[2].model = "model-2024-03-01".to_string(); // gamma
+config.model_groups = vec![group.clone()];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+// Each candidate is its own version band here, so no rotation is
+// visible inside a band and every dispatch stays version-descending.
+for _ in 0..4 {
+let order = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+assert_eq!(provider_names(&order), ["beta", "gamma", "alpha"]);
+}
+}
+
+#[tokio::test]
+async fn test_rotation_round_robin_rotates_within_equal_version_bands() {
+let (mut config, mut group) = build_strategy_group(RoutingStrategy::RoundRobin);
+group.version_fallback_enabled = true;
+// Two equal-version bands: {alpha, beta} share 2024-06-01, gamma is
+// older. Only the newer band rotates; gamma stays last.
+group.models[0].model = "model-2024-06-01".to_string(); // alpha
+group.models[1].model = "model-2024-06-01".to_string(); // beta
+group.models[2].model = "model-2024-01-01".to_string(); // gamma
+config.model_groups = vec![group.clone()];
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+// Offset 0: band order unchanged.
+let order = router
+.select_provider_order_at_rotation(&group, false, Some(0))
+.await
+.unwrap();
+assert_eq!(provider_names(&order), ["alpha", "beta", "gamma"]);
+
+// Offset 1: the two-member band rotates by one; the singleton band
+// does not (1 % 1 == 0), and the version re-sort keeps bands
+// contiguous.
+let order = router
+.select_provider_order_at_rotation(&group, false, Some(1))
+.await
+.unwrap();
+assert_eq!(provider_names(&order), ["beta", "alpha", "gamma"]);
+
+// Offset 2: the band wraps back (2 % 2 == 0).
+let order = router
+.select_provider_order_at_rotation(&group, false, Some(2))
+.await
+.unwrap();
+assert_eq!(provider_names(&order), ["alpha", "beta", "gamma"]);
+
+// Offset 3: band rotated again (3 % 2 == 1).
+let order = router
+.select_provider_order_at_rotation(&group, false, Some(3))
+.await
+.unwrap();
+assert_eq!(provider_names(&order), ["beta", "alpha", "gamma"]);
+}
+
+#[tokio::test]
+async fn test_rotation_counters_cleared_on_hot_reload() {
+let (config, group) = build_strategy_group(RoutingStrategy::RoundRobin);
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+// Advance the counter twice.
+let _ = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+let advanced = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+assert_eq!(provider_names(&advanced), ["beta", "gamma", "alpha"]);
+
+// Hot-reload reset: rotation restarts from the head.
+router.clear_rotation_counters();
+let reset = router
+.select_provider_order_at_rotation(&group, false, Some(router.next_rotation_offset(&group.name)))
+.await
+.unwrap();
+assert_eq!(provider_names(&reset), ["alpha", "beta", "gamma"]);
+}
+
+#[tokio::test]
+async fn test_rotation_priority_strategy_ignores_rotation_flag() {
+let (config, group) = build_strategy_group(RoutingStrategy::Priority);
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+
+// An offset on a non-round_robin group is a no-op: the order never
+// changes and no counter is created (the caller never draws one).
+for offset in 0..3u64 {
+let order = router
+.select_provider_order_at_rotation(&group, false, Some(offset))
+.await
+.unwrap();
+assert_eq!(provider_names(&order), ["alpha", "beta", "gamma"]);
+}
+assert!(router.rotation_counters.is_empty());
+}
+
+#[tokio::test]
+async fn test_rotation_replan_reuses_drawn_offset_without_advancing() {
+let (config, group) = build_strategy_group(RoutingStrategy::RoundRobin);
+let router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+let request = OpenAIRequest {
+model: "rotation-group".to_string(),
+messages: vec![Message {
+role: "user".to_string(),
+content: serde_json::json!("hello"),
+extra: Default::default(),
+}],
+stream: false,
+temperature: None,
+max_tokens: None,
+extra: Default::default(),
+};
+
+// First plan draws slot 0 and returns it for re-plan reuse.
+let first = router
+.resolve_routed_providers(&request, group.clone(), None, false, RotationSlot::Draw)
+.await
+.unwrap();
+assert_eq!(provider_names(&first.providers), ["alpha", "beta", "gamma"]);
+assert_eq!(first.rotation, Some(0));
+
+// Re-plan of the same request reuses offset 0: same order, and the
+// counter did NOT advance (the next fresh plan still draws slot 1).
+let replan = router
+.resolve_routed_providers(
+&request,
+group.clone(),
+None,
+false,
+RotationSlot::Reuse(first.rotation),
+)
+.await
+.unwrap();
+assert_eq!(provider_names(&replan.providers), ["alpha", "beta", "gamma"]);
+assert_eq!(replan.rotation, Some(0));
+
+let next = router
+.resolve_routed_providers(&request, group.clone(), None, false, RotationSlot::Draw)
+.await
+.unwrap();
+assert_eq!(provider_names(&next.providers), ["beta", "gamma", "alpha"]);
+assert_eq!(next.rotation, Some(1));
+}
+
+// --------------------------------------------------------------------
+// strategy-picker-breadth, Task 5: `routing_strategy` structured log
+// --------------------------------------------------------------------
+
+/// Writer that captures formatted log output for assertions (same
+/// pattern as the admin audit-log and validation warning tests).
+#[derive(Clone)]
+struct StrategyLogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for StrategyLogCapture {
+fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+self.0.lock().unwrap().extend_from_slice(bytes);
+Ok(bytes.len())
+}
+fn flush(&mut self) -> std::io::Result<()> {
+Ok(())
+}
+}
+
+/// Run `f` under a thread-local INFO subscriber capturing every event
+/// into the returned String.
+fn with_captured_strategy_logs<F: FnOnce()>(f: F) -> String {
+let output: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+let capture = StrategyLogCapture(Arc::clone(&output));
+let subscriber = tracing_subscriber::fmt()
+.with_max_level(tracing::Level::INFO)
+.with_ansi(false)
+.without_time()
+.with_writer(move || capture.clone())
+.finish();
+tracing::subscriber::with_default(subscriber, f);
+let bytes = output.lock().unwrap().clone();
+String::from_utf8(bytes).expect("captured logs are UTF-8")
+}
+
+#[test]
+fn test_routing_strategy_log_emits_for_non_priority_strategies() {
+let line = with_captured_strategy_logs(|| {
+emit_routing_strategy_log(
+"rotation-group",
+RoutingStrategy::RoundRobin,
+"alpha",
+"model-1",
+);
+});
+
+assert!(
+line.contains("routing_strategy"),
+"event name missing: {line}"
+);
+assert!(line.contains("rotation-group"), "group missing: {line}");
+assert!(
+line.contains("strategy=round_robin"),
+"strategy field missing: {line}"
+);
+assert!(line.contains("alpha"), "provider missing: {line}");
+assert!(line.contains("model-1"), "model missing: {line}");
+
+// Content-free by construction: only the four fields above appear.
+assert!(
+!line.contains("trace_id"),
+"trace id must not be logged: {line}"
+);
+assert_eq!(
+line.matches("routing_strategy").count(),
+1,
+"exactly one event expected: {line}"
+);
+}
+
+#[test]
+fn test_routing_strategy_log_silent_for_priority_strategy() {
+let line = with_captured_strategy_logs(|| {
+emit_routing_strategy_log("rotation-group", RoutingStrategy::Priority, "alpha", "model-1");
+});
+
+assert!(
+line.is_empty(),
+"priority (default path) must not log, got: {line}"
+);
+}
+
+// --------------------------------------------------------------------
+// provider_needs_transformation (task 5.1, Requirements: 3.8)
+// --------------------------------------------------------------------
 
     fn make_provider_named(name: &str, provider_type: &str) -> Provider {
         Provider {

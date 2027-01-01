@@ -113,6 +113,7 @@ fn base_config(base_url: &str) -> Config {
         cors: CorsConfig::default(),
         providers: vec![provider(base_url)],
         model_groups: vec![ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -120,6 +121,7 @@ fn base_config(base_url: &str) -> Config {
             memory: None,
             max_output_tokens: None,
             models: vec![ProviderModel {
+                weight: 1,
                 cache_support: None,
                 cache_min_tokens: None,
                 cost_per_million_cache_read_input_tokens: None,

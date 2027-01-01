@@ -158,6 +158,7 @@ fn provider(uri: &str) -> Provider {
 /// $1/M input, $2/M output → 1M prompt + 1M completion = $3.00 per call.
 fn expensive_model() -> ProviderModel {
     ProviderModel {
+        weight: 1,
         provider: PROVIDER_NAME.to_string(),
         model: TEST_MODEL.to_string(),
         cost_per_million_input_tokens: 1.0,
@@ -188,6 +189,7 @@ fn plain_config(upstream_uri: &str, db_dir: &std::path::Path) -> Config {
     let mut config = isolated_config(db_dir);
     config.providers = vec![provider(upstream_uri)];
     config.model_groups = vec![ModelGroup {
+        strategy: Default::default(),
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,

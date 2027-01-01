@@ -43,6 +43,7 @@ async fn index_resolves_group_name_and_member_model() {
 
 fn member(provider: &str, model: &str) -> ai_gateway::config::ProviderModel {
     ai_gateway::config::ProviderModel {
+        weight: 1,
         provider: provider.to_string(),
         model: model.to_string(),
         cost_per_million_input_tokens: 0.0,
@@ -119,6 +120,7 @@ async fn index_is_rebuilt_on_hot_reload() {
 
     let mut updated = base_config();
     updated.model_groups.push(ai_gateway::config::ModelGroup {
+        strategy: Default::default(),
         name: "reloaded".to_string(),
         version_fallback_enabled: false,
         compression: None,

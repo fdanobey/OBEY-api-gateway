@@ -575,6 +575,7 @@ mod tests {
 
     fn model_group() -> ModelGroup {
         ModelGroup {
+            strategy: Default::default(),
             name: "test-group".to_owned(),
             version_fallback_enabled: false,
             compression: None,
