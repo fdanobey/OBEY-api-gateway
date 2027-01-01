@@ -442,12 +442,12 @@ async fn full_rotation_re_encrypts_every_secret_in_one_save_apply() {
     let reloaded =
         ai_gateway::config::load_and_validate_config(&config_path).expect("rotated config loads");
     for provider in &reloaded.providers {
-        let plaintext = provider.resolve_api_key().expect("api key resolves");
-        assert!(
-            plaintext.starts_with("sk-rotation-plain-"),
-            "decrypted key preserved for {}: {plaintext:?}",
-            provider.name
-        );
+ let plaintext = provider.resolve_api_key().expect("api key resolves");
+ assert!(
+ plaintext.starts_with("sk-rotation-plain-"),
+ "decrypted key preserved for {}",
+ provider.name
+ );
     }
 
     // Every config ciphertext now sits on the new version.
