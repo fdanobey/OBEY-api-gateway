@@ -302,28 +302,37 @@ enum PollOutcome {
     Error(String),
 }
 
-fn decode_poll_body(body: &str) -> PollOutcome {
+fn decode_poll_body(status: u16, body: &str) -> PollOutcome {
     match serde_json::from_str::<serde_json::Value>(body) {
         Ok(value) => {
-            if TOKEN_SUCCESS_FIELDS.iter().any(|field| {
-                value
-                    .get(*field)
-                    .and_then(|token| token.as_str())
-                    .is_some_and(|token| !token.is_empty())
-            }) {
-                PollOutcome::Success(value)
-            } else {
-                match value.get("error").and_then(|error| error.as_str()) {
-                    Some("authorization_pending") => PollOutcome::Pending,
-                    Some("slow_down") => PollOutcome::SlowDown,
-                    Some(other) => PollOutcome::Error(other.to_string()),
-                    None => PollOutcome::Error(
-                        "response carried neither access_token nor error".to_string(),
-                    ),
-                }
+            // Success fields only count on a 2xx: a 4xx body that
+            // merely mentions a token-ish field is still an error.
+            let success = (200..300).contains(&status)
+                && TOKEN_SUCCESS_FIELDS.iter().any(|field| {
+                    value
+                        .get(*field)
+                        .and_then(|token| token.as_str())
+                        .is_some_and(|token| !token.is_empty())
+                });
+            if success {
+                return PollOutcome::Success(value);
+            }
+            // RFC 8628 §3.5 error codes arrive on HTTP 400 (OrcaRouter
+            // and other standards-conformant issuers do exactly that),
+            // so they MUST be decoded from the body regardless of the
+            // HTTP status — treating 400 as terminal would kill the
+            // poll on the very first `authorization_pending`.
+            match value.get("error").and_then(|error| error.as_str()) {
+                Some("authorization_pending") => PollOutcome::Pending,
+                Some("slow_down") => PollOutcome::SlowDown,
+                Some(other) => PollOutcome::Error(other.to_string()),
+                None if (200..300).contains(&status) => PollOutcome::Error(
+                    "response carried neither access_token nor error".to_string(),
+                ),
+                None => PollOutcome::Error(format!("HTTP {status}")),
             }
         }
-        Err(_) => PollOutcome::Error("response was not valid JSON".to_string()),
+        Err(_) => PollOutcome::Error(format!("HTTP {status}: response was not valid JSON")),
     }
 }
 
@@ -408,21 +417,18 @@ sent = {
 }
 .map_err(OAuthError::DeviceGrantNetwork)?;
 
-        let status = response.status();
-        let body = tokio::select! {
-            biased;
-            _ = cancel.changed() => return Err(OAuthError::DeviceGrantCancelled),
-            body = response.text() => body.map_err(OAuthError::DeviceGrantNetwork)?,
-        };
+    let status = response.status();
+    let body = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err(OAuthError::DeviceGrantCancelled),
+        body = response.text() => body.map_err(OAuthError::DeviceGrantNetwork)?,
+    };
 
-        if !status.is_success() {
-            return Err(OAuthError::DeviceGrantHttp {
-                status: status.as_u16(),
-                body: truncate_error_body(scrub_secrets(&body)),
-            });
-        }
-
-match decode_poll_body(&body) {
+// The RFC 8628 error codes (`authorization_pending`, `slow_down`,
+// `access_denied`, ...) arrive on HTTP 400, so the body is decoded
+// first and the status only shapes the failure of unrecognized
+// responses. A non-2xx status by itself is NOT terminal.
+match decode_poll_body(status.as_u16(), &body) {
 PollOutcome::Success(payload) => {
 return Ok(DeviceGrantOutcome {
 token_payload: payload,
@@ -432,20 +438,20 @@ outcome @ (PollOutcome::Pending | PollOutcome::SlowDown) => {
 interval = next_poll_interval(interval, outcome);
 }
 PollOutcome::Error(code) => match code.as_str() {
-                "access_denied" => return Err(OAuthError::DeviceGrantDenied),
-                "expired_token" | "invalid_grant" => {
-                    return Err(OAuthError::DeviceGrantExpired);
-                }
-                other => {
-                    return Err(OAuthError::DeviceGrantHttp {
-                        status: status.as_u16(),
-                        body: truncate_error_body(scrub_secrets(&format!(
-                            "unrecognized device-grant error: {other}"
-                        ))),
-                    })
-                }
-            },
-        }
+"access_denied" => return Err(OAuthError::DeviceGrantDenied),
+"expired_token" | "invalid_grant" => {
+return Err(OAuthError::DeviceGrantExpired);
+}
+// Unrecognized or absent error code: terminal HTTP error
+// carrying the raw (scrubbed, truncated) upstream body.
+_ => {
+return Err(OAuthError::DeviceGrantHttp {
+status: status.as_u16(),
+body: truncate_error_body(scrub_secrets(&body)),
+})
+}
+},
+}
 
         let remaining = lifetime.saturating_sub(start.elapsed());
         let sleep = interval.min(remaining);
@@ -718,13 +724,14 @@ async fn issuance_json_app_name_style_posts_json_without_client_id() {
 #[tokio::test]
 #[ignore = "wall-clock poll cadence budget: run with --ignored"]
 async fn poll_pending_then_success_follows_interval() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(pending_body()))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
+    let server = MockServer::start().await;
+    // RFC 8628 §3.5: `authorization_pending` arrives on HTTP 400.
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(pending_body()))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
         Mock::given(method("POST"))
             .and(path("/token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(token_body()))
@@ -790,6 +797,106 @@ fn next_poll_interval_steps() {
     );
 }
 
+/// Regression (production OrcaRouter failure, 2027-01): RFC 8628 §3.5
+/// sends `authorization_pending` on HTTP **400**, so a poll loop that
+/// treats non-2xx as terminal kills the login on the very first
+/// pending response — the UI then shows "waiting for authorization"
+/// forever because the poll task is already dead. The pending body
+/// MUST be decoded regardless of status and polling MUST continue.
+#[tokio::test]
+async fn http_400_authorization_pending_keeps_polling() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(pending_body()))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_body()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (_cancel_tx, cancel) = cancel_pair();
+    let outcome = poll_for_token(
+        &test_client(),
+        &endpoints(&server),
+        &grant("dc-pending-400", 900, Some(0)),
+        cancel,
+    )
+    .await
+    .expect("400 authorization_pending must not end the poll");
+    assert_eq!(outcome.token_payload["access_token"], "tok-secret-token");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    server.verify().await;
+}
+
+/// A 4xx body without a recognized RFC 8628 error code is a terminal
+/// HTTP error carrying the upstream status (e.g. OrcaRouter's
+/// `invalid_request_error` envelopes).
+#[tokio::test]
+async fn http_400_without_known_error_code_is_terminal() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {"message": "Invalid URL (POST /v1/auth/token)", "type": "invalid_request_error"}
+            })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (_cancel_tx, cancel) = cancel_pair();
+    let result = poll_for_token(
+        &test_client(),
+        &endpoints(&server),
+        &grant("dc-bad", 900, Some(0)),
+        cancel,
+    )
+    .await;
+    match result {
+        Err(OAuthError::DeviceGrantHttp { status: 400, body }) => {
+            assert!(body.contains("invalid_request_error"), "body: {body}");
+        }
+        other => panic!("expected DeviceGrantHttp 400, got {other:?}"),
+    }
+    server.verify().await;
+}
+
+/// A 2xx body with a non-pending error code (some issuers answer 200
+/// with an error envelope) still decodes by its error code.
+#[tokio::test]
+async fn http_200_with_access_denied_is_terminal_denial() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"error": "access_denied"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (_cancel_tx, cancel) = cancel_pair();
+    let result = poll_for_token(
+        &test_client(),
+        &endpoints(&server),
+        &grant("dc-denied", 900, Some(0)),
+        cancel,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(OAuthError::DeviceGrantDenied)),
+        "expected DeviceGrantDenied, got {result:?}"
+    );
+    server.verify().await;
+}
+
 /// `slow_down` adds 5 s to the poll interval (RFC 8628 §3.5): with a
 /// 0 s base interval, the poll after the `slow_down` response must
 /// wait ~5 s, proving the increment is honored.
@@ -804,12 +911,12 @@ async fn slow_down_adds_five_seconds_to_interval() {
         struct PendingSlowThenToken(std::sync::atomic::AtomicUsize);
         impl wiremock::Respond for PendingSlowThenToken {
             fn respond(&self, _request: &wiremock::Request) -> wiremock::ResponseTemplate {
-                match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                    0 => ResponseTemplate::new(200).set_body_json(pending_body()),
-                    1 => ResponseTemplate::new(200)
-                        .set_body_json(serde_json::json!({"error": "slow_down"})),
-                    _ => ResponseTemplate::new(200).set_body_json(token_body()),
-                }
+        match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => ResponseTemplate::new(400).set_body_json(pending_body()),
+            1 => ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"error": "slow_down"})),
+            _ => ResponseTemplate::new(200).set_body_json(token_body()),
+        }
             }
         }
 
@@ -871,17 +978,17 @@ async fn slow_down_adds_five_seconds_to_interval() {
     async fn cancellation_stops_polling_promptly() {
         let (cancel_tx, cancel) = cancel_pair();
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(pending_body()))
-            .expect(1)
-            .mount(&server)
-            .await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(pending_body()))
+        .expect(1)
+        .mount(&server)
+        .await;
 
-        let client = test_client();
-        let eps = endpoints(&server);
-        let g = grant("dc-secret-1", 900, Some(30));
+    let client = test_client();
+    let eps = endpoints(&server);
+    let g = grant("dc-secret-1", 900, Some(30));
         let task = tokio::spawn(async move { poll_for_token(&client, &eps, &g, cancel).await });
 
         // Let the first poll complete and the task settle into the 30 s

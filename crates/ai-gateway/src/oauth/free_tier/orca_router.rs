@@ -973,9 +973,12 @@ async fn mount_device_grant(server: &MockServer, user_code: &str, expect: u64) {
 }
 
 async fn mount_token(server: &MockServer, body: serde_json::Value, expect: Option<u64>) {
+    // RFC 8628 §3.5: error-code bodies (`authorization_pending`,
+    // `slow_down`, ...) arrive on HTTP 400; approvals on 200.
+    let status = if body.get("error").is_some() { 400 } else { 200 };
     let mut mock = Mock::given(method("POST"))
-    .and(path("/api/v1/auth/device/token"))
-    .respond_with(ResponseTemplate::new(200).set_body_json(body));
+        .and(path("/api/v1/auth/device/token"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body));
     if let Some(n) = expect {
         mock = mock.expect(n);
     }
