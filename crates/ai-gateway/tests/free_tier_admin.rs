@@ -254,12 +254,10 @@ fn now_plus(secs: u64) -> u64 {
 }
 
 fn kilo_endpoints(server: &MockServer) -> KiloEndpoints {
-    KiloEndpoints {
-        registration_url: format!("{}/register", server.uri()),
-        device_code_url: format!("{}/device_authorization", server.uri()),
-        token_url: format!("{}/token", server.uri()),
-        base_url: format!("{}/api/v1", server.uri()),
-    }
+KiloEndpoints {
+device_auth_base_url: server.uri(),
+base_url: format!("{}/api/v1", server.uri()),
+}
 }
 
 /// Registry with an AUTHENTICATED Kilo session over a seeded store
@@ -280,16 +278,14 @@ async fn authenticated_kilo_registry(
             updated_at: now_plus(0),
         })
         .unwrap();
-    let manager = Arc::new(KiloTokenManager::with_endpoints(
-        store,
-        reqwest::Client::new(),
-        KiloEndpoints {
-            registration_url: "http://kilo.invalid/register".to_string(),
-            device_code_url: "http://kilo.invalid/device".to_string(),
-            token_url: "http://kilo.invalid/token".to_string(),
-            base_url: "http://kilo.invalid/api/v1".to_string(),
-        },
-    ));
+let manager = Arc::new(KiloTokenManager::with_endpoints(
+store,
+reqwest::Client::new(),
+KiloEndpoints {
+device_auth_base_url: "http://kilo.invalid".to_string(),
+base_url: "http://kilo.invalid/api/v1".to_string(),
+},
+));
     manager.load_existing_session().await.unwrap();
     let registry = FreeTierCredentialRegistry::new();
     registry.register_kilo(manager);
@@ -316,12 +312,13 @@ async fn authenticated_two_preset_registry(
         .unwrap();
     let manager = Arc::new(OrcaRouterManager::new(
         store,
-        DeviceGrantEndpointSet {
-            device_code_url: "http://orca.invalid/device".to_string(),
-            token_url: "http://orca.invalid/token".to_string(),
-            client_id: "obey-api-router".to_string(),
-            scope: String::new(),
-        },
+DeviceGrantEndpointSet {
+device_code_url: "http://orca.invalid/api/v1/auth/device/code".to_string(),
+token_url: "http://orca.invalid/api/v1/auth/device/token".to_string(),
+client_id: String::new(),
+scope: String::new(),
+app_name: String::new(),
+},
         reqwest::Client::new(),
     ));
     manager.load_existing_session().await.unwrap();
@@ -346,32 +343,29 @@ async fn build_server(config: Config, registry: Arc<FreeTierCredentialRegistry>)
 /// metadata-only (no token bytes, no device_code).
 #[tokio::test]
 async fn login_started_and_in_flight_shapes() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/register"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "client_id": "cid-x" })))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/device_authorization"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "device_code": "dc-secret-shaped",
-            "user_code": "KILO-1234",
-            "verification_uri": "https://kilo.ai/device",
-            "expires_in": 900,
-            "interval": 0
-        })))
-        .mount(&server)
-        .await;
-    // The poll task will keep hitting /token; answer pending forever.
-    Mock::given(method("POST"))
-        .and(path("/token"))
-        .respond_with(
-            ResponseTemplate::new(400)
-                .set_body_json(json!({ "error": "authorization_pending" })),
-        )
-        .mount(&server)
-        .await;
+let server = MockServer::start().await;
+Mock::given(method("POST"))
+.and(path("/api/device-auth/codes"))
+.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+"code": "dac-secret-shaped",
+"user_code": "KILO-1234",
+"device_code": "dc-secret-shaped",
+"verificationUrl": "https://app.kilo.ai/device-auth?code=KILO-1234",
+"expiresIn": 900,
+"requestingClient": null
+})))
+.mount(&server)
+.await;
+// The poll task will keep hitting the status endpoint; answer
+// pending forever.
+Mock::given(method("GET"))
+.and(path("/api/device-auth/codes/dac-secret-shaped"))
+.respond_with(
+ResponseTemplate::new(202)
+.set_body_json(json!({ "status": "pending" })),
+)
+.mount(&server)
+.await;
 
     let tracker = Arc::new(UsageTracker::new());
     let registry = authenticated_kilo_registry(tracker).await;
@@ -389,22 +383,28 @@ async fn login_started_and_in_flight_shapes() {
     let gateway = build_server(two_preset_config(server.uri(), server.uri()), registry).await;
     let app = gateway.build_router();
 
-    let (status, body, raw) = post(app.clone(), "/admin/free-tier/kilo/login", None, None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["status"], json!("started"), "{body}");
-    assert_eq!(body["verification_uri"], json!("https://kilo.ai/device"));
-    assert_eq!(body["user_code"], json!("KILO-1234"));
-    assert!(body["expires_at"].as_u64().is_some(), "{body}");
-    assert!(
-        !raw.contains("dc-secret-shaped"),
-        "device_code must never appear in the response: {raw}"
-    );
+let (status, body, raw) = post(app.clone(), "/admin/free-tier/kilo/login", None, None).await;
+assert_eq!(status, StatusCode::OK, "{body}");
+assert_eq!(body["status"], json!("started"), "{body}");
+assert_eq!(
+body["verification_uri"],
+json!("https://app.kilo.ai/device-auth?code=KILO-1234")
+);
+assert_eq!(body["user_code"], json!("KILO-1234"));
+assert!(body["expires_at"].as_u64().is_some(), "{body}");
+assert!(
+!raw.contains("dac-secret-shaped"),
+"device-auth code must never appear in the response: {raw}"
+);
 
-    let (status, body, _raw) = post(app, "/admin/free-tier/kilo/login", None, None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["status"], json!("in_flight"), "{body}");
-    assert_eq!(body["user_code"], json!("KILO-1234"), "dedupe keeps the code");
-    assert_eq!(body["verification_uri"], json!("https://kilo.ai/device"));
+let (status, body, _raw) = post(app, "/admin/free-tier/kilo/login", None, None).await;
+assert_eq!(status, StatusCode::OK, "{body}");
+assert_eq!(body["status"], json!("in_flight"), "{body}");
+assert_eq!(body["user_code"], json!("KILO-1234"), "dedupe keeps the code");
+assert_eq!(
+body["verification_uri"],
+json!("https://app.kilo.ai/device-auth?code=KILO-1234")
+);
 }
 
 /// API-token presets have no device OAuth flow: login and cancel are
@@ -449,31 +449,27 @@ async fn login_and_cancel_reject_api_token_presets() {
 /// session leaves `Pending` and settles back to unauthenticated.
 #[tokio::test]
 async fn cancel_resolves_in_flight_login() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/register"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "client_id": "cid-x" })))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/device_authorization"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "device_code": "dc-cancel",
-            "user_code": "KILO-9999",
-            "verification_uri": "https://kilo.ai/device",
-            "expires_in": 900,
-            "interval": 0
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/token"))
-        .respond_with(
-            ResponseTemplate::new(400)
-                .set_body_json(json!({ "error": "authorization_pending" })),
-        )
-        .mount(&server)
-        .await;
+let server = MockServer::start().await;
+Mock::given(method("POST"))
+.and(path("/api/device-auth/codes"))
+.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+"code": "dac-cancel",
+"user_code": "KILO-9999",
+"device_code": "dc-cancel",
+"verificationUrl": "https://app.kilo.ai/device-auth?code=KILO-9999",
+"expiresIn": 900,
+"requestingClient": null
+})))
+.mount(&server)
+.await;
+Mock::given(method("GET"))
+.and(path("/api/device-auth/codes/dac-cancel"))
+.respond_with(
+ResponseTemplate::new(202)
+.set_body_json(json!({ "status": "pending" })),
+)
+.mount(&server)
+.await;
 
     let tracker = Arc::new(UsageTracker::new());
     let registry = authenticated_kilo_registry(tracker).await;
@@ -687,28 +683,21 @@ assert_eq!(body["ready"], json!(false), "{body}");
 async fn status_surfaces_terminal_login_error_after_denied_login() {
 let server = MockServer::start().await;
 Mock::given(method("POST"))
-.and(path("/register"))
-.respond_with(ResponseTemplate::new(201).set_body_json(json!({ "client_id": "cid-denied" })))
-.mount(&server)
-.await;
-Mock::given(method("POST"))
-.and(path("/device_authorization"))
+.and(path("/api/device-auth/codes"))
 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-"device_code": "dc-denied-secret-shaped",
+"code": "dac-denied-secret-shaped",
 "user_code": "KILO-DENY",
-"verification_uri": "https://kilo.ai/device",
-"expires_in": 900,
-"interval": 0
+"device_code": "dc-denied-secret-shaped",
+"verificationUrl": "https://app.kilo.ai/device-auth?code=KILO-DENY",
+"expiresIn": 900,
+"requestingClient": null
 })))
 .mount(&server)
 .await;
-// Terminal denial on the first poll.
-Mock::given(method("POST"))
-.and(path("/token"))
-.respond_with(
-ResponseTemplate::new(200)
-.set_body_json(json!({ "error": "access_denied" })),
-)
+// Terminal denial on the first status poll.
+Mock::given(method("GET"))
+.and(path("/api/device-auth/codes/dac-denied-secret-shaped"))
+.respond_with(ResponseTemplate::new(403))
 .mount(&server)
 .await;
 
@@ -750,11 +739,11 @@ assert!(
 error.contains("denied"),
 "status must surface the actionable denial message, got {error:?}"
 );
-// Secret hygiene: the device code never renders, and the message is
-// the manager's scrubbed text — no raw token-endpoint body echo.
+// Secret hygiene: the device-auth code never renders, and the message
+// is the manager's scrubbed text — no raw upstream body echo.
 assert!(
-!raw.contains("dc-denied-secret-shaped"),
-"device_code must never appear in the status payload: {raw}"
+!raw.contains("dac-denied-secret-shaped"),
+"device-auth code must never appear in the status payload: {raw}"
 );
 }
 

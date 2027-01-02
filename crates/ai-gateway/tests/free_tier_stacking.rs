@@ -197,6 +197,7 @@ reasoning_models_allowlist: Default::default(),
 codex_search: None,
 web_search: None,
 cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
 reasoning_compat: Default::default(),
 webhooks: Default::default(),
 opentelemetry: Default::default(),
@@ -301,9 +302,7 @@ served_model: None,
 
 fn kilo_endpoints(server: &MockServer) -> KiloEndpoints {
 KiloEndpoints {
-registration_url: format!("{}/register", server.uri()),
-device_code_url: format!("{}/device_authorization", server.uri()),
-token_url: format!("{}/token", server.uri()),
+device_auth_base_url: server.uri(),
 base_url: format!("{}/api/v1", server.uri()),
 }
 }
@@ -329,12 +328,12 @@ tracker: Arc<UsageTracker>,
 let store = FreeTierCredentialStore::<KiloStoredCredentials>::new(unique_store_path("kilo"));
 store
 .save(&KiloStoredCredentials {
-client_id: "cid-quota-test".to_string(),
+client_id: String::new(),
 access_token: access_token.to_string(),
-refresh_token: "kilo-refresh-quota-1".to_string(),
+refresh_token: String::new(),
 access_expires_at: now_plus(600),
-refresh_expires_at: now_plus(2_592_000),
-scope: "kilo-gateway:inference".to_string(),
+refresh_expires_at: 0,
+scope: String::new(),
 updated_at: now_plus(0),
 })
 .unwrap();
@@ -373,10 +372,11 @@ updated_at: now_plus(0),
 let manager = Arc::new(OrcaRouterManager::new(
 store,
 DeviceGrantEndpointSet {
-device_code_url: "http://orca.invalid/device".to_string(),
-token_url: "http://orca.invalid/token".to_string(),
-client_id: "obey-api-router".to_string(),
+device_code_url: "http://orca.invalid/api/v1/auth/device/code".to_string(),
+token_url: "http://orca.invalid/api/v1/auth/device/token".to_string(),
+client_id: String::new(),
 scope: String::new(),
+app_name: String::new(),
 },
 reqwest::Client::new(),
 ));

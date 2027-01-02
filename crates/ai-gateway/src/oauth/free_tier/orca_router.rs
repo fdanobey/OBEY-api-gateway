@@ -63,43 +63,49 @@ use tokio::task::JoinHandle;
 
 use super::device_grant::{
     poll_for_token, request_device_code, DeviceCodeGrant, DeviceGrantEndpointSet,
-    DeviceGrantOutcome,
+    DeviceGrantIssuanceStyle, DeviceGrantOutcome,
 };
 use super::store::{FreeTierCredentialStore, OrcaRouterStoredCredentials};
 use crate::oauth::error::OAuthError;
 
 /// Device authorization endpoint for OrcaRouter (RFC 8628 §3.1).
-pub const ORCA_ROUTER_DEVICE_CODE_URL: &str = "https://api.orcarouter.ai/v1/auth/device";
+///
+/// Derived from the issuer (`https://www.orcarouter.ai`) per the
+/// OrcaRouter docs: `{issuer}/api/v1/auth/device/code`.
+pub const ORCA_ROUTER_DEVICE_CODE_URL: &str =
+    "https://www.orcarouter.ai/api/v1/auth/device/code";
 
 /// Token endpoint for OrcaRouter device-grant polling (RFC 8628 §3.4).
-pub const ORCA_ROUTER_TOKEN_URL: &str = "https://api.orcarouter.ai/v1/auth/token";
+pub const ORCA_ROUTER_TOKEN_URL: &str = "https://www.orcarouter.ai/api/v1/auth/device/token";
 
-/// Public static client id presented to both device-grant endpoints.
+/// App name shown on OrcaRouter's device-consent screen.
 ///
-/// OrcaRouter's device authorization is anonymous — no per-install
-/// client secret is involved — so this is a public, static identifier
-/// for the router (RFC 8628 device grants target public clients), never
-/// a credential. Injectable through [`DeviceGrantEndpointSet`] for
-/// tests.
-pub const ORCA_ROUTER_PUBLIC_CLIENT_ID: &str = "obey-api-router";
+/// OrcaRouter's device authorization is anonymous — no client_id or
+/// per-install secret is involved — so the JSON issuance body carries
+/// only this public label.
+pub const ORCA_ROUTER_APP_NAME: &str = "OBEY API Router";
 
 /// Prefix of the API key OrcaRouter mints on device-grant approval.
 pub const ORCA_ROUTER_API_KEY_PREFIX: &str = "sk-orca-";
 
 /// Token-payload fields inspected for the minted API key, in priority
-/// order (see [`extract_api_key`]).
-const API_KEY_FIELDS: [&str; 2] = ["api_key", "access_token"];
+/// order (see [`extract_api_key`]). OrcaRouter's documented success
+/// body is `{ key, user_id, scope }`; the other two are tolerated
+/// fallbacks.
+const API_KEY_FIELDS: [&str; 3] = ["key", "api_key", "access_token"];
 
 /// Production OrcaRouter device-grant endpoints.
 ///
-/// OrcaRouter's device auth is anonymous and requests no scope, so the
-/// scope is left empty — the device-grant client omits it entirely.
+/// OrcaRouter's device auth is anonymous: no client_id, no scope, and
+/// a JSON `{ "app_name": … }` issuance body (see
+/// [`DeviceGrantIssuanceStyle::JsonAppName`]).
 pub fn production_endpoints() -> DeviceGrantEndpointSet {
     DeviceGrantEndpointSet {
         device_code_url: ORCA_ROUTER_DEVICE_CODE_URL.to_string(),
         token_url: ORCA_ROUTER_TOKEN_URL.to_string(),
-        client_id: ORCA_ROUTER_PUBLIC_CLIENT_ID.to_string(),
+        client_id: String::new(),
         scope: String::new(),
+        app_name: ORCA_ROUTER_APP_NAME.to_string(),
     }
 }
 
@@ -154,19 +160,16 @@ pub enum LoginStart {
 ///
 /// # Assumptions
 ///
-/// * OrcaRouter's approval response is assumed to carry an
-/// RFC 8628 `access_token` (the device-grant session token) alongside
-/// the minted key. This is also a contract of the task-4 client:
-/// [`super::device_grant::poll_for_token`] only surfaces a payload as a
-/// successful grant when it contains `access_token`; an `api_key`-only
-/// response would end the poll as a terminal `DeviceGrantHttp` before
-/// reaching this hook.
-/// * The minted key itself is assumed to appear either as a dedicated
-/// `api_key` field (preferred) or as an access-token-shaped field, and
-/// to start with [`ORCA_ROUTER_API_KEY_PREFIX`] (`sk-orca-`). The
-/// prefix is the parse hook's contract: it keeps the device-grant
-/// session token — or any unrelated bearer — from being persisted as
-/// the upstream credential.
+/// * OrcaRouter's documented approval response is `{ key, user_id,
+/// scope }` where `key` is the minted `sk-orca-…` API key. The
+/// task-4 client surfaces any 2xx body carrying one of
+/// [`TOKEN_SUCCESS_FIELDS`](super::device_grant) as a successful
+/// grant, so `key`-shaped payloads reach this hook.
+/// * The minted key may also appear as a dedicated `api_key` field or
+/// an access-token-shaped field, and must start with
+/// [`ORCA_ROUTER_API_KEY_PREFIX`] (`sk-orca-`). The prefix is the
+/// parse hook's contract: it keeps any unrelated bearer from being
+/// persisted as the upstream credential.
 ///
 /// Returns `None` when no candidate field carries such a key.
 fn extract_api_key(payload: &serde_json::Value) -> Option<String> {
@@ -470,15 +473,21 @@ impl OrcaRouterManager {
         // Lock released: cancel/logout run freely while the grant
         // round-trip is in flight.
 
-        let grant = match request_device_code(&self.http_client, &self.endpoints).await {
-            Ok(grant) => grant,
-            Err(e) => {
-                // Issuance failed: release the reservation so the next
-                // caller can retry (or pick up another waiter's flow).
-                self.clear_starting_slot().await;
-                return Err(e);
-            }
-        };
+let grant = match request_device_code(
+    &self.http_client,
+    &self.endpoints,
+    DeviceGrantIssuanceStyle::JsonAppName,
+)
+.await
+{
+    Ok(grant) => grant,
+    Err(e) => {
+        // Issuance failed: release the reservation so the next
+        // caller can retry (or pick up another waiter's flow).
+        self.clear_starting_slot().await;
+        return Err(e);
+    }
+};
 
         let prompt = LoginPrompt {
             verification_uri: grant.verification_uri.clone(),
@@ -916,64 +925,62 @@ mod tests {
         )))
     }
 
-    fn endpoints(server: &MockServer) -> DeviceGrantEndpointSet {
-        DeviceGrantEndpointSet {
-            device_code_url: format!("{}/v1/auth/device", server.uri()),
-            token_url: format!("{}/v1/auth/token", server.uri()),
-            client_id: ORCA_ROUTER_PUBLIC_CLIENT_ID.to_string(),
-            scope: String::new(),
-        }
+fn endpoints(server: &MockServer) -> DeviceGrantEndpointSet {
+    DeviceGrantEndpointSet {
+        device_code_url: format!("{}/api/v1/auth/device/code", server.uri()),
+        token_url: format!("{}/api/v1/auth/device/token", server.uri()),
+        client_id: String::new(),
+        scope: String::new(),
+        app_name: ORCA_ROUTER_APP_NAME.to_string(),
     }
+}
 
-    fn device_grant_body(user_code: &str) -> serde_json::Value {
-        serde_json::json!({
-            "device_code": "dc-orca-secret-1",
-            "user_code": user_code,
-            "verification_uri": "https://orcarouter.ai/device",
-            "expires_in": 900,
-            "interval": 1
-        })
+fn device_grant_body(user_code: &str) -> serde_json::Value {
+    serde_json::json!({
+    "device_code": "dc-orca-secret-1",
+    "user_code": user_code,
+    "verification_uri": "https://www.orcarouter.ai/device",
+    "verification_uri_complete": format!("https://www.orcarouter.ai/device?code={user_code}"),
+    "expires_in": 900,
+    "interval": 1
+    })
+}
+
+const TEST_API_KEY: &str = "sk-orca-test-5f4e3d2c1b0a9e8d7c6f";
+
+/// OrcaRouter's documented approval body: `{ key, user_id, scope }`.
+fn approved_token_body() -> serde_json::Value {
+    serde_json::json!({
+    "key": TEST_API_KEY,
+    "user_id": "user_orca_1234",
+    "scope": "free"
+    })
+}
+
+fn pending_token_body() -> serde_json::Value {
+    serde_json::json!({"error": "authorization_pending"})
+}
+
+async fn mount_device_grant(server: &MockServer, user_code: &str, expect: u64) {
+    Mock::given(method("POST"))
+    .and(path("/api/v1/auth/device/code"))
+    .respond_with(
+        ResponseTemplate::new(200).set_body_json(device_grant_body(user_code)),
+    )
+    .expect(expect)
+    .mount(server)
+    .await;
+}
+
+async fn mount_token(server: &MockServer, body: serde_json::Value, expect: Option<u64>) {
+    let mut mock = Mock::given(method("POST"))
+    .and(path("/api/v1/auth/device/token"))
+    .respond_with(ResponseTemplate::new(200).set_body_json(body));
+    if let Some(n) = expect {
+        mock = mock.expect(n);
     }
-
-    const TEST_API_KEY: &str = "sk-orca-test-5f4e3d2c1b0a9e8d7c6f";
-
-    fn approved_token_body() -> serde_json::Value {
-        serde_json::json!({
-            // RFC 8628 session token: required for the task-4 client to
-            // surface the payload; NOT the upstream credential (no
-            // `sk-orca-` prefix, so the parse hook skips it).
-            "access_token": "orca_device_session_8f1e2d3c4b5a6978",
-            "api_key": TEST_API_KEY,
-            "user_id": "user_orca_1234",
-            "scope": "free",
-            "token_type": "bearer"
-        })
-    }
-
-    fn pending_token_body() -> serde_json::Value {
-        serde_json::json!({"error": "authorization_pending"})
-    }
-
-    async fn mount_device_grant(server: &MockServer, user_code: &str, expect: u64) {
-        Mock::given(method("POST"))
-            .and(path("/v1/auth/device"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(device_grant_body(user_code)),
-            )
-            .expect(expect)
-            .mount(server)
-            .await;
-    }
-
-    async fn mount_token(server: &MockServer, body: serde_json::Value, expect: Option<u64>) {
-        let mut mock = Mock::given(method("POST"))
-            .and(path("/v1/auth/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body));
-        if let Some(n) = expect {
-            mock = mock.expect(n);
-        }
-        mock.mount(server).await;
-    }
+    mock.mount(server).await;
+}
 
     /// Drive a full successful login (device grant + immediate poll
     /// approval) and return the manager once the session is
@@ -1009,7 +1016,7 @@ mod tests {
             .await
             .unwrap_or_default()
             .iter()
-            .filter(|request| request.url.path() == "/v1/auth/token")
+            .filter(|request| request.url.path() == "/api/v1/auth/device/token")
             .count()
     }
 
@@ -1073,26 +1080,29 @@ mod tests {
         let raw = std::fs::read_to_string(manager.store.file_path()).unwrap();
         assert!(!raw.contains(TEST_API_KEY), "key must not land in plaintext");
 
-        // Wire shape: anonymous client id, no scope, device grant.
-        let requests = server.received_requests().await.expect("requests recorded");
-        let device_body = requests
-            .iter()
-            .find(|r| r.url.path() == "/v1/auth/device")
-            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
-            .expect("device-code request");
-        assert!(device_body.contains("client_id=obey-api-router"));
-        assert!(!device_body.contains("scope="));
-        let token_body = requests
-            .iter()
-            .find(|r| r.url.path() == "/v1/auth/token")
-            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
-            .expect("token request");
-        assert!(
-            token_body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")
-        );
-        assert!(token_body.contains("device_code=dc-orca-secret-1"));
-        server.verify().await;
-    }
+// Wire shape: anonymous JSON app_name issuance, no client_id/scope
+// anywhere, device grant.
+let requests = server.received_requests().await.expect("requests recorded");
+let device_body = requests
+.iter()
+.find(|r| r.url.path() == "/api/v1/auth/device/code")
+.map(|r| String::from_utf8_lossy(&r.body).into_owned())
+.expect("device-code request");
+assert!(device_body.contains("\"app_name\":\"OBEY API Router\""), "issuance body: {device_body}");
+assert!(!device_body.contains("client_id"), "anonymous grant must not send client_id: {device_body}");
+assert!(!device_body.contains("scope"), "anonymous grant must not send scope: {device_body}");
+let token_body = requests
+.iter()
+.find(|r| r.url.path() == "/api/v1/auth/device/token")
+.map(|r| String::from_utf8_lossy(&r.body).into_owned())
+.expect("token request");
+assert!(
+token_body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")
+);
+assert!(token_body.contains("device_code=dc-orca-secret-1"));
+assert!(!token_body.contains("client_id="), "anonymous grant poll must omit client_id: {token_body}");
+server.verify().await;
+}
 
     /// The prompt carries the user-facing values and never the device
     /// code.
@@ -1107,8 +1117,8 @@ mod tests {
         let LoginStart::Started(prompt) = &started else {
             panic!("expected a fresh login, got {started:?}");
         };
-        assert_eq!(prompt.user_code, "ORCA-PROMPT");
-        assert_eq!(prompt.verification_uri, "https://orcarouter.ai/device");
+assert_eq!(prompt.user_code, "ORCA-PROMPT");
+assert_eq!(prompt.verification_uri, "https://www.orcarouter.ai/device");
         assert!(
             prompt.expires_in > 0 && prompt.expires_in <= 900,
             "unexpected expires_in {}",
@@ -1450,20 +1460,21 @@ mod tests {
                 } else {
                     "sk-orca-replacement-key-2"
                 };
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "access_token": "orca_device_session_replacement",
-                    "api_key": key
-                }))
+ResponseTemplate::new(200).set_body_json(serde_json::json!({
+"key": key,
+"user_id": "user_orca_1234",
+"scope": "free"
+}))
             }
         }
 
         let server = MockServer::start().await;
         mount_device_grant(&server, "ORCA-RELOGIN", 2).await;
-        Mock::given(method("POST"))
-            .and(path("/v1/auth/token"))
-            .respond_with(ReplacementKeyOnSecondApproval)
-            .mount(&server)
-            .await;
+Mock::given(method("POST"))
+.and(path("/api/v1/auth/device/token"))
+.respond_with(ReplacementKeyOnSecondApproval)
+.mount(&server)
+.await;
 
         let manager = OrcaRouterManager::new(unique_store(), endpoints(&server), test_client());
         manager.start_login().await.expect("first login starts");
@@ -1535,14 +1546,16 @@ mod tests {
         assert!(!format!("{payload:?}").contains(TEST_API_KEY));
     }
 
-    /// Production endpoint constants match OrcaRouter's documented
-    /// device-grant URLs and request no scope.
-    #[test]
-    fn production_endpoints_match_orca_router_urls() {
-        let endpoints = production_endpoints();
-        assert_eq!(endpoints.device_code_url, "https://api.orcarouter.ai/v1/auth/device");
-        assert_eq!(endpoints.token_url, "https://api.orcarouter.ai/v1/auth/token");
-        assert!(endpoints.scope.is_empty());
-        assert!(!endpoints.client_id.is_empty());
-    }
+/// Production endpoint constants match OrcaRouter's documented
+/// device-grant URLs: anonymous JSON issuance (no client_id, no
+/// scope) against the www host.
+#[test]
+fn production_endpoints_match_orca_router_urls() {
+let endpoints = production_endpoints();
+assert_eq!(endpoints.device_code_url, ORCA_ROUTER_DEVICE_CODE_URL);
+assert_eq!(endpoints.token_url, ORCA_ROUTER_TOKEN_URL);
+assert!(endpoints.scope.is_empty());
+assert!(endpoints.client_id.is_empty(), "anonymous device grant carries no client_id");
+assert_eq!(endpoints.app_name, ORCA_ROUTER_APP_NAME);
+}
 }

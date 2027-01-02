@@ -450,7 +450,7 @@ mod tests {
     use super::*;
     use crate::oauth::free_tier::device_grant::DeviceGrantEndpointSet;
     use crate::oauth::free_tier::kilo::{KiloEndpoints, KiloTokenManager};
-    use crate::oauth::free_tier::orca_router::{OrcaRouterManager, ORCA_ROUTER_PUBLIC_CLIENT_ID};
+    use crate::oauth::free_tier::orca_router::OrcaRouterManager;
     use crate::oauth::free_tier::registry::FreeTierCredentialRegistry;
     use crate::oauth::free_tier::store::{
         FreeTierCredentialStore, KiloStoredCredentials, OrcaRouterStoredCredentials,
@@ -525,12 +525,13 @@ mod tests {
             .expect("seed orca credentials");
         let manager = Arc::new(OrcaRouterManager::new(
             store,
-            DeviceGrantEndpointSet {
-                device_code_url: "http://127.0.0.1:9/v1/auth/device".to_string(),
-                token_url: "http://127.0.0.1:9/v1/auth/token".to_string(),
-                client_id: ORCA_ROUTER_PUBLIC_CLIENT_ID.to_string(),
-                scope: String::new(),
-            },
+DeviceGrantEndpointSet {
+device_code_url: "http://127.0.0.1:9/api/v1/auth/device/code".to_string(),
+token_url: "http://127.0.0.1:9/api/v1/auth/device/token".to_string(),
+client_id: String::new(),
+scope: String::new(),
+app_name: String::new(),
+},
             test_client(),
         ));
         manager.load_existing_session().await.expect("load seeded session");

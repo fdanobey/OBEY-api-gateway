@@ -202,8 +202,9 @@ fn base_config() -> Config {
  reasoning_models_allowlist: Default::default(),
  codex_search: None,
  web_search: None,
- cache_aware_routing: Default::default(),
- reasoning_compat: Default::default(),
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+reasoning_compat: Default::default(),
  webhooks: Default::default(),
  opentelemetry: Default::default(),
  model_deprecations: Default::default(),
@@ -310,47 +311,44 @@ fn header_value<'r>(request: &'r wiremock::Request, name: &str) -> Option<&'r st
 // ─── Registry / manager fixtures ───────────────────────────────────────────
 
 fn kilo_endpoints(server: &MockServer) -> KiloEndpoints {
- KiloEndpoints {
- registration_url: format!("{}/register", server.uri()),
- device_code_url: format!("{}/device_authorization", server.uri()),
- token_url: format!("{}/token", server.uri()),
- base_url: format!("{}/api/v1", server.uri()),
- }
+KiloEndpoints {
+device_auth_base_url: server.uri(),
+base_url: format!("{}/api/v1", server.uri()),
+}
 }
 
-/// Registry with an Authenticated Kilo session (unexpired access
-/// token + refresh token on disk); the token endpoint is wiremock'd at
-/// `token_server` for the 401-rescue exchange.
+/// Registry with an Authenticated Kilo session: a long-lived
+/// first-party device-auth token on disk (no refresh chain).
 async fn kilo_registry(token_server: &MockServer, access_token: &str) -> Arc<FreeTierCredentialRegistry> {
- let store = FreeTierCredentialStore::<KiloStoredCredentials>::new(unique_store_path("kilo"));
- store
- .save(&KiloStoredCredentials {
- client_id: "cid-dispatch-test".to_string(),
- access_token: access_token.to_string(),
- refresh_token: "kilo-refresh-dispatch-1".to_string(),
- access_expires_at: now_plus(600),
- refresh_expires_at: now_plus(2_592_000),
- scope: "kilo-gateway:inference".to_string(),
- updated_at: now_plus(0),
- })
- .unwrap();
- let manager = Arc::new(KiloTokenManager::with_endpoints(
- store,
- reqwest::Client::new(),
- kilo_endpoints(token_server),
- ));
- manager.load_existing_session().await.unwrap();
- assert!(matches!(
- manager.session_state().await,
- KiloSessionState::Authenticated { .. }
- ));
- let registry = FreeTierCredentialRegistry::new();
- registry.register_kilo(manager);
- registry.register_usage_tracker(
- FreeTierPreset::Kilo,
- Arc::new(UsageTracker::new()),
- );
- Arc::new(registry)
+let store = FreeTierCredentialStore::<KiloStoredCredentials>::new(unique_store_path("kilo"));
+store
+.save(&KiloStoredCredentials {
+client_id: String::new(),
+access_token: access_token.to_string(),
+refresh_token: String::new(),
+access_expires_at: now_plus(600),
+refresh_expires_at: 0,
+scope: String::new(),
+updated_at: now_plus(0),
+})
+.unwrap();
+let manager = Arc::new(KiloTokenManager::with_endpoints(
+store,
+reqwest::Client::new(),
+kilo_endpoints(token_server),
+));
+manager.load_existing_session().await.unwrap();
+assert!(matches!(
+manager.session_state().await,
+KiloSessionState::Authenticated { .. }
+));
+let registry = FreeTierCredentialRegistry::new();
+registry.register_kilo(manager);
+registry.register_usage_tracker(
+FreeTierPreset::Kilo,
+Arc::new(UsageTracker::new()),
+);
+Arc::new(registry)
 }
 
 /// Registry over a TRACKED OrcaRouter store path (key retention is
@@ -370,12 +368,13 @@ async fn orca_registry_at(
  .unwrap();
  let manager = Arc::new(OrcaRouterManager::new(
  store,
- DeviceGrantEndpointSet {
- device_code_url: "http://orca.invalid/device".to_string(),
- token_url: "http://orca.invalid/token".to_string(),
- client_id: "obey-api-router".to_string(),
- scope: String::new(),
- },
+DeviceGrantEndpointSet {
+device_code_url: "http://orca.invalid/api/v1/auth/device/code".to_string(),
+token_url: "http://orca.invalid/api/v1/auth/device/token".to_string(),
+client_id: String::new(),
+scope: String::new(),
+app_name: String::new(),
+},
  reqwest::Client::new(),
  ));
  manager.load_existing_session().await.unwrap();
@@ -615,82 +614,83 @@ async fn unauthenticated_preset_skips_and_fallback_serves() {
  fallback.verify().await;
 }
 
-// ─── Kilo 401 rescue: one refresh + one re-dispatch ────────────────────────
+// ─── Kilo 401: no refresh chain, mark relogin and fail over ────────────────
 
-/// First dispatch 401 → the rescue forces ONE refresh (single token
-/// endpoint hit) and ONE re-dispatch with the fresh bearer, which
-/// succeeds. Dispatch count = 2, token exchange count = 1.
+/// The first-party Kilo token carries no refresh chain, so an
+/// upstream 401 gets NO rescue: the router records a
+/// `free_tier_auth_revoked` row, flags relogin (token still on
+/// disk), and the fallback candidate serves.
 #[tokio::test]
-async fn kilo_401_rescues_once_with_refresh_and_succeeds() {
- let preset = MockServer::start().await;
- let token_server = MockServer::start().await;
+async fn kilo_401_fails_over_without_rescue() {
+    let preset = MockServer::start().await;
+    let fallback = MockServer::start().await;
 
- // First dispatch (stale bearer) 401; the re-dispatch (fresh bearer)
- // falls through to the success mock.
- Mock::given(method("POST"))
- .and(path("/v1/chat/completions"))
- .respond_with(ResponseTemplate::new(401).set_body_string("token revoked"))
- .up_to_n_times(1)
- .expect(1)
- .mount(&preset)
- .await;
- Mock::given(method("POST"))
- .and(path("/v1/chat/completions"))
- .respond_with(ResponseTemplate::new(200).set_body_json(completion_response("preset-model")))
- .expect(1)
- .mount(&preset)
- .await;
- // Forced-refresh exchange: exactly ONE hit minting the fresh bearer.
- Mock::given(method("POST"))
- .and(path("/token"))
- .respond_with(
- ResponseTemplate::new(200).set_body_json(serde_json::json!({
- "access_token": "kilo-dispatch-bearer-refreshed",
- "token_type": "Bearer",
- "expires_in": 600,
- "refresh_token": "kilo-refresh-dispatch-2",
- "refresh_expires_in": 2_592_000u64,
- "scope": "kilo-gateway:inference"
- })),
- )
- .expect(1)
- .mount(&token_server)
- .await;
+    Mock::given(method("POST"))
+    .and(path("/v1/chat/completions"))
+    .respond_with(ResponseTemplate::new(401).set_body_string("token revoked"))
+    .expect(1)
+    .mount(&preset)
+    .await;
+    mount_chat_ok(&fallback, "upstream-model", 1).await;
 
- let mut router = Router::new(
- Arc::new(RwLock::new(preset_config(&preset.uri(), "kilo", "http://fallback.invalid"))),
- test_metrics(),
- );
- router.set_free_tier_registry(kilo_registry(&token_server, "kilo-dispatch-bearer-stale").await);
+    let store_path = unique_store_path("kilo-revoked");
+    let store = FreeTierCredentialStore::<KiloStoredCredentials>::new(store_path.clone());
+    store
+    .save(&KiloStoredCredentials {
+        client_id: String::new(),
+        access_token: "kilo-dispatch-bearer-stale".to_string(),
+        refresh_token: String::new(),
+        access_expires_at: now_plus(600),
+        refresh_expires_at: 0,
+        scope: String::new(),
+        updated_at: now_plus(0),
+    })
+    .unwrap();
+    let manager = Arc::new(KiloTokenManager::with_endpoints(
+    store,
+    reqwest::Client::new(),
+    kilo_endpoints(&preset),
+    ));
+    manager.load_existing_session().await.unwrap();
+    let registry = FreeTierCredentialRegistry::new();
+    registry.register_kilo(manager);
+    registry.register_usage_tracker(FreeTierPreset::Kilo, Arc::new(UsageTracker::new()));
+    let registry = Arc::new(registry);
 
- let response = router
- .route_request(&chat_request(false), Some(ledger_handle()), ToolCompressionRestore::default(), false)
- .await
- .expect("rescue re-dispatch succeeds");
- assert_eq!(
- response.extra.get("gateway_provider"),
- Some(&serde_json::json!("preset"))
- );
+    let mut router = Router::new(
+    Arc::new(RwLock::new(preset_config(&preset.uri(), "kilo", &fallback.uri()))),
+    test_metrics(),
+    );
+    router.set_free_tier_registry(registry.clone());
 
- preset.verify().await;
- token_server.verify().await;
- assert_eq!(preset.received_requests().await.unwrap().len(), 2, "exactly one re-dispatch");
- // Count only real refresh exchanges — the same mock server also
- // receives the post-refresh readiness probe (GET {base_url}/models).
- let exchanges = token_server
- .received_requests()
- .await
- .unwrap()
- .iter()
- .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/token")
- .count();
- assert_eq!(exchanges, 1, "exactly one refresh exchange");
- let requests = preset.received_requests().await.unwrap();
- assert_eq!(
- header_value(&requests[1], "authorization"),
- Some("Bearer kilo-dispatch-bearer-refreshed"),
- "re-dispatch must carry the refreshed bearer"
- );
+    let handle = ledger_handle();
+    let response = router
+    .route_request(&chat_request(false), Some(handle.clone()), ToolCompressionRestore::default(), false)
+    .await
+    .expect("fails over to the fallback provider");
+    assert_eq!(
+    response.extra.get("gateway_provider"),
+    Some(&serde_json::json!("fallback"))
+    );
+
+    let ledger = handle.take_failed_attempts();
+    let revoked = ledger
+    .iter()
+    .find(|a| a.error_class.as_deref() == Some("free_tier_auth_revoked"))
+    .expect("free_tier_auth_revoked ledger row");
+    assert_eq!(revoked.provider, "preset");
+    // NO rescue: exactly one upstream hit on the preset provider.
+    assert_eq!(preset.received_requests().await.unwrap().len(), 1, "no re-dispatch without a refresh chain");
+    // Token RETAINED on disk (relogin, not logout) and dispatch gated off.
+    assert!(
+    std::path::Path::new(&store_path).exists(),
+    "encrypted token must be retained for relogin"
+    );
+    assert_eq!(
+    registry.session_state(FreeTierPreset::Kilo).await,
+    FreeTierSessionState::NeedsRelogin
+    );
+    assert!(registry.resolve_bearer(FreeTierPreset::Kilo).await.is_none());
 }
 
 // ─── OrcaRouter revoked key: no rescue, fail over, key retained ────────────
@@ -830,67 +830,46 @@ async fn registry_survives_config_reload() {
 
 // ─── ADR 0002: one token per real upstream request on the preset path ─────
 
-/// The preset bearer path (including the 401-rescue re-dispatch)
-/// debits exactly one provider rate token per real upstream request.
+/// The preset bearer path debits exactly one provider rate token per
+/// real upstream request. The Kilo preset has no refresh chain, so
+/// there is no 401-rescue re-dispatch on this path anymore: a plain
+/// successful dispatch is the whole story.
 #[tokio::test]
 async fn preset_dispatch_debits_one_rate_token_per_upstream_request() {
- let preset = MockServer::start().await;
- let token_server = MockServer::start().await;
+let preset = MockServer::start().await;
 
- Mock::given(method("POST"))
- .and(path("/v1/chat/completions"))
- .respond_with(ResponseTemplate::new(401).set_body_string("token revoked"))
- .up_to_n_times(1)
- .expect(1)
- .mount(&preset)
- .await;
- Mock::given(method("POST"))
- .and(path("/v1/chat/completions"))
- .respond_with(ResponseTemplate::new(200).set_body_json(completion_response("preset-model")))
- .expect(1)
- .mount(&preset)
- .await;
- Mock::given(method("POST"))
- .and(path("/token"))
- .respond_with(
- ResponseTemplate::new(200).set_body_json(serde_json::json!({
- "access_token": "kilo-dispatch-bearer-metered",
- "token_type": "Bearer",
- "expires_in": 600,
- "refresh_token": "kilo-refresh-dispatch-3",
- "refresh_expires_in": 2_592_000u64,
- "scope": "kilo-gateway:inference"
- })),
- )
- .expect(1)
- .mount(&token_server)
- .await;
+Mock::given(method("POST"))
+.and(path("/v1/chat/completions"))
+.respond_with(ResponseTemplate::new(200).set_body_json(completion_response("preset-model")))
+.expect(1)
+.mount(&preset)
+.await;
 
- let mut config = preset_config(&preset.uri(), "kilo", "http://fallback.invalid");
- // 60/min refills 1 token/s: negligible drift over a sub-second case.
- config.providers[0].rate_limit_per_minute = 60;
- let mut router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
- router.set_free_tier_registry(kilo_registry(&token_server, "kilo-dispatch-bearer-metered-stale").await);
+let mut config = preset_config(&preset.uri(), "kilo", "http://fallback.invalid");
+// 60/min refills 1 token/s: negligible drift over a sub-second case.
+config.providers[0].rate_limit_per_minute = 60;
+let mut router = Router::new(Arc::new(RwLock::new(config)), test_metrics());
+router.set_free_tier_registry(kilo_registry(&preset, "kilo-dispatch-bearer-metered").await);
 
- let before = router.get_rate_limiter("preset").await.get_tokens().await;
- let response = router
- .route_request(&chat_request(false), Some(ledger_handle()), ToolCompressionRestore::default(), false)
- .await
- .expect("rescued dispatch succeeds");
- assert_eq!(
- response.extra.get("gateway_provider"),
- Some(&serde_json::json!("preset"))
- );
+let before = router.get_rate_limiter("preset").await.get_tokens().await;
+let response = router
+.route_request(&chat_request(false), Some(ledger_handle()), ToolCompressionRestore::default(), false)
+.await
+.expect("preset dispatch succeeds");
+assert_eq!(
+response.extra.get("gateway_provider"),
+Some(&serde_json::json!("preset"))
+);
 
- let sent = preset.received_requests().await.unwrap().len();
- let consumed = before - router.get_rate_limiter("preset").await.get_tokens().await;
- assert_eq!(sent, 2, "one dispatch + one rescue re-dispatch");
- assert_eq!(
- consumed.round() as usize,
- sent,
- "tokens consumed ({consumed:.3}) must equal upstream requests ({sent})"
- );
- token_server.verify().await;
+let sent = preset.received_requests().await.unwrap().len();
+let consumed = before - router.get_rate_limiter("preset").await.get_tokens().await;
+assert_eq!(sent, 1, "one upstream request");
+assert_eq!(
+consumed.round() as usize,
+sent,
+"tokens consumed ({consumed:.3}) must equal upstream requests ({sent})"
+);
+preset.verify().await;
 }
 
 // ─── Wall-clock latency budgets for the free-tier login/dispatch path ──────
@@ -904,18 +883,18 @@ async fn kilo_registry_tracked(
  access_token: &str,
  store_path: std::path::PathBuf,
 ) -> Arc<FreeTierCredentialRegistry> {
- let store = FreeTierCredentialStore::<KiloStoredCredentials>::new(store_path);
- store
- .save(&KiloStoredCredentials {
- client_id: "cid-dispatch-test".to_string(),
- access_token: access_token.to_string(),
- refresh_token: "kilo-refresh-dispatch-1".to_string(),
- access_expires_at: now_plus(3600),
- refresh_expires_at: now_plus(2_592_000),
- scope: "kilo-gateway:inference".to_string(),
- updated_at: now_plus(0),
- })
- .unwrap();
+let store = FreeTierCredentialStore::<KiloStoredCredentials>::new(store_path);
+store
+.save(&KiloStoredCredentials {
+client_id: String::new(),
+access_token: access_token.to_string(),
+refresh_token: String::new(),
+access_expires_at: now_plus(3600),
+refresh_expires_at: 0,
+scope: String::new(),
+updated_at: now_plus(0),
+})
+.unwrap();
  let manager = Arc::new(KiloTokenManager::with_endpoints(
  store,
  reqwest::Client::new(),
@@ -936,52 +915,44 @@ async fn kilo_registry_tracked(
 }
 
 /// Login latency budget: `start_login` returns within
-/// 5 s because only the DCR + device-code issuance is awaited — the
-/// token poll runs in a spawned background task. The wiremock grant
-/// endpoint answers immediately and the token endpoint stays
-/// `authorization_pending`, so a passing run proves the caller was
-/// never parked on the poll.
+/// 5 s because only the device-auth code issuance is awaited — the
+/// approval poll runs in a spawned background task. The wiremock
+/// issuance endpoint answers immediately and the status endpoint
+/// stays pending, so a passing run proves the caller was never parked
+/// on the poll.
 ///
 /// Margin: the client caps issuance itself at 5 s
-/// (`DEVICE_CODE_REQUEST_TIMEOUT`); this asserts the manager-level
+/// (`DEVICE_AUTH_REQUEST_TIMEOUT`); this asserts the manager-level
 /// round-trip lands well inside that budget on a loaded machine.
 #[tokio::test]
 #[ignore = "wall-clock login budget: run with --ignored"]
 async fn free_tier_login_initiation_completes_within_5s() {
- let server = MockServer::start().await;
- Mock::given(method("POST"))
- .and(path("/register"))
- .respond_with(
- ResponseTemplate::new(201)
- .set_body_json(serde_json::json!({ "client_id": "cid-perf-login" })),
- )
- .expect(1)
- .mount(&server)
- .await;
- Mock::given(method("POST"))
- .and(path("/device_authorization"))
- .respond_with(
- ResponseTemplate::new(200).set_body_json(serde_json::json!({
- "device_code": "dc-perf-login",
- "user_code": "KILO-PERF",
- "verification_uri": "https://kilo.ai/device",
- "expires_in": 900,
- "interval": 0
- })),
- )
- .expect(1)
- .mount(&server)
- .await;
- // Poll endpoint: pending forever — the background poll must never
- // gate the caller's return.
- Mock::given(method("POST"))
- .and(path("/token"))
- .respond_with(
- ResponseTemplate::new(200)
- .set_body_json(serde_json::json!({ "error": "authorization_pending" })),
- )
- .mount(&server)
- .await;
+let server = MockServer::start().await;
+Mock::given(method("POST"))
+.and(path("/api/device-auth/codes"))
+.respond_with(
+ResponseTemplate::new(200).set_body_json(serde_json::json!({
+"code": "dac-perf-login",
+"user_code": "KILO-PERF",
+"device_code": "dc-perf-login",
+"verificationUrl": "https://app.kilo.ai/device-auth?code=KILO-PERF",
+"expiresIn": 900,
+"requestingClient": null
+})),
+)
+.expect(1)
+.mount(&server)
+.await;
+// Status endpoint: pending forever — the background poll must never
+// gate the caller's return.
+Mock::given(method("GET"))
+.and(path("/api/device-auth/codes/dac-perf-login"))
+.respond_with(
+ResponseTemplate::new(202)
+.set_body_json(serde_json::json!({ "status": "pending" })),
+)
+.mount(&server)
+.await;
 
  let manager = Arc::new(KiloTokenManager::with_endpoints(
  FreeTierCredentialStore::<KiloStoredCredentials>::new(unique_store_path("perf-login")),

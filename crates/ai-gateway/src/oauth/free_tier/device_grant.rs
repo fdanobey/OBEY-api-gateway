@@ -10,15 +10,18 @@
 //!
 //! # Wire behavior
 //!
-//! - [`request_device_code`] POSTs `client_id` (plus `scope` when it is
-//!   non-empty) to the device authorization endpoint and parses the
-//!   RFC 8628 §3.2 response. Issuance is capped at
-//!   [`DEVICE_CODE_REQUEST_TIMEOUT`] so a hanging provider cannot stall
-//!   the admin login endpoint.
+//! - [`request_device_code`] POSTs to the device authorization endpoint
+//! in the provider's shape ([`DeviceGrantIssuanceStyle`]): the RFC 8628
+//! form default (`client_id`, plus `scope` when non-empty) or
+//! OrcaRouter's anonymous JSON body (`{ "app_name": … }`). Issuance is
+//! capped at [`DEVICE_CODE_REQUEST_TIMEOUT`] so a hanging provider
+//! cannot stall the admin login endpoint.
 //! - [`poll_for_token`] polls the token endpoint at the grant's mandated
-//!   interval (RFC 8628 §3.5 default 5 s), adds 5 s after every
-//!   `slow_down`, keeps polling on `authorization_pending`, stops at the
-//!   grant's `expires_at` horizon, and returns promptly on cancellation.
+//! interval (RFC 8628 §3.5 default 5 s), adds 5 s after every
+//! `slow_down`, keeps polling on `authorization_pending`, stops at the
+//! grant's `expires_at` horizon, and returns promptly on cancellation.
+//! A 2xx body counts as success when it carries any of
+//! [`TOKEN_SUCCESS_FIELDS`] (`access_token`, `key`, or `api_key`).
 //!
 //! # Security invariants
 //!
@@ -82,15 +85,41 @@ const POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// is safe here.
 #[derive(Debug, Clone)]
 pub struct DeviceGrantEndpointSet {
-    /// Device authorization endpoint (device code issuance).
-    pub device_code_url: String,
-    /// Token endpoint (device grant polling).
-    pub token_url: String,
-    /// Public OAuth client id presented to both endpoints.
-    pub client_id: String,
-    /// Scope requested at issuance; sent only when non-empty.
-    pub scope: String,
+/// Device authorization endpoint (device code issuance).
+pub device_code_url: String,
+/// Token endpoint (device grant polling).
+pub token_url: String,
+/// Public OAuth client id presented to both endpoints. Empty for
+/// anonymous device grants (OrcaRouter): omitted from the token poll.
+pub client_id: String,
+/// Scope requested at issuance; sent only when non-empty.
+pub scope: String,
+/// App name labeling the consent screen for anonymous JSON issuance
+/// ([`DeviceGrantIssuanceStyle::JsonAppName`]); ignored otherwise.
+pub app_name: String,
 }
+
+/// How the device authorization request is encoded on the wire.
+///
+/// RFC 8628 §3.1 mandates `application/x-www-form-urlencoded`, but
+/// OrcaRouter's device authorization takes a JSON body instead (the
+/// body is optional there; `app_name` labels the consent screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceGrantIssuanceStyle {
+/// Form-encoded `client_id` (+ non-empty `scope`) — the RFC 8628
+/// default used by standards-conformant providers (Kilo's UTS).
+#[default]
+Form,
+/// JSON body `{ "app_name": <client_id> }` with no `client_id`/
+/// `scope` fields — OrcaRouter's anonymous device authorization.
+JsonAppName,
+}
+
+/// Field names (in priority order) whose presence in a 2xx token
+/// response marks a successful device grant. Providers differ:
+/// standards-conformant issuers return `access_token`; OrcaRouter
+/// returns the minted key as `key`.
+const TOKEN_SUCCESS_FIELDS: [&str; 3] = ["access_token", "key", "api_key"];
 
 /// Device authorization grant returned by the provider (RFC 8628 §3.2).
 ///
@@ -193,20 +222,33 @@ impl fmt::Debug for DeviceGrantOutcome {
 pub async fn request_device_code(
     http: &reqwest::Client,
     endpoints: &DeviceGrantEndpointSet,
+    style: DeviceGrantIssuanceStyle,
 ) -> Result<DeviceCodeGrant, OAuthError> {
-    let mut params = vec![("client_id", endpoints.client_id.as_str())];
-    if !endpoints.scope.is_empty() {
-        params.push(("scope", endpoints.scope.as_str()));
-    }
-
-    let response = http
+    let request = http
         .post(&endpoints.device_code_url)
         .header("accept", "application/json")
-        .form(&params)
-        .timeout(DEVICE_CODE_REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(OAuthError::DeviceGrantNetwork)?;
+        .timeout(DEVICE_CODE_REQUEST_TIMEOUT);
+    let request = match style {
+        DeviceGrantIssuanceStyle::Form => {
+            let mut params = vec![("client_id", endpoints.client_id.as_str())];
+            if !endpoints.scope.is_empty() {
+                params.push(("scope", endpoints.scope.as_str()));
+            }
+            request.form(&params)
+        }
+        // OrcaRouter's anonymous device authorization: optional JSON
+        // body, `app_name` labels the consent screen. An empty
+        // app_name omits the body entirely.
+        DeviceGrantIssuanceStyle::JsonAppName => {
+            if endpoints.app_name.is_empty() {
+                request
+            } else {
+                request.json(&serde_json::json!({ "app_name": endpoints.app_name }))
+            }
+        }
+    };
+
+    let response = request.send().await.map_err(OAuthError::DeviceGrantNetwork)?;
 
     let status = response.status();
     if !status.is_success() {
@@ -263,11 +305,12 @@ enum PollOutcome {
 fn decode_poll_body(body: &str) -> PollOutcome {
     match serde_json::from_str::<serde_json::Value>(body) {
         Ok(value) => {
-            if value
-                .get("access_token")
-                .and_then(|token| token.as_str())
-                .is_some()
-            {
+            if TOKEN_SUCCESS_FIELDS.iter().any(|field| {
+                value
+                    .get(*field)
+                    .and_then(|token| token.as_str())
+                    .is_some_and(|token| !token.is_empty())
+            }) {
                 PollOutcome::Success(value)
             } else {
                 match value.get("error").and_then(|error| error.as_str()) {
@@ -346,18 +389,24 @@ pub async fn poll_for_token(
         let response = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(OAuthError::DeviceGrantCancelled),
-            sent = http
-                .post(&endpoints.token_url)
-                .header("accept", "application/json")
-                .form(&[
-                    ("grant_type", DEVICE_CODE_GRANT_TYPE),
-                    ("client_id", endpoints.client_id.as_str()),
-                    ("device_code", grant.device_code.as_str()),
-                ])
-                .timeout(POLL_REQUEST_TIMEOUT)
-                .send() => sent,
-        }
-        .map_err(OAuthError::DeviceGrantNetwork)?;
+sent = {
+    let mut params = vec![
+        ("grant_type", DEVICE_CODE_GRANT_TYPE),
+        ("device_code", grant.device_code.as_str()),
+    ];
+    // OrcaRouter's anonymous device grant has no client_id; sending
+    // an empty one would be rejected as malformed.
+    if !endpoints.client_id.is_empty() {
+        params.insert(1, ("client_id", endpoints.client_id.as_str()));
+    }
+    http.post(&endpoints.token_url)
+        .header("accept", "application/json")
+        .form(&params)
+        .timeout(POLL_REQUEST_TIMEOUT)
+        .send()
+} => sent,
+}
+.map_err(OAuthError::DeviceGrantNetwork)?;
 
         let status = response.status();
         let body = tokio::select! {
@@ -418,14 +467,15 @@ mod tests {
         reqwest::Client::builder().build().unwrap()
     }
 
-    fn endpoints(server: &MockServer) -> DeviceGrantEndpointSet {
-        DeviceGrantEndpointSet {
-            device_code_url: format!("{}/device/code", server.uri()),
-            token_url: format!("{}/token", server.uri()),
-            client_id: "test-client-id".to_string(),
-            scope: "read:user".to_string(),
-        }
+fn endpoints(server: &MockServer) -> DeviceGrantEndpointSet {
+    DeviceGrantEndpointSet {
+        device_code_url: format!("{}/device/code", server.uri()),
+        token_url: format!("{}/token", server.uri()),
+        client_id: "test-client-id".to_string(),
+        scope: "read:user".to_string(),
+        app_name: String::new(),
     }
+}
 
     /// A cancel pair whose sender stays alive for the duration of the
     /// test body (a dropped sender makes `watch::Receiver::changed`
@@ -453,14 +503,26 @@ mod tests {
         serde_json::json!({"error": "authorization_pending"})
     }
 
-    fn token_body() -> serde_json::Value {
-        serde_json::json!({
-            "access_token": "tok-secret-token",
-            "token_type": "bearer",
-            "scope": "read:user",
-            "refresh_token": "rt-secret",
-        })
+fn token_body() -> serde_json::Value {
+    serde_json::json!({
+    "access_token": "tok-secret-token",
+    "token_type": "bearer",
+    "scope": "read:user",
+    "refresh_token": "rt-secret",
+    })
+}
+
+/// OrcaRouter-shaped endpoints: JSON `app_name` issuance, no client_id
+/// on the wire, `key`-shaped success.
+fn orca_endpoints(server: &MockServer) -> DeviceGrantEndpointSet {
+    DeviceGrantEndpointSet {
+        device_code_url: format!("{}/api/v1/auth/device/code", server.uri()),
+        token_url: format!("{}/api/v1/auth/device/token", server.uri()),
+        client_id: String::new(),
+        scope: String::new(),
+        app_name: "OBEY API Router".to_string(),
     }
+}
 
     /// Wall-clock slack for a loopback round-trip plus scheduling jitter.
     const ROUND_TRIP_SLACK_MS: u64 = 900;
@@ -490,7 +552,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let parsed = request_device_code(&test_client(), &endpoints(&server))
+        let parsed = request_device_code(&test_client(), &endpoints(&server), DeviceGrantIssuanceStyle::Form)
             .await
             .expect("device grant issuance should succeed");
 
@@ -531,7 +593,7 @@ async fn issuance_times_out_after_five_seconds() {
             .await;
 
         let started = std::time::Instant::now();
-        let result = request_device_code(&test_client(), &endpoints(&server)).await;
+        let result = request_device_code(&test_client(), &endpoints(&server), DeviceGrantIssuanceStyle::Form).await;
 
         assert!(
             matches!(result, Err(OAuthError::DeviceGrantNetwork(_))),
@@ -562,7 +624,7 @@ async fn issuance_times_out_after_five_seconds() {
             .mount(&server)
             .await;
 
-        let result = request_device_code(&test_client(), &endpoints(&server)).await;
+        let result = request_device_code(&test_client(), &endpoints(&server), DeviceGrantIssuanceStyle::Form).await;
         match result {
             Err(OAuthError::DeviceGrantHttp { status: 503, body }) => {
                 assert!(body.len() <= crate::oauth::error::ERROR_BODY_MAX_BYTES);
@@ -573,8 +635,77 @@ async fn issuance_times_out_after_five_seconds() {
             }
             other => panic!("expected DeviceGrantHttp, got {other:?}"),
         }
-        server.verify().await;
-    }
+    server.verify().await;
+}
+
+/// OrcaRouter issuance: a JSON `{ "app_name": … }` body with NO
+/// `client_id`/`scope` form fields, and a `key`-shaped terminal poll
+/// response counts as success.
+#[tokio::test]
+async fn issuance_json_app_name_style_posts_json_without_client_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+    .and(path("/api/v1/auth/device/code"))
+    .and(wiremock::matchers::body_string_contains("\"app_name\":\"OBEY API Router\""))
+    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    "device_code": "dc-orca-1",
+    "user_code": "BCDF-GHJK",
+    "verification_uri": "https://www.orcarouter.ai/device",
+    "verification_uri_complete": "https://www.orcarouter.ai/device?code=BCDF-GHJK",
+    "expires_in": 600,
+    "interval": 5,
+    })))
+    .expect(1)
+    .mount(&server)
+    .await;
+
+    let parsed = request_device_code(
+        &test_client(),
+        &orca_endpoints(&server),
+        DeviceGrantIssuanceStyle::JsonAppName,
+    )
+    .await
+    .expect("json issuance should succeed");
+
+    assert_eq!(parsed.device_code, "dc-orca-1");
+    assert_eq!(parsed.user_code, "BCDF-GHJK");
+    assert_eq!(
+        parsed.verification_uri_complete.as_deref(),
+        Some("https://www.orcarouter.ai/device?code=BCDF-GHJK")
+    );
+    server.verify().await;
+
+    // The token poll sends only grant_type + device_code (no empty
+    // client_id) and treats a `key`-carrying 200 as terminal success.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+    .and(path("/api/v1/auth/device/token"))
+    .and(wiremock::matchers::body_string_contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"))
+    .and(wiremock::matchers::body_string_contains("device_code=dc-orca-1"))
+    .respond_with(
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "key": "sk-orca-test-key-1",
+        "user_id": "123",
+        "scope": "api",
+        })),
+    )
+    .expect(1)
+    .mount(&server)
+    .await;
+    let endpoints = orca_endpoints(&server);
+    let cancel = cancel_pair();
+    let outcome = poll_for_token(&test_client(), &endpoints, &grant("dc-orca-1", 600, Some(1)), cancel.1)
+    .await
+    .expect("key-shaped token payload is a success");
+    assert_eq!(
+        outcome.token_payload.get("key").and_then(|v| v.as_str()),
+        Some("sk-orca-test-key-1")
+    );
+    server.verify().await;
+    let received = server.received_requests().await.unwrap();
+    let poll_body = String::from_utf8(received[0].body.clone()).unwrap();
+    assert!(!poll_body.contains("client_id="), "anonymous grant must omit client_id: {poll_body}");
+}
 
 /// Polling cadence: `authorization_pending` keeps polling and the
 /// second poll waits the mandated 1 s interval before succeeding; the

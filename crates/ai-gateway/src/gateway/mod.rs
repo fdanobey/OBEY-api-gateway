@@ -788,7 +788,9 @@ true,
 // task 8) ---
 // Mirrors the copilot_manager block above: master-key gated, per-preset
 // stores defaulted under the secrets storage dir, persisted sessions
-// restored, and the Kilo background refresh loop started. Without a
+// restored. The Kilo manager runs no background refresh loop: its
+// first-party device-auth token is long-lived and carries no refresh
+// chain, so an expired token simply requires a re-login. Without a
 // master-key path the gateway still starts — device-oauth presets are
 // simply unavailable and the router's eligibility gate keeps requests
 // failing over. The registry lives on the router (bearer resolution +
@@ -831,7 +833,6 @@ crate::oauth::free_tier::presets::FreeTierPreset::OrcaRouter,
 if let Err(e) = manager.load_existing_session().await {
 tracing::warn!(error = %e, "Failed to load persisted Kilo free-tier session; starting unauthenticated");
 }
-manager.clone().start_refresh_loop();
 registry.register_kilo(manager);
 registry.register_usage_tracker(
 crate::oauth::free_tier::presets::FreeTierPreset::Kilo,
@@ -3930,8 +3931,9 @@ mod tests {
         Config {
             prompt_library: Default::default(),
             security: Default::default(),
-            cache_aware_routing: Default::default(),
-            server: ServerConfig {
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+server: ServerConfig {
                 host: "127.0.0.1".to_string(),
                 port: 0, // OS-assigned
                 request_timeout_seconds: 30,
@@ -5334,11 +5336,12 @@ let _ = std::fs::remove_dir_all(&storage_dir);
  });
                        }
 
-                       let cfg = Config {
-                           prompt_library: Default::default(),
-                           security: Default::default(),
-                           cache_aware_routing: Default::default(),
-                           server: ServerConfig {
+let cfg = Config {
+prompt_library: Default::default(),
+security: Default::default(),
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+server: ServerConfig {
                                host: "127.0.0.1".to_string(),
                                port: 0,
                                request_timeout_seconds: 30,
@@ -5891,11 +5894,12 @@ secrets: Default::default(),
 
                        // 3. Build a NEW valid config with different settings
                        let new_provider_name = format!("prov-{}", provider_suffix);
-                       let new_cfg = Config {
-                           prompt_library: Default::default(),
-                           security: Default::default(),
-                           cache_aware_routing: Default::default(),
-                           server: ServerConfig {
+let new_cfg = Config {
+prompt_library: Default::default(),
+security: Default::default(),
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+server: ServerConfig {
                                host: "127.0.0.1".to_string(),
                                port: new_port,
                                request_timeout_seconds: new_timeout,

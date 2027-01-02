@@ -250,9 +250,10 @@ mod disabled_providers_config_tests {
         Config {
             prompt_library: Default::default(),
             security: Default::default(),
-            cache_aware_routing: Default::default(),
-            server: ServerConfig {
-                host: "127.0.0.1".to_string(),
+cache_aware_routing: Default::default(),
+quota_aware_routing: Default::default(),
+server: ServerConfig {
+host: "127.0.0.1".to_string(),
                 port: 8080,
                 request_timeout_seconds: 30,
                 max_request_size_mb: 10,
